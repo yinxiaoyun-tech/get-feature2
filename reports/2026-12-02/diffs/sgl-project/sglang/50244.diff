@@ -1,0 +1,1417 @@
+diff --git a/python/sglang/kernels/ops/sampling/topk.py b/python/sglang/kernels/ops/sampling/topk.py
+index cc0cc78468bb..6431aa28790e 100644
+--- a/python/sglang/kernels/ops/sampling/topk.py
++++ b/python/sglang/kernels/ops/sampling/topk.py
+@@ -14,9 +14,11 @@
+     _flashinfer_top_k = None
+ 
+ 
+-def radix_topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
++def radix_topk(
++    scores: torch.Tensor, k: int, sorted: bool = True
++) -> tuple[torch.Tensor, torch.Tensor]:
+     """The ``k`` largest values of each row of ``scores`` and their int64 ids,
+-    sorted descending.
++    sorted descending unless ``sorted`` is False.
+ 
+     FlashInfer's radix select reads each row once and is several times faster
+     than ``torch.topk`` on a large vocabulary. It runs in deterministic mode:
+@@ -28,9 +30,9 @@ def radix_topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor
+     if _flashinfer_top_k is not None and scores.is_cuda:
+         # FlashInfer only reads dense rows.
+         return _flashinfer_top_k(
+-            scores.contiguous(), k, sorted=True, deterministic=True
++            scores.contiguous(), k, sorted=sorted, deterministic=True
+         )
+-    return torch.topk(scores, k, dim=-1)
++    return torch.topk(scores, k, dim=-1, sorted=sorted)
+ 
+ 
+ __all__ = ["radix_topk"]
+diff --git a/python/sglang/kernels/ops/speculative/__init__.py b/python/sglang/kernels/ops/speculative/__init__.py
+index cbc27994a89d..464741e3176f 100644
+--- a/python/sglang/kernels/ops/speculative/__init__.py
++++ b/python/sglang/kernels/ops/speculative/__init__.py
+@@ -24,6 +24,9 @@
+     ("dflash", "compute_dflash_correct_drafts_and_bonus"),
+     ("dflash", "dflash_commit_block"),
+     ("dflash", "dflash_chain_accept_indices"),
++    ("dflash_sparse_verify", "pack_shard_topk"),
++    ("dflash_sparse_verify", "merge_shard_topk"),
++    ("dflash_sparse_verify", "sparse_chain_speculative_sampling"),
+     ("eagle", "fill_bonus_tokens"),
+     ("eagle", "fill_accept_out_cache_loc"),
+     ("gather_spec_extras", "gather_spec_extras"),
+diff --git a/python/sglang/kernels/ops/speculative/dflash_sparse_verify.py b/python/sglang/kernels/ops/speculative/dflash_sparse_verify.py
+new file mode 100644
+index 000000000000..482cd1e6776b
+--- /dev/null
++++ b/python/sglang/kernels/ops/speculative/dflash_sparse_verify.py
+@@ -0,0 +1,339 @@
++"""DFLASH sampled verify on each row's top-k support, from the target's vocab shards.
++
++With a top-k, only the top-k tokens of a verify row carry target mass. The dense
++selector verify still all-gathers the fp32 logits of every row, softcaps them, runs
++a radix top-k, scatters p and the selector's q into dense vocab-sized tensors and
++scans the vocabulary in the chain sampler. Here instead:
++
++1. ``pack_shard_topk``: each TP rank packs the top-``W`` (``W >= max top_k``) of
++   its raw logits shard as int32 (value bits, global id) pairs, which the caller
++   all-gathers rank-major;
++2. ``merge_shard_topk``: softcap the ``world * W`` candidates as
++   ``gathered_softcap_logits`` does, sort by (value desc, id asc) and keep the
++   first ``max_top_k``;
++3. ``sparse_chain_speculative_sampling``: the accept rule and residual resample of
++   ``chain_speculative_sampling_triton`` with p the softmax over the row's kept
++   top-k and q looked up in the selector's candidates.
++
++Off the support p = 0, so the support holds the whole residual. The final CDF is
++walked in token-id order, the order the dense kernel scans the vocabulary, so both
++pick the same token for the same coin up to fp32 summation order.
++"""
++
++from __future__ import annotations
++
++from typing import Tuple
++
++import torch
++import triton
++import triton.language as tl
++from triton.language.extra import libdevice
++
++from sglang.kernels.ops.sampling.topk import radix_topk
++
++
++def shard_topk_width(max_top_k: int) -> int:
++    """Per-shard top-k width. The 16 extra slots keep logits tied with the k-th one,
++    common with bf16 logits; the merge keeps the lowest ids among ties, a valid
++    exactly-k truncation whose tied ids may differ from torch.topk's."""
++    return triton.next_power_of_2(max_top_k + 16)
++
++
++@triton.jit
++def _pack_shard_topk_kernel(
++    vals_ptr,
++    ids_ptr,
++    out_ptr,
++    vals_row_stride,
++    ids_row_stride,
++    col_offset,
++    W: tl.constexpr,
++):
++    # out[row] = [float bits of the W values | W global ids], int32.
++    row = tl.program_id(0).to(tl.int64)
++    offs = tl.arange(0, W)
++    v = tl.load(vals_ptr + row * vals_row_stride + offs)
++    i = tl.load(ids_ptr + row * ids_row_stride + offs).to(tl.int32) + col_offset
++    base = out_ptr + row * (2 * W)
++    tl.store(base + offs, v.to(tl.int32, bitcast=True))
++    tl.store(base + W + offs, i)
++
++
++@triton.jit
++def _merge_support_kernel(
++    gathered_ptr,  # [world, rows, 2W] int32
++    sup_vals_ptr,  # [rows, K_BLOCK] fp32, softcapped, sorted desc
++    sup_ids_ptr,  # [rows, K_BLOCK] int32
++    num_rows,
++    softcap,
++    W: tl.constexpr,
++    WORLD: tl.constexpr,
++    N_BLOCK: tl.constexpr,  # next_power_of_2(WORLD * W)
++    K_BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    offs = tl.arange(0, N_BLOCK)
++    valid = offs < WORLD * W
++    r = (offs // W).to(tl.int64)
++    c = (offs % W).to(tl.int64)
++    base = gathered_ptr + (r * num_rows + row) * (2 * W)
++    bits = tl.load(base + c, mask=valid, other=0)
++    ids = tl.load(base + W + c, mask=valid, other=0)
++    x = bits.to(tl.float32, bitcast=True)
++    # gathered_softcap_logits' formula, so kept values match the dense row bit for bit.
++    x = x / softcap
++    x = libdevice.tanh(x)
++    x = x * softcap
++    # Padding lanes sort last: -inf below every finite logit.
++    x = tl.where(valid, x, float("-inf"))
++    ids = tl.where(valid, ids, 0x7FFFFFFF)
++    # Order-preserving signed int32 of the float, then (value desc, id asc) in one
++    # int64 key: the low half holds 0x7FFFFFFF - id, which never touches the sign.
++    xb = x.to(tl.int32, bitcast=True)
++    ordered = tl.where(xb >= 0, xb, xb ^ 0x7FFFFFFF)
++    key = (ordered.to(tl.int64) << 32) | (0x7FFFFFFF - ids).to(tl.int64)
++    key = tl.sort(key, descending=True)
++    out_ids = (0x7FFFFFFF - (key & 0xFFFFFFFF)).to(tl.int32)
++    hi = (key >> 32).to(tl.int32)
++    out_bits = tl.where(hi >= 0, hi, hi ^ 0x7FFFFFFF)
++    out_vals = out_bits.to(tl.float32, bitcast=True)
++    keep = offs < K_BLOCK
++    tl.store(sup_vals_ptr + row * K_BLOCK + offs, out_vals, mask=keep)
++    tl.store(sup_ids_ptr + row * K_BLOCK + offs, out_ids, mask=keep)
++
++
++@triton.jit
++def _support_probs(
++    sup_vals_ptr,
++    row,
++    offs,
++    kept,
++    temperature,
++    K_BLOCK: tl.constexpr,
++):
++    # softmax over the kept top-k of (logit / temperature), the dense path's
++    # masked F.softmax(topk_logits) restricted to the support.
++    z = tl.load(sup_vals_ptr + row * K_BLOCK + offs)
++    z = z / temperature
++    z = tl.where(kept, z, float("-inf"))
++    e = tl.where(kept, tl.exp(z - tl.max(z, axis=0)), 0.0)
++    return e / tl.sum(e, axis=0)
++
++
++@triton.jit
++def _sparse_chain_accept_kernel(
++    sup_vals_ptr,  # [bs * NUM_SLOTS, K_BLOCK] fp32
++    sup_ids_ptr,  # [bs * NUM_SLOTS, K_BLOCK] int32
++    temps_ptr,  # [bs, 1] fp32
++    temps_stride,
++    top_ks_ptr,  # [bs] int
++    candidates_ptr,  # [bs, NUM_SLOTS] int64
++    cand_stride,
++    q_ids_ptr,  # [bs, NUM_SLOTS - 1, KS] int64 (selector candidate ids)
++    q_ids_stride_b,
++    q_ids_stride_s,
++    q_vals_ptr,  # [bs, NUM_SLOTS - 1, KS] fp32 (selector q)
++    q_vals_stride_b,
++    q_vals_stride_s,
++    uni_ptr,  # [bs, NUM_SLOTS - 1] fp32
++    uni_stride,
++    uni_final_ptr,  # [bs] fp32
++    correct_len_ptr,  # [bs] int32
++    bonus_ptr,  # [bs] int64
++    max_top_k,
++    vocab_size,
++    NUM_SLOTS: tl.constexpr,
++    K_BLOCK: tl.constexpr,
++    KS: tl.constexpr,
++    KS_BLOCK: tl.constexpr,
++):
++    pid = tl.program_id(0).to(tl.int64)
++    offs = tl.arange(0, K_BLOCK)
++    ks = tl.arange(0, KS_BLOCK)
++    ks_mask = ks < KS
++    temperature = tl.load(temps_ptr + pid * temps_stride).to(tl.float32)
++    top_k = tl.load(top_ks_ptr + pid).to(tl.int32)
++    top_k = tl.minimum(tl.maximum(top_k, 1), vocab_size)
++    top_k = tl.minimum(top_k, max_top_k)
++    kept = offs < top_k
++
++    num_correct = 0
++    cur_row = 0
++    step = 1
++    go = 1
++    while (step < NUM_SLOTS) and (go == 1):
++        draft_token = tl.load(candidates_ptr + pid * cand_stride + step).to(tl.int32)
++        row = pid * NUM_SLOTS + cur_row
++        ids = tl.load(sup_ids_ptr + row * K_BLOCK + offs)
++        probs = _support_probs(sup_vals_ptr, row, offs, kept, temperature, K_BLOCK)
++        p = tl.sum(tl.where(kept & (ids == draft_token), probs, 0.0), axis=0)
++        qi = tl.load(
++            q_ids_ptr + pid * q_ids_stride_b + cur_row * q_ids_stride_s + ks,
++            mask=ks_mask,
++            other=-1,
++        ).to(tl.int32)
++        qv = tl.load(
++            q_vals_ptr + pid * q_vals_stride_b + cur_row * q_vals_stride_s + ks,
++            mask=ks_mask,
++            other=0.0,
++        ).to(tl.float32)
++        q = tl.sum(tl.where(qi == draft_token, qv, 0.0), axis=0)
++        coin = tl.load(uni_ptr + pid * uni_stride + (step - 1))
++        q_is_prob = (q > 0.0) & (q <= 1.0)
++        if q_is_prob & (coin * q < p):
++            num_correct += 1
++            cur_row = step
++            step += 1
++        else:
++            go = 0
++
++    tl.store(correct_len_ptr + pid, num_correct.to(tl.int32))
++
++    row = pid * NUM_SLOTS + cur_row
++    ids = tl.load(sup_ids_ptr + row * K_BLOCK + offs)
++    p_val = _support_probs(sup_vals_ptr, row, offs, kept, temperature, K_BLOCK)
++    if go == 1:
++        # Every draft accepted: sample the bonus from p of the last row.
++        val = p_val
++    else:
++        # q at each support id: the selector's candidate ids are distinct per
++        # row, so the matching entry is the scattered dense q.
++        qi = tl.load(
++            q_ids_ptr + pid * q_ids_stride_b + cur_row * q_ids_stride_s + ks,
++            mask=ks_mask,
++            other=-1,
++        ).to(tl.int32)
++        qv = tl.load(
++            q_vals_ptr + pid * q_vals_stride_b + cur_row * q_vals_stride_s + ks,
++            mask=ks_mask,
++            other=0.0,
++        ).to(tl.float32)
++        match = ids[:, None] == qi[None, :]
++        q_sup = tl.sum(tl.where(match, qv[None, :], 0.0), axis=1)
++        q_sup = tl.where((q_sup >= 0.0) & (q_sup <= 1.0), q_sup, 0.0)
++        diff = p_val - q_sup
++        val = tl.where(diff > 0.0, diff, 0.0)
++    val = tl.where(kept, val, 0.0)
++    norm_sum = tl.sum(val, axis=0)
++    # A degenerate residual (q >= p on the whole support) falls back to p, where the
++    # dense kernel emits token vocab_size - 1.
++    if norm_sum <= 0.0:
++        val = tl.where(kept, p_val, 0.0)
++        norm_sum = tl.sum(val, axis=0)
++
++    # CDF in token-id order, as the dense kernel scans the vocabulary:
++    # sort (id << 32 | value bits); val >= 0, so its bits stay in the low half.
++    sid = tl.where(kept, ids, 2147483647).to(tl.int64)
++    keys = tl.sort((sid << 32) | val.to(tl.int32, bitcast=True).to(tl.int64))
++    sorted_ids = (keys >> 32).to(tl.int32)
++    sorted_val = (keys & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
++    cdf = tl.cumsum(sorted_val, axis=0)
++    target_u = tl.load(uni_final_ptr + pid) * norm_sum
++    final_token = tl.min(tl.where(cdf > target_u, sorted_ids, 2147483647), axis=0)
++    if final_token == 2147483647:
++        # Rounding left target_u at the top of the CDF: the last token with mass.
++        final_token = tl.max(tl.where(sorted_val > 0.0, sorted_ids, -1), axis=0)
++    tl.store(bonus_ptr + pid, final_token.to(tl.int64))
++
++
++def pack_shard_topk(
++    logits_shard: torch.Tensor, *, max_top_k: int, col_offset: int
++) -> torch.Tensor:
++    """``[rows, 2W]`` int32 of the top ``shard_topk_width(max_top_k)`` raw logits of
++    a contiguous fp32 vocab shard: their float bits, then their global ids."""
++    assert logits_shard.dtype == torch.float32 and logits_shard.is_contiguous()
++    rows = logits_shard.shape[0]
++    w = shard_topk_width(max_top_k)
++    vals, ids = radix_topk(logits_shard, w, sorted=False)
++    out = torch.empty((rows, 2 * w), dtype=torch.int32, device=logits_shard.device)
++    _pack_shard_topk_kernel[(rows,)](
++        vals,
++        ids,
++        out,
++        vals.stride(0),
++        ids.stride(0),
++        col_offset,
++        W=w,
++    )
++    return out
++
++
++def merge_shard_topk(
++    gathered: torch.Tensor, *, world: int, softcap: float, max_top_k: int
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """Top-``max_top_k`` support of the full softcapped rows from the rank-major
++    all-gather ``[world * rows, 2W]`` of ``pack_shard_topk``.
++
++    Returns ``(sup_vals [rows, K] fp32 sorted desc, sup_ids [rows, K] int32)``;
++    columns ``>= max_top_k`` are padding.
++    """
++    rows = gathered.shape[0] // world
++    w = gathered.shape[1] // 2
++    k_block = max(16, triton.next_power_of_2(max_top_k))
++    sup_vals = torch.empty((rows, k_block), dtype=torch.float32, device=gathered.device)
++    sup_ids = torch.empty((rows, k_block), dtype=torch.int32, device=gathered.device)
++    _merge_support_kernel[(rows,)](
++        gathered,
++        sup_vals,
++        sup_ids,
++        rows,
++        softcap,
++        W=w,
++        WORLD=world,
++        N_BLOCK=triton.next_power_of_2(world * w),
++        K_BLOCK=k_block,
++    )
++    return sup_vals, sup_ids
++
++
++def sparse_chain_speculative_sampling(
++    *,
++    sup_vals: torch.Tensor,
++    sup_ids: torch.Tensor,
++    candidates: torch.Tensor,
++    q_ids: torch.Tensor,
++    q_vals: torch.Tensor,
++    temperatures: torch.Tensor,
++    top_ks: torch.Tensor,
++    max_top_k: int,
++    vocab_size: int,
++    uniform_samples: torch.Tensor,
++    uniform_samples_final: torch.Tensor,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """Chain rejection sample on the support: ``(correct_len int32 [bs], bonus int64 [bs])``."""
++    bs, num_slots = candidates.shape
++    k_block = sup_vals.shape[-1]
++    ks = q_ids.shape[-1]
++    assert sup_vals.is_contiguous() and sup_ids.is_contiguous()
++    assert q_ids.stride(-1) == 1 and q_vals.stride(-1) == 1
++    assert uniform_samples.stride(-1) == 1
++    temps = temperatures.reshape(bs, -1)
++    correct_len = torch.empty((bs,), dtype=torch.int32, device=candidates.device)
++    bonus = torch.empty((bs,), dtype=torch.int64, device=candidates.device)
++    _sparse_chain_accept_kernel[(bs,)](
++        sup_vals,
++        sup_ids,
++        temps,
++        temps.stride(0),
++        top_ks,
++        candidates,
++        candidates.stride(0),
++        q_ids,
++        q_ids.stride(0),
++        q_ids.stride(1),
++        q_vals,
++        q_vals.stride(0),
++        q_vals.stride(1),
++        uniform_samples,
++        uniform_samples.stride(0),
++        uniform_samples_final,
++        correct_len,
++        bonus,
++        max_top_k,
++        vocab_size,
++        NUM_SLOTS=num_slots,
++        K_BLOCK=k_block,
++        KS=ks,
++        KS_BLOCK=triton.next_power_of_2(ks),
++    )
++    return correct_len, bonus
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index bb38705b8f67..28b99ce01e68 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1949,6 +1949,12 @@ class Envs:
+     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
+     # startup to off where it does not fit.
+     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(False)
++    # DFLASH sampled verify on each row's top-k support, all-gathered from the
++    # target's vocab shards instead of the full logits; batches the support
++    # cannot reproduce (max top_k > 64, top-p, penalties, ...) keep the dense path.
++    SGLANG_OPT_DFLASH_SPARSE_VERIFY = EnvBool(
++        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
++    )
+     # Disable the compact-slot SWA window lookup for compact MLA drafts.
+     SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW = EnvBool(False)
+     # Gather DFLASH candidate top-k in one multicast all-gather.
+diff --git a/python/sglang/srt/managers/scheduler_components/internal_state.py b/python/sglang/srt/managers/scheduler_components/internal_state.py
+index a9f6b7453363..1f8727b92ab6 100644
+--- a/python/sglang/srt/managers/scheduler_components/internal_state.py
++++ b/python/sglang/srt/managers/scheduler_components/internal_state.py
+@@ -132,6 +132,17 @@ def _add_speculative(self, state: Dict[str, Any]) -> None:
+             info_record = scheduler.draft_worker.dump_info_records()
+             if info_record is not None:
+                 state["dspark_info_record"] = info_record
++            if scheduler.spec_algorithm.is_dflash():
++                self._add_dflash_sparse_verify(state)
++
++    def _add_dflash_sparse_verify(self, state: Dict[str, Any]) -> None:
++        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
++
++        draft_worker = self.scheduler.draft_worker
++        if isinstance(draft_worker, DFlashWorkerV2):
++            sparse_verify_ct = draft_worker.sparse_verify_ct
++            if sparse_verify_ct is not None:
++                state["dflash_sparse_verify_ct"] = sparse_verify_ct
+ 
+     def _add_step_times(self, state: Dict[str, Any]) -> None:
+         if self.record_step_time:
+diff --git a/python/sglang/srt/speculative/dflash_sparse_verify.py b/python/sglang/srt/speculative/dflash_sparse_verify.py
+new file mode 100644
+index 000000000000..e53a7ec8e33d
+--- /dev/null
++++ b/python/sglang/srt/speculative/dflash_sparse_verify.py
+@@ -0,0 +1,214 @@
++"""DFLASH sampled verify on each row's top-k support (SGLANG_OPT_DFLASH_SPARSE_VERIFY).
++
++With TP > 1, verify can leave each rank holding its vocab shard of the logits.
++For a softcapped target and a sampled batch whose top-k the support reproduces,
++each rank packs its shard's shortlist, the shortlists are all-gathered and
++merged into the top-k of the full softcapped rows, and the chain sampler runs
++on that support instead of on the all-gathered full-vocab logits.
++"""
++
++import logging
++from typing import Optional, Tuple
++
++import torch
++
++from sglang.kernels.ops.speculative.dflash_sparse_verify import (
++    merge_shard_topk,
++    pack_shard_topk,
++    shard_topk_width,
++    sparse_chain_speculative_sampling,
++)
++from sglang.srt.environ import envs
++from sglang.srt.layers.logits_processor import LogitsProcessor
++from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
++from sglang.srt.runtime_context import get_parallel
++from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
++from sglang.srt.sampling.sampling_pipeline import VerifyStep
++from sglang.srt.utils import is_cuda
++
++logger = logging.getLogger(__name__)
++
++# Measured at top_k 64. A larger cap widens each row's merge sort to
++# tp_size * next_power_of_2(top_k + 16) keys.
++_SPARSE_VERIFY_MAX_TOP_K = 64
++
++SparseSupport = Tuple[torch.Tensor, torch.Tensor]
++
++
++class DFlashSparseVerify:
++    """Built once per worker by ``create``; None where the sparse path cannot run."""
++
++    def __init__(self, *, softcap: float, vocab_size: int, tp_size: int) -> None:
++        self._softcap = softcap
++        self._vocab_size = vocab_size
++        self._tp_size = tp_size
++        # Verify steps accepted on the support; reported in /server_info.
++        self.verify_ct = 0
++
++    @classmethod
++    def create(
++        cls,
++        *,
++        logits_processor: Optional[LogitsProcessor],
++        tp_size: int,
++        has_selector: bool,
++        block_verification: bool,
++        lm_head: torch.nn.Module,
++    ) -> Optional["DFlashSparseVerify"]:
++        if not (
++            envs.SGLANG_OPT_DFLASH_SPARSE_VERIFY.get()
++            and is_cuda()
++            and has_selector
++            and not block_verification
++            and tp_size > 1
++            # merge_shard_topk always softcaps; a plain deferred shard keeps the
++            # dense gather.
++            and logits_processor is not None
++            and bool(logits_processor.final_logit_softcapping)
++            # Verify gets this head's vocab shard (its logical width, whatever the
++            # weight layout); a padded one carries columns past the vocabulary.
++            and isinstance(lm_head, VocabParallelEmbedding)
++            and tp_size * lm_head.num_embeddings_per_partition
++            == logits_processor.vocab_size
++        ):
++            return None
++        if get_parallel().tp_rank == 0:
++            logger.info(
++                "DFLASH sparse verify enabled for sampled batches with top_k <= %d.",
++                _SPARSE_VERIFY_MAX_TOP_K,
++            )
++        return cls(
++            softcap=logits_processor.final_logit_softcapping,
++            vocab_size=logits_processor.vocab_size,
++            tp_size=tp_size,
++        )
++
++    def eligible(
++        self,
++        *,
++        verify: VerifyStep,
++        max_top_k: int,
++        shard_width: int,
++    ) -> bool:
++        """Whether the top-k support reproduces this sampled batch's dense verify."""
++        # The facts' edits_logits covers grammar, penalties, logit bias, custom
++        # logit processors, the watermark and the NaN sanitize.
++        facts = verify.facts
++        if verify.batch.return_logprob or facts.edits_logits:
++            return False
++        sampling_info = verify.batch.sampling_info
++        # max_top_k <= 64 implies every row samples with a top-k (top_k -1 is TOP_K_ALL).
++        return (
++            max_top_k <= _SPARSE_VERIFY_MAX_TOP_K
++            and not facts.need_top_p
++            and not facts.need_min_p
++            and shard_topk_width(max_top_k) <= shard_width
++            and self._tp_size * shard_width == self._vocab_size
++            # A sampling mask is captured from the full target distribution.
++            and sampling_info.sampling_mask_batch_indices is None
++        )
++
++    def support(
++        self, *, tp_group, logits_shard: torch.Tensor, max_top_k: int
++    ) -> SparseSupport:
++        """The top-k of the full softcapped rows, from this rank's vocab shard."""
++        num_rows, shard_width = logits_shard.shape
++        local = pack_shard_topk(
++            logits_shard,
++            max_top_k=max_top_k,
++            col_offset=tp_group.rank_in_group * shard_width,
++        )
++        gathered = torch.empty(
++            (tp_group.world_size * num_rows, local.shape[1]),
++            dtype=local.dtype,
++            device=local.device,
++        )
++        tp_group.all_gather_into_tensor(gathered, local)
++        return merge_shard_topk(
++            gathered,
++            world=tp_group.world_size,
++            softcap=self._softcap,
++            max_top_k=max_top_k,
++        )
++
++    def prewarm(
++        self,
++        *,
++        device: torch.device,
++        block_size: int,
++        selector_top_k: int,
++        tp_group,
++    ) -> None:
++        """Compile the kernels at the top_k cap, for one and two requests (both
++        row-count specializations), without a collective."""
++        shard_width = self._vocab_size // self._tp_size
++        top_k = _SPARSE_VERIFY_MAX_TOP_K
++        if shard_topk_width(top_k) > shard_width:
++            return
++        fp32 = torch.float32
++        q_shape = (block_size - 1, selector_top_k)
++        for bs in (1, 2):
++            local = pack_shard_topk(
++                torch.zeros((bs * block_size, shard_width), dtype=fp32, device=device),
++                max_top_k=top_k,
++                col_offset=tp_group.rank_in_group * shard_width,
++            )
++            sup_vals, sup_ids = merge_shard_topk(
++                local.repeat(self._tp_size, 1),
++                world=self._tp_size,
++                softcap=self._softcap,
++                max_top_k=top_k,
++            )
++            sparse_chain_speculative_sampling(
++                sup_vals=sup_vals,
++                sup_ids=sup_ids,
++                candidates=torch.zeros(
++                    (bs, block_size), dtype=torch.int64, device=device
++                ),
++                q_ids=torch.zeros((bs, *q_shape), dtype=torch.int64, device=device),
++                q_vals=torch.zeros((bs, *q_shape), dtype=fp32, device=device),
++                temperatures=torch.ones((bs, 1), dtype=fp32, device=device),
++                top_ks=torch.full((bs,), top_k, dtype=torch.int32, device=device),
++                max_top_k=top_k,
++                vocab_size=self._vocab_size,
++                uniform_samples=torch.zeros(
++                    (bs, block_size - 1), dtype=fp32, device=device
++                ),
++                uniform_samples_final=torch.zeros((bs,), dtype=fp32, device=device),
++            )
++
++    def accept(
++        self,
++        *,
++        candidates: torch.Tensor,
++        support: SparseSupport,
++        candidate_ids: torch.Tensor,
++        q_rows: torch.Tensor,
++        sampling_info: SamplingBatchInfo,
++        max_top_k: int,
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        """The dense selector accept's (accept_len, bonus) on the merged support."""
++        bs, block = candidates.shape
++        sup_vals, sup_ids = support
++        # The dense path's two draws, same shapes and order, so the RNG stream
++        # continues as it would there.
++        uniform_samples = torch.rand(
++            (bs, block - 1), dtype=torch.float32, device=candidates.device
++        )
++        uniform_samples_final = torch.rand(
++            (bs,), dtype=torch.float32, device=candidates.device
++        )
++        self.verify_ct += 1
++        return sparse_chain_speculative_sampling(
++            sup_vals=sup_vals,
++            sup_ids=sup_ids,
++            candidates=candidates,
++            q_ids=candidate_ids,
++            q_vals=q_rows.float(),
++            temperatures=sampling_info.temperatures,
++            top_ks=sampling_info.top_ks,
++            max_top_k=max_top_k,
++            vocab_size=self._vocab_size,
++            uniform_samples=uniform_samples,
++            uniform_samples_final=uniform_samples_final,
++        )
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 3b5d889dac3d..23ec51d3abf1 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -86,6 +86,10 @@
+ )
+ from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+ from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
++from sglang.srt.speculative.dflash_sparse_verify import (
++    DFlashSparseVerify,
++    SparseSupport,
++)
+ from sglang.srt.speculative.dflash_utils import (
+     _get_or_create_chain_verify_buffers,
+     apply_dflash_simulated_acceptance,
+@@ -799,6 +803,14 @@ def __init__(
+             is_hip() and envs.SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS.get()
+         )
+         self._target_logits_processor = self._defer_target_verify_gather()
++        # LiLiCorr stages the same candidate ids and q rows as the selector.
++        self._sparse_verify = DFlashSparseVerify.create(
++            logits_processor=self._target_logits_processor,
++            tp_size=get_parallel().tp_group.world_size,
++            has_selector=self.selector is not None or self._lilicorr_sampling_enabled,
++            block_verification=self._block_verification,
++            lm_head=unwrap_lora_layer(self.target_worker.model_runner.model.lm_head),
++        )
+         self._aux_graphs = {}
+         self._mamba_commit_buffers = None
+         self._use_commit_metadata = (
+@@ -925,6 +937,11 @@ def dump_info_records(self) -> Optional[dict]:
+     def clear_info_records(self) -> None:
+         self._info_dumper.clear()
+ 
++    @property
++    def sparse_verify_ct(self) -> Optional[int]:
++        """Verify steps accepted on the top-k support; None when it cannot run."""
++        return None if self._sparse_verify is None else self._sparse_verify.verify_ct
++
+     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
+         processors = [
+             module
+@@ -1171,6 +1188,13 @@ def prewarm_sampling(self) -> SamplingPrewarmResult:
+             or not is_dflash_sampling_verify_available()
+         ):
+             return self.model_runner.prewarm_sampling()
++        if self._sparse_verify is not None and self.selector is not None:
++            self._sparse_verify.prewarm(
++                device=self.device,
++                block_size=int(self.block_size),
++                selector_top_k=self.selector.top_k,
++                tp_group=get_parallel().tp_group,
++            )
+ 
+         block_size = int(self.block_size)
+         vocab_size = self.model_config.vocab_size
+@@ -2836,6 +2860,7 @@ def _accept_block(
+         bs: int,
+         target_predict: Optional[torch.Tensor] = None,
+         cutoff_verify_lens: Optional[torch.Tensor] = None,
++        sparse_support: Optional[SparseSupport] = None,
+     ) -> BlockAccept:
+         """With cutoff_verify_lens, request i accepts at most
+         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
+@@ -2843,8 +2868,24 @@ def _accept_block(
+         accept_tokens = None
+         new_seq_lens = None
+         cap_trim_lens = None
+-        # A resolved argmax (vocab-sharded verify) means the accept is greedy.
+-        if target_predict is None and self._selector_sample is not None:
++        if sparse_support is not None:
++            assert cutoff_verify_lens is None
++            selector_candidate_ids, selector_q_rows = self._selector_sample
++            num_correct_drafts, bonus_tokens = self._sparse_verify.accept(
++                candidates=candidates,
++                support=sparse_support,
++                candidate_ids=selector_candidate_ids,
++                q_rows=selector_q_rows,
++                sampling_info=sampling_info,
++                max_top_k=draft_input.max_top_k,
++            )
++            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, num_correct_drafts)
++            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus_tokens)
++            # The dense selector accept reports zero cutoff trims, so block_accept_lens
++            # still counts this step.
++            cap_trim_lens = torch.zeros_like(num_correct_drafts)
++        # Otherwise a resolved argmax (vocab-sharded verify) means the accept is greedy.
++        elif target_predict is None and self._selector_sample is not None:
+             selector_candidate_ids, selector_q_rows = self._selector_sample
+             num_correct_drafts, bonus_tokens, cap_trim_lens = (
+                 self._selector_sampling_accept(
+@@ -3666,13 +3707,27 @@ def forward_batch_generation(
+         logits_output = target_out.logits_output
+         can_run_cuda_graph = target_out.can_run_cuda_graph
+         target_lp = self._target_logits_processor
+-        # Deferred vocab shard: the accept reads its argmax only, or the gather finishes.
++        # Deferred vocab shard: the accept reads its argmax only, or its top-k
++        # support (sparse verify), or the gather finishes.
+         argmax_on_shard = False
++        sparse_on_shard = False
+         if target_lp is not None and target_lp.is_deferred_shard(
+             logits_output.next_token_logits
+         ):
+             argmax_on_shard = self._can_skip_verify_logits(verify)
+-            if not argmax_on_shard:
++            # A staged selector sample implies a sampled (not all-greedy) batch.
++            sparse_on_shard = (
++                not argmax_on_shard
++                and self._sparse_verify is not None
++                and layout is None
++                and self._selector_sample is not None
++                and self._sparse_verify.eligible(
++                    verify=verify,
++                    max_top_k=draft_input.max_top_k,
++                    shard_width=logits_output.next_token_logits.shape[1],
++                )
++            )
++            if not (argmax_on_shard or sparse_on_shard):
+                 logits_output.next_token_logits = target_lp.finish_deferred_gather(
+                     logits_output.next_token_logits
+                 )
+@@ -3683,21 +3738,36 @@ def forward_batch_generation(
+             host_tree=host_tree,
+             barrier=grammar_barrier,
+         )
++        target_predict = None
++        sparse_support = None
++        if argmax_on_shard:
++            target_predict = target_lp.deferred_argmax(logits)
++        elif sparse_on_shard:
++            # Eligible batches edit no logits, so `logits` is the model's shard.
++            sparse_support = self._sparse_verify.support(
++                tp_group=get_parallel().tp_group,
++                logits_shard=logits,
++                max_top_k=draft_input.max_top_k,
++            )
++            if SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_TOKEN_MODE == "real-draft-token":
++                target_predict = target_lp.deferred_argmax(logits).view(
++                    bs, int(self.block_size)
++                )
+         accept = self._accept_block(
+             candidates=draft_tokens,
+-            next_token_logits=None if argmax_on_shard else logits,
++            next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
+             sampling_info=info,
+             draft_input=draft_input,
+             prefix_lens=prefix_lens,
+             bs=bs,
+-            target_predict=(
+-                target_lp.deferred_argmax(logits) if argmax_on_shard else None
+-            ),
++            target_predict=target_predict,
+             cutoff_verify_lens=None if layout is None else layout.verify_lens,
++            sparse_support=sparse_support,
+         )
+         accept = verify.commit(accept, logits_output=logits_output)
+-        if argmax_on_shard:
+-            # Nothing after the accept reads the shard (`_can_skip_verify_logits`).
++        if argmax_on_shard or sparse_on_shard:
++            # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
++            # `DFlashSparseVerify.eligible`).
+             logits_output.next_token_logits = None
+         if self._acceptance_estimator is not None and SIMULATE_ACC_LEN <= 0:
+             self._observe_acceptance(
+diff --git a/test/registered/e2e/models/test_muse_spark_unified_memory.py b/test/registered/e2e/models/test_muse_spark_unified_memory.py
+index b860385b01d4..be7e8910f5a9 100644
+--- a/test/registered/e2e/models/test_muse_spark_unified_memory.py
++++ b/test/registered/e2e/models/test_muse_spark_unified_memory.py
+@@ -7,6 +7,8 @@
+ from types import SimpleNamespace
+ from unittest.mock import patch
+ 
++import requests
++
+ from sglang.test.ci.ci_register import register_cuda_ci
+ from sglang.test.muse_spark_utils import try_cached_muse_spark_model
+ from sglang.test.server_fixtures.default_fixture import DefaultServerBase
+@@ -17,7 +19,8 @@
+     write_github_step_summary,
+ )
+ 
+-register_cuda_ci(est_time=800, stage="nightly", runner_config="8-gpu-b300")
++# Two server launches: the base config and the sparse-verify subclass.
++register_cuda_ci(est_time=1600, stage="nightly", runner_config="8-gpu-b300")
+ 
+ MODEL_PATH = "meta-models/Muse-Spark-Open-816B-A42B-NVFP4"
+ DRAFT_MODEL_PATH = "RadixArk/Muse-Spark-Open-DFlash2"
+@@ -26,6 +29,9 @@
+ class TestMuseSparkUnifiedMemory(DefaultServerBase):
+     timeout = 3600
+     gsm8k_accuracy_thres = 0.93
++    eval_top_p = 0.95
++    eval_top_k = None
++    summary_title = "Muse Spark NVFP4 unified memory (TP4/EP4)"
+ 
+     @classmethod
+     def setUpClass(cls):
+@@ -94,7 +100,8 @@ def test_gsm8k(self):
+                 reasoning_effort="xhigh",
+                 max_tokens=32768,
+                 temperature=1.0,
+-                top_p=0.95,
++                top_p=self.eval_top_p,
++                top_k=self.eval_top_k,
+             )
+         )
+         result = json.loads(Path(metrics["sgl_eval_metrics_path"]).read_text())
+@@ -103,11 +110,30 @@ def test_gsm8k(self):
+         self.assertEqual(metrics["error_rate"], 0.0)
+         if is_in_ci():
+             write_github_step_summary(
+-                f"### Muse Spark NVFP4 unified memory (TP4/EP4)\n"
+-                f"GSM8K (1319): {metrics['score']:.4f}\n"
++                f"### {self.summary_title}\nGSM8K (1319): {metrics['score']:.4f}\n"
+             )
+         self.assertGreaterEqual(metrics["score"], self.gsm8k_accuracy_thres)
+ 
+ 
++class TestMuseSparkUnifiedMemorySparseVerify(TestMuseSparkUnifiedMemory):
++    server_env = {"SGLANG_OPT_DFLASH_SPARSE_VERIFY": "1"}
++    # Sparse verify takes only sampled batches without top-p and with top_k <= 64;
++    # 64 is the generation config's top_k.
++    eval_top_p = 1.0
++    eval_top_k = 64
++    summary_title = "Muse Spark NVFP4 unified memory (TP4/EP4), sparse verify"
++
++    def test_gsm8k(self):
++        super().test_gsm8k()
++        response = requests.get(f"{self.base_url}/server_info", timeout=30)
++        response.raise_for_status()
++        states = response.json()["internal_states"]
++        self.assertTrue(states)
++        sparse_verify_ct = states[0].get("dflash_sparse_verify_ct")
++        print(f"dflash_sparse_verify_ct={sparse_verify_ct}")
++        self.assertIsNotNone(sparse_verify_ct, "sparse verify was not enabled")
++        self.assertGreater(sparse_verify_ct, 0)
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/registered/kernels/ops/speculative/test_dflash_sparse_verify.py b/test/registered/kernels/ops/speculative/test_dflash_sparse_verify.py
+new file mode 100644
+index 000000000000..3d3c84f67ed6
+--- /dev/null
++++ b/test/registered/kernels/ops/speculative/test_dflash_sparse_verify.py
+@@ -0,0 +1,272 @@
++"""DFLASH sparse top-k verify (SGLANG_OPT_DFLASH_SPARSE_VERIFY) against the dense
++selector verify: DFlashSparseVerify's support and accept vs accept_sampling."""
++
++import sys
++from types import SimpleNamespace
++from unittest import mock
++
++import pytest
++import torch
++
++from sglang.kernels.ops.activation.softcap import gathered_softcap_logits
++from sglang.kernels.ops.speculative.dspark.dspark_accept import accept_sampling
++from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
++from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
++from sglang.srt.speculative import dflash_utils
++from sglang.srt.speculative.dflash_sparse_verify import DFlashSparseVerify
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-large")
++
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
++
++# A vocab divisible by 8 TP ranks, Gemma-style softcap 20, 8 verify tokens, selector
++# top_k 16, generation-config top_k 64.
++VOCAB = 202048
++BLOCK = 8
++SELECTOR_TOP_K = 16
++SOFTCAP = 20.0
++GRAPH_BUCKET_BS = 4
++
++
++class _SimulatedTpGroup:
++    """The tp_group surface the support reads, for ``world`` ranks simulated on one
++    GPU; the all-gather is rank-major, as NCCL's all_gather_into_tensor."""
++
++    def __init__(self, world, rank, packed):
++        self.world_size = world
++        self.rank_in_group = rank
++        self._packed = packed
++
++    def all_gather_into_tensor(self, output, input):
++        self._packed[self.rank_in_group] = input.clone()
++        if len(self._packed) == self.world_size:
++            output.copy_(torch.cat([self._packed[r] for r in range(self.world_size)]))
++        else:
++            output.zero_()
++
++
++def _sparse_verify(world):
++    return DFlashSparseVerify(softcap=SOFTCAP, vocab_size=VOCAB, tp_size=world)
++
++
++def _make_case(*, bs, top_ks, temperature, seed, scale=3.0, noise=0.3, peak=0.0):
++    gen = torch.Generator(device="cuda").manual_seed(seed)
++    rows = bs * BLOCK
++    raw = torch.randn(rows, VOCAB, device="cuda", generator=gen) * scale
++    if peak:
++        spikes = torch.randint(0, VOCAB, (rows,), device="cuda", generator=gen)
++        raw[torch.arange(rows, device="cuda"), spikes] += peak
++    # Graph replay hands verify the first bs * block rows of a larger bucket's
++    # buffer; bf16-rounded values put ties at the top-k boundary.
++    bucket = torch.zeros(GRAPH_BUCKET_BS * BLOCK, VOCAB, device="cuda")
++    bucket[:rows] = raw.bfloat16().float()
++    raw = bucket[:rows]
++    capped = (torch.tanh(raw / SOFTCAP) * SOFTCAP).view(bs, BLOCK, VOCAB)
++    q_ids = torch.empty(bs, BLOCK - 1, SELECTOR_TOP_K, dtype=torch.int64, device="cuda")
++    q_rows = torch.empty(bs, BLOCK - 1, SELECTOR_TOP_K, device="cuda")
++    candidates = torch.empty(bs, BLOCK, dtype=torch.int64, device="cuda")
++    candidates[:, 0] = torch.randint(0, VOCAB, (bs,), device="cuda", generator=gen)
++    for slot in range(BLOCK - 1):
++        noisy = (
++            capped[:, slot]
++            + torch.randn(bs, VOCAB, device="cuda", generator=gen) * noise
++        )
++        vals, ids = torch.topk(noisy, SELECTOR_TOP_K, dim=-1)
++        q = torch.softmax(vals * 1.3, dim=-1)
++        q_ids[:, slot] = ids
++        q_rows[:, slot] = q
++        pick = torch.multinomial(q, 1, generator=gen).squeeze(1)
++        candidates[:, slot + 1] = ids.gather(1, pick[:, None]).squeeze(1)
++    sampling_info = SamplingBatchInfo(
++        temperatures=torch.full((bs, 1), temperature, device="cuda"),
++        top_ps=torch.ones(bs, device="cuda"),
++        top_ks=torch.tensor(top_ks, dtype=torch.int32, device="cuda"),
++        min_ps=torch.zeros(bs, device="cuda"),
++        facts=SamplingFacts.from_top_ks(
++            min(top_ks), max(top_ks), need_top_p=False, need_min_p=False
++        ),
++        vocab_size=VOCAB,
++    )
++    draft_input = SimpleNamespace(
++        max_top_k=max(top_ks),
++        uniform_top_k_value=top_ks[0] if len(set(top_ks)) == 1 else None,
++    )
++    return raw, candidates, q_ids, q_rows, sampling_info, draft_input
++
++
++def _rank_shards(raw, world):
++    """Each rank's logits shard in its own contiguous lm_head output buffer; verify
++    reads the first bs * block rows of a larger graph bucket's buffer."""
++    rows = raw.shape[0]
++    shard = VOCAB // world
++    shards = []
++    for rank in range(world):
++        bucket = torch.zeros(GRAPH_BUCKET_BS * BLOCK, shard, device=raw.device)
++        bucket[:rows] = raw[:, rank * shard : (rank + 1) * shard]
++        shards.append(bucket[:rows])
++    return shards
++
++
++def _support_on_every_rank(*, raw, world, sampling_info, draft_input):
++    shards = _rank_shards(raw, world)
++    sparse_verify = _sparse_verify(world)
++    batch = SimpleNamespace(return_logprob=False, sampling_info=sampling_info)
++    assert sparse_verify.eligible(
++        verify=SamplingPipeline(sampler=None, watermark=None).plan_verify(
++            batch, watermark_full_mask=False
++        ),
++        max_top_k=draft_input.max_top_k,
++        shard_width=shards[0].shape[1],
++    )
++    packed = {}
++    # Pass 1 records every rank's packed shard; pass 2 gathers them all.
++    for _ in range(2):
++        supports = [
++            sparse_verify.support(
++                tp_group=_SimulatedTpGroup(world, rank, packed),
++                logits_shard=shards[rank],
++                max_top_k=draft_input.max_top_k,
++            )
++            for rank in range(world)
++        ]
++    return supports
++
++
++def _dense_full_logits(raw, world):
++    """finish_deferred_gather: the rank-major gather of the shards, softcapped."""
++    shard = VOCAB // world
++    gathered = torch.stack(
++        [raw[:, r * shard : (r + 1) * shard] for r in range(world)]
++    ).contiguous()
++    full = torch.empty(raw.shape[0], VOCAB, dtype=torch.float32, device=raw.device)
++    return gathered_softcap_logits(gathered, SOFTCAP, full)
++
++
++def _dense_selector_accept(
++    *, candidates, full, q_ids, q_rows, sampling_info, draft_input
++):
++    """The worker's dense selector accept: q scattered over the vocabulary."""
++    bs, block = candidates.shape
++    draft_probs = torch.zeros(bs, block - 1, VOCAB, device=candidates.device)
++    draft_probs.scatter_(-1, q_ids, q_rows.float())
++    accept_len, bonus, _ = accept_sampling(
++        candidates=candidates,
++        target_logits=full,
++        draft_probs=draft_probs,
++        sampling_info=sampling_info,
++        draft_input=draft_input,
++        gamma=block - 1,
++        verify_num_draft_tokens=block,
++    )
++    return accept_len.to(torch.int32), bonus.to(torch.int64)
++
++
++def _topk_lowest_id_ties(scores, k):
++    """Exact top-k keeping the lowest ids among ties at the k-th place, the sparse
++    support's rule; FlashInfer's radix select may keep other tied ids."""
++    vals, ids = torch.sort(scores, dim=-1, descending=True, stable=True)
++    return vals[:, :k], ids[:, :k]
++
++
++def _check_parity(*, world, bs, top_ks, temperature, trials, seed, **case_kw):
++    stats = dict(all_accepted=0, rejected=0)
++    for t in range(trials):
++        raw, cands, q_ids, q_rows, sampling_info, draft_input = _make_case(
++            bs=bs, top_ks=top_ks, temperature=temperature, seed=seed + t, **case_kw
++        )
++        supports = _support_on_every_rank(
++            raw=raw, world=world, sampling_info=sampling_info, draft_input=draft_input
++        )
++        for other in supports[1:]:
++            for a, b in zip(supports[0], other):
++                torch.testing.assert_close(a, b, rtol=0, atol=0)
++        sup_vals, _ = supports[0]
++        full = _dense_full_logits(raw, world)
++        k = draft_input.max_top_k
++        # The merged support is the top-k of the full softcapped rows, sorted desc.
++        torch.testing.assert_close(
++            sup_vals[:, :k], torch.topk(full, k, dim=-1).values, rtol=0, atol=0
++        )
++
++        torch.cuda.manual_seed(1000 + t)
++        with mock.patch.object(dflash_utils, "radix_topk", _topk_lowest_id_ties):
++            dense = _dense_selector_accept(
++                candidates=cands,
++                full=full,
++                q_ids=q_ids,
++                q_rows=q_rows,
++                sampling_info=sampling_info,
++                draft_input=draft_input,
++            )
++        dense_probe = torch.rand(4, device="cuda")
++        torch.cuda.manual_seed(1000 + t)
++        sparse_verify = _sparse_verify(world)
++        sparse = sparse_verify.accept(
++            candidates=cands,
++            support=supports[0],
++            candidate_ids=q_ids,
++            q_rows=q_rows,
++            sampling_info=sampling_info,
++            max_top_k=k,
++        )
++        sparse_probe = torch.rand(4, device="cuda")
++        # /server_info reports this count; an e2e test asserts the sparse path ran.
++        assert sparse_verify.verify_ct == 1
++        msg = f"world={world} bs={bs} top_ks={top_ks} T={temperature} trial={t}"
++        assert torch.equal(dense[0], sparse[0]), msg
++        assert torch.equal(dense[1], sparse[1]), msg
++        # Same draws in the same order: the sampler's RNG stream continues identically.
++        assert torch.equal(dense_probe, sparse_probe), msg
++        stats["all_accepted"] += int((dense[0] == BLOCK - 1).sum())
++        stats["rejected"] += int((dense[0] < BLOCK - 1).sum())
++    return stats
++
++
++@pytest.mark.parametrize("world", [1, 2, 4, 8])
++@pytest.mark.parametrize("bs", [1, 2, 3, 4])
++@pytest.mark.parametrize("temperature", [0.6, 1.0, 1.3])
++def test_top_k_64_matches_the_dense_verify(world, bs, temperature):
++    stats = _check_parity(
++        world=world,
++        bs=bs,
++        top_ks=[64] * bs,
++        temperature=temperature,
++        trials=6,
++        seed=17 * world + 101 * bs,
++    )
++    assert stats["rejected"] > 0
++
++
++def test_long_accepts_sample_the_bonus_from_the_last_row():
++    stats = _check_parity(
++        world=8,
++        bs=4,
++        top_ks=[64] * 4,
++        temperature=1.0,
++        trials=40,
++        seed=7,
++        scale=1.0,
++        noise=0.01,
++        peak=10.0,
++    )
++    assert stats["all_accepted"] > 0 and stats["rejected"] > 0
++
++
++def test_mixed_top_k_and_greedy_rows_match_the_dense_verify():
++    # Non-uniform top_k masks ranks per row; top_k 1 is a greedy row.
++    _check_parity(
++        world=8,
++        bs=4,
++        top_ks=[64, 20, 1, 64],
++        temperature=0.7,
++        trials=30,
++        seed=3,
++        scale=2.0,
++        noise=0.02,
++        peak=6.0,
++    )
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/unit/model_executor/runner_utils/test_graph_pool_borrow.py b/test/registered/unit/model_executor/runner_utils/test_graph_pool_borrow.py
+index ab997668b1f2..6b3863b96182 100644
+--- a/test/registered/unit/model_executor/runner_utils/test_graph_pool_borrow.py
++++ b/test/registered/unit/model_executor/runner_utils/test_graph_pool_borrow.py
+@@ -832,6 +832,7 @@ def test_dflash_prewarm_falls_back_when_the_rehearsal_exhausts_the_pool(self):
+         worker = object.__new__(DFlashWorkerV2)
+         worker.block_size = 4
+         worker.device = "cuda"
++        worker._sparse_verify = None
+         worker._target_worker = SimpleNamespace(
+             model_runner=SimpleNamespace(
+                 max_running_requests=2,
+diff --git a/test/registered/unit/spec/test_dflash_logits.py b/test/registered/unit/spec/test_dflash_logits.py
+index 9fc2d97a1866..79396708c22c 100644
+--- a/test/registered/unit/spec/test_dflash_logits.py
++++ b/test/registered/unit/spec/test_dflash_logits.py
+@@ -2,9 +2,11 @@
+ from types import SimpleNamespace
+ from unittest.mock import patch
+ 
++import msgspec
+ import pytest
+ import torch
+ 
++from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+ from sglang.srt.models.dflash import (
+     CandidateSelector,
+     DFlash2DraftModel,
+@@ -12,6 +14,8 @@
+     candidate_topk,
+ )
+ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
++from sglang.srt.sampling.sampling_params import TOP_K_ALL
++from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
+ from sglang.srt.speculative.dflash_utils import (
+     block_accept_tokens,
+     parse_dflash_draft_config,
+@@ -613,5 +617,201 @@ def test_grouped_conv_supports_runtime_block_sizes():
+         torch.testing.assert_close(actual, expected)
+ 
+ 
++_SPARSE_WORLD = 4
++_SPARSE_SHARD = 256
++
++
++def _sparse_verify():
++    from sglang.srt.speculative.dflash_sparse_verify import DFlashSparseVerify
++
++    return DFlashSparseVerify(
++        softcap=20.0, vocab_size=_SPARSE_WORLD * _SPARSE_SHARD, tp_size=_SPARSE_WORLD
++    )
++
++
++@pytest.mark.parametrize(
++    ("case", "expected"),
++    [
++        (dict(), True),
++        (dict(top_ks=(65,)), False),
++        (dict(top_ks=(64, 128)), False),
++        (dict(top_ks=(64, TOP_K_ALL)), False),
++        (dict(top_ks=(TOP_K_ALL, TOP_K_ALL)), False),
++        (dict(shard_width=_SPARSE_SHARD + 1), False),
++        (dict(facts={"need_top_p": True}), False),
++        (dict(facts={"need_min_p": True}), False),
++        (dict(facts={"custom_logit_processor": True}), False),
++        (dict(facts={"penalties": True}), False),
++        (dict(facts={"logit_bias": True}), False),
++        (dict(facts={"watermark": True}), False),
++        (dict(facts={"grammar": True}), False),
++        (dict(facts={"sanitize": True}), False),
++        (dict(sampling_mask_batch_indices=torch.zeros(1)), False),
++        (dict(return_logprob=True), False),
++    ],
++)
++def test_sparse_verify_is_eligible_only_where_the_support_matches(case, expected):
++    """Only a sampled batch with top_k <= 64, no logit adjustment and unpadded vocab
++    shards may skip the dense gather; top_k -1 or above 64 keeps it."""
++    top_ks = case.get("top_ks", (64, 20, 1, 64))
++    bs = len(top_ks)
++    facts = SamplingFacts.from_top_ks(
++        min(top_ks), max(top_ks), need_top_p=False, need_min_p=False
++    )
++    sampling_info = SamplingBatchInfo(
++        temperatures=torch.ones(bs, 1),
++        top_ps=torch.ones(bs),
++        top_ks=torch.tensor(top_ks, dtype=torch.int32),
++        min_ps=torch.zeros(bs),
++        sampling_mask_batch_indices=case.get("sampling_mask_batch_indices"),
++        facts=msgspec.structs.replace(facts, **case.get("facts", {})),
++        vocab_size=_SPARSE_WORLD * _SPARSE_SHARD,
++    )
++    batch = SimpleNamespace(
++        return_logprob=case.get("return_logprob", False), sampling_info=sampling_info
++    )
++    verify = SamplingPipeline(sampler=None, watermark=None).plan_verify(
++        batch, watermark_full_mask=False
++    )
++    eligible = _sparse_verify().eligible(
++        verify=verify,
++        max_top_k=max(top_ks),
++        shard_width=case.get("shard_width", _SPARSE_SHARD),
++    )
++    assert eligible is expected
++
++
++def test_sparse_verify_gathers_rank_major_shards_with_global_ids(monkeypatch):
++    """The merge reads rank r's candidates at gathered rows r * rows.., with ids
++    offset by r * shard_width."""
++    from sglang.srt.speculative import dflash_sparse_verify as sparse_mod
++
++    calls = []
++
++    def fake_pack(logits_shard, *, max_top_k, col_offset):
++        calls.append(("pack", max_top_k, col_offset))
++        return torch.zeros(logits_shard.shape[0], 256, dtype=torch.int32)
++
++    def fake_merge(gathered, *, world, softcap, max_top_k):
++        calls.append(("merge", world, softcap, max_top_k))
++        return "support"
++
++    monkeypatch.setattr(sparse_mod, "pack_shard_topk", fake_pack)
++    monkeypatch.setattr(sparse_mod, "merge_shard_topk", fake_merge)
++    gathered = []
++    group = SimpleNamespace(
++        world_size=_SPARSE_WORLD,
++        rank_in_group=2,
++        all_gather_into_tensor=lambda output, input: gathered.append(output.shape),
++    )
++    support = _sparse_verify().support(
++        tp_group=group, logits_shard=torch.zeros(4 * 8, _SPARSE_SHARD), max_top_k=64
++    )
++    assert support == "support"
++    assert calls == [
++        ("pack", 64, 2 * _SPARSE_SHARD),
++        ("merge", _SPARSE_WORLD, 20.0, 64),
++    ]
++    assert gathered == [torch.Size([_SPARSE_WORLD * 4 * 8, 256])]
++
++
++class _SparseHead(VocabParallelEmbedding):
++    """A target lm_head with a 256-wide vocab shard and no ``weight`` (as GGUF)."""
++
++    def __init__(self):
++        torch.nn.Module.__init__(self)
++        self.num_embeddings_per_partition = _SPARSE_SHARD
++
++
++@pytest.mark.parametrize(
++    ("case", "expected"),
++    [
++        (dict(), True),
++        (dict(enabled=False), False),
++        (dict(softcap=None), False),
++        (dict(tp_size=1), False),
++        (dict(has_selector=False), False),
++        (dict(block_verification=True), False),
++        # 1000 splits evenly over TP 4, but the LM head pads each shard to 256.
++        (dict(vocab_size=1000), False),
++        # No vocab-parallel head, so verify never gets a vocab shard.
++        (dict(lm_head=None), False),
++    ],
++)
++def test_sparse_verify_is_built_only_where_it_can_run(case, expected, monkeypatch):
++    """merge_shard_topk always softcaps, so a target without softcap keeps the
++    dense gather; enabling sparse verify there compiled the merge kernel with
++    softcap=None and failed startup.
++    Without a sampled draft, under block verification or with padded vocab shards
++    the sparse path never runs, so it must not log, prewarm or count."""
++    from sglang.srt.environ import envs
++    from sglang.srt.speculative import dflash_sparse_verify as sparse_mod
++
++    monkeypatch.setattr(sparse_mod, "is_cuda", lambda: True)
++    monkeypatch.setattr(sparse_mod, "get_parallel", lambda: SimpleNamespace(tp_rank=0))
++    args = dict(
++        enabled=True,
++        softcap=20.0,
++        tp_size=_SPARSE_WORLD,
++        has_selector=True,
++        block_verification=False,
++        vocab_size=_SPARSE_WORLD * _SPARSE_SHARD,
++        lm_head=_SparseHead(),
++    )
++    args.update(case)
++    with envs.SGLANG_OPT_DFLASH_SPARSE_VERIFY.override(args["enabled"]):
++        built = sparse_mod.DFlashSparseVerify.create(
++            logits_processor=SimpleNamespace(
++                final_logit_softcapping=args["softcap"], vocab_size=args["vocab_size"]
++            ),
++            tp_size=args["tp_size"],
++            has_selector=args["has_selector"],
++            block_verification=args["block_verification"],
++            lm_head=args["lm_head"],
++        )
++    assert (built is not None) is expected
++
++
++def test_sparse_support_samples_even_with_a_resolved_argmax(monkeypatch):
++    """Real-draft-token simulation also hands the sparse path a resolved argmax, which
++    alone means a greedy accept; the support must still route to the sampled accept,
++    whose decision syncs like the dense selector accept's."""
++    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
++
++    monkeypatch.setattr(worker_mod, "SIMULATE_ACC_LEN", 0)
++    bs, block = 2, 4
++    worker = worker_mod.DFlashWorkerV2.__new__(worker_mod.DFlashWorkerV2)
++    worker._selector_sample = ("ids", "q")
++    syncs = []
++    worker._tp_sync = SimpleNamespace(sync=lambda site, tensor: syncs.append(site))
++    worker.block_size = block
++    sparse_calls = []
++
++    def fake_sparse_accept(**kwargs):
++        sparse_calls.append(kwargs["support"])
++        return torch.ones(bs, dtype=torch.int32), torch.zeros(bs, dtype=torch.int64)
++
++    worker._sparse_verify = SimpleNamespace(accept=fake_sparse_accept)
++    worker._selector_sampling_accept = lambda **kwargs: pytest.fail("dense accept")
++    worker._use_triton_accept_bonus = False
++    accept = worker._accept_block(
++        candidates=torch.zeros(bs, block, dtype=torch.int64),
++        next_token_logits=None,
++        sampling_info=None,
++        draft_input=SimpleNamespace(max_top_k=64),
++        prefix_lens=torch.zeros(bs, dtype=torch.int64),
++        bs=bs,
++        target_predict=torch.zeros(bs, block, dtype=torch.int64),
++        sparse_support="support",
++    )
++    assert sparse_calls == ["support"]
++    assert accept.num_correct_drafts.tolist() == [1, 1]
++    assert syncs == [worker_mod.SpecTpSyncSite.DFLASH_SELECTOR] * 2
++    # Zero trims, like the dense selector accept, so block_accept_lens counts the step.
++    assert accept.cap_trim_lens.tolist() == [0, 0]
++    block_accept_lens = accept.num_correct_drafts + 1 + accept.cap_trim_lens
++    assert block_accept_lens.tolist() == accept.accept_lens.tolist()
++
++
+ if __name__ == "__main__":
+     sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/unit/test_environ.py b/test/registered/unit/test_environ.py
+index 3ad82c1d404a..3a516d6dc453 100644
+--- a/test/registered/unit/test_environ.py
++++ b/test/registered/unit/test_environ.py
+@@ -49,6 +49,7 @@
+     "SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST",
+     "SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP",
+     "SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND",
++    "SGLANG_OPT_DFLASH_SPARSE_VERIFY",
+ )
+ 
+ 
