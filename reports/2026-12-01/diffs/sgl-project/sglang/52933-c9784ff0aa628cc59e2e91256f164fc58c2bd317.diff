@@ -1,0 +1,1447 @@
+diff --git a/python/sglang/srt/kernel_plugins/nvidia/speculative_runtime.py b/python/sglang/srt/kernel_plugins/nvidia/speculative_runtime.py
+index 12a74764..14af520a 100644
+--- a/python/sglang/srt/kernel_plugins/nvidia/speculative_runtime.py
++++ b/python/sglang/srt/kernel_plugins/nvidia/speculative_runtime.py
+@@ -36,3 +36,6 @@ def default_local_keys(view: ShardedLogitsView) -> torch.Tensor | None:
+ 
+ def default_speculative_runtime_hooks() -> SpeculativeRuntimeHooks:
+     return SpeculativeRuntimeHooks(local_keys=default_local_keys)
++
++
++STOCK_SPECULATIVE_RUNTIME_HOOKS = default_speculative_runtime_hooks()
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index a70ce5f7..782d7a8c 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -331,6 +331,19 @@ class LogitsProcessorOutput:
+             ready.record()
+         self.customized_info = owned
+ 
++    def gather_vocab_shard(self) -> torch.Tensor:
++        """Replace a vocabulary shard of `next_token_logits` with the full FP32
++        logits, gathered over the TP group; returns `next_token_logits`."""
++        shard = self.next_token_logits_vocab_shard
++        if shard is not None:
++            from sglang.srt.speculative.sharded_verify import gather_full_logits
++
++            self.next_token_logits = gather_full_logits(
++                self.next_token_logits, shard, get_parallel().tp_group
++            )
++            self.next_token_logits_vocab_shard = None
++        return self.next_token_logits
++
+     def finalize_input_logprobs(self) -> None:
+         if self.input_logprobs_copy_done is None:
+             return
+diff --git a/python/sglang/srt/sampling/grammar_mask.py b/python/sglang/srt/sampling/grammar_mask.py
+index 264ebe4b..2cdb6416 100644
+--- a/python/sglang/srt/sampling/grammar_mask.py
++++ b/python/sglang/srt/sampling/grammar_mask.py
+@@ -11,12 +11,15 @@ objects' state at that point. The scheduler owns everything around it:
+   step's tokens were accepted, so the mask sees the advanced grammars.
+ - `Sampler` syncs the sampled tokens across TP ranks when `grammars` is set.
+ 
+-Speculative verify builds its own mask over the draft tree.
++Speculative verify builds its own mask over the draft tree:
++`build_grammar_vocab_mask`.
+ """
+ 
+ from __future__ import annotations
+ 
+-from typing import TYPE_CHECKING, List, Optional
++import logging
++import time
++from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+ 
+ import torch
+ 
+@@ -27,7 +30,13 @@ from sglang.srt.constrained.base_grammar_backend import (
+ )
+ 
+ if TYPE_CHECKING:
++    from sglang.srt.managers.req import Req
+     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
++    from sglang.srt.speculative.host_verify_tree import HostVerifyTree
++
++logger = logging.getLogger(__name__)
++
++TREE_TRAVERSE_TIME_THRESHOLD = 1  # TODO: set this properly
+ 
+ 
+ def build_grammar_mask(
+@@ -70,3 +79,142 @@ def apply_grammar_mask(logits: torch.Tensor, sampling_info: SamplingBatchInfo) -
+     )
+     if grammar_mask is not None:
+         grammar_mask.apply(logits)
++
++
++def traverse_tree(
++    retrieve_next_token: torch.Tensor,
++    retrieve_next_sibling: torch.Tensor,
++    draft_tokens: torch.Tensor,
++    grammar: BaseGrammarObject,
++    allocate_token_bitmask: torch.Tensor,
++    vocab_size: Optional[int] = None,
++):
++    assert (
++        retrieve_next_token.shape == retrieve_next_sibling.shape == draft_tokens.shape
++    )
++
++    def dfs(
++        curr: int,
++        retrieve_next_token: torch.Tensor,
++        retrieve_next_sibling: torch.Tensor,
++        parent_pos: int,
++    ):
++        if curr == 0:
++            # root: the target model's own token, already accepted
++            is_accepted = True
++        else:
++            parent_bitmask = allocate_token_bitmask[parent_pos]
++            current_token = draft_tokens[curr]
++            if vocab_size and current_token >= vocab_size:
++                is_accepted = False
++            else:
++                # 32 mask bits are packed per int32
++                is_accepted = (
++                    parent_bitmask[current_token // 32] & (1 << (current_token % 32))
++                ) != 0
++
++        if is_accepted:
++            if curr != 0:
++                try:
++                    grammar.accept_token(int(draft_tokens[curr]))
++                except ValueError:
++                    # Mask/matcher desync (e.g. a disagg retracted-request double-accept):
++                    # clear the bit in the parent row and prune this branch instead of
++                    # raising. The accept failed, so no rollback is owed for this node.
++                    parent_bitmask[int(current_token) // 32] &= ~(
++                        1 << (int(current_token) % 32)
++                    )
++                    is_accepted = False
++            if is_accepted:
++                if not grammar.is_terminated():
++                    grammar.fill_vocab_mask(allocate_token_bitmask, curr)
++                    if retrieve_next_token[curr] != -1:
++                        dfs(
++                            int(retrieve_next_token[curr]),
++                            retrieve_next_token,
++                            retrieve_next_sibling,
++                            curr,
++                        )
++
++                if curr != 0:
++                    grammar.rollback(1)
++
++        if retrieve_next_sibling[curr] != -1:
++            dfs(
++                int(retrieve_next_sibling[curr]),
++                retrieve_next_token,
++                retrieve_next_sibling,
++                parent_pos,
++            )
++
++    dfs(0, retrieve_next_token, retrieve_next_sibling, -1)
++
++
++def generate_token_bitmask(
++    reqs: List[Req],
++    retrieve_next_token_cpu: torch.Tensor,
++    retrieve_next_sibling_cpu: torch.Tensor,
++    draft_tokens_cpu: torch.Tensor,
++    vocab_size: int,
++) -> Tuple[Optional[torch.Tensor], Optional[BaseGrammarObject]]:
++    num_draft_tokens = draft_tokens_cpu.shape[-1]
++
++    allocate_token_bitmask = None
++    assert len(reqs) == retrieve_next_token_cpu.shape[0]
++    grammar = None
++    for i, req in enumerate(reqs):
++        if req.grammar is not None:
++            if allocate_token_bitmask is None:
++                allocate_token_bitmask = req.grammar.allocate_vocab_mask(
++                    vocab_size=vocab_size,
++                    batch_size=draft_tokens_cpu.numel(),
++                    device="cpu",
++                )
++            grammar = req.grammar
++            s = time.perf_counter()
++            traverse_tree(
++                retrieve_next_token_cpu[i],
++                retrieve_next_sibling_cpu[i],
++                draft_tokens_cpu[i],
++                req.grammar,
++                allocate_token_bitmask[
++                    i * num_draft_tokens : (i + 1) * num_draft_tokens
++                ],
++                vocab_size=vocab_size,
++            )
++            tree_traverse_time = time.perf_counter() - s
++            if tree_traverse_time > TREE_TRAVERSE_TIME_THRESHOLD:
++                logger.warning(
++                    f"Bit mask generation took {tree_traverse_time} seconds with "
++                    f"grammar: {req.grammar}"
++                )
++
++    return allocate_token_bitmask, grammar
++
++
++def build_grammar_vocab_mask(
++    *,
++    reqs: List[Req],
++    tree: HostVerifyTree,
++    sampling_info: SamplingBatchInfo,
++    device,
++    barrier: Optional[Callable[[], None]],
++) -> Optional[GrammarMask]:
++    """Call after the target verify launch: the host work overlaps that forward.
++
++    ``barrier`` advances the previous batch's FSM over its committed tokens, which the
++    traversal reads, so it runs first.
++    """
++    if barrier is not None:
++        barrier()
++    vocab_mask, grammar = generate_token_bitmask(
++        reqs,
++        *tree.resolve(),
++        sampling_info.vocab_size,
++    )
++    if vocab_mask is None:
++        return None
++
++    # non_blocking is safe: the bitmask is pinned and stream order precedes apply_vocab_mask.
++    vocab_mask = vocab_mask.to(device, non_blocking=True)
++    return GrammarMask(grammar, vocab_mask)
+diff --git a/python/sglang/srt/sampling/sampling_pipeline.py b/python/sglang/srt/sampling/sampling_pipeline.py
+index d585c886..350cb6ef 100644
+--- a/python/sglang/srt/sampling/sampling_pipeline.py
++++ b/python/sglang/srt/sampling/sampling_pipeline.py
+@@ -10,9 +10,10 @@ Two entries run it:
+   in one call;
+ - verify: `SamplingPipeline.plan_verify` returns a `VerifyStep` before the
+   target forward launches; its facts pick the verify's fast paths. After the
+-  launch the verify worker calls `build_row_inputs`, the stages
+-  (`VerifyStep.adjust`, inside `eagle_sample` for a tree), its accept core,
+-  and `commit`.
++  launch a tree verify (EAGLE, NGRAM) makes one call, `VerifyStep.run`, which
++  takes its accept core as a function; a chain verify (DFlash, DSpark) calls
++  `build_row_inputs`, the stages (`VerifyStep.adjust`), its accept core, the
++  first-row restriction (`restrict_chain_accept_to_first_row`), and `commit`.
+ 
+ Each stage reads its step state from `SamplingBatchInfo`, which the scheduler
+ builds at each launch (`set_step_state`). A verify differs only in what each
+@@ -25,9 +26,10 @@ and the grammar mask.
+ 
+ Each entry probes the model's logits for NaN before the stages, where no mask
+ can hide a NaN yet: decode in `SamplingPipeline.sample`, verify (a vocab shard
+-included) in `VerifyStep.build_row_inputs`. The sanitize, which heals NaN and
+-inf only under SGLANG_SANITIZE_NAN_LOGITS, ends the stages on every path; in
+-that mode the `sanitize` fact turns off the fast paths that skip the stages.
++included) in `VerifyStep.build_row_inputs`; `VerifyStep.run` also probes them for
++inf. The sanitize, which heals NaN and inf only under SGLANG_SANITIZE_NAN_LOGITS,
++ends the stages on every path; in that mode the `sanitize` fact turns off the
++fast paths that skip the stages.
+ """
+ 
+ from __future__ import annotations
+@@ -44,9 +46,16 @@ from sglang.srt.sampling.custom_logit_processor import (
+     apply_custom_logit_processor,
+     first_row_only_indices,
+ )
+-from sglang.srt.sampling.grammar_mask import apply_grammar_mask
++from sglang.srt.sampling.grammar_mask import (
++    apply_grammar_mask,
++    build_grammar_vocab_mask,
++)
+ from sglang.srt.sampling.logit_bias import apply_logit_bias
+-from sglang.srt.utils.async_probe import maybe_detect_nan, sanitize_nan_logits
++from sglang.srt.utils.async_probe import (
++    maybe_detect_inf,
++    maybe_detect_nan,
++    sanitize_nan_logits,
++)
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.constrained.base_grammar_backend import GrammarMask
+@@ -312,6 +321,34 @@ class VerifyStep(msgspec.Struct):
+     def needs_host_tree(self) -> bool:
+         return self.facts.grammar or self.facts.custom_logit_processor
+ 
++    def run(
++        self,
++        logits_output: LogitsProcessorOutput,
++        *,
++        tree: EagleVerifyInput,
++        host_tree: Optional[HostVerifyTree],
++        barrier: Optional[Callable[[], None]],
++        accept_core: Callable[[torch.Tensor, SamplingBatchInfo], VerifyAccept],
++    ) -> VerifyAccept:
++        """`accept_core(logits, sampling_info)` gets the stages' output when a stage
++        edits the logits (full logits, a vocab shard gathered first), else the
++        model's logits (possibly a shard) and the batch's sampling info."""
++        self.build_row_inputs(host_tree, logits_output=logits_output, barrier=barrier)
++        maybe_detect_inf(logits_output.next_token_logits, "verify: target model logits")
++        batch = self.batch
++        logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
++        if self.facts.edits_logits and not batch.forward_mode.is_idle():
++            draft_tokens = tree.draft_token.reshape(
++                len(batch.seq_lens), tree.draft_token_num
++            )
++            logits, sampling_info = self.adjust(
++                logits_output.gather_vocab_shard(), draft_tokens, tree=tree
++            )
++        result = accept_core(logits, sampling_info)
++        self.restrict_tree_accept_to_first_row(result.accept_lens, result.accept_index)
++        self.commit(result, logits_output=logits_output)
++        return result
++
+     def build_row_inputs(
+         self,
+         tree: Optional[HostVerifyTree],
+@@ -324,9 +361,6 @@ class VerifyStep(msgspec.Struct):
+         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
+         if tree is None:
+             return
+-        # Lazy: spec_utils imports the scheduler stack.
+-        from sglang.srt.speculative.spec_utils import build_grammar_vocab_mask
+-
+         batch = self.batch
+         if self.facts.grammar:
+             self.grammar_mask = build_grammar_vocab_mask(
+diff --git a/python/sglang/srt/speculative/eagle_post_verify_graphs.py b/python/sglang/srt/speculative/eagle_post_verify_graphs.py
+index 4dabf7b4..d095bd5d 100644
+--- a/python/sglang/srt/speculative/eagle_post_verify_graphs.py
++++ b/python/sglang/srt/speculative/eagle_post_verify_graphs.py
+@@ -27,12 +27,16 @@ from torch.utils._pytree import tree_flatten, tree_map_only
+ from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
+ from sglang.srt.configs.hybrid_arch import mambaish_config
+ from sglang.srt.environ import envs
++from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
++    STOCK_SPECULATIVE_RUNTIME_HOOKS,
++)
+ from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
++from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+ from sglang.srt.model_executor.forward_mode import ForwardMode
+ from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+ from sglang.srt.sampling.sampling_pipeline import VerifyStep
++from sglang.srt.sampling.verify_accept import VerifyAccept
+ from sglang.srt.speculative.eagle_utils import eagle_sample
+-from sglang.srt.speculative.eagle_worker_common import STOCK_SPECULATIVE_RUNTIME_HOOKS
+ 
+ if TYPE_CHECKING:
+     from sglang.kernels.plugin_kernels.nvidia.spec import LocalKeysFn
+@@ -49,6 +53,14 @@ _MAX_POST_VERIFY_STATES = 64
+ _ONE_LAUNCH_LOAD = envs.SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD.get()
+ 
+ 
++class PostVerifyGraphAccept(VerifyAccept, frozen=True, kw_only=True):
++    """A tree accept plus the commit outputs the graphs also computed."""
++
++    new_seq_lens: torch.Tensor
++    bonus_tokens: torch.Tensor
++    prepared_draft_extend_inputs: Optional[tuple]
++
++
+ class EaglePostVerifyGraphs:
+     """The verify's post-section in SGLang's own CUDA graphs, one set per key: batch
+     size, sampling mode, forced acceptance, tracking and the verify logits buffer."""
+@@ -78,18 +90,18 @@ class EaglePostVerifyGraphs:
+         logits_output: Any,
+         can_run_cuda_graph: bool,
+         max_top_k: Optional[int] = None,
+-    ) -> Optional[tuple]:
+-        """(predict, accept_lens, accept_index, new_seq_lens, bonus_tokens,
+-        draft-extend inputs) from the post-verify graphs, or None when SGLang's
+-        sampling and commit run eagerly. max_top_k: the compact top-k branch's
+-        support (compact_verify_max_top_k), None for the dense branch."""
++    ) -> Optional[PostVerifyGraphAccept]:
++        """The accept and commit outputs from the post-verify graphs, or None
++        when the eager accept runs instead. max_top_k: the compact top-k
++        branch's support (compact_verify_max_top_k), None for the dense
++        branch."""
+         self.join()
+         key = self._key(
+             batch, verify_input, logits_output, can_run_cuda_graph, max_top_k
+         )
+         if key is None:
+             return None
+-        return self._graphs.run(
++        outputs = self._graphs.run(
+             key=key,
+             inputs=_post_verify_inputs(
+                 batch, verify_input, self._verify_state_slots(batch)
+@@ -99,6 +111,17 @@ class EaglePostVerifyGraphs:
+             ),
+             sim_max_len=verify_input.max_tree_depth,
+         )
++        if outputs is None:
++            return None
++        predict, accept_lens, accept_index, new_seq_lens, bonus_tokens, extend = outputs
++        return PostVerifyGraphAccept(
++            tokens=predict,
++            accept_lens=accept_lens,
++            accept_index=accept_index,
++            new_seq_lens=new_seq_lens,
++            bonus_tokens=bonus_tokens,
++            prepared_draft_extend_inputs=extend,
++        )
+ 
+     def _verify_state_slots(self, batch: ScheduleBatch) -> Optional[ForwardStateSlots]:
+         """The verify forward's state slots, which the mamba commit writes; None
+@@ -316,10 +339,12 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
+     return eagle_sample(
+         verify_view,
+         verify,
+-        SimpleNamespace(
++        LogitsProcessorOutput(
+             next_token_logits=slot.logits,
+             next_token_logits_vocab_shard=slot.vocab_shard,
+         ),
++        slot.logits,
++        sampling_info,
+         uno_target_max_top_k=slot.max_top_k,
+         simulated_acc_len=staged.get("sim_accept_len"),
+         sparse_bonus_argmax=slot.max_top_k is not None,
+diff --git a/python/sglang/srt/speculative/eagle_utils.py b/python/sglang/srt/speculative/eagle_utils.py
+index b8017d5f..18df0b29 100644
+--- a/python/sglang/srt/speculative/eagle_utils.py
++++ b/python/sglang/srt/speculative/eagle_utils.py
+@@ -35,7 +35,6 @@ from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
+ from sglang.srt.runtime_context import get_spec
+ from sglang.srt.speculative.sharded_verify import (
+     VocabShard,
+-    gather_full_logits,
+     key_splits,
+     reduce_sharded_token_keys,
+     sampling_allows_vocab_shards,
+@@ -794,6 +793,8 @@ def eagle_sample(
+     verify_input: EagleVerifyInput,
+     verify: VerifyStep,
+     logits_output: LogitsProcessorOutput,
++    logits: torch.Tensor,
++    sampling_info: SamplingBatchInfo,
+     *,
+     uno_target_max_top_k: Optional[int] = None,
+     simulated_acc_len: Optional[torch.Tensor] = None,
+@@ -802,17 +803,16 @@ def eagle_sample(
+     local_keys: Optional[LocalKeysFn] = None,
+ ):
+     """
+-    Verify and find accepted tokens based on logits output and the verify step:
+-    its batch (which contains spec decoding information), the facts the shard
+-    gate reads, and the stages (`VerifyStep.adjust`). simulated_acc_len: the
+-    injected acceptance length already drawn on the host, as a device int64 [1],
++    Verify and find accepted tokens: the tree accept over `logits` and
++    `sampling_info` after the stages (the model's own when no stage runs).
++    `verify` gives the batch (which contains spec decoding information) and the
++    facts the shard gate reads. simulated_acc_len: the injected acceptance
++    length already drawn on the host, as a device int64 [1],
+     so a CUDA graph can replay the injection. simulated_acc_len_rng: the
+     generator to draw it from here otherwise (the global CPU RNG when None).
+     sparse_bonus_argmax: an injected acceptance's bonus is the target argmax on
+     the compact top-k branch too, as on the dense one.
+     """
+-    from sglang.srt.runtime_context import get_parallel
+-
+     batch = verify.batch
+     device = batch.device
+     if batch.forward_mode.is_idle():
+@@ -822,32 +822,23 @@ def eagle_sample(
+         return predict, num_correct_drafts, accept_index
+ 
+     bs = len(batch.seq_lens)
+-    next_token_logits = logits_output.next_token_logits
+     vocab_shard = logits_output.next_token_logits_vocab_shard
+     if vocab_shard is not None and not _sharded_sampling_applies(
+         verify_input=verify_input,
+         verify=verify,
+         has_local_keys=local_keys is not None,
+     ):
+-        next_token_logits = gather_full_logits(
+-            next_token_logits, vocab_shard, get_parallel().tp_group
+-        )
+-        logits_output.next_token_logits = next_token_logits
+-        logits_output.next_token_logits_vocab_shard = vocab_shard = None
+-
+-    candidates = verify_input.draft_token.reshape(bs, verify_input.draft_token_num)
+-    next_token_logits, sampling_info = verify.adjust(
+-        next_token_logits, candidates, tree=verify_input
+-    )
++        logits = logits_output.gather_vocab_shard()
++        vocab_shard = None
+ 
+     return _tree_accept(
+         verify_input=verify_input,
+         batch=batch,
+         logits_output=logits_output,
+-        next_token_logits=next_token_logits,
++        next_token_logits=logits,
+         vocab_shard=vocab_shard,
+         sampling_info=sampling_info,
+-        candidates=candidates,
++        candidates=verify_input.draft_token.reshape(bs, verify_input.draft_token_num),
+         uno_target_max_top_k=uno_target_max_top_k,
+         watermark=verify.watermark is not None,
+         simulated_acc_len=simulated_acc_len,
+@@ -920,11 +911,8 @@ def _tree_accept(
+             # A local policy declines before consuming RNG. Rebuild the exact stock
+             # logits, publish that mutation, and let the stock sampler consume RNG
+             # in its original order.
+-            next_token_logits = gather_full_logits(
+-                next_token_logits, vocab_shard, get_parallel().tp_group
+-            )
+-            logits_output.next_token_logits = next_token_logits
+-            logits_output.next_token_logits_vocab_shard = vocab_shard = None
++            next_token_logits = logits_output.gather_vocab_shard()
++            vocab_shard = None
+     # The generic fused chain acceptance writes every verify output itself.
+     chain = _chain_accept_applies(
+         verify_input=verify_input,
+@@ -1191,13 +1179,7 @@ def _tree_accept(
+                         local_keys=local_keys,
+                     )
+                     if bonus_predict is None:
+-                        next_token_logits = gather_full_logits(
+-                            next_token_logits,
+-                            vocab_shard,
+-                            get_parallel().tp_group,
+-                        )
+-                        logits_output.next_token_logits = next_token_logits
+-                        logits_output.next_token_logits_vocab_shard = None
++                        next_token_logits = logits_output.gather_vocab_shard()
+                         vocab_shard = None
+                 if bonus_predict is None:
+                     bonus_predict = sampling_argmax(next_token_logits)
+diff --git a/python/sglang/srt/speculative/eagle_worker_common.py b/python/sglang/srt/speculative/eagle_worker_common.py
+index 73ae0266..bc54402c 100644
+--- a/python/sglang/srt/speculative/eagle_worker_common.py
++++ b/python/sglang/srt/speculative/eagle_worker_common.py
+@@ -17,7 +17,7 @@ from sglang.kernels.ops.speculative.eagle import (
+ from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
+ from sglang.srt.environ import envs
+ from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
+-    default_speculative_runtime_hooks,
++    STOCK_SPECULATIVE_RUNTIME_HOOKS,
+ )
+ from sglang.srt.managers.utils import GenerationBatchResult
+ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+@@ -26,6 +26,10 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMod
+ from sglang.srt.runtime_context import mamba_track_grid
+ from sglang.srt.sampling.verify_accept import VerifyAccept
+ from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
++from sglang.srt.speculative.eagle_post_verify_graphs import (
++    EaglePostVerifyGraphs,
++    PostVerifyGraphAccept,
++)
+ from sglang.srt.speculative.eagle_utils import (
+     build_tree_kernel_efficient,
+     eagle_prepare_for_verify,
+@@ -39,19 +43,13 @@ from sglang.srt.speculative.spec_utils import (
+     record_stream_for_v2_verify,
+ )
+ from sglang.srt.utils import is_cpu
+-from sglang.srt.utils.async_probe import (
+-    maybe_detect_inf,
+-    maybe_detect_oob,
+-)
++from sglang.srt.utils.async_probe import maybe_detect_oob
+ from sglang.srt.utils.device import is_npu
+ 
+ _is_cpu = is_cpu()
+ _is_npu = is_npu()
+ 
+ 
+-STOCK_SPECULATIVE_RUNTIME_HOOKS = default_speculative_runtime_hooks()
+-
+-
+ _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
+     {
+         "Qwen3_5ForCausalLM",
+@@ -101,6 +99,8 @@ def bind_eagle_runtime_hooks(
+ 
+ def accept_draft_tree(
+     verify: VerifyStep,
++    logits: torch.Tensor,
++    sampling_info: SamplingBatchInfo,
+     *,
+     verify_input: Any,
+     logits_output: Any,
+@@ -110,10 +110,8 @@ def accept_draft_tree(
+     simulated_acc_len_rng: Optional[torch.Generator] = None,
+     sparse_bonus_argmax: bool = False,
+ ) -> VerifyAccept:
+-    """The tree accept core of EAGLE and NGRAM: eagle_sample, with the runtime
+-    hooks' local keys under the NV mega runtime."""
++    """eagle_sample, with the runtime hooks' local keys under the NV mega runtime."""
+     batch = verify.batch
+-    maybe_detect_inf(logits_output.next_token_logits, "verify: target model logits")
+     local_keys = None
+     simulated_acc_len = None
+     # Custom logit processor rounds keep the forced length drawn on the host, and
+@@ -133,13 +131,14 @@ def accept_draft_tree(
+         verify_input,
+         verify,
+         logits_output,
++        logits,
++        sampling_info,
+         uno_target_max_top_k=uno_target_max_top_k,
+         simulated_acc_len=simulated_acc_len,
+         simulated_acc_len_rng=simulated_acc_len_rng,
+         sparse_bonus_argmax=sparse_bonus_argmax,
+         local_keys=local_keys,
+     )
+-    verify.restrict_tree_accept_to_first_row(accept_lens, accept_index)
+     return VerifyAccept(
+         tokens=predict, accept_lens=accept_lens, accept_index=accept_index
+     )
+@@ -152,12 +151,12 @@ if TYPE_CHECKING:
+     from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
+     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+     from sglang.srt.model_executor.model_runner import ModelRunner
++    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+     from sglang.srt.sampling.sampling_pipeline import VerifyStep
+     from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
+         EAGLEDraftCudaGraphRunner,
+     )
+     from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
+-    from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
+ 
+ 
+ def check_draft_branch_tail_copy(token_to_kv_pool, topk: int, page_size: int) -> None:
+@@ -765,67 +764,70 @@ def run_eagle_verify(
+     )
+     logits_output = forward_batch_output.logits_output
+ 
+-    verify.build_row_inputs(
+-        host_tree, logits_output=logits_output, barrier=grammar_barrier
+-    )
+     kvcache = token_to_kv_pool_allocator.get_kvcache()
+     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
+-    # SGLang's post-verify graphs when they are on, for a batch they can replay;
+-    # they skip the c128 cleanup below, so not for a KV pool that needs it.
+-    post = (
+-        None
+-        if post_verify_graphs is None or clears_c128
+-        else post_verify_graphs.run(
+-            batch=batch,
++
++    def accept_tree(
++        logits: torch.Tensor, sampling_info: SamplingBatchInfo
++    ) -> VerifyAccept:
++        # SGLang's post-verify graphs when they are on, for a batch they can replay;
++        # they skip the c128 cleanup below, so not for a KV pool that needs it.
++        # They replay only rounds no stage edits, so they read logits_output as is.
++        if post_verify_graphs is not None and not clears_c128:
++            post = post_verify_graphs.run(
++                batch=batch,
++                verify_input=verify_input,
++                logits_output=logits_output,
++                can_run_cuda_graph=can_run_cuda_graph,
++                max_top_k=uno_target_max_top_k,
++            )
++            if post is not None:
++                return post
++        return accept_draft_tree(
++            verify,
++            logits,
++            sampling_info,
+             verify_input=verify_input,
+             logits_output=logits_output,
+-            can_run_cuda_graph=can_run_cuda_graph,
+-            max_top_k=uno_target_max_top_k,
++            speculative_runtime_hooks=speculative_runtime_hooks,
++            post_verify_graphs=post_verify_graphs,
++            uno_target_max_top_k=uno_target_max_top_k,
++            simulated_acc_len_rng=simulated_acc_len_rng,
++            sparse_bonus_argmax=sparse_bonus_argmax,
+         )
++
++    accept = verify.run(
++        logits_output,
++        tree=verify_input,
++        host_tree=host_tree,
++        barrier=grammar_barrier,
++        accept_core=accept_tree,
+     )
+-    if post is not None:
+-        predict, accept_lens, accept_index, new_seq_lens, bonus_tokens = post[:5]
++    if isinstance(accept, PostVerifyGraphAccept):
+         if (c := target_worker.model_runner.canary_manager) is not None:
+             c.on_verify_accept(
+                 logits_output=logits_output,
+                 verify_forward_batch=verify_forward_batch,
+-                predict=predict,
+-                accept_lens=accept_lens,
++                predict=accept.tokens,
++                accept_lens=accept.accept_lens,
+                 num_draft_tokens=num_draft_tokens,
+             )
+-        verify.commit(
+-            VerifyAccept(
+-                tokens=predict, accept_lens=accept_lens, accept_index=accept_index
+-            ),
+-            logits_output=logits_output,
+-        )
+         return GenerationBatchResult(
+             logits_output=logits_output,
+-            next_token_ids=predict,
++            next_token_ids=accept.tokens,
+             can_run_cuda_graph=can_run_cuda_graph,
+             speculative_num_draft_tokens=num_draft_tokens,
+-            next_draft_input=EagleDraftInput(bonus_tokens=bonus_tokens),
+-            accept_lens=accept_lens,
+-            accept_index=accept_index,
+-            new_seq_lens=new_seq_lens,
++            next_draft_input=EagleDraftInput(bonus_tokens=accept.bonus_tokens),
++            accept_lens=accept.accept_lens,
++            accept_index=accept.accept_index,
++            new_seq_lens=accept.new_seq_lens,
+             routed_experts_output=forward_batch_output.routed_experts_output,
+             indexer_topk_output=forward_batch_output.indexer_topk_output,
+             kv_weight_version_record=forward_batch_output.kv_weight_version_record,
+             extra_keep_alive_refs=[verify_forward_batch],
+-            prepared_draft_extend_inputs=post[5],
++            prepared_draft_extend_inputs=accept.prepared_draft_extend_inputs,
+         )
+ 
+-    accept = accept_draft_tree(
+-        verify,
+-        verify_input=verify_input,
+-        logits_output=logits_output,
+-        speculative_runtime_hooks=speculative_runtime_hooks,
+-        post_verify_graphs=post_verify_graphs,
+-        uno_target_max_top_k=uno_target_max_top_k,
+-        simulated_acc_len_rng=simulated_acc_len_rng,
+-        sparse_bonus_argmax=sparse_bonus_argmax,
+-    )
+-    verify.commit(accept, logits_output=logits_output)
+     predict, accept_lens, accept_index = (
+         accept.tokens,
+         accept.accept_lens,
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+index 7afcab1a..a9ee432c 100644
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -11,6 +11,9 @@ from sglang.kernels.ops.speculative.topk1 import (
+ )
+ from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
+ from sglang.srt.environ import envs
++from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
++    STOCK_SPECULATIVE_RUNTIME_HOOKS,
++)
+ from sglang.srt.kv_canary.runner.canary_manager import context_tuple
+ from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
+ from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
+@@ -99,7 +102,6 @@ from sglang.srt.speculative.eagle_utils import (
+     split_prefill_draft_extend,
+ )
+ from sglang.srt.speculative.eagle_worker_common import (
+-    STOCK_SPECULATIVE_RUNTIME_HOOKS,
+     bind_eagle_runtime_hooks,
+     build_eagle_verify_input,
+     check_draft_branch_tail_copy,
+diff --git a/python/sglang/srt/speculative/multi_layer_eagle_worker_v2.py b/python/sglang/srt/speculative/multi_layer_eagle_worker_v2.py
+index 8616072e..d1934ff8 100644
+--- a/python/sglang/srt/speculative/multi_layer_eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/multi_layer_eagle_worker_v2.py
+@@ -23,6 +23,9 @@ import torch
+ 
+ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
+ from sglang.srt.environ import envs
++from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
++    STOCK_SPECULATIVE_RUNTIME_HOOKS,
++)
+ from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+ from sglang.srt.layers.dp_attention import require_gathered_buffer
+ from sglang.srt.layers.moe.utils import (
+@@ -62,7 +65,6 @@ from sglang.srt.speculative.eagle_utils import (
+     organize_draft_results,
+ )
+ from sglang.srt.speculative.eagle_worker_common import (
+-    STOCK_SPECULATIVE_RUNTIME_HOOKS,
+     bind_eagle_runtime_hooks,
+     build_eagle_verify_input,
+     check_draft_branch_tail_copy,
+diff --git a/python/sglang/srt/speculative/ngram_worker.py b/python/sglang/srt/speculative/ngram_worker.py
+index 1a9950d2..bbc723bf 100644
+--- a/python/sglang/srt/speculative/ngram_worker.py
++++ b/python/sglang/srt/speculative/ngram_worker.py
+@@ -8,6 +8,9 @@ from sglang.kernels.ops.speculative.cache_locs import assign_extend_cache_locs_f
+ from sglang.kernels.ops.speculative.reconstruct_tree import (
+     reconstruct_indices_from_tree_mask_func,
+ )
++from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
++    STOCK_SPECULATIVE_RUNTIME_HOOKS,
++)
+ from sglang.srt.managers.schedule_batch import ScheduleBatch
+ from sglang.srt.managers.tp_worker import TpModelWorker
+ from sglang.srt.managers.utils import GenerationBatchResult
+@@ -22,7 +25,6 @@ from sglang.srt.server_args import ServerArgs
+ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
+ from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
+ from sglang.srt.speculative.eagle_worker_common import (
+-    STOCK_SPECULATIVE_RUNTIME_HOOKS,
+     accept_draft_tree,
+     bind_eagle_runtime_hooks,
+ )
+@@ -471,19 +473,21 @@ class NGRAMWorker(BaseSpecWorker):
+                     retrieve_next_sibling_cpu,
+                     torch.from_numpy(req_drafts).to(torch.int64).view(bs, -1),
+                 )
+-            verify.build_row_inputs(
+-                host_tree,
+-                logits_output=logits_output,
++            accept = verify.run(
++                logits_output,
++                tree=verify_input,
++                host_tree=host_tree,
+                 # Host corpus lookup, so NGRAM stays synchronous: nothing pending.
+                 barrier=None,
++                accept_core=lambda logits, sampling_info: accept_draft_tree(
++                    verify,
++                    logits,
++                    sampling_info,
++                    verify_input=verify_input,
++                    logits_output=logits_output,
++                    speculative_runtime_hooks=self._speculative_runtime_hooks,
++                ),
+             )
+-            accept = accept_draft_tree(
+-                verify,
+-                verify_input=verify_input,
+-                logits_output=logits_output,
+-                speculative_runtime_hooks=self._speculative_runtime_hooks,
+-            )
+-            verify.commit(accept, logits_output=logits_output)
+             predict, accept_lens, accept_index = (
+                 accept.tokens,
+                 accept.accept_lens,
+diff --git a/python/sglang/srt/speculative/spec_utils.py b/python/sglang/srt/speculative/spec_utils.py
+index 9a0571a9..4e5c1e04 100644
+--- a/python/sglang/srt/speculative/spec_utils.py
++++ b/python/sglang/srt/speculative/spec_utils.py
+@@ -3,9 +3,8 @@ from __future__ import annotations
+ import contextlib
+ import logging
+ import os
+-import time
+ from contextlib import contextmanager
+-from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Tuple
++from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
+ 
+ import torch
+ from huggingface_hub import snapshot_download
+@@ -28,7 +27,6 @@ from sglang.kernels.plugin_kernels.nvidia.spec import (
+ from sglang.srt.arg_groups.model_override_base import resolving_view
+ from sglang.srt.configs.draft_parallel import DraftParallelLayout
+ from sglang.srt.configs.hybrid_arch import mambaish_config
+-from sglang.srt.constrained.base_grammar_backend import GrammarMask
+ from sglang.srt.distributed.parallel_state import (
+     get_self_pp_group,
+     patch_pipeline_parallel_group,
+@@ -65,14 +63,10 @@ _is_npu = is_npu()
+ _is_xpu = is_xpu()
+ 
+ if TYPE_CHECKING:
+-    from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
+     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
+-    from sglang.srt.managers.req import Req
+     from sglang.srt.managers.schedule_batch import ScheduleBatch
+     from sglang.srt.managers.tp_worker import TpModelWorker
+     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+-    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+-    from sglang.srt.speculative.host_verify_tree import HostVerifyTree
+ 
+ 
+ if _is_cuda:
+@@ -355,9 +349,6 @@ def check_simulate_acc_token_mode() -> None:
+         )
+ 
+ 
+-TREE_TRAVERSE_TIME_THRESHOLD = 1  # TODO: set this properly
+-
+-
+ def draft_kv_indices_buffer_width(num_seqs: int, topk: int, max_kv_len: int) -> int:
+     """Per-step row width of the EAGLE draft-decode kv_indices buffer.
+ 
+@@ -741,167 +732,6 @@ def generate_simulated_accept_index_device(
+     return sim_accept_index
+ 
+ 
+-def traverse_tree(
+-    retrieve_next_token: torch.Tensor,
+-    retrieve_next_sibling: torch.Tensor,
+-    draft_tokens: torch.Tensor,
+-    grammar: BaseGrammarObject,
+-    allocate_token_bitmask: torch.Tensor,
+-    vocab_size: Optional[int] = None,
+-):
+-    """
+-    Traverse the tree constructed by the draft model to generate the logits mask.
+-    """
+-    assert (
+-        retrieve_next_token.shape == retrieve_next_sibling.shape == draft_tokens.shape
+-    )
+-
+-    def dfs(
+-        curr: int,
+-        retrieve_next_token: torch.Tensor,
+-        retrieve_next_sibling: torch.Tensor,
+-        parent_pos: int,
+-    ):
+-        if curr == 0:
+-            # the first token generated by the target model, and thus it is always
+-            # accepted from the previous iteration
+-            is_accepted = True
+-        else:
+-            parent_bitmask = allocate_token_bitmask[parent_pos]
+-            current_token = draft_tokens[curr]
+-            if vocab_size and current_token >= vocab_size:
+-                is_accepted = False
+-            else:
+-                # 32 boolean bitmask values are packed into 32-bit integers
+-                is_accepted = (
+-                    parent_bitmask[current_token // 32] & (1 << (current_token % 32))
+-                ) != 0
+-
+-        if is_accepted:
+-            if curr != 0:
+-                # Accept the current token
+-                try:
+-                    grammar.accept_token(int(draft_tokens[curr]))
+-                except ValueError:
+-                    # The matcher can reject a draft token that passed the parent
+-                    # mask row (mask/matcher desync, e.g. a disagg retracted-request
+-                    # double-accept). Clear it in the parent row so verify won't
+-                    # accept it, and prune this branch rather than raising to -- and
+-                    # killing -- the scheduler. The accept failed, so the grammar is
+-                    # still at the parent state; no rollback is owed for this node.
+-                    parent_bitmask[int(current_token) // 32] &= ~(
+-                        1 << (int(current_token) % 32)
+-                    )
+-                    is_accepted = False
+-            if is_accepted:
+-                if not grammar.is_terminated():
+-                    # Generate the bitmask for the current token
+-                    grammar.fill_vocab_mask(allocate_token_bitmask, curr)
+-                    if retrieve_next_token[curr] != -1:
+-                        # Visit the child node
+-                        dfs(
+-                            int(retrieve_next_token[curr]),
+-                            retrieve_next_token,
+-                            retrieve_next_sibling,
+-                            curr,
+-                        )
+-
+-                if curr != 0:
+-                    # Rollback the current token
+-                    grammar.rollback(1)
+-
+-        if retrieve_next_sibling[curr] != -1:
+-            # Visit the sibling node
+-            dfs(
+-                int(retrieve_next_sibling[curr]),
+-                retrieve_next_token,
+-                retrieve_next_sibling,
+-                parent_pos,
+-            )
+-
+-    dfs(0, retrieve_next_token, retrieve_next_sibling, -1)
+-
+-
+-def generate_token_bitmask(
+-    reqs: List[Req],
+-    retrieve_next_token_cpu: torch.Tensor,
+-    retrieve_next_sibling_cpu: torch.Tensor,
+-    draft_tokens_cpu: torch.Tensor,
+-    vocab_size: int,
+-) -> Tuple[Optional[torch.Tensor], Optional[BaseGrammarObject]]:
+-    """
+-    Generate the logit mask for structured output.
+-    Draft model's token can be either valid or invalid with respect to the grammar.
+-    We need to perform DFS to
+-    1. figure out which tokens are accepted by the grammar.
+-    2. if so, what is the corresponding logit mask.
+-    """
+-
+-    num_draft_tokens = draft_tokens_cpu.shape[-1]
+-
+-    allocate_token_bitmask = None
+-    assert len(reqs) == retrieve_next_token_cpu.shape[0]
+-    grammar = None
+-    for i, req in enumerate(reqs):
+-        if req.grammar is not None:
+-            if allocate_token_bitmask is None:
+-                allocate_token_bitmask = req.grammar.allocate_vocab_mask(
+-                    vocab_size=vocab_size,
+-                    batch_size=draft_tokens_cpu.numel(),
+-                    device="cpu",
+-                )
+-            grammar = req.grammar
+-            s = time.perf_counter()
+-            traverse_tree(
+-                retrieve_next_token_cpu[i],
+-                retrieve_next_sibling_cpu[i],
+-                draft_tokens_cpu[i],
+-                req.grammar,
+-                allocate_token_bitmask[
+-                    i * num_draft_tokens : (i + 1) * num_draft_tokens
+-                ],
+-                vocab_size=vocab_size,
+-            )
+-            tree_traverse_time = time.perf_counter() - s
+-            if tree_traverse_time > TREE_TRAVERSE_TIME_THRESHOLD:
+-                logger.warning(
+-                    f"Bit mask generation took {tree_traverse_time} seconds with "
+-                    f"grammar: {req.grammar}"
+-                )
+-
+-    return allocate_token_bitmask, grammar
+-
+-
+-def build_grammar_vocab_mask(
+-    *,
+-    reqs: List[Req],
+-    tree: HostVerifyTree,
+-    sampling_info: SamplingBatchInfo,
+-    device,
+-    barrier: Optional[Callable[[], None]],
+-) -> Optional[GrammarMask]:
+-    """Build the constrained-decoding bitmask over a verify tree and stage it on device.
+-
+-    Call it after the target verify launch -- every step here is host work, so it all
+-    overlaps that forward. ``barrier`` advances the previous batch's FSM over its
+-    committed tokens, which the traversal then reads, so it has to run first.
+-    """
+-    if barrier is not None:
+-        barrier()
+-    vocab_mask, grammar = generate_token_bitmask(
+-        reqs,
+-        *tree.resolve(),
+-        sampling_info.vocab_size,
+-    )
+-    if vocab_mask is None:
+-        return None
+-
+-    # non_blocking is safe: the bitmask is pinned (see xgrammar_backend), and stream
+-    # order keeps the copy ahead of the sampler's apply_vocab_mask.
+-    vocab_mask = vocab_mask.to(device, non_blocking=True)
+-    return GrammarMask(grammar, vocab_mask)
+-
+-
+ def load_token_map(token_map_path: str) -> List[int]:
+     if not os.path.exists(token_map_path):
+         repo_id = os.path.dirname(token_map_path)
+diff --git a/python/sglang/srt/speculative/uno_worker_v2.py b/python/sglang/srt/speculative/uno_worker_v2.py
+index 8900a3aa..d595cb0c 100644
+--- a/python/sglang/srt/speculative/uno_worker_v2.py
++++ b/python/sglang/srt/speculative/uno_worker_v2.py
+@@ -10,6 +10,9 @@ import torch
+ 
+ from sglang.kernels.ops.sampling import argmax as sampling_argmax
+ from sglang.kernels.ops.speculative.uno_tree import build_uno_tree_proposal
++from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
++    STOCK_SPECULATIVE_RUNTIME_HOOKS,
++)
+ from sglang.srt.managers.utils import GenerationBatchResult
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+ from sglang.srt.model_executor.forward_context import (
+@@ -22,7 +25,6 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+ from sglang.srt.speculative.eagle_info import EagleDraftInput
+ from sglang.srt.speculative.eagle_utils import default_tree_mask_mode
+ from sglang.srt.speculative.eagle_worker_common import (
+-    STOCK_SPECULATIVE_RUNTIME_HOOKS,
+     bind_eagle_runtime_hooks,
+     build_eagle_verify_input,
+     run_eagle_verify,
+diff --git a/test/registered/unit/constrained/test_llguidance_accept_token.py b/test/registered/unit/constrained/test_llguidance_accept_token.py
+index 05337b85..bdb0db3b 100644
+--- a/test/registered/unit/constrained/test_llguidance_accept_token.py
++++ b/test/registered/unit/constrained/test_llguidance_accept_token.py
+@@ -8,7 +8,7 @@ import torch
+ from llguidance import LLTokenizer, grammar_from
+ 
+ from sglang.srt.constrained.llguidance_backend import GuidanceGrammar
+-from sglang.srt.speculative.spec_utils import traverse_tree
++from sglang.srt.sampling.grammar_mask import traverse_tree
+ from sglang.test.ci.ci_register import register_cpu_ci
+ from sglang.test.test_utils import CustomTestCase
+ 
+@@ -40,11 +40,8 @@ class TestGuidanceAcceptTokenReject(CustomTestCase):
+         grammar.accept_token(self._tok("c"))
+ 
+     def test_traverse_tree_survives_reject_below_root(self):
+-        # Verify tree: root -> "a" -> {"x", "b"}. Keep every mask row all-allow so
+-        # the matcher, not the parent row, is what rejects "x" (a mask/matcher
+-        # desync). The parent "a" then rolls back after its children; before the
+-        # fix that rollback raised out of traverse_tree, and the valid sibling
+-        # "b" was pruned too.
++        # Tree: root -> "a" -> {"x", "b"}. Mask rows all-allow, so the matcher
++        # (not the parent row) rejects "x"; "a" must still roll back cleanly.
+         grammar = self.grammar
+         grammar.fill_vocab_mask = lambda vocab_mask, idx: None
+         a, x, b = self._tok("a"), self._tok("x"), self._tok("b")
+diff --git a/test/registered/unit/model_executor/runner_utils/test_graph_pool_borrow.py b/test/registered/unit/model_executor/runner_utils/test_graph_pool_borrow.py
+index d76dbda2..7fde73ea 100644
+--- a/test/registered/unit/model_executor/runner_utils/test_graph_pool_borrow.py
++++ b/test/registered/unit/model_executor/runner_utils/test_graph_pool_borrow.py
+@@ -220,7 +220,11 @@ class TestGraphPoolBorrow(CustomTestCase):
+             ),
+         ):
+             predict, accept_lens, accept_index = eagle_utils.eagle_sample(
+-                verify_input, verify, logits_output
++                verify_input,
++                verify,
++                logits_output,
++                logits_output.next_token_logits,
++                sampling_info,
+             )
+ 
+         borrow_graph_pool.assert_not_called()
+diff --git a/test/registered/unit/spec/test_spec_utils_traverse_tree.py b/test/registered/unit/sampling/test_grammar_mask_traverse_tree.py
+similarity index 55%
+rename from test/registered/unit/spec/test_spec_utils_traverse_tree.py
+rename to test/registered/unit/sampling/test_grammar_mask_traverse_tree.py
+index 2da4581b..cb6f2f7b 100644
+--- a/test/registered/unit/spec/test_spec_utils_traverse_tree.py
++++ b/test/registered/unit/sampling/test_grammar_mask_traverse_tree.py
+@@ -1,18 +1,12 @@
+-"""Regression test for spec_utils.traverse_tree calling xgrammar with tensors.
+-
+-xgrammar 0.2.0 tightened its FFI binding and rejects 0-d tensors where Python
+-ints are expected. The dfs in traverse_tree recurses with `retrieve_next_token[curr]`
+-and reads `draft_tokens[curr]`, both of which return 0-d tensors and must be
+-explicitly cast before being handed to the grammar matcher.
+-"""
++"""traverse_tree hands the grammar Python ints (xgrammar rejects 0-d tensors) and prunes rejected draft tokens."""
+ 
+ import unittest
+ from unittest.mock import MagicMock
+ 
+ import torch
+ 
++from sglang.srt.sampling.grammar_mask import traverse_tree
+ from sglang.srt.speculative.host_verify_tree import HostVerifyTree
+-from sglang.srt.speculative.spec_utils import traverse_tree
+ from sglang.test.ci.ci_register import register_cpu_ci
+ 
+ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+@@ -20,7 +14,6 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+ 
+ class TestTraverseTreePassesIntsToGrammar(unittest.TestCase):
+     def _record_grammar(self):
+-        """A grammar mock that records every call argument and rejects torch tensors."""
+         grammar = MagicMock()
+         grammar.is_terminated.return_value = False
+         accept_calls = []
+@@ -47,13 +40,9 @@ class TestTraverseTreePassesIntsToGrammar(unittest.TestCase):
+         return tuple(t[0] for t in links)
+ 
+     def test_branching_tree_passes_ints(self):
+-        # Binary tree exercises both child recursion and sibling recursion:
+-        #   0 ─┬─ 1
+-        #      └─ 2 ─── 3
+         retrieve_next_token = torch.tensor([1, -1, 3, -1], dtype=torch.int32)
+         retrieve_next_sibling = torch.tensor([-1, 2, -1, -1], dtype=torch.int32)
+         draft_tokens = torch.tensor([100, 11, 22, 33], dtype=torch.int64)
+-        # all bits set: every draft token passes the parent's bitmask check
+         bitmask = torch.full((4, 4), -1, dtype=torch.int32)
+ 
+         grammar, accept_calls, fill_calls = self._record_grammar()
+@@ -72,48 +61,20 @@ class TestTraverseTreePassesIntsToGrammar(unittest.TestCase):
+         for idx in fill_calls:
+             self.assertIsInstance(idx, int)
+ 
+-    def test_linear_chain_visits_all_positions_in_order(self):
+-        # Chain-verify algorithms (DFLASH/DSPARK) have no branching, so their tree
+-        # degenerates to 0 -- 1 -- 2 -- 3 with column 0 the already-committed token.
+-        rnt, rns, draft_tokens = self._chain(torch.tensor([[100, 11, 22, 33]]))
+-        self.assertEqual(rnt.tolist(), [1, 2, 3, -1])
+-        self.assertEqual(rns.tolist(), [-1, -1, -1, -1])
+-        bitmask = torch.full((4, 4), -1, dtype=torch.int32)  # all allowed
+-
+-        grammar, accept_calls, fill_calls = self._record_grammar()
+-        traverse_tree(rnt, rns, draft_tokens, grammar, bitmask)
+-
+-        # Root (col 0) is never accepted; every draft token is, in chain order.
+-        self.assertEqual(accept_calls, [11, 22, 33])
+-        self.assertEqual(fill_calls, [0, 1, 2, 3])
+-        for token in accept_calls:
+-            self.assertIsInstance(token, int)
+-        for idx in fill_calls:
+-            self.assertIsInstance(idx, int)
+-
+     def test_linear_chain_stops_at_grammar_reject(self):
+-        # A draft token the grammar disallows must stop the descent: no accept/fill
+-        # for that node or anything after it, so the mask rows past it stay unfilled
+-        # and only the already-filled prefix can be committed.
+         rnt, rns, draft_tokens = self._chain(torch.tensor([[100, 5, 7, 9]]))
+-        bitmask = torch.full((4, 4), -1, dtype=torch.int32)  # all allowed
+-        # Disallow token id 7 (draft_tokens[2]) in node 1's mask (its parent).
++        bitmask = torch.full((4, 4), -1, dtype=torch.int32)
++        # Disallow token 7 (node 2) in its parent's row.
+         bitmask[1, 7 // 32] &= ~(1 << (7 % 32))
+ 
+         grammar, accept_calls, fill_calls = self._record_grammar()
+         traverse_tree(rnt, rns, draft_tokens, grammar, bitmask)
+ 
+-        # Node 1 accepted+filled; node 2 rejected -> node 2 and node 3 skipped.
+         self.assertEqual(accept_calls, [5])
+         self.assertEqual(fill_calls, [0, 1])
+ 
+     def _rejecting_grammar(self, poison_token):
+-        """Grammar mock whose matcher rejects one token the parent mask allowed.
+-
+-        Mirrors XGrammarGrammar.accept_token raising `ValueError: Tokens not
+-        accepted` when the matcher disagrees with a draft token that still passed
+-        the parent bitmask row (a mask/matcher desync).
+-        """
++        """Matcher that rejects one token the parent mask allowed (mask/matcher desync)."""
+         grammar = MagicMock()
+         grammar.is_terminated.return_value = False
+         accept_calls = []
+@@ -132,15 +93,10 @@ class TestTraverseTreePassesIntsToGrammar(unittest.TestCase):
+         return grammar, accept_calls, fill_calls
+ 
+     def test_grammar_reject_prunes_branch_without_raising(self):
+-        # A draft token that passed the parent mask row can still be rejected by
+-        # the matcher. That ValueError used to escape traverse_tree and kill the
+-        # scheduler; instead it must clear the token in the parent row, prune that
+-        # branch, and keep verifying sibling branches. Tree: root 0 -> child 1,
+-        # with 1's sibling 2 (both children of the root).
+         retrieve_next_token = torch.tensor([1, -1, -1], dtype=torch.int32)
+         retrieve_next_sibling = torch.tensor([-1, 2, -1], dtype=torch.int32)
+         draft_tokens = torch.tensor([100, 11, 22], dtype=torch.int64)
+-        bitmask = torch.full((3, 4), -1, dtype=torch.int32)  # all allowed
++        bitmask = torch.full((3, 4), -1, dtype=torch.int32)
+ 
+         grammar, accept_calls, fill_calls = self._rejecting_grammar(poison_token=11)
+         traverse_tree(
+@@ -151,12 +107,8 @@ class TestTraverseTreePassesIntsToGrammar(unittest.TestCase):
+             bitmask,
+         )
+ 
+-        # Node 1 (11) is attempted and rejected -> pruned, not filled; its sibling
+-        # node 2 (22) is still accepted and filled.
+         self.assertEqual(accept_calls, [11, 22])
+         self.assertEqual(fill_calls, [0, 2])
+-        # The rejected token is cleared from its parent (root) mask row, so verify
+-        # will not accept it.
+         self.assertEqual(int(bitmask[0, 11 // 32] & (1 << (11 % 32))), 0)
+ 
+ 
+diff --git a/test/registered/unit/spec/test_eagle_post_verify_graphs.py b/test/registered/unit/spec/test_eagle_post_verify_graphs.py
+index e4976d3a..ee9672cb 100644
+--- a/test/registered/unit/spec/test_eagle_post_verify_graphs.py
++++ b/test/registered/unit/spec/test_eagle_post_verify_graphs.py
+@@ -178,14 +178,15 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
+             max_tree_depth=verify_input.max_tree_depth, device=logits.device
+         )
+     )
++    logits = logits.clone()
+     predict, accept_lens, accept_index = eagle_sample(
+         verify_input,
+         SamplingPipeline(sampler=None, watermark=None).plan_verify(
+             batch, watermark_full_mask=True
+         ),
+-        SimpleNamespace(
+-            next_token_logits=logits.clone(), next_token_logits_vocab_shard=None
+-        ),
++        SimpleNamespace(next_token_logits=logits, next_token_logits_vocab_shard=None),
++        logits,
++        batch.sampling_info,
+         simulated_acc_len=sim_len,
+         simulated_acc_len_rng=sim_rng,
+     )
+@@ -362,6 +363,13 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
+                     graphs.join()
+                     if graphed:
+                         self.assertIsNotNone(got)
++                        got = (
++                            got.tokens,
++                            got.accept_lens,
++                            got.accept_index,
++                            got.new_seq_lens,
++                            got.bonus_tokens,
++                        )
+                     else:
+                         self.assertIsNone(got)
+                         got = _eager(batch, verify_input, logits, worker_rng, graphs)
+@@ -758,7 +766,8 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
+             last = None
+             for i in range(self.ROUNDS):
+                 # run_batch(N+1): its replay, then the hand-off of its result
+-                predict, accept_lens = verify_round()[:2]
++                accept = verify_round()
++                predict, accept_lens = accept.tokens, accept.accept_lens
+                 want = predict.clone(), accept_lens.clone()
+                 result = GenerationBatchResult(
+                     next_token_ids=predict,
+diff --git a/test/registered/unit/spec/test_verify_custom_logit_processor.py b/test/registered/unit/spec/test_verify_custom_logit_processor.py
+index 11f4ecc3..bafd1b27 100644
+--- a/test/registered/unit/spec/test_verify_custom_logit_processor.py
++++ b/test/registered/unit/spec/test_verify_custom_logit_processor.py
+@@ -7,6 +7,7 @@ from unittest.mock import patch
+ 
+ import torch
+ 
++from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+ from sglang.srt.sampling.custom_logit_processor import (
+     ROW_PREFIX_KEY,
+     CustomLogitProcessor,
+@@ -113,19 +114,13 @@ def _batch(processor, *, greedy, device):
+     )
+ 
+ 
+-def _bound_verify(batch, layout):
+-    verify = VerifyStep(
++def _verify(batch):
++    return VerifyStep(
+         batch=batch,
+         facts=batch.sampling_info.facts,
+         watermark=None,
+         watermark_full_mask=True,
+     )
+-    verify.build_row_inputs(
+-        _host_tree(layout, 2),
+-        logits_output=SimpleNamespace(next_token_logits=None),
+-        barrier=None,
+-    )
+-    return verify
+ 
+ 
+ class TestFirstRowOnlyAccept(CustomTestCase):
+@@ -230,16 +225,25 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
+                 patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+             ):
+                 batch = _batch(processor, greedy=greedy, device="cuda")
+-                logits_output = SimpleNamespace(
+-                    # peaked so that temperature sampling is deterministic
+-                    next_token_logits=_logits(layout, 2, peak=50.0),
+-                    next_token_logits_vocab_shard=None,
++                # peaked so that temperature sampling is deterministic
++                logits_output = LogitsProcessorOutput(
++                    next_token_logits=_logits(layout, 2, peak=50.0)
+                 )
+-                result = accept_draft_tree(
+-                    _bound_verify(batch, layout),
+-                    verify_input=_verify_input(layout, kind=kind, bs=2),
+-                    logits_output=logits_output,
+-                    speculative_runtime_hooks=None,
++                verify = _verify(batch)
++                verify_input = _verify_input(layout, kind=kind, bs=2)
++                result = verify.run(
++                    logits_output,
++                    tree=verify_input,
++                    host_tree=_host_tree(layout, 2),
++                    barrier=None,
++                    accept_core=lambda logits, info: accept_draft_tree(
++                        verify,
++                        logits,
++                        info,
++                        verify_input=verify_input,
++                        logits_output=logits_output,
++                        speculative_runtime_hooks=None,
++                    ),
+                 )
+                 tokens = result.accept_tokens()
+                 self.assertEqual(
+diff --git a/test/registered/unit/spec/test_verify_penalty_paths.py b/test/registered/unit/spec/test_verify_penalty_paths.py
+index f912ebf4..a7f4b20a 100644
+--- a/test/registered/unit/spec/test_verify_penalty_paths.py
++++ b/test/registered/unit/spec/test_verify_penalty_paths.py
+@@ -4,6 +4,7 @@ from unittest.mock import patch
+ 
+ import torch
+ 
++from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+ from sglang.srt.sampling.custom_logit_processor import (
+     ROW_PREFIX_KEY,
+     CustomLogitProcessor,
+@@ -16,7 +17,6 @@ from sglang.srt.sampling.sampling_batch_info import (
+ )
+ from sglang.srt.sampling.sampling_params import SamplingParams
+ from sglang.srt.sampling.sampling_pipeline import VerifyStep
+-from sglang.srt.speculative import eagle_utils
+ from sglang.srt.speculative.host_verify_tree import HostVerifyTree
+ from sglang.test.ci.ci_register import register_cpu_ci
+ from sglang.test.sampling_test_utils import (
+@@ -76,8 +76,15 @@ def _verify(batch, grammar_mask=None):
+     )
+ 
+ 
++def _run(verify, verify_input, logits_output):
++    """`VerifyStep.run` up to its accept: each test stops inside the stages."""
++    verify.run(
++        logits_output, tree=verify_input, host_tree=None, barrier=None, accept_core=None
++    )
++
++
+ class TestVerifyPenaltyPaths(CustomTestCase):
+-    def test_eagle_sample_feeds_the_draft_tree(self):
++    def test_run_feeds_the_draft_tree(self):
+         # Root 0 has children 1 and 2; node 3 is a child of 1.
+         verify_input = SimpleNamespace(
+             draft_token_num=4,
+@@ -94,9 +101,8 @@ class TestVerifyPenaltyPaths(CustomTestCase):
+             ),
+             forward_mode=SimpleNamespace(is_idle=lambda: False),
+         )
+-        logits_output = SimpleNamespace(
+-            next_token_logits=torch.zeros(4, VOCAB_SIZE),
+-            next_token_logits_vocab_shard=None,
++        logits_output = LogitsProcessorOutput(
++            next_token_logits=torch.zeros(4, VOCAB_SIZE)
+         )
+         apply_verify = step.apply_verify
+ 
+@@ -106,14 +112,14 @@ class TestVerifyPenaltyPaths(CustomTestCase):
+ 
+         with patch.object(step, "apply_verify", side_effect=apply_then_stop):
+             with self.assertRaises(_Stop):
+-                eagle_utils.eagle_sample(verify_input, _verify(batch), logits_output)
++                _run(_verify(batch), verify_input, logits_output)
+ 
+         self.assertEqual(
+             _row_counts(logits_output.next_token_logits, [5, 6, 9]),
+             [[0, 0, 0], [1, 0, 0], [0, 1, 0], [2, 0, 0]],
+         )
+ 
+-    def test_eagle_sample_adjusts_in_decoding_order_per_request_tree(self):
++    def test_run_adjusts_in_decoding_order_per_request_tree(self):
+         bs, width = 2, 3
+         verify_tokens = torch.tensor([[9, 5, 5], [9, 6, 5]])
+         next_child = torch.tensor([[1, 2, -1]] * bs)
+@@ -166,15 +172,13 @@ class TestVerifyPenaltyPaths(CustomTestCase):
+             sampling_info=info,
+             forward_mode=SimpleNamespace(is_idle=lambda: False),
+         )
+-        logits_output = SimpleNamespace(
+-            next_token_logits=logits, next_token_logits_vocab_shard=None
+-        )
++        logits_output = LogitsProcessorOutput(next_token_logits=logits)
+         verify = _verify(batch, grammar_mask)
+         verify.row_prefixes = HostVerifyTree.from_host(
+             next_child, next_sibling, verify_tokens
+         ).row_prefixes()
+         with self.assertRaises(_Stop):
+-            eagle_utils.eagle_sample(verify_input, verify, logits_output)
++            _run(verify, verify_input, logits_output)
+         self.assertEqual(len(seen), 1)
+         self.assertTrue(torch.equal(seen[0][0], expected[width:]))
+         self.assertEqual(
+diff --git a/test/registered/unit/spec/test_verify_target_probs.py b/test/registered/unit/spec/test_verify_target_probs.py
+index 289e2cbe..1216af7c 100644
+--- a/test/registered/unit/spec/test_verify_target_probs.py
++++ b/test/registered/unit/spec/test_verify_target_probs.py
+@@ -291,7 +291,9 @@ def test_eagle_dense_verify_applies_min_p():
+         patch.object(eagle_utils, "tree_speculative_sampling_target_only", sample),
+         pytest.raises(_Stop),
+     ):
+-        eagle_utils.eagle_sample(verify_input, verify, logits_output)
++        eagle_utils.eagle_sample(
++            verify_input, verify, logits_output, logits_output.next_token_logits, info
++        )
+     want = _sampler_min_p(probs, torch.repeat_interleave(info.min_ps, width))
+     assert torch.equal(seen[0] > 0, want > 0)
+     torch.testing.assert_close(seen[0], want)

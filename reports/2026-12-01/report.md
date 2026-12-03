@@ -1,0 +1,484 @@
+# 上游推理特性日报 · 2026-12-01
+
+统计时区为 `Asia/Shanghai`。GitHub 合入时间窗口为 `[2026-11-30T16:00:00Z, 2026-12-01T16:00:00Z)`（UTC）。
+
+采用截至 2026-12-03 GitHub 标记为 Latest 的正式版 vLLM-Ascend `v0.30.0`（`c09d3e20b9c45c80b34ae3781440d90904a44023`）和配套 vLLM `v0.30.0`（`ced6857afa0ea7b2e3f0846a62e1394e90f15607`）。依赖为 CANN 9.2.1、PyTorch 2.10.0、torch_npu 2.10.0.post7。本次是静态评估，实际芯片和部署环境未指定。
+
+[Ascend 正式版发布说明](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)、[Ascend 依赖](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/requirements.txt>)、[配套 vLLM 版本](<https://github.com/vllm-project/vllm/releases/tag/v0.30.0>)
+
+- vLLM 70 个 PR 全部合入 main。SGLang 的 99 个 PR 分别合入 main（94）、release/v1.0.0（2）、amd_march（2）与 sglang-miles（1）。两库按北京时间上、下半天核对了 GitHub 搜索数量。
+- 全部 169 项均有代码差异。98 项使用 GitHub PR diff，其余 71 项使用官方合入提交与首父提交的差异。分支与合入 SHA 来自官方 Git 或 GitHub PR 的合入事件。
+- 两个 SGLang release/v1.0.0 PR 将此前 main 已有的 Rust 多模态特性带到发布分支，计入该分支的特性接入，编号为 #53997、#53998。
+
+| 仓库 | 查询状态 | 合入 | 差异可读 | 元数据缺失 | 特性 | 性能增强 | 修复 | 维护 | 重构 | 移除 | 待复核 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `vllm-project/vllm` | 完成 | 70 | 70 | 0 | 15 | 7 | 31 | 11 | 6 | 0 | 0 |
+| `sgl-project/sglang` | 完成 | 99 | 99 | 0 | 16 | 18 | 32 | 21 | 12 | 0 | 0 |
+
+## 适配优先项
+
+- MoE 独立 LoRA rank 是可优先试验的接入项。Ascend 已有 fused MoE LoRA，需让 NPU 的专家槽分配与校验使用新版 rank，并验证 TP/EP 切分。[vLLM #70286](https://github.com/vllm-project/vllm/pull/70286) · [Ascend MoE LoRA](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/lora/fused_moe.py)
+- Rust 服务可借用已有 Ascend EC connector，联调 metadata-only render/generate。远程 gRPC backend、输出权重版本区间和请求流式间隔都需要新版 Rust 前端及目标 worker 协议。[vLLM #68274](https://github.com/vllm-project/vllm/pull/68274) · [vLLM #70224](https://github.com/vllm-project/vllm/pull/70224) · [Ascend EC connector](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/distributed/ec_transfer/ec_memcache_connector.py)
+- P/D+DCP 已有 Ascend 支持组合。SGLang prefill_complete 增加延迟分配和多个 decode endpoint，KVCR 增加请求驱动的同伴 DRAM 复用。两项均需核对现有 Mooncake/AscendStore 的控制面和缓存契约。[SGLang #53880](https://github.com/sgl-project/sglang/pull/53880) · [SGLang #51381](https://github.com/sgl-project/sglang/pull/51381) · [Ascend 并行支持表](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/user_guide/feature_guide/context_parallel.md#L34)
+- NPU 相关的修复和重构也值得复查。SGLang 的 TorchNPU 调用统一接入算子 registry；DeepSeek-V4 修复 Mooncake 分阶段 KV 区域及 fused activation 性能退化。两项未作为新的模型特性计数。[SGLang #53527](https://github.com/sgl-project/sglang/pull/53527) · [SGLang #53681](https://github.com/sgl-project/sglang/pull/53681)
+
+## 特性与 Ascend 评估
+
+### Rust gRPC 远程生成后端 · [vllm-project/vllm#70224](https://github.com/vllm-project/vllm/pull/70224)
+
+新增 GrpcLlm，可让 vllm-rs serve 将 token 级生成请求转发到独立 gRPC worker。
+
+**无法确认 · 随上游版本接入 · 静态分析**。代码位于新版 Rust 前端和 token-in/token-out 适配层。理论上可连接兼容的 NPU worker，目标正式版需验证 RPC 协议和 worker 组合。
+
+- 依赖或阻塞。需要同版本的 generation RPC、正确的 max-model-len 与 model alias；健康探针为单独能力。
+- 下一步。以一个 NPU worker 接入新版 Rust frontend，测试 unary、stream、超时和中止。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/70224/files>)、[目标 upstream gRPC 协议](<https://github.com/vllm-project/vllm/blob/v0.30.0/rust/proto/inference.proto>)
+
+### Inkling 2 的 TP batch-sharded sampling · [vllm-project/vllm#70342](https://github.com/vllm-project/vllm/pull/70342)
+
+增加 compute_logits_local，允许 Inkling 2 用分片采样代替每 rank 处理完整 batch。
+
+**无法确认 · 小范围适配 · 静态分析**。主要改动是 LM head 的本地 logits 接口；在 Inkling 2 已运行的 NPU 组合上可检查复用分片采样架构。
+
+- 依赖或阻塞。目标模型路径、采样器与 HCCL 聚合要支持相同 logits 布局。
+- 下一步。使用 TP2 对比关闭和开启分片采样的 tokens、接受状态和显存。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/70342/files>)、[Ascend 模型矩阵](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/user_guide/support_matrix/supported_models.md>)
+
+### Transformers 多模态扁平 embedding getter · [vllm-project/vllm#69934](https://github.com/vllm-project/vllm/pull/69934)
+
+后端在模型提供 get_image/video/audio_embeddings 时使用扁平输入，并兼容原特征入口。
+
+**未发现支持 · 随上游版本接入 · 静态分析**。改动属于通用 Transformers backend，可随目标依赖升级。Ascend 正式版固定 Transformers 5.14.1，此改动面向上游新增的 getter。
+
+- 依赖或阻塞。先确认配套 Transformers 的模型输出契约，目标 Ascend 代码可能有独立模型实现。
+- 下一步。用图像、音频和视频各一个支持样例，比较旧 getter 与新 getter 的样本切片和 output embedding。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/69934/files>)、[正式版依赖](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/requirements.txt>)、[Transformers 前置 PR](<https://github.com/huggingface/transformers/pull/50733>)、[目标 Transformers backend](<https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/model_executor/models/transformers/multimodal.py>)
+
+### MXFP4 gpt-oss 的 batch-invariant 可中断图 · [vllm-project/vllm#68467](https://github.com/vllm-project/vllm/pull/68467)
+
+允许仅 MoE experts 量化的 gpt_oss_mxfp4 组合进入 breakable CUDA Graph 的启用判定，保留 BF16 projection 的动态分块选择。
+
+**部分支持 · 较大改造 · 静态分析**。目标正式版已有 ACL Graph 和部分 batch invariance。这里的 guard 及动态 tile 选择依赖 NVIDIA kernel 与 CUDA 图语义，不能直接继承。
+
+- 依赖或阻塞。要确认 Ascend gpt-oss 的实际量化范围和图捕获对 batch-invariant matmul 的影响。
+- 下一步。在目标模型对比 eager/ACL Graph，跨不同 batch 形状逐位比对 projection 和 token。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/68467/files>)、[Ascend 正式版](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)、[NPU 图适配](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/worker/v2/utils.py>)
+
+### ROCm AITER 未调优 GEMM 形状摘要 · [vllm-project/vllm#70551](https://github.com/vllm-project/vllm/pull/70551)
+
+在 ROCm warmup/图初始化后输出去重的 AITER 未调优 GEMM 形状摘要。
+
+**未发现支持 · 目标基线不可用 · 静态分析**。日志输入来自 AITER 的调优提示及 GPU worker 的启动时机。Ascend 可按目标算子调优日志重做类似诊断。
+
+- 依赖或阻塞。不同 kernel 和日志格式不兼容，需确认目标 profiler/日志能提供相同维度。
+- 下一步。在 NPU warmup 收集一个缺省 tile 和一个已调优 shape，确认去重及输出时机。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/70551/files>)
+
+### Rust gRPC 输出权重版本区间 · [vllm-project/vllm#70674](https://github.com/vllm-project/vllm/pull/70674)
+
+在 gRPC FinishInfo 表示每段生成 token 所使用的权重版本，覆盖跨更新或中止的输出。
+
+**未发现支持 · 随上游版本接入 · 静态分析**。目标配套 vLLM v0.30.0 的 inference.proto 没有 weight_versions 字段。协议和响应转换可随新版 Rust gRPC 前端接入，权重更新需目标 NPU 验证。
+
+- 依赖或阻塞。依赖上游 engine 生成可靠的权重版本标签，以及 NPU 动态权重更新支持。
+- 下一步。对 NPU 流式请求在中间切换版本标签，验证半开区间和中止边界。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/70674/files>)、[目标 upstream gRPC 协议](<https://github.com/vllm-project/vllm/blob/v0.30.0/rust/proto/inference.proto>)
+
+### Rust gRPC 请求级 stream_interval · [vllm-project/vllm#70662](https://github.com/vllm-project/vllm/pull/70662)
+
+生成流的客户端可指定 token 输出间隔，同时遵从服务端下限。
+
+**未发现支持 · 随上游版本接入 · 静态分析**。配套 vLLM v0.30.0 的 inference.proto 无 stream_interval 字段。协议、校验和组包逻辑可随新版 Rust frontend 接入。
+
+- 依赖或阻塞。检查旧客户端默认值、服务端配置下限及非法零值的兼容。
+- 下一步。从同一 Ascend 后端比较 interval 缺省与 4 的分批大小，以及零值返回。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/70662/files>)、[目标 upstream gRPC 协议](<https://github.com/vllm-project/vllm/blob/v0.30.0/rust/proto/inference.proto>)
+
+### ROCm Muse Spark Ulysses TEP prefill · [vllm-project/vllm#67380](https://github.com/vllm-project/vllm/pull/67380)
+
+增加可选 Ulysses token/head 转换，减少 Muse Spark 长 prefill 的重复张量通信。
+
+**未发现支持 · 较大改造 · 静态分析**。目标 Ascend 有 PCP 和多类通信实现。ROCm 版本依赖 Muse Spark 的 attention/MoE 路径，还需适配 NPU 投影布局和 HCCL all-to-all。
+
+- 依赖或阻塞。要先确认模型在目标 NPU 支持，再验证 TP/SP 与 TP heads 完整性。
+- 下一步。用长序列分别测 TP 基准和 Ulysses 原型，核对 logits 与传输量。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/67380/files>)、[正式版并行能力](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)
+
+### preload 保留 Qwen4Exp PLE 的 DP 共享主存 · [vllm-project/vllm#70786](https://github.com/vllm-project/vllm/pull/70786)
+
+CUDA preload 和 IPC weight cache 可复用每节点每 TP shard 的 PLE pinned 主存表。
+
+**部分支持 · 较大改造 · 静态分析**。Ascend 正式版已有 DeepSeek-V4.1 Engram 的 CPU offload 与 DP 共享主存组合。Qwen4Exp 的 PLE 表、VLLM preload daemon 的 FD 复用和设备映射需单独适配。
+
+- 依赖或阻塞。需要核对模型架构、memfd 和共享表生命周期、NPU host 映射与 DP 重启。
+- 下一步。先验证两个 co-located NPU DP worker 是否只持有一张物理表，再验证热启和重启。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/70786/files>)、[Ascend 既有 Engram 配置](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L298>)
+
+### Rust 生成就绪探针 · [vllm-project/vllm#70361](https://github.com/vllm-project/vllm/pull/70361)
+
+Rust 服务新增 /health_generate，支持集群各 engine 的实际生成能力探测和 503 状态。
+
+**无法确认 · 随上游版本接入 · 静态分析**。上游先在 Python 引入探针，该 PR 补 Rust 等价入口。目标部署使用 Rust 时需核对配套前端和 worker 是否提供 engine readiness RPC。
+
+- 依赖或阻塞。需要联调 sleep、engine died、worker timeout 及健康检查触发的成本。
+- 下一步。在启动、正常、sleep 和 NPU worker 停止四种状态验证探针响应。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/70361/files>)、[Python 上游探针前置](<https://github.com/vllm-project/vllm/pull/60505>)
+
+### MoE 专家使用独立 LoRA rank · [vllm-project/vllm#70286](https://github.com/vllm-project/vllm/pull/70286)
+
+新增 --max-expert-lora-rank，专家 adapter 槽位可小于 dense/attention 的 rank。
+
+**部分支持 · 小范围适配 · 静态分析**。Ascend 有自己的 fused MoE LoRA 和 Punica NPU 路径。上游配置可以复用，NPU buffer 分配、kernel rank 限制和 checkpoint 校验需核对。
+
+- 依赖或阻塞。注意 EP/TP slicing、rank padding、expert 权重映射和非法 rank 的报错。
+- 下一步。跑一个 dense rank 16、expert rank 4 的混合适配器，对比 logits 和槽位内存。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/70286/files>)、[Ascend fused MoE LoRA](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/lora/fused_moe.py>)、[Ascend LoRA 核实现](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/lora/lora_ops.py>)、[目标配套 LoRA 配置](<https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/config/lora.py>)
+
+### CPU MXFP4 MoE 启用 DeepSeekV3 路由 · [vllm-project/vllm#70836](https://github.com/vllm-project/vllm/pull/70836)
+
+已有 CPU expert kernel 可承载 DeepSeekV3 路由类型，使指定 MiMo-V2.x checkpoint 能启动。
+
+**无法确认 · 目标基线不可用 · 静态分析**。改动是 CPU 专用 backend 的资格判定。Ascend 的 MiMo 支持、sigmoid/correction bias 路由和 MXFP4 expert 组合需按 NPU 实现确认。
+
+- 依赖或阻塞。CPU 模型结果仅覆盖本次 CPU 配置，需 Ascend 对应 checkpoint 与路由。
+- 下一步。验证同一 checkpoint 在目标官方镜像能否启动，再检查前几个 expert 的 routing weights。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/70836/files>)、[目标模型矩阵](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/user_guide/support_matrix/supported_models.md>)、[Ascend MoE 实现](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/ops/fused_moe/fused_moe.py>)
+
+### ROCm MoE 在线量化到 group-32 INT4 · [vllm-project/vllm#68150](https://github.com/vllm-project/vllm/pull/68150)
+
+新增 int4_per_group_32，可将 BF16、block-FP8 或 MXFP4 专家权重量化到适合 gfx942 W4A16 的布局。
+
+**未发现支持 · 较大改造 · 静态分析**。当前方法和后端选择仅覆盖 ROCm。Ascend 可以评估重新量化思路，但需实现对应 NPU 权重布局和 fused experts 路径。
+
+- 依赖或阻塞。核对目标 INT4 格式、BF16 scale、分组大小、精度和启动内存。
+- 下一步。对单层 MoE 做离线参考精度测试，再验证端到端热启和吞吐。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/68150/files>)、[Ascend 量化实现](<https://github.com/vllm-project/vllm-ascend/tree/v0.30.0/vllm_ascend/quantization>)
+
+### Rust 多模态 render/generate 的 metadata-only 模式 · [vllm-project/vllm#68274](https://github.com/vllm-project/vllm/pull/68274)
+
+Rust render 可仅回传 mm_metadata，Rust generate 通过 EC transfer 取得 embedding 并执行生成。
+
+**部分支持 · 小范围适配 · 静态分析**。目标有 ECMemcacheConnector 和 Python EPD 基础。需结合新版 Rust 协议、encoder 缓存匹配和实际 NPU worker 联调。
+
+- 依赖或阻塞。依赖 #65018 以及 EC connector 与传输参数，需测试缺少 keep_on_cpu 字段和 EC miss。
+- 下一步。对同一图像分别跑完整张量与 metadata-only 请求，比较 encoder 输出及生成一致性。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/68274/files>)、[Python 上游实现](<https://github.com/vllm-project/vllm/pull/65018>)、[Ascend EC connector](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/distributed/ec_transfer/ec_memcache_connector.py>)
+
+### ROCm W4A16 profiler 增加量化属性 · [vllm-project/vllm#55742](https://github.com/vllm-project/vllm/pull/55742)
+
+现有 RDNA W4A16 profiler scope 增加 group size 和对称/非对称标签。
+
+**未发现支持 · 小范围适配 · 静态分析**。profiler 字段可以移植到 NPU kernel 的对应 scope。日志/测试来自 RDNA 专用 linear 实现。
+
+- 依赖或阻塞。需要核对 Ascend W4 路径的精度模式和 profiler 命名。
+- 下一步。对一个对称和非对称目标 kernel 检查 profiler 标签是否准确。
+- 证据。[上游实现](<https://github.com/vllm-project/vllm/pull/55742/files>)
+
+### Hunyuan-4-Flash DFly 推测解码 · [sgl-project/sglang#51938](https://github.com/sgl-project/sglang/pull/51938)
+
+接入 checkpoint 内的 DFly draft，复用 target KV 与 IndexPool，实现同一 forward 的 draft/verify。
+
+**未发现支持 · 较大改造 · 静态分析**。目标 vLLM v0.30.0 注册表未见 HunyuanV4；Ascend 既有推测解码是独立模型和算子链。需要先验证模型基座，再移植 DFly 的状态和索引语义。
+
+- 依赖或阻塞。上游 PR 限 CUDA，并排除 DP attention、PP、CP、P/D、LoRA 和受限解码。
+- 下一步。先用目标 NPU 的普通解码建立参考，逐步验证 IndexPool top-k、draft token 和接受率。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/51938/files>)、[配套模型注册表](<https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/model_executor/models/registry.py>)、[Ascend 推测解码范围](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)
+
+### DFly 固定接受长度压测 · [sgl-project/sglang#52689](https://github.com/sgl-project/sglang/pull/52689)
+
+让 DFly 支持 SGLANG_SIMULATE_ACC_LEN，用受控接受长度测试推测解码。
+
+**未发现支持 · 目标基线不可用 · 静态分析**。这依赖 SGLang DFly worker 及其 penalty、Engram 和 TP 提交语义。目标正式版未见同一 DFly 模型组合。
+
+- 依赖或阻塞。基座和 DFly 适配是前置条件；模拟长度仅反映指定的压测负载。
+- 下一步。在目标 DFly 可运行后，对比不同固定长度下的吞吐及 TP 状态一致。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/52689/files>)、[前置特性](<https://github.com/sgl-project/sglang/pull/51938>)
+
+### Qwen3-VL 视频 Rust 服务回合入 · [sgl-project/sglang#53997](https://github.com/sgl-project/sglang/pull/53997)
+
+将 #51156 的 Qwen3-VL 视频生成与 chat 支持回合入 SGLang release/v1.0.0。
+
+**部分支持 · 较大改造 · 静态分析**。Ascend 正式版有 Qwen3-VL 服务指南；SGLang Rust processor 和 release 依赖锁定需要映射到目标 vLLM 前端。此 PR 是发布分支能力补齐。
+
+- 依赖或阻塞。抽帧规则、处理结果和媒体输入 schema 要保持一致。
+- 下一步。将同一视频在目标 Python 参考和待适配 Rust 路径比对输入张量及输出。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/53997/files>)、[此前合入 main](<https://github.com/sgl-project/sglang/pull/51156>)、[Ascend Qwen3-VL 模型指南](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/Qwen3-VL-30B-A3B-Instruct.md>)
+
+### Rust Python 多模态处理器回退回合入 · [sgl-project/sglang#53998](https://github.com/sgl-project/sglang/pull/53998)
+
+将 #51622 接入 SGLang release/v1.0.0，使 Rust 前端在缺少原生多模态 pipeline 时调用 Python processor。
+
+**无法确认 · 较大改造 · 静态分析**。跨语言回退模式可借鉴。SGLang 前端和 Python scheduler 的调用接口与 vLLM 不同。此 PR 在 #53997 后进入发布分支。
+
+- 依赖或阻塞。需确认目标 Rust 服务是否具备等价的 processor 接口和线程/缓存生命周期。
+- 下一步。在缺少原生 processor 的目标模型上比较串行和并发请求的渲染结果。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/53998/files>)、[此前合入 main](<https://github.com/sgl-project/sglang/pull/51622>)、[发布分支前置](<https://github.com/sgl-project/sglang/pull/53997>)
+
+### Motubrain 2.0 机器人扩散策略 · [sgl-project/sglang#53535](https://github.com/sgl-project/sglang/pull/53535)
+
+SGLang Diffusion 接入 Motubrain2 推理，允许同步图像、机器人状态与文本条件的 rollout。
+
+**未发现支持 · 目标基线不可用 · 静态分析**。当前 vLLM-Ascend 正式版基线面向 vLLM 推理服务，没有这条 SGLang Diffusion 动作管线。
+
+- 依赖或阻塞。需选支持 Motubrain2 及对应推理算子的 Ascend 扩散框架。
+- 下一步。在独立目标框架对同一输入检查状态归一化、输出 shape 和服务接口响应。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/53535/files>)、[Ascend 模型矩阵](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/user_guide/support_matrix/supported_models.md>)
+
+### P/D prefill_complete 分配策略支持 decode DCP · [sgl-project/sglang#53880](https://github.com/sgl-project/sglang/pull/53880)
+
+延迟到 prefill 完成才分配的模式支持多个 DCP decode endpoint，分发就绪和失败消息。
+
+**部分支持 · 较大改造 · 静态分析**。Ascend 正式版已有文档化的 P/D+DCP 组合。新增点是延迟分配时的多端点协议，未见目标版本宣称相同分配策略。
+
+- 依赖或阻塞。SGLang DeferredBootstrap 与 vLLM Mooncake 控制面不同，需核对 fan-in 注册、失败传播和 prefill TP 限制。
+- 下一步。先验证 Ascend DCP=2 基线，再做延迟分配原型和一个 decode endpoint 中途失败的检查。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/53880/files>)、[Ascend P/D 与 DCP 支持表](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/user_guide/feature_guide/context_parallel.md#L34>)、[Ascend P/D 实现](<https://github.com/vllm-project/vllm-ascend/tree/v0.30.0/vllm_ascend/distributed/kv_transfer/kv_p2p>)
+
+### HiCache KVCR L3 与同伴 DRAM 复用 · [sgl-project/sglang#51381](https://github.com/sgl-project/sglang/pull/51381)
+
+新增 KVCR 可选 storage backend，可依请求提示从另一 worker 的私有 DRAM 池读取 KV 页。
+
+**部分支持 · 较大改造 · 静态分析**。Ascend 的 AscendStore/Memcache 与 Mooncake 提供相关跨 worker KV 能力。KVCR 的 request hint、私有页池和控制端点需要独立 connector。
+
+- 依赖或阻塞。多 rank 页面布局、peer 定位和生命周期需对齐。Dynamo KV residency events 在另一上游 PR。
+- 下一步。用两个 NPU worker 测冷写、peer 热读、目标 worker 不可达及负载回退。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/51381/files>)、[目标 KV Pool 实现](<https://github.com/vllm-project/vllm-ascend/tree/v0.30.0/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store>)、[目标发布说明](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)
+
+### Cambricon MLU 同机 tensor IPC 权重更新 · [sgl-project/sglang#48653](https://github.com/sgl-project/sglang/pull/48653)
+
+接入 MLU reducer、设备 UUID 映射及跨进程张量权重更新。
+
+**无法确认 · 目标基线不可用 · 静态分析**。该实现依赖 torch_mlu 原生 reducer。目标 Ascend 需使用自己的 torch_npu IPC，并核对服务现有权重更新后端。
+
+- 依赖或阻塞。MLU IPC handle/UUID 及反序列化规则对 NPU 不可直接用。
+- 下一步。在目标 NPU 的受支持权重更新接口验证同机跨进程拷贝和设备排序。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/48653/files>)
+
+### MUSA 完整 FA3 attention backend · [sgl-project/sglang#46834](https://github.com/sgl-project/sglang/pull/46834)
+
+把 FA3 适配到 MUSA 的 GQA、MLA、滑窗、encoder/cross attention 与推测/并行路径。
+
+**部分支持 · 目标基线不可用 · 静态分析**。Ascend 有自己的 attention backend 和 DCP/PCP 组合。MUSA FA3 的 metadata 生命周期可参考，但算子实现针对摩尔线程。
+
+- 依赖或阻塞。逐项核对真实 NPU attention metadata、CANN 算子能力及各模型组合。
+- 下一步。按目标芯片验证 GQA/MLA 与滑窗，再验证 cross attention 和 context-parallel 等实际需求。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/46834/files>)、[Ascend 注意力并行支持表](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/user_guide/feature_guide/context_parallel.md>)、[Ascend 发布说明](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)
+
+### Qwen-Image LightX2V rowwise FP8 checkpoint · [sgl-project/sglang#53469](https://github.com/sgl-project/sglang/pull/53469)
+
+可直接识别 LightX2V 的 Qwen-Image FP8 权重格式、scale、调制层命名，并保持 TP 切分。
+
+**未发现支持 · 目标基线不可用 · 静态分析**。改动位于 SGLang Diffusion 权重加载，当前 vLLM-Ascend LLM 正式版未见该扩散流程。
+
+- 依赖或阻塞。需要目标 Qwen-Image Diffusion 实现、相同 rowwise scale 契约及 NPU FP8 linear。
+- 下一步。在目标扩散框架用 BF16 对照验证 checkpoint 加载、scale 和定种子生成。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/53469/files>)
+
+### 变长集合通信的 torch.distributed 回退 · [sgl-project/sglang#50250](https://github.com/sgl-project/sglang/pull/50250)
+
+当 PyNccl 不可用时为 all_gatherv 和 reduce_scatterv 提供后端回退，覆盖变长和空 shard。
+
+**无法确认 · 较大改造 · 静态分析**。该机制可参考到 Ascend HCCL 的 DP attention/MoE 路径，不能由 CNCL 结果推断 HCCL 的变长张量契约与 ACL Graph 行为。
+
+- 依赖或阻塞。确认 HCCL 是否支持不等长输入；需要时通过 padding 或 all-to-all 提供实现，并检查预分配。
+- 下一步。用两个 NPU rank 覆盖相等、不等长和空 shard，在 eager 和图执行中核对结果。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/50250/files>)、[目标 MoE 通信实现](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/ops/fused_moe/moe_comm_method.py>)
+
+### DFLASH draft KV ring 接入 FA3 与 NIXL P/D · [sgl-project/sglang#48842](https://github.com/sgl-project/sglang/pull/48842)
+
+在 FA3 draft attention 使用 paged ring，并通过 NIXL 迁移 DRAFT_RING、REQUEST_ROW 与 window floor。
+
+**部分支持 · 较大改造 · 静态分析**。Ascend 有 P/D 及推测解码实现。FA3 开发路径和 NIXL 侧的 ring metadata 需接到目标 NPU attention 和 Mooncake 缓存格式。
+
+- 依赖或阻塞。依赖上游 DFlash draft ring，注意模型滑窗、TP、checksum 和恢复顺序。
+- 下一步。验证长 prompt 触发 ring 换页时的 P→D 迁移，检查 draft tokens、位置和输出。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/48842/files>)、[Ascend P/D 与推测支持](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)、[目标 P/D 源码](<https://github.com/vllm-project/vllm-ascend/tree/v0.30.0/vllm_ascend/distributed/kv_transfer/kv_p2p>)
+
+### AMD MI35x Inkling 2 确定性推理 · [sgl-project/sglang#54044](https://github.com/sgl-project/sglang/pull/54044)
+
+Inkling-2-Small/Mini 在 MI350X/MI355X 使用统一 attention 路径及固定 GEMM 策略，支持确定性模式。
+
+**部分支持 · 较大改造 · 静态分析**。Ascend 有部分模型的 batch-invariant 部署，但 Inkling2 attention 的统一归约顺序和 expert matmul 需独立实现。
+
+- 依赖或阻塞。需要适配 RoPE/滑窗、LSE 后处理、路由和目标 SoC 的确定性 kernel。
+- 下一步。在不同 batch 大小与 prefill/decode 分割下对相同输入逐位比较 logits。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/54044/files>)、[目标正式版](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)
+
+### FlashInfer 多 rank autotune 管理存储 · [sgl-project/sglang#53116](https://github.com/sgl-project/sglang/pull/53116)
+
+在单节点 TP/EP/DP 配置使用 V2 按 rank 管理 tactics，只重调缺失或有争议的 profile。
+
+**未发现支持 · 目标基线不可用 · 静态分析**。FlashInfer 的调优后端面向 GPU。Ascend 可借鉴按 shape 缓存及跨 rank 对齐，目标正规路径需用 NPU autotune 存储实现。
+
+- 依赖或阻塞。需要确定版本 key、硬件标识、profile 一致性与缓存失效策略。
+- 下一步。对目标 NPU autotune 重启并改变少数 shape，验证命中率和各 rank 的策略一致性。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/53116/files>)
+
+### SenseNova dense 图像预测图执行 · [sgl-project/sglang#53990](https://github.com/sgl-project/sglang/pull/53990)
+
+SenseNova dense 图像预测首次可对单图 BF16 denoising 预测使用 Breakable CUDA Graph。
+
+**未发现支持 · 目标基线不可用 · 静态分析**。当前 vLLM-Ascend LLM 正式版评估范围未见该 SGLang Diffusion 管线。ACL Graph 的捕获和动态 KV 访问需要在目标 SenseNova Diffusion 后端单独实现。
+
+- 依赖或阻塞。依赖 SenseNova dense pixel model、两条 CFG 的独立 prefix KV cache 和 CUDA breakable graph runner。
+- 下一步。在相应 Ascend 扩散框架上先对比 eager 的条件与非条件输出，再验证按序列长度变化的图重放。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/53990/files>)
+
+### Step-5-Preview region DSA 内核 · [sgl-project/sglang#54038](https://github.com/sgl-project/sglang/pull/54038)
+
+新增基于 8-token 区域压缩和 top-k 的 DSA indexer 与稀疏 GQA 实现，为模型接入提供内核。
+
+**未发现支持 · 较大改造 · 静态分析**。目标 v0.30.0 上游模型表未见 Step5，现有 Ascend sparse MLA 索引算法不能直接套用到区域 FP8/GQA。
+
+- 依赖或阻塞。需配合 Step-5 模型 PR，适配 pending ring、区域内 softmax 权重、top-k 与页面布局。
+- 下一步。先用 Python reference 在目标 NPU 验证区域 key、top-k 和 logits，再尝试融合算子。
+- 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/54038/files>)、[配套模型注册](<https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/model_executor/models/registry.py>)、[目标 SFA 实现](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/attention/sfa_v1.py>)
+
+
+## 性能增强
+
+| PR | 分类 | 理由 |
+| --- | --- | --- |
+| [vllm-project/vllm#69701](https://github.com/vllm-project/vllm/pull/69701) | 性能增强 | 在 worker 等待 RPC 时提前轮询现有 connector 完成结果，缩短异步 P/D 排队。 |
+| [vllm-project/vllm#69678](https://github.com/vllm-project/vllm/pull/69678) | 性能增强 | FireRedASR2 按 batch 最大音频长度 padding，减少固定 30 秒补零。 |
+| [vllm-project/vllm#69504](https://github.com/vllm-project/vllm/pull/69504) | 性能增强 | 合并既有 Humming MoE 专家的每层 host 开销。 |
+| [vllm-project/vllm#70750](https://github.com/vllm-project/vllm/pull/70750) | 性能增强 | 用 CuTe DSL 融合 Qwen4Exp 小 M HC up projection 与 gate mix。 |
+| [vllm-project/vllm#66041](https://github.com/vllm-project/vllm/pull/66041) | 性能增强 | ShardQ 在 SP 中保持序列分片，减少既有 DSA 路径通信。 |
+| [vllm-project/vllm#69125](https://github.com/vllm-project/vllm/pull/69125) | 性能增强 | 在已有 Hopper 原生稀疏 FA3 上接入 ShardQ prefill 快速路径。 |
+| [vllm-project/vllm#69184](https://github.com/vllm-project/vllm/pull/69184) | 性能增强 | 针对 Blackwell 调整 Qwen3-30B FP8 的 batch-invariant MoE 配置。 |
+| [sgl-project/sglang#54024](https://github.com/sgl-project/sglang/pull/54024) | 性能增强 | 在请求和 slot 不变的 decode batch 中重用采样行。 |
+| [sgl-project/sglang#54025](https://github.com/sgl-project/sglang/pull/54025) | 性能增强 | 把 logit_bias gather 和 apply 各合并为一次 Triton launch。 |
+| [sgl-project/sglang#53949](https://github.com/sgl-project/sglang/pull/53949) | 性能增强 | 扩散 MAGI 复用 fused routing 与 grouped expert GEMM 加速已有 MoE。 |
+| [sgl-project/sglang#52946](https://github.com/sgl-project/sglang/pull/52946) | 性能增强 | 将现有 TENT RDMA 默认注册策略收敛到最近的内存层级。 |
+| [sgl-project/sglang#33891](https://github.com/sgl-project/sglang/pull/33891) | 性能增强 | 用 JIT kernel 优化 DSA indexer layer-first 缓存装载。 |
+| [sgl-project/sglang#54059](https://github.com/sgl-project/sglang/pull/54059) | 性能增强 | sglang-miles 媒体布局扫描和摘要减少 Torch 调用与线程切换。 |
+| [sgl-project/sglang#49708](https://github.com/sgl-project/sglang/pull/49708) | 性能增强 | 对大型压缩 PNG 的既有写图路径按行组并行编码。 |
+| [sgl-project/sglang#52692](https://github.com/sgl-project/sglang/pull/52692) | 性能增强 | 融合 Hunyuan-4-Flash IndexPool target-verify 缓存更新。 |
+| [sgl-project/sglang#53976](https://github.com/sgl-project/sglang/pull/53976) | 性能增强 | 打包 Hy-Nomas 两 rank Ulysses 下的 video QKV 投影。 |
+| [sgl-project/sglang#51155](https://github.com/sgl-project/sglang/pull/51155) | 性能增强 | 为 gfx1250 的现有 BF16/FP16 linear 接入可回退的 AITER TDM 快速 kernel。 |
+| [sgl-project/sglang#54116](https://github.com/sgl-project/sglang/pull/54116) | 性能增强 | 融合打包 SM120 Qwen-Image NVFP4 residual norm 输出。 |
+| [sgl-project/sglang#54158](https://github.com/sgl-project/sglang/pull/54158) | 性能增强 | 已持久化的图片 URL 响应减少内部重复返回文件内容。 |
+| [sgl-project/sglang#54099](https://github.com/sgl-project/sglang/pull/54099) | 性能增强 | Hy-Nomas 在已有离线 VAE decode 过程中提前编码已完成帧。 |
+| [sgl-project/sglang#54028](https://github.com/sgl-project/sglang/pull/54028) | 性能增强 | FLUX.2 TP 的行归约与独立投影重叠运行。 |
+| [sgl-project/sglang#51489](https://github.com/sgl-project/sglang/pull/51489) | 性能增强 | AMD DSA 复用已转置的 w_vc，减少现有 MLA 聚合成本。 |
+| [sgl-project/sglang#48579](https://github.com/sgl-project/sglang/pull/48579) | 性能增强 | 按确定的 union 分支校验 input_embeds，减少重复匹配。 |
+| [sgl-project/sglang#48072](https://github.com/sgl-project/sglang/pull/48072) | 性能增强 | NVIDIA TP-MoE 忽略 gather 的 padding rows，减少无效计算。 |
+| [sgl-project/sglang#51966](https://github.com/sgl-project/sglang/pull/51966) | 性能增强 | 以惰性 PyNccl、共享 DiT 拷贝等方式缩短多 GPU 启动。 |
+
+## 排除与待复核
+
+| PR | 分类 | 理由 |
+| --- | --- | --- |
+| [vllm-project/vllm#70198](https://github.com/vllm-project/vllm/pull/70198) | 维护 | 调整 Rubin Kimi MLA TokenSpeed 测试比较的缓存容量。 |
+| [vllm-project/vllm#68988](https://github.com/vllm-project/vllm/pull/68988) | 修复 | Rust 批量 completion 复用 Python 端已有 prompt 数上限。 |
+| [vllm-project/vllm#70792](https://github.com/vllm-project/vllm/pull/70792) | 修复 | CUDA 已在父进程初始化时，强制子进程使用安全的 spawn 启动。 |
+| [vllm-project/vllm#70226](https://github.com/vllm-project/vllm/pull/70226) | 重构 | 将 LlmInfo fingerprint 改为可选，给后续远程 gRPC 后端保留接口。 |
+| [vllm-project/vllm#70228](https://github.com/vllm-project/vllm/pull/70228) | 重构 | 独立构造 Rust ServerConfig，供远程生成后端复用。 |
+| [vllm-project/vllm#70859](https://github.com/vllm-project/vllm/pull/70859) | 修复 | 修正 RDNA4 Octave 在 GCC host compiler 下的编译。 |
+| [vllm-project/vllm#70646](https://github.com/vllm-project/vllm/pull/70646) | 修复 | 修复 MistralTokenizer 无法消费已有 image_pil chat 输入。 |
+| [vllm-project/vllm#67515](https://github.com/vllm-project/vllm/pull/67515) | 修复 | 隔离 Mistral EAGLE draft config，避免草稿配置改到 target。 |
+| [vllm-project/vllm#70397](https://github.com/vllm-project/vllm/pull/70397) | 修复 | 在多模态 tensor batching 中保留 dtype promotion。 |
+| [vllm-project/vllm#61336](https://github.com/vllm-project/vllm/pull/61336) | 修复 | 修正非整倍 expert 数导致的 CUTLASS MXFP4 量化越界读。 |
+| [vllm-project/vllm#64676](https://github.com/vllm-project/vllm/pull/64676) | 修复 | 拒绝导致 MORI 无法逐出的 DRAM watermark 配置。 |
+| [vllm-project/vllm#70521](https://github.com/vllm-project/vllm/pull/70521) | 修复 | 修复 Qwen3-VL 等模型视频占位符与 Transformers 的替换规则。 |
+| [vllm-project/vllm#70867](https://github.com/vllm-project/vllm/pull/70867) | 修复 | 修复 Rubin DeepSeek-V4.1 specialized decode GEMM 使用硬件不匹配的 MMA K 维度。 |
+| [vllm-project/vllm#62891](https://github.com/vllm-project/vllm/pull/62891) | 维护 | 为 tests 启用 MyPy，修正静态类型问题。 |
+| [vllm-project/vllm#70888](https://github.com/vllm-project/vllm/pull/70888) | 修复 | 为 Cohere EAGLE 草稿选择应使用的 RMSNorm。 |
+| [vllm-project/vllm#70925](https://github.com/vllm-project/vllm/pull/70925) | 维护 | 修复 SimpleCPUOffloadWorker 文档字符串缩进告警。 |
+| [vllm-project/vllm#70784](https://github.com/vllm-project/vllm/pull/70784) | 修复 | 初始化 Qwen3.5 视频剪枝状态，恢复对应请求运行。 |
+| [vllm-project/vllm#70512](https://github.com/vllm-project/vllm/pull/70512) | 修复 | 对 Chat/Responses 的已有整数 logprobs 参数做输入校验。 |
+| [vllm-project/vllm#70797](https://github.com/vllm-project/vllm/pull/70797) | 修复 | 修复 Rust strict tool grammar 中指向参数 property tree 的本地引用。 |
+| [vllm-project/vllm#70796](https://github.com/vllm-project/vllm/pull/70796) | 重构 | GLM-5 与 DeepSeek 复用特殊 token prompt writer。 |
+| [vllm-project/vllm#70798](https://github.com/vllm-project/vllm/pull/70798) | 修复 | Rust 合并 chat template 参数的顺序与 Python 保持一致。 |
+| [vllm-project/vllm#70934](https://github.com/vllm-project/vllm/pull/70934) | 维护 | 为 MoRIIO DCP write 测试 stub 新增内部调用。 |
+| [vllm-project/vllm#70634](https://github.com/vllm-project/vllm/pull/70634) | 修复 | 在 LoRA target 过滤前应用模块别名，避免合法 adapter 被跳过。 |
+| [vllm-project/vllm#64847](https://github.com/vllm-project/vllm/pull/64847) | 维护 | 补充 Intel XPU DCP 和缓存操作覆盖。 |
+| [vllm-project/vllm#70756](https://github.com/vllm-project/vllm/pull/70756) | 维护 | 恢复 Intel CI 中的两项 derender 测试。 |
+| [vllm-project/vllm#70534](https://github.com/vllm-project/vllm/pull/70534) | 重构 | 删除内部 peer_cache loader 形式并保留直接的 seed+load 权重路径。 |
+| [vllm-project/vllm#64493](https://github.com/vllm-project/vllm/pull/64493) | 修复 | DeepSeek V3.2 tokenizer 恢复对生成控制参数的处理。 |
+| [vllm-project/vllm#70963](https://github.com/vllm-project/vllm/pull/70963) | 维护 | 修复 Ulysses ROCm 测试的 MyPy 类型检查。 |
+| [vllm-project/vllm#68320](https://github.com/vllm-project/vllm/pull/68320) | 重构 | 将 Triton 启动检查抽为 worker 子类可覆盖的方法。 |
+| [vllm-project/vllm#61735](https://github.com/vllm-project/vllm/pull/61735) | 修复 | 补上 lightning attention prefill 的 decay。 |
+| [vllm-project/vllm#70837](https://github.com/vllm-project/vllm/pull/70837) | 修复 | 为 profiler worker 名补 PCP rank，避免多路覆盖。 |
+| [vllm-project/vllm#70332](https://github.com/vllm-project/vllm/pull/70332) | 修复 | 拒绝 Rust 尚无法履行的已有环境变量设置，防止静默失效。 |
+| [vllm-project/vllm#68578](https://github.com/vllm-project/vllm/pull/68578) | 修复 | 修复单 rank unpacked 权重发送缺少 trainer 同步。 |
+| [vllm-project/vllm#68632](https://github.com/vllm-project/vllm/pull/68632) | 修复 | 补上 DeepSeek-V3.2 MTP 权重加载的量化 checkpoint mapper。 |
+| [vllm-project/vllm#70069](https://github.com/vllm-project/vllm/pull/70069) | 修复 | 恢复 POWER VSX 的 FP16 dispatch，并保持 INT8 MoE 限制。 |
+| [vllm-project/vllm#70474](https://github.com/vllm-project/vllm/pull/70474) | 修复 | XPU LoRA batch invariance 选择已有 Triton 后端以修复结果随 batch 变化。 |
+| [vllm-project/vllm#70459](https://github.com/vllm-project/vllm/pull/70459) | 修复 | 修复 Mooncake EC 控制连接无界以及失联 peer 未清理的问题。 |
+| [vllm-project/vllm#70912](https://github.com/vllm-project/vllm/pull/70912) | 维护 | 补充 Azure Blob Storage LoRA 示例和 az:// profiler URI 测试。 |
+| [vllm-project/vllm#70295](https://github.com/vllm-project/vllm/pull/70295) | 重构 | 把 FP8/MXFP8 权重转换挪到专家实现类，给后续可插拔后端打基础。 |
+| [vllm-project/vllm#67616](https://github.com/vllm-project/vllm/pull/67616) | 修复 | 让 Rust tokenizer 接受已加载的 LoRA ID，恢复与生成接口一致性。 |
+| [vllm-project/vllm#70990](https://github.com/vllm-project/vllm/pull/70990) | 维护 | 新增 MiniCPM5-15B-A2.5B 部署 recipe。 |
+| [vllm-project/vllm#67686](https://github.com/vllm-project/vllm/pull/67686) | 修复 | 修复装饰 compile 支持前已构造的实例失去 callable 路径。 |
+| [vllm-project/vllm#70922](https://github.com/vllm-project/vllm/pull/70922) | 维护 | 将 MyPy 校验切换为 mirrors-mypy hook。 |
+| [vllm-project/vllm#70200](https://github.com/vllm-project/vllm/pull/70200) | 修复 | 修复 Inkling 2 SM100 attention mbarrier phase 顺序。 |
+| [vllm-project/vllm#70791](https://github.com/vllm-project/vllm/pull/70791) | 修复 | 修复已有 MoE LoRA kernel 的 batch-invariant 行为。 |
+| [vllm-project/vllm#70363](https://github.com/vllm-project/vllm/pull/70363) | 维护 | KV event 测试保留端口至 publisher bind，减少测试竞争。 |
+| [vllm-project/vllm#61799](https://github.com/vllm-project/vllm/pull/61799) | 修复 | LLaVA LoRA tower 映射正确包括 CLIP CLS 行。 |
+| [vllm-project/vllm#70549](https://github.com/vllm-project/vllm/pull/70549) | 修复 | 修复 ROCm GLM KPool tail 索引越界及 warmup 后 triton 重编译。 |
+| [sgl-project/sglang#54131](https://github.com/sgl-project/sglang/pull/54131) | 维护 | 从分类模型文档清理不合适的引用。 |
+| [sgl-project/sglang#54065](https://github.com/sgl-project/sglang/pull/54065) | 重构 | 将 Req 请求数据结构移至 scheduler 的独立模块。 |
+| [sgl-project/sglang#50697](https://github.com/sgl-project/sglang/pull/50697) | 修复 | MLU 默认关闭不适用的 custom all-reduce。 |
+| [sgl-project/sglang#54233](https://github.com/sgl-project/sglang/pull/54233) | 维护 | 隔离 MLU custom all-reduce default 测试的平台条件。 |
+| [sgl-project/sglang#49777](https://github.com/sgl-project/sglang/pull/49777) | 重构 | 重组 scheduler 接收请求时已有的 abort guard。 |
+| [sgl-project/sglang#54228](https://github.com/sgl-project/sglang/pull/54228) | 重构 | 移动多模态 pad shift 校验 helper，更新采样说明和 debug 展示。 |
+| [sgl-project/sglang#53994](https://github.com/sgl-project/sglang/pull/53994) | 维护 | 为 Hy-Nomas FP8 VAE 传输同步增加测试。 |
+| [sgl-project/sglang#54172](https://github.com/sgl-project/sglang/pull/54172) | 维护 | 更新 CI 权限名单。 |
+| [sgl-project/sglang#53565](https://github.com/sgl-project/sglang/pull/53565) | 维护 | 安装文档说明从源码安装所需 Rust 工具链。 |
+| [sgl-project/sglang#51820](https://github.com/sgl-project/sglang/pull/51820) | 修复 | 推测 verify 的每一行传递对应历史给自定义 logit processor。 |
+| [sgl-project/sglang#54045](https://github.com/sgl-project/sglang/pull/54045) | 维护 | 将部分 GPU E2E 用例移至夜间并精简继承套件。 |
+| [sgl-project/sglang#54237](https://github.com/sgl-project/sglang/pull/54237) | 维护 | 更新仓库 CI 操作说明和检查规则。 |
+| [sgl-project/sglang#53548](https://github.com/sgl-project/sglang/pull/53548) | 修复 | 修复 Qwen3.6-27B 推理内容的模板边界。 |
+| [sgl-project/sglang#50277](https://github.com/sgl-project/sglang/pull/50277) | 修复 | 在 MiniCPM-V 内层模型设置现有 loader 属性。 |
+| [sgl-project/sglang#54243](https://github.com/sgl-project/sglang/pull/54243) | 维护 | 扩散 CI 改用通用的既有测试 token 配置。 |
+| [sgl-project/sglang#40555](https://github.com/sgl-project/sglang/pull/40555) | 修复 | bench_warm_cache 按 completion_tokens 计流式输出。 |
+| [sgl-project/sglang#51431](https://github.com/sgl-project/sglang/pull/51431) | 修复 | 恢复 HF3FS 部分 L3 命中中 file results 和 batch indices 的对应。 |
+| [sgl-project/sglang#52428](https://github.com/sgl-project/sglang/pull/52428) | 修复 | 普通 decode 和推测 verify 统一修复 NaN 采样阶段。 |
+| [sgl-project/sglang#53924](https://github.com/sgl-project/sglang/pull/53924) | 修复 | 补齐扩散日志中 opt-in 请求应含的复现字段。 |
+| [sgl-project/sglang#53556](https://github.com/sgl-project/sglang/pull/53556) | 修复 | AMD 分支修复 RDNA FP8 fallback 的实际行拷贝和 padding。 |
+| [sgl-project/sglang#54134](https://github.com/sgl-project/sglang/pull/54134) | 修复 | AMD 分支修复 GLM-4.7-Flash fused 层到 checkpoint 量化排除列表的映射。 |
+| [sgl-project/sglang#54267](https://github.com/sgl-project/sglang/pull/54267) | 维护 | 同步文档博客卡片。 |
+| [sgl-project/sglang#52840](https://github.com/sgl-project/sglang/pull/52840) | 重构 | 统一 DFlash 与 DSpark 的 ChainAccept 表达。 |
+| [sgl-project/sglang#47189](https://github.com/sgl-project/sglang/pull/47189) | 修复 | 修复 CPU AutoRound 忽略 packed_modules_mapping 导致精度配置错误。 |
+| [sgl-project/sglang#52853](https://github.com/sgl-project/sglang/pull/52853) | 重构 | 简化 speculative provider 的 local keys 后续交换。 |
+| [sgl-project/sglang#53723](https://github.com/sgl-project/sglang/pull/53723) | 维护 | 刷新 Ascend Wan 的 BF16 UMT5 测试基线。 |
+| [sgl-project/sglang#54193](https://github.com/sgl-project/sglang/pull/54193) | 修复 | 模拟器离线空闲间隔的 host 时间只记一次。 |
+| [sgl-project/sglang#44466](https://github.com/sgl-project/sglang/pull/44466) | 修复 | 保留 shared-KV verify split partials 的 FP32 精度。 |
+| [sgl-project/sglang#54264](https://github.com/sgl-project/sglang/pull/54264) | 修复 | 释放失败的 prealloc 请求时清除 deferred-abort 记录。 |
+| [sgl-project/sglang#54265](https://github.com/sgl-project/sglang/pull/54265) | 修复 | encoder 拒绝没有有效 leaf 的多模态输入。 |
+| [sgl-project/sglang#54274](https://github.com/sgl-project/sglang/pull/54274) | 维护 | 修正 Ascend DSpark 测试传参。 |
+| [sgl-project/sglang#54297](https://github.com/sgl-project/sglang/pull/54297) | 维护 | 更新 Motubrain 2.0 文档和部署命令选择界面。 |
+| [sgl-project/sglang#54225](https://github.com/sgl-project/sglang/pull/54225) | 维护 | 对齐 AMD GLM-5.3 FP8 cookbook。 |
+| [sgl-project/sglang#51402](https://github.com/sgl-project/sglang/pull/51402) | 重构 | 将 FlashInfer 可用性整理为平台 capability。 |
+| [sgl-project/sglang#53520](https://github.com/sgl-project/sglang/pull/53520) | 修复 | 绕开 MI355X AITER 非 2 幂 head dim 的错误 tail-split，恢复既有 MiniMax-H3 路径。 |
+| [sgl-project/sglang#54316](https://github.com/sgl-project/sglang/pull/54316) | 修复 | DFly verify 从正确采样事实对象读取 all-greedy。 |
+| [sgl-project/sglang#54315](https://github.com/sgl-project/sglang/pull/54315) | 修复 | 修复 MUSA FA3 forward 参数契约与 chunked-prefix 调度标志来源。 |
+| [sgl-project/sglang#50731](https://github.com/sgl-project/sglang/pull/50731) | 修复 | KV resume 后还原既有 request padding。 |
+| [sgl-project/sglang#47412](https://github.com/sgl-project/sglang/pull/47412) | 修复 | 为已启用确定性的 ROCm block-FP8 请求选择正确的 Triton 后端。 |
+| [sgl-project/sglang#51452](https://github.com/sgl-project/sglang/pull/51452) | 修复 | 修复现有 FLUX.2 LoRA 对 diffusion_model 前缀的加载。 |
+| [sgl-project/sglang#52633](https://github.com/sgl-project/sglang/pull/52633) | 修复 | 修复 prefill-only rerank benchmark 的 tokenizer import。 |
+| [sgl-project/sglang#54318](https://github.com/sgl-project/sglang/pull/54318) | 维护 | 限制小 KV pool 的 HiCache GSM8K 测试输出预算。 |
+| [sgl-project/sglang#46822](https://github.com/sgl-project/sglang/pull/46822) | 修复 | AMD DSA 跳过没有工作的 eager rank 上的 indexer。 |
+| [sgl-project/sglang#54302](https://github.com/sgl-project/sglang/pull/54302) | 修复 | 按 encoder dtype 解释 EPD RDMA buffer，恢复正确 output。 |
+| [sgl-project/sglang#54151](https://github.com/sgl-project/sglang/pull/54151) | 维护 | 更新 AMD Docker 构建的 Triton 与 uTLX 依赖。 |
+| [sgl-project/sglang#53681](https://github.com/sgl-project/sglang/pull/53681) | 修复 | 对齐 DeepSeek-V4 PP 与 Mooncake 的 KV 区域，同时修复 fused activation 性能退化。 |
+| [sgl-project/sglang#52984](https://github.com/sgl-project/sglang/pull/52984) | 修复 | 计入不同请求字段中的已编码媒体，修复已有资源统计。 |
+| [sgl-project/sglang#52933](https://github.com/sgl-project/sglang/pull/52933) | 重构 | 树状推测 verify 集中由 VerifyStep.run 处理。 |
+| [sgl-project/sglang#52937](https://github.com/sgl-project/sglang/pull/52937) | 重构 | DFlash verify 集中由 VerifyStep.run 处理。 |
+| [sgl-project/sglang#54393](https://github.com/sgl-project/sglang/pull/54393) | 维护 | 修复 Ascend 多节点 E2E 配置输出和 router pod 布局。 |
+| [sgl-project/sglang#54170](https://github.com/sgl-project/sglang/pull/54170) | 维护 | KV events 测试改用 plain socket 探测端口。 |
+| [sgl-project/sglang#54165](https://github.com/sgl-project/sglang/pull/54165) | 维护 | GitHub API 配额耗尽时跳过 CI health check。 |
+| [sgl-project/sglang#54050](https://github.com/sgl-project/sglang/pull/54050) | 重构 | DeepSeek recipe 协议转换委托给 native 实现。 |
+| [sgl-project/sglang#53527](https://github.com/sgl-project/sglang/pull/53527) | 重构 | 将 33 个 TorchNPU 算子迁到统一 registry，含 MLA 路由调整和部分兼容修复。 |
+| [sgl-project/sglang#54345](https://github.com/sgl-project/sglang/pull/54345) | 维护 | 调整 AMD GLM-5.2 DCP4 HiCache 的 GSM8K 测试预算。 |
+| [sgl-project/sglang#54396](https://github.com/sgl-project/sglang/pull/54396) | 维护 | 调整代理 runner 的 VLM 测试媒体输入。 |
+| [sgl-project/sglang#48034](https://github.com/sgl-project/sglang/pull/48034) | 修复 | Gemma4 工具调用 parser 正确识别 null 和指数数字。 |
+| [sgl-project/sglang#46810](https://github.com/sgl-project/sglang/pull/46810) | 修复 | 修复工具语法编译时悬空的 JSON Schema $defs 引用。 |
+| [sgl-project/sglang#54032](https://github.com/sgl-project/sglang/pull/54032) | 重构 | 去重工具 schema 解析和扩散权重响应的共用代码。 |
+| [sgl-project/sglang#49114](https://github.com/sgl-project/sglang/pull/49114) | 修复 | 将 input_embeds 转为模型 dtype，恢复混合输入的正确执行。 |
+| [sgl-project/sglang#54167](https://github.com/sgl-project/sglang/pull/54167) | 维护 | 用 run-ci 授权控制 AMD MORI PR 测试。 |
+| [sgl-project/sglang#44859](https://github.com/sgl-project/sglang/pull/44859) | 修复 | Scheduler.flush_cache 同步清理多模态 embedding cache。 |
+| [sgl-project/sglang#52650](https://github.com/sgl-project/sglang/pull/52650) | 修复 | Responses 的 function_call_output 正确保留图片。 |
+| [sgl-project/sglang#33726](https://github.com/sgl-project/sglang/pull/33726) | 修复 | Qwen3-VL 在图重放时保留既有 DeepStack 输入。 |
+| [sgl-project/sglang#53506](https://github.com/sgl-project/sglang/pull/53506) | 重构 | 统一双 rank TP epilogue kernel 的 partial sum 装载。 |

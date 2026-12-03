@@ -1,0 +1,1316 @@
+diff --git a/python/sglang/kernels/ops/attention/__init__.py b/python/sglang/kernels/ops/attention/__init__.py
+index e69c6418..daa4f392 100644
+--- a/python/sglang/kernels/ops/attention/__init__.py
++++ b/python/sglang/kernels/ops/attention/__init__.py
+@@ -361,6 +361,41 @@ register_kernel(
+         capabilities=frozenset({CapabilityRequirement.CUDA}),
+     )
+ )
++register_kernel(
++    KernelSpec(
++        op="attention.step5_dsa_sparse_attention",
++        backend=KernelBackend.TRITON,
++        target="sglang.kernels.ops.attention.step5_dsa_sparse_attention:step5_dsa_sparse_attention",
++        capabilities=CUDA_ONLY,
++    )
++)
++register_kernel(
++    KernelSpec(
++        op="attention.step5_dsa_indexer_norm_rope",
++        backend=KernelBackend.TRITON,
++        target="sglang.kernels.ops.attention.step5_dsa_indexer:step5_dsa_indexer_norm_rope",
++        capabilities=CUDA_ONLY,
++    )
++)
++register_kernel(
++    KernelSpec(
++        op="attention.step5_dsa_append_ring",
++        backend=KernelBackend.TRITON,
++        target="sglang.kernels.ops.attention.step5_dsa_indexer:step5_dsa_append_ring",
++        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
++    )
++)
++register_kernel(
++    KernelSpec(
++        op="attention.step5_dsa_select_blocks",
++        backend=KernelBackend.TRITON,
++        target="sglang.kernels.ops.attention.step5_dsa_indexer:step5_dsa_select_blocks",
++        capabilities=frozenset(
++            CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
++            for sm in ((9, 0), (10, 0), (10, 3), (10, 7))
++        ),
++    )
++)
+ register_kernel(
+     KernelSpec(
+         op="attention.fast_topk",
+diff --git a/python/sglang/kernels/ops/attention/step5_dsa_indexer.py b/python/sglang/kernels/ops/attention/step5_dsa_indexer.py
+new file mode 100644
+index 00000000..76f77d3e
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/step5_dsa_indexer.py
+@@ -0,0 +1,744 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Step5 DSA indexer: index-key compression, scoring and region selection.
++
++Unlike the DeepSeek DSA indexer (dsa/), Step5 scores 8-token regions instead of
++single tokens. A region key is a per-dimension softmax(Z)-weighted sum of its
++eight normalized, rotated index keys, stored as FP8, and each query keeps the
++top 512 completed regions plus its own region. QSA (qsa_indexer.py) also scores
++compressed blocks, but mean-pools raw keys and applies norm and RoPE afterwards.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.attention.deep_select import topk
++
++STEP5_PAGE_SIZE = 64
++
++# Index Q/K normalization and RoPE.
++
++
++@triton.jit(
++    do_not_specialize=("ROWS",),
++    do_not_specialize_on_alignment=("ROWS",),
++)
++def _indexer_norm_rope_kernel(
++    Q,
++    K,
++    QW,
++    KW,
++    KB,
++    Cache,
++    Positions,
++    QOut,
++    KOut,
++    ROWS,
++    Q_ROW: tl.constexpr,
++    K_ROW: tl.constexpr,
++    HEADS: tl.constexpr,
++    D: tl.constexpr,
++    ROPE: tl.constexpr,
++    EPS: tl.constexpr,
++):
++    token = tl.program_id(0).to(tl.int64)
++    head = tl.program_id(1)
++    real_row = token < ROWS
++    channel = tl.arange(0, D)
++    if head < HEADS:
++        x = tl.load(Q + token * Q_ROW + head * D + channel, real_row, other=0).to(
++            tl.float32
++        )
++        w = tl.load(QW + channel).to(tl.float32)
++        inverse_rms = tl.rsqrt(tl.sum(x * x, 0) / D + EPS)
++        y = x * inverse_rms * (w + 1)
++    else:
++        x = tl.load(K + token * K_ROW + channel, real_row, other=0).to(tl.float32)
++        w = tl.load(KW + channel).to(tl.float32)
++        b = tl.load(KB + channel).to(tl.float32)
++        mean = tl.sum(x, 0) / D
++        variance = tl.sum(x * x, 0) / D - mean * mean
++        y = (x - mean) * tl.rsqrt(variance + EPS) * w + b
++
++    # Normalization has its own BF16 boundary, including the rotated partner.
++    normalized = y.to(tl.bfloat16).to(tl.float32)
++    half = ROPE // 2
++    partner = tl.gather(normalized, channel ^ half, axis=0)
++    position = tl.load(Positions + token, real_row, other=0).to(tl.int64)
++    cosine = tl.load(
++        Cache + position * ROPE + channel % half, channel < ROPE, other=0
++    ).to(tl.float32)
++    sine = tl.load(
++        Cache + position * ROPE + half + channel % half, channel < ROPE, other=0
++    ).to(tl.float32)
++    rotated = normalized * cosine + tl.where(channel < half, -partner, partner) * sine
++    result = tl.where(channel < ROPE, rotated, normalized).to(tl.bfloat16)
++    if head < HEADS:
++        tl.store(QOut + (token * HEADS + head) * D + channel, result)
++    if head == HEADS:
++        tl.store(KOut + token * D + channel, result, real_row)
++
++
++def step5_dsa_indexer_norm_rope(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    *,
++    q_weight: torch.Tensor,
++    k_weight: torch.Tensor,
++    k_bias: torch.Tensor,
++    cache: torch.Tensor,
++    positions: torch.Tensor,
++    eps: float,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Zero-centered RMSNorm on index Q, LayerNorm on index K, then NeoX RoPE on the
++    first ``cache.shape[1]`` dims.
++
++    Q is BF16 [T, 2 or 4, D] and K is BF16 [T, 1, D]; rows may be padded.
++    """
++    assert q.ndim == 3 and q.shape[1] in (2, 4)
++    tokens, heads, head_dim = q.shape
++    assert k.shape == (tokens, 1, head_dim)
++    assert q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16
++    assert q.stride(1) == head_dim and q.stride(2) == 1 and k.stride(2) == 1
++    assert cache.is_contiguous()
++    q_out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
++    k_out = torch.empty(k.shape, dtype=torch.bfloat16, device=k.device)
++    if tokens:
++        _indexer_norm_rope_kernel[(tokens, heads + 1)](
++            q,
++            k,
++            q_weight,
++            k_weight,
++            k_bias,
++            cache,
++            positions,
++            q_out,
++            k_out,
++            tokens,
++            q.stride(0),
++            k.stride(0),
++            heads,
++            head_dim,
++            cache.shape[1],
++            eps,
++            num_warps=4,
++            enable_fp_fusion=False,
++        )
++    return q_out, k_out
++
++
++# Index-key compression and ring state.
++
++
++@triton.jit
++def _fresh_product(weight, value):
++    return tl.inline_asm_elementwise(
++        "{ .reg .f32 p; mul.rn.f32 p, $1, $2; add.rn.f32 $0, p, 0f00000000; }",
++        constraints="=f,f,f",
++        args=[weight, value],
++        dtype=tl.float32,
++        is_pure=True,
++        pack=1,
++    )
++
++
++@triton.jit
++def _compressed_index_key_bytes(
++    index_keys, compression_logits, REGION: tl.constexpr, D: tl.constexpr
++):
++    # raw payloads retain their BF16 bits, including unused NaN slots, until
++    # all eight tokens are ready for the numerical reduction.
++    maximum = tl.full((D,), -float("inf"), tl.float32)
++    for token in tl.static_range(REGION):
++        indices = tl.full((1, D), token, tl.int32)
++        logit = tl.gather(compression_logits, indices, axis=0).reshape((D,))
++        logit = logit.to(tl.bfloat16, bitcast=True).to(tl.float32)
++        maximum = tl.maximum(maximum, logit, propagate_nan=tl.PropagateNan.NONE)
++    block_max = tl.max(maximum, axis=0)
++    numerator = tl.full((D,), 0.0, tl.float32)
++    denominator = tl.full((D,), 0.0, tl.float32)
++    for token in tl.static_range(REGION):
++        indices = tl.full((1, D), token, tl.int32)
++        logit = tl.gather(compression_logits, indices, axis=0).reshape((D,))
++        value = tl.gather(index_keys, indices, axis=0).reshape((D,))
++        logit = logit.to(tl.bfloat16, bitcast=True).to(tl.float32)
++        value = value.to(tl.bfloat16, bitcast=True).to(tl.float32)
++        weight = tl.exp2((logit - block_max) * 1.4426950408889634)
++        if token == 0:
++            numerator = _fresh_product(weight, value)
++        else:
++            numerator = tl.fma(weight, value, numerator)
++        denominator = denominator + weight
++    mean = tl.div_rn(
++        numerator,
++        tl.maximum(denominator, 1.0e-20, propagate_nan=tl.PropagateNan.NONE),
++    )
++    mean = tl.where(denominator > 0.0, mean, 0.0)
++    rounded = mean.to(tl.bfloat16).to(tl.float32)
++    packed = tl.inline_asm_elementwise(
++        """{
++            .reg .b16 pair;
++            .reg .f32 zero;
++            mov.f32 zero, 0f00000000;
++            cvt.rn.satfinite.e4m3x2.f32 pair, zero, $1;
++            cvt.u32.u16 $0, pair;
++        }""",
++        constraints="=r,f",
++        args=[rounded],
++        dtype=tl.uint32,
++        is_pure=True,
++        pack=1,
++    )
++    return packed.to(tl.uint8)
++
++
++@triton.jit
++def _admit_row(
++    row,
++    slots,
++    bases,
++    active,
++    admitted,
++    count_valid,
++    tags,
++    enabled,
++    success,
++    CAPACITY: tl.constexpr,
++):
++    live = tl.load(active + row) != 0
++    ok = tl.full((), False, tl.int1)
++    if live & (tl.load(admitted + row) != 0) & (tl.load(count_valid) != 0):
++        slot = tl.load(slots + row).to(tl.int64)
++        base = tl.load(bases + row)
++        pos = base // CAPACITY * CAPACITY + tl.arange(0, CAPACITY)
++        actual = tl.load(tags + slot * CAPACITY + pos % CAPACITY)
++        history_ok = tl.sum(((pos < base) & (actual != pos)).to(tl.int32), 0) == 0
++        ok = history_ok
++    tl.store(enabled + row, ok)
++    row_ok = (tl.load(count_valid) != 0) & (~live | ok)
++    tl.store(success + row, row_ok)
++    tl.device_assert(row_ok, "Step5 DSA ring history failed")
++    return ok
++
++
++@triton.jit
++def _admit_kernel(
++    slots,
++    bases,
++    active,
++    admitted,
++    count_valid,
++    tags,
++    enabled,
++    success,
++    CAPACITY: tl.constexpr,
++):
++    _admit_row(
++        tl.program_id(0),
++        slots,
++        bases,
++        active,
++        admitted,
++        count_valid,
++        tags,
++        enabled,
++        success,
++        CAPACITY,
++    )
++
++
++@triton.jit
++def _compress_kernel(
++    index_key,
++    compression_logits,
++    slots,
++    bases,
++    sources,
++    lengths,
++    physical,
++    enabled,
++    index_key_ring,
++    compression_logits_ring,
++    paged,
++    active,
++    admitted,
++    count_valid,
++    tags,
++    success,
++    ADMIT: tl.constexpr,
++    CAPACITY: tl.constexpr,
++    ROWS: tl.constexpr,
++    Z_ROW: tl.constexpr,
++    D: tl.constexpr,
++):
++    block_offset, row = tl.program_id(0), tl.program_id(1)
++    if ADMIT:
++        # Single-block launches admit in the same CTA; multi-block prefill admits
++        # in a separate launch instead of repeating admission per block.
++        ok = _admit_row(
++            row,
++            slots,
++            bases,
++            active,
++            admitted,
++            count_valid,
++            tags,
++            enabled,
++            success,
++            CAPACITY,
++        )
++    else:
++        ok = tl.load(enabled + row)
++    if ok:
++        base = tl.load(bases + row)
++        end = base + tl.load(lengths + row)
++        first = base // CAPACITY * CAPACITY
++        block_idx = first + block_offset * CAPACITY
++        if block_idx + CAPACITY <= end:
++            slot = tl.load(slots + row).to(tl.int64)
++            source = tl.load(sources + row).to(tl.int64)
++            pos = block_idx + tl.arange(0, CAPACITY)
++            ch = tl.arange(0, D)
++            history = pos < base
++            ring_offset = (slot * CAPACITY + pos % CAPACITY)[:, None] * D + ch[None, :]
++            input_offset = (source + pos - base)[:, None] * D + ch[None, :]
++            rk = tl.load(
++                index_key_ring.to(tl.pointer_type(tl.uint16)) + ring_offset,
++                history[:, None],
++                0,
++            )
++            rz = tl.load(
++                compression_logits_ring.to(tl.pointer_type(tl.uint16)) + ring_offset,
++                history[:, None],
++                0,
++            )
++            ik = tl.load(
++                index_key.to(tl.pointer_type(tl.uint16)) + input_offset,
++                ~history[:, None],
++                0,
++            )
++            iz = tl.load(
++                compression_logits.to(tl.pointer_type(tl.uint16))
++                + (source + pos - base)[:, None] * Z_ROW
++                + ch[None, :],
++                ~history[:, None],
++                0,
++            )
++            packed = _compressed_index_key_bytes(
++                tl.where(history[:, None], rk, ik),
++                tl.where(history[:, None], rz, iz),
++                CAPACITY,
++                D,
++            )
++            dest = tl.load(physical + block_offset * ROWS + row).to(tl.int64)
++            tl.store(paged + dest * D + ch, packed)
++
++
++@triton.jit
++def _write_ring_kernel(
++    index_key,
++    compression_logits,
++    slots,
++    bases,
++    sources,
++    lengths,
++    enabled,
++    index_key_ring,
++    compression_logits_ring,
++    tags,
++    CAPACITY: tl.constexpr,
++    BLOCK: tl.constexpr,
++    Z_ROW: tl.constexpr,
++    D: tl.constexpr,
++):
++    row = tl.program_id(0)
++    if tl.load(enabled + row):
++        slot = tl.load(slots + row).to(tl.int64)
++        base = tl.load(bases + row)
++        end = base + tl.load(lengths + row)
++        source = tl.load(sources + row).to(tl.int64)
++        # One lane per ring cell, selecting the newest input with that residue.
++        cell = tl.arange(0, BLOCK)
++        pos = end - 1 - (end - 1 + CAPACITY - cell) % CAPACITY
++        write = (cell < CAPACITY) & (pos >= base)
++        ch = tl.arange(0, D)
++        src = (source + pos - base)[:, None] * D + ch[None, :]
++        dst = (slot * CAPACITY + cell)[:, None] * D + ch[None, :]
++        ik = tl.load(index_key.to(tl.pointer_type(tl.uint16)) + src, write[:, None], 0)
++        iz = tl.load(
++            compression_logits.to(tl.pointer_type(tl.uint16))
++            + (source + pos - base)[:, None] * Z_ROW
++            + ch[None, :],
++            write[:, None],
++            0,
++        )
++        tl.store(
++            index_key_ring.to(tl.pointer_type(tl.uint16)) + dst, ik, write[:, None]
++        )
++        tl.store(
++            compression_logits_ring.to(tl.pointer_type(tl.uint16)) + dst,
++            iz,
++            write[:, None],
++        )
++        previous = tl.load(tags + slot * CAPACITY + cell, cell < CAPACITY, -1)
++        # At a compression boundary no earlier input can be needed again.
++        # Invalidate unwritten cells, including stale tags from a reused slot.
++        tag = tl.where(write, pos, tl.where(base % CAPACITY == 0, -1, previous))
++        tl.store(tags + slot * CAPACITY + cell, tag, cell < CAPACITY)
++
++
++def step5_dsa_append_ring(
++    *,
++    slots: torch.Tensor,
++    bases: torch.Tensor,
++    sources: torch.Tensor,
++    lengths: torch.Tensor,
++    active: torch.Tensor,
++    admitted: torch.Tensor,
++    count_valid: torch.Tensor,
++    physical_blocks: torch.Tensor,
++    enabled: torch.Tensor,
++    success: torch.Tensor,
++    index_key: torch.Tensor,
++    compression_logits: torch.Tensor,
++    index_key_ring: torch.Tensor,
++    compression_logits_ring: torch.Tensor,
++    ring_positions: torch.Tensor,
++    compressed_index_keys: torch.Tensor,
++) -> None:
++    """Compress completed regions into the FP8 index-key pages, then keep
++    each request's newest K/Z inputs in its ring for the next forward."""
++    assert index_key.is_contiguous() and compression_logits.stride(-1) == 1
++    rows = slots.numel()
++    max_blocks = physical_blocks.shape[0]
++    capacity = index_key_ring.shape[1]
++    # _compress_kernel reads the ring before _write_ring_kernel overwrites it.
++    if max_blocks != 1:
++        _admit_kernel[(rows,)](
++            slots,
++            bases,
++            active,
++            admitted,
++            count_valid,
++            ring_positions,
++            enabled,
++            success,
++            capacity,
++            debug=True,
++        )
++    if max_blocks:
++        _compress_kernel[(max_blocks, rows)](
++            index_key,
++            compression_logits,
++            slots,
++            bases,
++            sources,
++            lengths,
++            physical_blocks,
++            enabled,
++            index_key_ring,
++            compression_logits_ring,
++            compressed_index_keys,
++            active,
++            admitted,
++            count_valid,
++            ring_positions,
++            success,
++            max_blocks == 1,
++            capacity,
++            rows,
++            compression_logits.stride(0),
++            index_key.shape[-1],
++            num_warps=8,
++            enable_fp_fusion=True,
++            debug=True,
++        )
++    _write_ring_kernel[(rows,)](
++        index_key,
++        compression_logits,
++        slots,
++        bases,
++        sources,
++        lengths,
++        enabled,
++        index_key_ring,
++        compression_logits_ring,
++        ring_positions,
++        capacity,
++        triton.next_power_of_2(capacity),
++        compression_logits.stride(0),
++        index_key.shape[-1],
++        num_warps=8,
++    )
++
++
++# Indexer logits.
++
++
++@triton.jit(
++    do_not_specialize=("BLOCKS",),
++    do_not_specialize_on_alignment=("BLOCKS",),
++)
++def _score_blocks_kernel(
++    Q,
++    W,
++    CompressedIndexKeys,
++    ReqToToken,
++    RowToReq,
++    Positions,
++    Out,
++    HEADS: tl.constexpr,
++    MAP_STRIDE: tl.constexpr,
++    BLOCKS,
++    BLOCK_R: tl.constexpr,
++    GRID_TILES: tl.constexpr,
++    D: tl.constexpr,
++    REGION: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    first_tile = tl.program_id(1)
++    head = tl.arange(0, 16)
++    channel = tl.arange(0, D)
++    request = tl.load(RowToReq + row).to(tl.int64)
++    position = tl.load(Positions + row)
++    query = tl.load(
++        Q + (row * HEADS + head[:, None]) * D + channel[None, :],
++        (request > 0) & (head[:, None] < HEADS),
++        other=0.0,
++    ).to(tl.bfloat16)
++    weights = tl.load(
++        W + row * HEADS + head, (request > 0) & (head < HEADS), other=0
++    ).to(tl.float32)
++    last_tile = tl.cdiv(BLOCKS, BLOCK_R)
++    for tile in range(first_tile, last_tile, GRID_TILES):
++        num_blocks = tile * BLOCK_R + tl.arange(0, BLOCK_R)
++        if (request > 0) & (tile * BLOCK_R < position // REGION):
++            valid = num_blocks < position // REGION
++            token = tl.load(
++                ReqToToken + request * MAP_STRIDE + num_blocks * REGION,
++                valid,
++                other=0,
++            ).to(tl.int64)
++            offset = (token // REGION)[None, :] * D + channel[:, None]
++            packed = tl.load(CompressedIndexKeys + offset, valid[None, :], other=0)
++            keys = packed.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
++            products = tl.dot(query, keys)
++            score = tl.sum(tl.maximum(products, 0.0) * weights[:, None], axis=0)
++            score = tl.where(valid, score, -float("inf"))
++        else:
++            score = tl.full((BLOCK_R,), -float("inf"), tl.float32)
++        tl.store(Out + row * BLOCKS + num_blocks, score, num_blocks < BLOCKS)
++
++
++def _indexer_logits(
++    q: torch.Tensor,
++    weights: torch.Tensor,
++    *,
++    compressed_index_keys: torch.Tensor,
++    req_to_token: torch.Tensor,
++    row_to_req: torch.Tensor,
++    positions: torch.Tensor,
++    out: torch.Tensor,
++    region_size: int,
++) -> None:
++    """Score each query row against its completed history blocks into FP32 ``out``.
++
++    Q is BF16 [T, 2 or 4, D] and weights are FP32 [T, heads], already scaled;
++    future and padding columns of ``out`` are written as -inf.
++    """
++    assert q.ndim == 3 and q.shape[1] in (2, 4)
++    tokens, heads, head_dim = q.shape
++    assert q.is_contiguous() and weights.is_contiguous()
++    assert weights.shape == (tokens, heads) and weights.dtype == torch.float32
++    assert compressed_index_keys.shape[1:] == (
++        STEP5_PAGE_SIZE // region_size,
++        1,
++        head_dim,
++    )
++    assert compressed_index_keys.dtype == torch.uint8
++    assert out.shape[0] == tokens and out.dtype == torch.float32
++    assert out.is_contiguous()
++    # D256 gathers are register-heavy; 32-block tiles also give small batches more CTAs.
++    blocks_per_tile = 32
++    grid_tiles = min(triton.cdiv(out.shape[1], blocks_per_tile), 128)
++    _score_blocks_kernel[(tokens, grid_tiles)](
++        q.to(torch.float8_e4m3fn),
++        weights,
++        compressed_index_keys,
++        req_to_token,
++        row_to_req,
++        positions,
++        out,
++        heads,
++        req_to_token.stride(0),
++        out.shape[1],
++        blocks_per_tile,
++        grid_tiles,
++        head_dim,
++        region_size,
++        num_warps=4,
++    )
++
++
++# Block top-k and packed attention addresses.
++
++
++@triton.jit
++def _pack_blocks_kernel(
++    Indices,
++    Positions,
++    Requests,
++    Out,
++    Counts,
++    Mapping,
++    Packed,
++    Lengths,
++    K: tl.constexpr,
++    MAP_STRIDE: tl.constexpr,
++    PACKED_WIDTH: tl.constexpr,
++    TOPK: tl.constexpr,
++    REGION: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    lane = tl.arange(0, TOPK)
++    position = tl.load(Positions + row).to(tl.int32)
++    current = position // REGION
++    request = tl.load(Requests + row).to(tl.int64)
++    live = request > 0
++    count = tl.minimum(current, TOPK)
++    if K > 0:
++        ids = tl.load(Indices + row * K + lane, lane < K, other=2147483647).to(tl.int32)
++        ids = tl.where((ids >= 0) & (ids < current), ids, 2147483647)
++        ids = tl.sort(ids, descending=False)
++    else:
++        ids = lane
++    result = tl.where(lane < count, ids, tl.where(lane == count, current, -1))
++    tl.store(Out + row * (TOPK + 1) + lane, tl.where(live, result, -1))
++    tl.store(
++        Out + row * (TOPK + 1) + TOPK, tl.where(live & (count == TOPK), current, -1)
++    )
++    tl.store(Counts + row, tl.where(live, count + 1, 0))
++
++    if PACKED_WIDTH > 0:
++        active = live & (lane <= count)
++        logical = result.to(tl.int64) * REGION
++        physical = tl.load(
++            Mapping + request * MAP_STRIDE + logical, active, other=0
++        ).to(tl.int64)
++        value = ((physical // REGION) << 32) | logical
++        tl.store(Packed + row * PACKED_WIDTH + lane, tl.where(active, value, -1))
++
++        # The current block occupies slot TOPK when all history slots are used.
++        # Clear the remaining ABI padding for widths TOPK + 1, 2 and 4 as well.
++        tail = tl.arange(0, 4)
++        active_tail = live & (count == TOPK) & (tail == 0)
++        logical_tail = current.to(tl.int64) * REGION
++        physical_tail = tl.load(
++            Mapping + request * MAP_STRIDE + logical_tail + tl.zeros((4,), tl.int64),
++            active_tail,
++            other=0,
++        ).to(tl.int64)
++        value_tail = ((physical_tail // REGION) << 32) | logical_tail
++        tl.store(
++            Packed + row * PACKED_WIDTH + TOPK + tail,
++            tl.where(active_tail, value_tail, -1),
++            TOPK + tail < PACKED_WIDTH,
++        )
++        tl.store(Lengths + row, tl.where(live, position + 1, 0))
++
++
++def _launch_block_pack(
++    *,
++    indices,
++    positions,
++    row_to_req,
++    block_indices,
++    counts,
++    selected_k,
++    topk,
++    region_size,
++    req_to_token=None,
++    packed=None,
++    causal_lengths=None,
++):
++    rows = block_indices.shape[0]
++    _pack_blocks_kernel[(rows,)](
++        indices,
++        positions,
++        row_to_req,
++        block_indices,
++        counts,
++        req_to_token,
++        packed,
++        causal_lengths,
++        selected_k,
++        req_to_token.stride(0) if packed is not None else 0,
++        packed.shape[1] if packed is not None else 0,
++        topk,
++        region_size,
++        num_warps=1 if packed is not None and rows >= 512 else 4,
++    )
++
++
++# Preserve the score workspace layout while sharing the public top-k kernel.
++_SCORE_STRIDE_ALIGNMENT = 256
++
++
++def deepselect_score_width(score_width: int) -> int:
++    align = _SCORE_STRIDE_ALIGNMENT
++    return (score_width + align - 1) // align * align
++
++
++def step5_dsa_select_blocks(
++    *,
++    index_q: torch.Tensor,
++    index_weights: torch.Tensor,
++    compressed_index_keys: torch.Tensor,
++    req_to_token: torch.Tensor,
++    row_to_req: torch.Tensor,
++    positions: torch.Tensor,
++    tiles: tuple[tuple[int, int], ...],
++    indexer_logits: torch.Tensor,
++    ids: torch.Tensor,
++    packed: torch.Tensor,
++    counts: torch.Tensor,
++    lengths: torch.Tensor,
++    use_deepselect: bool,
++    topk_lengths: torch.Tensor | None,
++    topk_ids: torch.Tensor | None,
++    topk_size: int,
++    region_size: int,
++) -> None:
++    for start, end in tiles:
++        rows = slice(start, end)
++        if use_deepselect:
++            _indexer_logits(
++                q=index_q[rows],
++                weights=index_weights[rows],
++                compressed_index_keys=compressed_index_keys,
++                req_to_token=req_to_token,
++                row_to_req=row_to_req[rows],
++                positions=positions[rows],
++                out=indexer_logits[: end - start],
++                region_size=region_size,
++            )
++            topk(
++                indexer_logits[: end - start],
++                topk_size,
++                end=topk_lengths[rows],
++                output_idx=topk_ids[: end - start],
++                idx_oob_fill_value=-1,
++            )
++        _launch_block_pack(
++            indices=topk_ids[: end - start] if use_deepselect else ids[: end - start],
++            positions=positions[rows],
++            row_to_req=row_to_req[rows],
++            block_indices=ids[: end - start],
++            counts=counts[rows],
++            selected_k=topk_size if use_deepselect else 0,
++            topk=topk_size,
++            region_size=region_size,
++            req_to_token=req_to_token,
++            packed=packed[rows],
++            causal_lengths=lengths[rows],
++        )
+diff --git a/python/sglang/kernels/ops/attention/step5_dsa_sparse_attention.py b/python/sglang/kernels/ops/attention/step5_dsa_sparse_attention.py
+new file mode 100644
+index 00000000..60d842ca
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/step5_dsa_sparse_attention.py
+@@ -0,0 +1,133 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Step5 DSA sparse attention over indexer-selected 8-token regions (Triton).
++
++DeepSeek DSA runs MLA over selected tokens; Step5 runs GQA (head_dim 192, one KV
++head per rank) over every token of the selected regions in the paged KV cache.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _sparse_attention_kernel(
++    q_ptr,
++    k_ptr,
++    v_ptr,
++    packed_ptr,
++    counts_ptr,
++    lengths_ptr,
++    out_ptr,
++    q_stride_row,
++    q_stride_head,
++    kv_stride,
++    packed_stride,
++    out_stride_row,
++    out_stride_head,
++    scale,
++    HEADS: tl.constexpr,
++    D: tl.constexpr,
++    REGION: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    h = tl.arange(0, BLOCK_H)
++    d = tl.arange(0, BLOCK_D)
++    n = tl.arange(0, BLOCK_N)
++    head_mask = h < HEADS
++    dim_mask = d < D
++    count = tl.load(counts_ptr + row)
++    length = tl.load(lengths_ptr + row)
++
++    q = tl.load(
++        q_ptr + row * q_stride_row + h[:, None] * q_stride_head + d[None, :],
++        mask=head_mask[:, None] & dim_mask[None, :],
++        other=0.0,
++    )
++
++    m = tl.full((BLOCK_H,), float("-inf"), tl.float32)
++    l = tl.zeros((BLOCK_H,), tl.float32)
++    acc = tl.zeros((BLOCK_H, BLOCK_D), tl.float32)
++    for start in range(0, count * REGION, BLOCK_N):
++        token = start + n
++        region = token // REGION
++        offset = token % REGION
++        selected = (region < count) & (length > 0)
++        entry = tl.load(
++            packed_ptr + row * packed_stride + region, mask=selected, other=0
++        )
++        slot = (entry >> 32) * REGION + offset
++        logical = entry - ((entry >> 32) << 32)
++        valid = selected & (logical + offset < length)
++        kv_mask = valid[:, None] & dim_mask[None, :]
++        kv_off = slot[:, None] * kv_stride + d[None, :]
++        k = tl.load(k_ptr + kv_off, mask=kv_mask, other=0.0)
++        v = tl.load(v_ptr + kv_off, mask=kv_mask, other=0.0)
++
++        s = tl.dot(q, tl.trans(k)) * scale
++        s = tl.where(valid[None, :], s, float("-inf"))
++        m_new = tl.maximum(m, tl.max(s, axis=1))
++        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
++        alpha = tl.exp(m - m_safe)
++        p = tl.exp(s - m_safe[:, None])
++        l = l * alpha + tl.sum(p, axis=1)
++        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
++        m = m_new
++
++    out = acc / tl.where(l > 0, l, 1.0)[:, None]
++    tl.store(
++        out_ptr + row * out_stride_row + h[:, None] * out_stride_head + d[None, :],
++        out.to(out_ptr.dtype.element_ty),
++        mask=head_mask[:, None] & dim_mask[None, :],
++    )
++
++
++def step5_dsa_sparse_attention(
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    v_cache: torch.Tensor,
++    *,
++    packed: torch.Tensor,
++    counts: torch.Tensor,
++    lengths: torch.Tensor,
++    out: torch.Tensor,
++    scale: float,
++    region_size: int,
++) -> torch.Tensor:
++    """Attention of each query row over its selected regions of region_size tokens.
++
++    q/out: [T, heads, D]; k/v cache: [slots, 1, D]. packed: int64 [T, >=topk + 1]
++    with (physical slot // region_size) << 32 | first logical position, one entry
++    per region.
++    """
++    rows, heads, head_dim = q.shape
++    assert k_cache.shape[-1] == v_cache.shape[-1] == head_dim
++    assert packed.dtype == torch.int64 and packed.shape[0] == rows
++    if rows:
++        _sparse_attention_kernel[(rows,)](
++            q,
++            k_cache,
++            v_cache,
++            packed,
++            counts,
++            lengths,
++            out,
++            q.stride(0),
++            q.stride(1),
++            k_cache.stride(0),
++            packed.stride(0),
++            out.stride(0),
++            out.stride(1),
++            scale,
++            HEADS=heads,
++            D=head_dim,
++            REGION=region_size,
++            BLOCK_H=max(16, triton.next_power_of_2(heads)),
++            BLOCK_D=triton.next_power_of_2(head_dim),
++            BLOCK_N=64,
++            num_warps=8,
++        )
++    return out
+diff --git a/python/sglang/test/kernels/step5_dsa_reference.py b/python/sglang/test/kernels/step5_dsa_reference.py
+new file mode 100644
+index 00000000..ea19b03e
+--- /dev/null
++++ b/python/sglang/test/kernels/step5_dsa_reference.py
+@@ -0,0 +1,69 @@
++from __future__ import annotations
++
++import torch
++
++FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
++
++
++def indexer_norm_rope(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    *,
++    q_weight: torch.Tensor,
++    k_weight: torch.Tensor,
++    k_bias: torch.Tensor,
++    cache: torch.Tensor,
++    positions: torch.Tensor,
++    eps: float,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    def rope(x: torch.Tensor) -> torch.Tensor:
++        rope_dim = cache.shape[1]
++        half = rope_dim // 2
++        cos_sin = cache[positions.long()].float()
++        cos, sin = cos_sin[:, None, :half], cos_sin[:, None, half:]
++        first, second = x[..., :half], x[..., half:rope_dim]
++        rotated = torch.cat(
++            (first * cos - second * sin, second * cos + first * sin), -1
++        )
++        return torch.cat((rotated, x[..., rope_dim:]), -1).bfloat16()
++
++    xq = q.float()
++    q_norm = xq * torch.rsqrt(xq.pow(2).mean(-1, keepdim=True) + eps)
++    q_norm = (q_norm * (q_weight.float() + 1)).bfloat16().float()
++    xk = k.float()
++    mean = xk.mean(-1, keepdim=True)
++    variance = xk.pow(2).mean(-1, keepdim=True) - mean * mean
++    k_norm = (xk - mean) * torch.rsqrt(variance + eps)
++    k_norm = (k_norm * k_weight.float() + k_bias.float()).bfloat16().float()
++    return rope(q_norm), rope(k_norm)
++
++
++def compress_region(index_keys: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
++    logits = logits.float()
++    weights = torch.exp(logits - logits.max())
++    denominator = weights.sum(0)
++    key = (weights * index_keys.float()).sum(0) / denominator.clamp_min(1e-20)
++    key = torch.where(denominator > 0, key, 0.0).bfloat16().float()
++    return key.clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
++
++
++def block_scores(
++    q: torch.Tensor, weights: torch.Tensor, keys: torch.Tensor
++) -> torch.Tensor:
++    q = q.to(torch.float8_e4m3fn).float()
++    products = torch.relu(q @ keys.float().T)
++    return (products * weights.float()[:, None]).sum(0)
++
++
++def sparse_attention(
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    v_cache: torch.Tensor,
++    *,
++    token_slots: torch.Tensor,
++    scale: float,
++) -> torch.Tensor:
++    k = k_cache[token_slots, 0].float()
++    v = v_cache[token_slots, 0].float()
++    probs = torch.softmax((q.float() @ k.T) * scale, dim=-1)
++    return (probs @ v).to(q.dtype)
+diff --git a/test/registered/kernels/ops/attention/test_step5_dsa.py b/test/registered/kernels/ops/attention/test_step5_dsa.py
+new file mode 100644
+index 00000000..bc1fe39a
+--- /dev/null
++++ b/test/registered/kernels/ops/attention/test_step5_dsa.py
+@@ -0,0 +1,300 @@
++import sys
++
++import pytest
++import torch
++
++from sglang.kernels.ops.attention.deep_select import is_deep_select_supported
++from sglang.kernels.ops.attention.step5_dsa_indexer import (
++    STEP5_PAGE_SIZE,
++    deepselect_score_width,
++    step5_dsa_append_ring,
++    step5_dsa_indexer_norm_rope,
++    step5_dsa_select_blocks,
++)
++from sglang.kernels.ops.attention.step5_dsa_sparse_attention import (
++    step5_dsa_sparse_attention,
++)
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.kernels import step5_dsa_reference as ref
++
++register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
++register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
++
++pytestmark = pytest.mark.skipif(
++    not is_deep_select_supported(), reason="requires a DeepSelect-capable GPU"
++)
++
++REGION, TOPK, INDEX_DIM, ROPE_DIM = 8, 512, 256, 32
++
++
++def _request_mapping(num_requests: int, capacity: int) -> torch.Tensor:
++    starts = STEP5_PAGE_SIZE * (1 + torch.arange(num_requests + 1) * capacity // 64)
++    mapping = starts[:, None] + torch.arange(capacity)
++    mapping[0] = 0
++    return mapping.to(device="cuda", dtype=torch.int32)
++
++
++def _rope_cache(max_positions: int) -> torch.Tensor:
++    inv_freq = 1.0 / (10000 ** (torch.arange(0, ROPE_DIM, 2).float() / ROPE_DIM))
++    angles = torch.arange(max_positions).float()[:, None] * inv_freq
++    return torch.cat((angles.cos(), angles.sin()), -1).bfloat16().cuda()
++
++
++@pytest.mark.parametrize("heads", [2, 4])
++def test_indexer_norm_rope_matches_reference(heads):
++    torch.manual_seed(0)
++    tokens = 37
++    q = torch.randn(tokens, heads, INDEX_DIM, device="cuda").bfloat16()
++    k = torch.randn(tokens, 1, INDEX_DIM, device="cuda").bfloat16()
++    weights = dict(
++        q_weight=torch.randn(INDEX_DIM, device="cuda").bfloat16() * 0.1,
++        k_weight=torch.randn(INDEX_DIM, device="cuda").bfloat16(),
++        k_bias=torch.randn(INDEX_DIM, device="cuda").bfloat16() * 0.1,
++        cache=_rope_cache(4096),
++        positions=torch.randint(0, 4096, (tokens,), device="cuda"),
++        eps=1e-5,
++    )
++    q_out, k_out = step5_dsa_indexer_norm_rope(q, k, **weights)
++    q_ref, k_ref = ref.indexer_norm_rope(q, k, **weights)
++    torch.testing.assert_close(q_out, q_ref, atol=2e-2, rtol=2e-2)
++    torch.testing.assert_close(k_out, k_ref, atol=2e-2, rtol=2e-2)
++
++
++def _plan(*, slots, bases, lengths, mapping):
++    rows = slots.numel()
++    blocks = int(((bases % REGION + lengths) // REGION).max())
++    offsets = torch.arange(blocks, device="cuda")[:, None]
++    logical = (bases // REGION + offsets) * REGION
++    physical = mapping[slots, logical.clamp_max(mapping.shape[1] - 1)].long()
++    valid = torch.ones(rows, dtype=torch.bool, device="cuda")
++    return dict(
++        slots=slots,
++        bases=bases,
++        sources=torch.cumsum(lengths, 0) - lengths,
++        lengths=lengths,
++        active=valid,
++        admitted=valid,
++        count_valid=valid[:1],
++        physical_blocks=(physical // REGION).contiguous(),
++    )
++
++
++def _append(plan, state, index_key, logits):
++    rows = plan["slots"].numel()
++    step5_dsa_append_ring(
++        **plan,
++        enabled=torch.empty(rows, dtype=torch.bool, device="cuda"),
++        success=torch.empty(rows, dtype=torch.bool, device="cuda"),
++        index_key=index_key,
++        compression_logits=logits,
++        **state,
++    )
++
++
++def test_ring_compression_matches_reference():
++    torch.manual_seed(1)
++    capacity, prefill, decode_steps = 256, (20, 13), 25
++    mapping = _request_mapping(len(prefill), capacity)
++    num_pages = int(mapping.max()) // STEP5_PAGE_SIZE + 2
++    compressed = torch.zeros(
++        num_pages, STEP5_PAGE_SIZE // REGION, 1, INDEX_DIM, dtype=torch.uint8
++    ).cuda()
++    num_slots = mapping.shape[0]
++    state = dict(
++        index_key_ring=torch.empty(num_slots, REGION, 1, INDEX_DIM).bfloat16().cuda(),
++        compression_logits_ring=torch.empty(num_slots, REGION, 1, INDEX_DIM)
++        .bfloat16()
++        .cuda(),
++        ring_positions=torch.full((num_slots, REGION), -1, device="cuda"),
++        compressed_index_keys=compressed,
++    )
++    lengths = [n + decode_steps for n in prefill]
++    keys = [torch.randn(n, 1, INDEX_DIM, device="cuda").bfloat16() for n in lengths]
++    logits = [torch.randn(n, 1, INDEX_DIM, device="cuda").bfloat16() for n in lengths]
++    slots = torch.arange(1, len(prefill) + 1, device="cuda")
++
++    plan = _plan(
++        slots=slots,
++        bases=torch.zeros_like(slots),
++        lengths=torch.tensor(prefill, device="cuda"),
++        mapping=mapping,
++    )
++    _append(
++        plan,
++        state,
++        torch.cat([k[:n] for k, n in zip(keys, prefill)]),
++        torch.cat([z[:n] for z, n in zip(logits, prefill)]),
++    )
++    for step in range(decode_steps):
++        plan = _plan(
++            slots=slots,
++            bases=torch.tensor([n + step for n in prefill], device="cuda"),
++            lengths=torch.ones_like(slots),
++            mapping=mapping,
++        )
++        _append(
++            plan,
++            state,
++            torch.stack([k[n + step] for k, n in zip(keys, prefill)]).contiguous(),
++            torch.stack([z[n + step] for z, n in zip(logits, prefill)]).contiguous(),
++        )
++
++    blocks = compressed.view(-1, INDEX_DIM).view(torch.float8_e4m3fn)
++    for request, (key, logit) in enumerate(zip(keys, logits)):
++        for region in range(key.shape[0] // REGION):
++            tokens = slice(region * REGION, (region + 1) * REGION)
++            address = int(mapping[request + 1, region * REGION]) // REGION
++            expected = ref.compress_region(key[tokens, 0], logit[tokens, 0])
++            torch.testing.assert_close(
++                blocks[address].float(), expected.float(), atol=1e-2, rtol=0.13
++            )
++
++
++def test_region_compression_shares_one_shift_across_channels():
++    mapping = _request_mapping(1, 64)
++    num_pages = int(mapping.max()) // STEP5_PAGE_SIZE + 2
++    compressed = torch.zeros(
++        num_pages, STEP5_PAGE_SIZE // REGION, 1, INDEX_DIM, dtype=torch.uint8
++    ).cuda()
++    state = dict(
++        index_key_ring=torch.empty(2, REGION, 1, INDEX_DIM).bfloat16().cuda(),
++        compression_logits_ring=torch.empty(2, REGION, 1, INDEX_DIM).bfloat16().cuda(),
++        ring_positions=torch.full((2, REGION), -1, device="cuda"),
++        compressed_index_keys=compressed,
++    )
++    keys = torch.ones(REGION, 1, INDEX_DIM, device="cuda").bfloat16()
++    logits = torch.zeros(REGION, 1, INDEX_DIM, device="cuda").bfloat16()
++    logits[:, :, 0] = 64
++    slots = torch.ones(1, dtype=torch.int64, device="cuda")
++    plan = _plan(
++        slots=slots,
++        bases=torch.zeros_like(slots),
++        lengths=torch.full_like(slots, REGION),
++        mapping=mapping,
++    )
++    _append(plan, state, keys, logits)
++
++    address = int(mapping[1, 0]) // REGION
++    got = compressed.view(-1, INDEX_DIM).view(torch.float8_e4m3fn)[address]
++    expected = ref.compress_region(keys[:, 0], logits[:, 0])
++    assert torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
++    assert got[0].float() == 1 and not got[1:].float().any()
++
++
++def _selection_inputs(positions):
++    torch.manual_seed(2)
++    rows = len(positions)
++    capacity = (max(positions) // 64 + 2) * 64
++    mapping = _request_mapping(rows, capacity)
++    num_pages = int(mapping.max()) // STEP5_PAGE_SIZE + 2
++    num_blocks = num_pages * (STEP5_PAGE_SIZE // REGION)
++    compressed = torch.randn(num_blocks, INDEX_DIM, device="cuda").to(
++        torch.float8_e4m3fn
++    )
++    return dict(
++        mapping=mapping,
++        compressed=compressed,
++        row_to_req=torch.arange(1, rows + 1, dtype=torch.int32, device="cuda"),
++        positions=torch.tensor(positions, dtype=torch.int32, device="cuda"),
++        index_q=torch.randn(rows, 4, INDEX_DIM, device="cuda").bfloat16(),
++        index_weights=torch.rand(rows, 4, device="cuda") + 0.1,
++    )
++
++
++def _select(inputs):
++    positions, row_to_req = inputs["positions"], inputs["row_to_req"]
++    rows = positions.numel()
++    score_width = -(-(int(positions.max()) + 1) // REGION)
++    use_deepselect = score_width > TOPK
++    if use_deepselect:
++        score_width = deepselect_score_width(score_width)
++    workspace = dict(
++        indexer_logits=torch.empty(rows, score_width, device="cuda"),
++        ids=torch.empty(rows, TOPK + 1, dtype=torch.int32, device="cuda"),
++        packed=torch.empty(rows, TOPK + 1, dtype=torch.int64, device="cuda"),
++        counts=torch.empty(rows, dtype=torch.int32, device="cuda"),
++        lengths=torch.empty(rows, dtype=torch.int32, device="cuda"),
++        topk_lengths=torch.where(row_to_req > 0, positions // REGION, 0).int(),
++        topk_ids=torch.empty(rows, TOPK, dtype=torch.int32, device="cuda"),
++    )
++    step5_dsa_select_blocks(
++        index_q=inputs["index_q"],
++        index_weights=inputs["index_weights"],
++        compressed_index_keys=inputs["compressed"]
++        .view(torch.uint8)
++        .view(-1, STEP5_PAGE_SIZE // REGION, 1, INDEX_DIM),
++        req_to_token=inputs["mapping"],
++        row_to_req=row_to_req,
++        positions=positions,
++        tiles=((0, rows),),
++        use_deepselect=use_deepselect,
++        **workspace,
++        topk_size=TOPK,
++        region_size=REGION,
++    )
++    return workspace
++
++
++def _expected_blocks(inputs, row):
++    position = int(inputs["positions"][row])
++    history = position // REGION
++    if history <= TOPK:
++        selected = list(range(history))
++    else:
++        mapping = inputs["mapping"][row + 1]
++        addresses = mapping[torch.arange(history, device="cuda") * REGION].long()
++        scores = ref.block_scores(
++            inputs["index_q"][row],
++            inputs["index_weights"][row],
++            inputs["compressed"][addresses // REGION],
++        )
++        selected = sorted(scores.topk(TOPK).indices.tolist())
++    return selected + [history]
++
++
++@pytest.mark.parametrize("positions", [[5, 100, 300], [100, 4100, 6000]])
++def test_selection_and_sparse_attention_match_reference(positions):
++    inputs = _selection_inputs(positions)
++    workspace = _select(inputs)
++    rows, heads, head_dim = len(positions), 16, 192
++    num_tokens = int(inputs["mapping"].max()) + 1
++    q = torch.randn(rows, heads, head_dim, device="cuda").bfloat16()
++    k_cache = torch.randn(num_tokens, 1, head_dim, device="cuda").bfloat16()
++    v_cache = torch.randn(num_tokens, 1, head_dim, device="cuda").bfloat16()
++    scale = head_dim**-0.5
++    out = step5_dsa_sparse_attention(
++        q,
++        k_cache,
++        v_cache,
++        packed=workspace["packed"],
++        counts=workspace["counts"],
++        lengths=workspace["lengths"],
++        out=torch.empty_like(q),
++        scale=scale,
++        region_size=REGION,
++    )
++    for row in range(rows):
++        expected = _expected_blocks(inputs, row)
++        count = int(workspace["counts"][row])
++        assert workspace["ids"][row, :count].tolist() == expected
++        position = int(inputs["positions"][row])
++        logical = torch.tensor(expected, device="cuda")[:, None] * REGION
++        logical = (logical + torch.arange(REGION, device="cuda")).flatten()
++        logical = logical[logical <= position]
++        slots = inputs["mapping"][row + 1, logical].long()
++        expected_out = ref.sparse_attention(
++            q[row], k_cache, v_cache, token_slots=slots, scale=scale
++        )
++        torch.testing.assert_close(out[row], expected_out, atol=2e-2, rtol=2e-2)
++
++
++def test_selection_is_deterministic():
++    inputs = _selection_inputs([100, 4100, 6000])
++    first = _select(inputs)
++    second = _select(inputs)
++    assert torch.equal(first["packed"], second["packed"])
++    assert torch.equal(first["counts"], second["counts"])
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))

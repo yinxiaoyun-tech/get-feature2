@@ -1,0 +1,1406 @@
+diff --git a/python/sglang/kernels/ops/diffusion/__init__.py b/python/sglang/kernels/ops/diffusion/__init__.py
+index b5486a6d..5ac095cf 100644
+--- a/python/sglang/kernels/ops/diffusion/__init__.py
++++ b/python/sglang/kernels/ops/diffusion/__init__.py
+@@ -37,6 +37,10 @@ _CUDA_SM90_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))})
+ _CUDA_SM100_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))})
+ _HIP = frozenset({CapabilityRequirement.HIP})
+ _CUDA_SM10X = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))})
++# Hopper (Gluon) and Blackwell datacenter kernels, nothing else.
++_CUDA_SM9X_SM10X = frozenset(
++    {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9))}
++)
+ 
+ # ---------------------------------------------------------------------------
+ # Registry inventory.  Metadata only -- registering imports neither torch nor a
+@@ -603,6 +607,18 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
+         "routing.group_limited_topk_triton:group_limited_topk",
+         _CUDA,
+     ),
++    (
++        "diffusion.magi2_route_tokens",
++        KernelBackend.TRITON,
++        "routing.magi2_route_triton:magi2_route_tokens",
++        _CUDA,
++    ),
++    (
++        "diffusion.magi2_moe_bf16_ranked",
++        KernelBackend.TRITON,
++        "gemm.magi2_moe_triton:magi2_moe_bf16_ranked",
++        _CUDA_SM9X_SM10X,
++    ),
+     (
+         "diffusion.usp_merge_heads",
+         KernelBackend.JIT,
+@@ -902,6 +918,8 @@ _EXPORTS: dict[str, str] = {
+     # MoE routing
+     "can_use_group_limited_topk": "routing.group_limited_topk_triton",
+     "group_limited_topk": "routing.group_limited_topk_triton",
++    "magi2_route_tokens": "routing.magi2_route_triton",
++    "magi2_split_bf16x3": "routing.magi2_route_triton",
+     # GEMMs with fused epilogues
+     "flux3_clustered_fp8_linear": "gemm.flux3_fp8_prims_ts",
+     "flux3_clustered_fp8_qkv_qknorm_rope": "gemm.flux3_fp8_prims_ts",
+@@ -914,6 +932,8 @@ _EXPORTS: dict[str, str] = {
+     "flux3_nvfp4_linear_swiglu_fp4": "gemm.flux3_nvfp4_prims_ts",
+     "flux3_nvfp4_qkv_qknorm_rope": "gemm.flux3_nvfp4_prims_ts",
+     "quantize_flux3_nvfp4_activation": "gemm.flux3_nvfp4_prims_ts",
++    "magi2_moe_bf16_ranked": "gemm.magi2_moe_triton",
++    "magi2_moe_ranked_supported": "gemm.magi2_moe_triton",
+     # Data movement: bitwise identical to the aten chains they replace
+     "can_use_fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
+     "fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
+diff --git a/python/sglang/kernels/ops/diffusion/gemm/magi2_moe_triton.py b/python/sglang/kernels/ops/diffusion/gemm/magi2_moe_triton.py
+new file mode 100644
+index 00000000..f4c30fd9
+--- /dev/null
++++ b/python/sglang/kernels/ops/diffusion/gemm/magi2_moe_triton.py
+@@ -0,0 +1,737 @@
++# SPDX-License-Identifier: Apache-2.0
++"""MAGI-2 multi-head MoE grouped GEMMs on a block-aligned contiguous layout.
++
++Scatter token rows into expert-sorted 128-row blocks, up GEMM with swiglu7 in
++its epilogue, down GEMM, then a weighted fp32 combine. The GEMMs are persistent
++with the tile and K loops flattened: K is only head_dim (256), so a tile has two
++K steps and a one-tile-per-CTA grid cannot overlap loads with math.
++
++Coverage: bf16 tokens and weights, head_dim a multiple of 64 and at most 256,
++2 * intermediate a multiple of 256. The up GEMM runs as a Gluon ping-pong kernel
++on sm90 and as a warp-specialized Triton kernel on sm100; other architectures
++are not supported (``magi2_moe_ranked_supported``). Operands are bf16 with fp32
++accumulation and swiglu7 on the fp32 accumulator; the sigmoid in swiglu7 is
++evaluated as ``0.5 * tanh.approx(z / 2) + 0.5`` (one MUFU op), whose ~2^-11
++error sits below the bf16 rounding of the intermediate activation.
++"""
++
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _combine_kernel(
++    y_ptr, pos_ptr, w_ptr, out_ptr, D: tl.constexpr, TOP_K: tl.constexpr
++):
++    row = tl.program_id(0).to(tl.int64)
++    d = tl.arange(0, D)
++    acc = tl.zeros([D], dtype=tl.float32)
++    for k in tl.static_range(TOP_K):
++        p = tl.load(pos_ptr + row * TOP_K + k).to(tl.int64)
++        w = tl.load(w_ptr + row * TOP_K + k)
++        acc += w * tl.load(y_ptr + p * D + d).to(tl.float32)
++    tl.store(out_ptr + row * D + d, acc.to(out_ptr.dtype.element_ty))
++
++
++def _alloc(size, alignment, stream):
++    return torch.empty(size, device="cuda", dtype=torch.int8)
++
++
++_NUM_SMS = None
++
++
++@triton.jit
++def _down_bf16_kernel(
++    h_ptr,
++    w_ptr,
++    blk_e_ptr,
++    npp_ptr,
++    y_ptr,
++    m_max,
++    num_w_rows,
++    NUM_SMS: tl.constexpr,
++    K: tl.constexpr,
++    N: tl.constexpr,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++    BK: tl.constexpr,
++):
++    start = tl.program_id(0)
++    NT: tl.constexpr = N // BN
++    KT: tl.constexpr = K // BK
++    tiles = (tl.load(npp_ptr) // BM) * NT
++    hd = tl.make_tensor_descriptor(
++        h_ptr, shape=[m_max, K], strides=[K, 1], block_shape=[BM, BK]
++    )
++    wd = tl.make_tensor_descriptor(
++        w_ptr, shape=[num_w_rows, K], strides=[K, 1], block_shape=[BN, BK]
++    )
++    yd = tl.make_tensor_descriptor(
++        y_ptr, shape=[m_max, N], strides=[N, 1], block_shape=[BM, BN]
++    )
++    acc = tl.zeros([BM, BN], dtype=tl.float32)
++    ki = -1
++    tile = start - NUM_SMS
++    pm = 0
++    pn = 0
++    e = 0
++    for _ in tl.range(0, tl.cdiv(tiles - start, NUM_SMS) * KT, flatten=True):
++        ki = tl.where(ki == KT - 1, 0, ki + 1)
++        if ki == 0:
++            tile += NUM_SMS
++            pm = tile // NT
++            pn = tile % NT
++            e = tl.maximum(tl.load(blk_e_ptr + pm), 0)
++        x = hd.load([pm * BM, ki * BK])
++        y = wd.load([e * N + pn * BN, ki * BK])
++        acc = tl.dot(x, y.T, acc)
++        if ki == KT - 1:
++            yd.store([pm * BM, pn * BN], acc.to(y_ptr.dtype.element_ty))
++            acc = tl.zeros([BM, BN], dtype=tl.float32)
++
++
++# Blackwell: the same two GEMMs as warp-specialized persistent loops, so a tile's
++# epilogue overlaps the next tile's loads and MMAs. The down GEMM keeps the K
++# steps and order of the kernel above, so it gives the same bits.
++# epilogue overlaps the next tile's loads and MMAs. Same K steps and order as the
++# kernels above, so the same bits.
++@triton.jit
++def _up_swiglu_bf16_ws_kernel(
++    a_ptr,
++    w_ptr,
++    blk_e_ptr,
++    npp_ptr,
++    h_ptr,
++    m_max,
++    num_w_rows,
++    alpha,
++    limit,
++    NUM_SMS: tl.constexpr,
++    K: tl.constexpr,
++    N2: tl.constexpr,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++    BK: tl.constexpr,
++    TANH: tl.constexpr = False,
++):
++    start = tl.program_id(0)
++    NT: tl.constexpr = N2 // BN
++    tiles = (tl.load(npp_ptr) // BM) * NT
++    ad = tl.make_tensor_descriptor(
++        a_ptr, shape=[m_max, K], strides=[K, 1], block_shape=[BM, BK]
++    )
++    wd = tl.make_tensor_descriptor(
++        w_ptr, shape=[num_w_rows, K], strides=[K, 1], block_shape=[BN, BK]
++    )
++    hd = tl.make_tensor_descriptor(
++        h_ptr, shape=[m_max, N2 // 2], strides=[N2 // 2, 1], block_shape=[BM, BN // 2]
++    )
++    for tile in tl.range(start, tiles, NUM_SMS, flatten=True, warp_specialize=True):
++        pm = tile // NT
++        pn = tile % NT
++        e = tl.maximum(tl.load(blk_e_ptr + pm), 0)
++        acc = tl.zeros([BM, BN], dtype=tl.float32)
++        for ki in range(K // BK):
++            acc = tl.dot(
++                ad.load([pm * BM, ki * BK]), wd.load([e * N2 + pn * BN, ki * BK]).T, acc
++            )
++        g, u = tl.split(tl.reshape(acc, (BM, BN // 2, 2)))
++        g = tl.minimum(g, limit)
++        u = tl.minimum(tl.maximum(u, -limit), limit)
++        if TANH:
++            half = 0.5 * g
++            th = tl.inline_asm_elementwise(
++                "tanh.approx.f32 $0, $1;",
++                "=r,r",
++                [alpha * half],
++                dtype=tl.float32,
++                is_pure=True,
++                pack=1,
++            )
++            hv = (half * th + half) * (u + 1.0)
++        else:
++            hv = g * tl.sigmoid(alpha * g) * (u + 1.0)
++        hd.store([pm * BM, pn * (BN // 2)], hv.to(h_ptr.dtype.element_ty))
++
++
++@triton.jit
++def _down_bf16_ws_kernel(
++    h_ptr,
++    w_ptr,
++    blk_e_ptr,
++    npp_ptr,
++    y_ptr,
++    m_max,
++    num_w_rows,
++    NUM_SMS: tl.constexpr,
++    K: tl.constexpr,
++    N: tl.constexpr,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++    BK: tl.constexpr,
++):
++    start = tl.program_id(0)
++    NT: tl.constexpr = N // BN
++    tiles = (tl.load(npp_ptr) // BM) * NT
++    hd = tl.make_tensor_descriptor(
++        h_ptr, shape=[m_max, K], strides=[K, 1], block_shape=[BM, BK]
++    )
++    wd = tl.make_tensor_descriptor(
++        w_ptr, shape=[num_w_rows, K], strides=[K, 1], block_shape=[BN, BK]
++    )
++    yd = tl.make_tensor_descriptor(
++        y_ptr, shape=[m_max, N], strides=[N, 1], block_shape=[BM, BN]
++    )
++    for tile in tl.range(start, tiles, NUM_SMS, flatten=True, warp_specialize=True):
++        pm = tile // NT
++        pn = tile % NT
++        e = tl.maximum(tl.load(blk_e_ptr + pm), 0)
++        acc = tl.zeros([BM, BN], dtype=tl.float32)
++        for ki in range(K // BK):
++            acc = tl.dot(
++                hd.load([pm * BM, ki * BK]), wd.load([e * N + pn * BN, ki * BK]).T, acc
++            )
++        yd.store([pm * BM, pn * BN], acc.to(y_ptr.dtype.element_ty))
++
++
++# --------------------------------------------------------------------------- #
++# Hopper up GEMM in Gluon: warp-specialized ping-pong. K is only head_dim, so a
++# tile's MMAs are short and the swiglu7 epilogue (one MUFU op per output) costs
++# a large share of the Triton kernel. Here a CTA keeps one 128-row expert block
++# of A in shared memory for all its N tiles; two consumer warpgroups take
++# alternate 128-wide N tiles, so one runs its epilogue while the other's MMAs
++# run, and a one-warp producer streams the weight tiles. Same operands, same
++# fp32 accumulation order per K step and the same epilogue math as the sm100
++# kernel.
++# --------------------------------------------------------------------------- #
++try:
++    from triton.experimental import gluon
++    from triton.experimental.gluon import language as gl
++    from triton.experimental.gluon.language.nvidia.hopper import (
++        fence_async_shared,
++        mbarrier,
++        tma,
++        warpgroup_mma,
++        warpgroup_mma_wait,
++    )
++    from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
++
++    _HAS_GLUON = True
++except ImportError:  # older Triton
++    _HAS_GLUON = False
++
++if _HAS_GLUON:
++
++    @gluon.jit
++    def _gl_up_load(
++        a_desc,
++        w_desc,
++        blk_e_ptr,
++        npp_ptr,
++        a_smem,
++        b_smem,
++        a_ready,
++        a_empty,
++        b_ready,
++        b_empty,
++        NUM_SMS: gl.constexpr,
++        N2: gl.constexpr,
++        BM: gl.constexpr,
++        BN: gl.constexpr,
++        BK: gl.constexpr,
++        KT: gl.constexpr,
++        S: gl.constexpr,
++    ):
++        nblk = gl.load(npp_ptr) // BM
++        NT: gl.constexpr = N2 // BN
++        bi = 0
++        it = 0
++        for pm in range(gl.program_id(0), nblk, NUM_SMS):
++            # The A block is reloaded once both consumers are done with all its N tiles.
++            mbarrier.wait(a_empty, (bi & 1) ^ 1)
++            mbarrier.expect(a_ready, KT * a_desc.block_type.nbytes)
++            for ki in gl.static_range(KT):
++                tma.async_load(a_desc, [pm * BM, ki * BK], a_ready, a_smem.index(ki))
++            e = gl.maximum(gl.load(blk_e_ptr + pm), 0)
++            for pn in range(NT):
++                for ki in gl.static_range(KT):
++                    s = it % S
++                    mbarrier.wait(b_empty.index(s), ((it // S) & 1) ^ 1)
++                    mbarrier.expect(b_ready.index(s), w_desc.block_type.nbytes)
++                    tma.async_load(
++                        w_desc,
++                        [e * N2 + pn * BN, ki * BK],
++                        b_ready.index(s),
++                        b_smem.index(s),
++                    )
++                    it += 1
++            bi += 1
++
++    @gluon.jit
++    def _gl_up_mma(
++        h_desc,
++        npp_ptr,
++        a_smem,
++        b_smem,
++        epi_smem,
++        a_ready,
++        a_empty,
++        b_ready,
++        b_empty,
++        turn,
++        alpha,
++        limit,
++        CID: gl.constexpr,
++        NUM_SMS: gl.constexpr,
++        N2: gl.constexpr,
++        BM: gl.constexpr,
++        BN: gl.constexpr,
++        KT: gl.constexpr,
++        S: gl.constexpr,
++    ):
++        nblk = gl.load(npp_ptr) // BM
++        NT: gl.constexpr = N2 // BN
++        mma_layout: gl.constexpr = gl.NVMMADistributedLayout(
++            version=[3, 0], warps_per_cta=[4, 1], instr_shape=[16, BN, 16]
++        )
++        epi = epi_smem.index(CID)
++        bi = 0
++        tc = 0
++        for pm in range(gl.program_id(0), nblk, NUM_SMS):
++            mbarrier.wait(a_ready, bi & 1)
++            for pn in range(CID, NT, 2):
++                it = (bi * NT + pn) * KT
++                # Consumers issue their MMAs in turn, so their epilogues interleave.
++                mbarrier.wait(turn.index(CID), tc & 1)
++                acc = gl.zeros([BM, BN], gl.float32, mma_layout)
++                for ki in gl.static_range(KT):
++                    s = (it + ki) % S
++                    mbarrier.wait(b_ready.index(s), ((it + ki) // S) & 1)
++                    acc = warpgroup_mma(
++                        a_smem.index(ki),
++                        b_smem.index(s).permute((1, 0)),
++                        acc,
++                        is_async=True,
++                    )
++                    acc = warpgroup_mma_wait(1, deps=[acc])
++                    if ki > 0:
++                        mbarrier.arrive(b_empty.index((it + ki - 1) % S))
++                mbarrier.arrive(turn.index(1 - CID))
++                acc = warpgroup_mma_wait(0, deps=[acc])
++                mbarrier.arrive(b_empty.index((it + KT - 1) % S))
++                tc += 1
++                g, u = gl.split(gl.reshape(acc, [BM, BN // 2, 2]))
++                g = gl.minimum(g, limit)
++                u = gl.minimum(gl.maximum(u, -limit), limit)
++                half = 0.5 * g
++                th = gl.inline_asm_elementwise(
++                    "tanh.approx.f32 $0, $1;",
++                    "=r,r",
++                    [alpha * half],
++                    dtype=gl.float32,
++                    is_pure=True,
++                    pack=1,
++                )
++                hv = ((half * th + half) * (u + 1.0)).to(gl.bfloat16)
++                tma.store_wait(0)
++                epi.store(hv)
++                fence_async_shared()
++                tma.async_store(h_desc, [pm * BM, pn * (BN // 2)], epi)
++            mbarrier.arrive(a_empty)
++            bi += 1
++        tma.store_wait(0)
++
++    @gluon.jit
++    def _gl_up_swiglu_kernel(
++        a_desc,
++        w_desc,
++        h_desc,
++        blk_e_ptr,
++        npp_ptr,
++        alpha,
++        limit,
++        NUM_SMS: gl.constexpr,
++        N2: gl.constexpr,
++        BM: gl.constexpr,
++        BN: gl.constexpr,
++        BK: gl.constexpr,
++        KT: gl.constexpr,
++        S: gl.constexpr,
++    ):
++        a_smem = gl.allocate_shared_memory(gl.bfloat16, [KT, BM, BK], a_desc.layout)
++        b_smem = gl.allocate_shared_memory(gl.bfloat16, [S, BN, BK], w_desc.layout)
++        epi_smem = gl.allocate_shared_memory(
++            gl.bfloat16, [2, BM, BN // 2], h_desc.layout
++        )
++        a_ready = mbarrier.allocate_mbarrier()
++        a_empty = mbarrier.allocate_mbarrier()
++        b_ready = mbarrier.allocate_mbarrier(batch=S)
++        b_empty = mbarrier.allocate_mbarrier(batch=S)
++        turn = mbarrier.allocate_mbarrier(batch=2)
++        mbarrier.init(a_ready, count=1)
++        mbarrier.init(a_empty, count=2)
++        for i in gl.static_range(2):
++            mbarrier.init(turn.index(i), count=1)
++        for i in gl.static_range(S):
++            mbarrier.init(b_ready.index(i), count=1)
++            mbarrier.init(b_empty.index(i), count=1)
++        mbarrier.arrive(turn.index(0))
++        gl.warp_specialize(
++            [
++                (
++                    _gl_up_mma,
++                    (
++                        h_desc,
++                        npp_ptr,
++                        a_smem,
++                        b_smem,
++                        epi_smem,
++                        a_ready,
++                        a_empty,
++                        b_ready,
++                        b_empty,
++                        turn,
++                        alpha,
++                        limit,
++                        0,
++                        NUM_SMS,
++                        N2,
++                        BM,
++                        BN,
++                        KT,
++                        S,
++                    ),
++                ),
++                (
++                    _gl_up_mma,
++                    (
++                        h_desc,
++                        npp_ptr,
++                        a_smem,
++                        b_smem,
++                        epi_smem,
++                        a_ready,
++                        a_empty,
++                        b_ready,
++                        b_empty,
++                        turn,
++                        alpha,
++                        limit,
++                        1,
++                        NUM_SMS,
++                        N2,
++                        BM,
++                        BN,
++                        KT,
++                        S,
++                    ),
++                ),
++                (
++                    _gl_up_load,
++                    (
++                        a_desc,
++                        w_desc,
++                        blk_e_ptr,
++                        npp_ptr,
++                        a_smem,
++                        b_smem,
++                        a_ready,
++                        a_empty,
++                        b_ready,
++                        b_empty,
++                        NUM_SMS,
++                        N2,
++                        BM,
++                        BN,
++                        BK,
++                        KT,
++                        S,
++                    ),
++                ),
++            ],
++            [4, 1],
++            [232, 40],
++        )
++
++
++_GL_BN, _GL_BK, _GL_STAGES = 128, 64, 8
++
++
++def _gluon_up_ok(a, w13, bm):
++    k, n2 = a.shape[1], w13.shape[1]
++    return (
++        _HAS_GLUON
++        and bm == 128
++        and a.is_cuda
++        and torch.cuda.get_device_capability(a.device)[0] == 9
++        # A block resident: K // 64 tiles of 16 KB next to a 128 KB weight ring.
++        and k % _GL_BK == 0
++        and k <= 256
++        and n2 % (2 * _GL_BN) == 0
++    )
++
++
++def _gluon_up(a, w13, blk_e, npp, h, alpha, limit, bm):
++    k, n2 = a.shape[1], w13.shape[1]
++    lay = gl.NVMMASharedLayout.get_default_for
++    ad = TensorDescriptor.from_tensor(a, [bm, _GL_BK], lay([bm, _GL_BK], gl.bfloat16))
++    wd = TensorDescriptor.from_tensor(
++        w13.view(-1, k), [_GL_BN, _GL_BK], lay([_GL_BN, _GL_BK], gl.bfloat16)
++    )
++    hd = TensorDescriptor.from_tensor(
++        h, [bm, _GL_BN // 2], lay([bm, _GL_BN // 2], gl.bfloat16)
++    )
++    _gl_up_swiglu_kernel[(_NUM_SMS,)](
++        ad,
++        wd,
++        hd,
++        blk_e,
++        npp,
++        alpha,
++        limit,
++        NUM_SMS=_NUM_SMS,
++        N2=n2,
++        BM=bm,
++        BN=_GL_BN,
++        BK=_GL_BK,
++        KT=k // _GL_BK,
++        S=_GL_STAGES,
++        num_warps=4,
++    )
++
++
++@triton.jit
++def _align_scan_kernel(
++    cnt_ptr, off_ptr, npp_ptr, E, BM: tl.constexpr, BLOCK: tl.constexpr
++):
++    e = tl.arange(0, BLOCK)
++    c = tl.load(cnt_ptr + e, mask=e < E, other=0)
++    p = (c + BM - 1) // BM * BM
++    incl = tl.cumsum(p, 0)
++    tl.store(off_ptr + e, incl - p, mask=e < E)
++    tl.store(npp_ptr, tl.sum(p, 0))
++
++
++@triton.jit
++def _scatter_bf16_kernel(
++    tok_ptr,
++    ids_ptr,
++    rank_ptr,
++    off_ptr,
++    a_ptr,
++    pos_ptr,
++    blk_e_ptr,
++    n_rows,
++    D: tl.constexpr,
++    TOP_K: tl.constexpr,
++    BM: tl.constexpr,
++    R: tl.constexpr,
++):
++    r = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
++    rm = r < n_rows
++    d = tl.arange(0, D)
++    x = tl.load(tok_ptr + r[:, None] * D + d[None, :], mask=rm[:, None])
++    for k in tl.static_range(TOP_K):
++        e = tl.load(ids_ptr + r * TOP_K + k, mask=rm, other=0)
++        rk = tl.load(rank_ptr + r * TOP_K + k, mask=rm, other=0)
++        dest = tl.load(off_ptr + e, mask=rm, other=0) + rk
++        tl.store(
++            a_ptr + dest.to(tl.int64)[:, None] * D + d[None, :], x, mask=rm[:, None]
++        )
++        tl.store(pos_ptr + r * TOP_K + k, dest, mask=rm)
++        # Every block of an expert starts at a rank divisible by BM.
++        tl.store(blk_e_ptr + dest // BM, e.to(tl.int32), mask=rm & (rk % BM == 0))
++
++
++def _init_sms(dev):
++    global _NUM_SMS
++    triton.set_allocator(_alloc)
++    if _NUM_SMS is None:
++        _NUM_SMS = torch.cuda.get_device_properties(dev).multi_processor_count
++
++
++def magi2_moe_ranked_supported(
++    device: torch.device, head_dim: int, intermediate_size: int
++) -> bool:
++    """Whether ``magi2_moe_bf16_ranked`` has an up GEMM for this device and shape:
++    the Gluon kernel on sm90 or the warp-specialized kernel on sm100."""
++    if (
++        device.type != "cuda"
++        or head_dim % 64
++        or head_dim > 256
++        or (2 * intermediate_size) % 256
++    ):
++        return False
++    major = torch.cuda.get_device_capability(device)[0]
++    return (major == 9 and _HAS_GLUON) or major == 10
++
++
++def _grouped_experts(
++    a,
++    blk_e,
++    npp,
++    pos,
++    topk_weights,
++    w13,
++    w2,
++    n,
++    out_dtype,
++    alpha,
++    limit,
++    bm,
++    dn_bn,
++    dn_bk,
++    dn_cfg,
++):
++    m_max, d = a.shape
++    top_k = topk_weights.shape[1]
++    n2, inter = w13.shape[1], w13.shape[1] // 2
++    # The tile loops floor-divide with no masking: a remainder would leave h or y
++    # partly unwritten.
++    if n2 % 256 or d % 64 or inter % dn_bk or d % min(dn_bn, d):
++        raise ValueError(
++            f"MAGI-2 grouped GEMMs need 2*inter ({n2}) % 256, head_dim ({d}) % 64, "
++            f"inter ({inter}) % {dn_bk} and head_dim % {min(dn_bn, d)} to be 0"
++        )
++    dev = a.device
++    h = torch.empty((m_max, inter), dtype=torch.bfloat16, device=dev)
++    major = torch.cuda.get_device_capability(dev)[0]
++    if major == 9 and _gluon_up_ok(a, w13, bm):
++        _gluon_up(a, w13.contiguous(), blk_e, npp, h, alpha, limit, bm)
++        down, down_cfg = _down_bf16_kernel, dn_cfg
++    elif major == 10:
++        # Tuned on B200 at the preview's shapes (4 warps; 4 and 3 stages).
++        _up_swiglu_bf16_ws_kernel[(_NUM_SMS,)](
++            a,
++            w13,
++            blk_e,
++            npp,
++            h,
++            m_max,
++            w13.shape[0] * n2,
++            alpha,
++            limit,
++            NUM_SMS=_NUM_SMS,
++            K=d,
++            N2=n2,
++            BM=bm,
++            BN=256,
++            BK=min(64, d),
++            TANH=True,
++            num_warps=4,
++            num_stages=4,
++        )
++        down, down_cfg = _down_bf16_ws_kernel, (4, 3)
++    else:
++        raise ValueError(
++            "magi2_moe_bf16_ranked runs on sm90 with Gluon or on sm100; "
++            "check magi2_moe_ranked_supported first"
++        )
++    y = torch.empty((m_max, d), dtype=torch.bfloat16, device=dev)
++    down[(_NUM_SMS,)](
++        h,
++        w2,
++        blk_e,
++        npp,
++        y,
++        m_max,
++        w2.shape[0] * d,
++        NUM_SMS=_NUM_SMS,
++        K=inter,
++        N=d,
++        BM=bm,
++        BN=min(dn_bn, d),
++        BK=dn_bk,
++        num_warps=down_cfg[0],
++        num_stages=down_cfg[1],
++    )
++    out = torch.empty((n, d), dtype=out_dtype, device=dev)
++    _combine_kernel[(n,)](
++        y, pos, topk_weights.float().contiguous(), out, D=d, TOP_K=top_k
++    )
++    return out
++
++
++def magi2_moe_bf16_ranked(
++    tokens,
++    topk_ids,
++    ranks,
++    counts,
++    topk_weights,
++    w13,
++    w2,
++    alpha,
++    limit,
++    bm=128,
++    dn_bn=256,
++    dn_bk=64,
++    dn_cfg=(8, 3),
++):
++    """Routed experts for ids that ``magi2_route_tokens(..., with_ranks=True)``
++    already histogrammed: one scan gives the block offsets and one scatter writes
++    each token row to its slots, so no align, sort or gather kernel runs and any
++    expert count works. ``tokens`` [T, D] bf16, ``topk_ids`` / ``ranks`` [T, k]
++    int32, ``counts`` [E] int32, ``w13`` [E, 2I, D] with gate and up rows
++    interleaved, ``w2`` [E, D, I]. Padding rows of the GEMM operands stay
++    uninitialized; nothing reads their results."""
++    a, blk_e, npp, pos = _ranked_permute(tokens, topk_ids, ranks, counts, bm)
++    return _grouped_experts(
++        a,
++        blk_e,
++        npp,
++        pos,
++        topk_weights,
++        w13,
++        w2,
++        tokens.shape[0],
++        tokens.dtype,
++        alpha,
++        limit,
++        bm,
++        dn_bn,
++        dn_bk,
++        dn_cfg,
++    )
++
++
++def _ranked_permute(tokens, topk_ids, ranks, counts, bm):
++    _init_sms(tokens.device)
++    n, d = tokens.shape
++    top_k = topk_ids.shape[1]
++    num_experts = counts.numel()
++    dev = tokens.device
++    m_max = triton.cdiv(n * top_k + num_experts * (bm - 1), bm) * bm
++    off = torch.empty((num_experts,), dtype=torch.int32, device=dev)
++    npp = torch.empty((1,), dtype=torch.int32, device=dev)
++    _align_scan_kernel[(1,)](
++        counts,
++        off,
++        npp,
++        num_experts,
++        BM=bm,
++        BLOCK=triton.next_power_of_2(num_experts),
++        num_warps=8,
++    )
++    a = torch.empty((m_max, d), dtype=torch.bfloat16, device=dev)
++    pos = torch.empty((n * top_k,), dtype=torch.int32, device=dev)
++    blk_e = torch.empty((m_max // bm,), dtype=torch.int32, device=dev)
++    R = 16
++    _scatter_bf16_kernel[(triton.cdiv(n, R),)](
++        tokens.contiguous(),
++        topk_ids,
++        ranks,
++        off,
++        a,
++        pos,
++        blk_e,
++        n,
++        D=d,
++        TOP_K=top_k,
++        BM=bm,
++        R=R,
++        num_warps=4,
++    )
++    return a, blk_e, npp, pos
+diff --git a/python/sglang/kernels/ops/diffusion/routing/magi2_route_triton.py b/python/sglang/kernels/ops/diffusion/routing/magi2_route_triton.py
+new file mode 100644
+index 00000000..3fa0b59a
+--- /dev/null
++++ b/python/sglang/kernels/ops/diffusion/routing/magi2_route_triton.py
+@@ -0,0 +1,168 @@
++# SPDX-License-Identifier: Apache-2.0
++"""MAGI-2 multi-head MoE routing: the gate GEMM fused with sigmoid top-k
++selection (expert bias steers selection only), L1-normalized weights, and the
++per-expert histogram the grouped expert GEMMs sort by."""
++
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++
++
++def magi2_split_bf16x3(w):
++    """fp32 [..] -> bf16 [3, ..] with w == hi + mid + lo to fp32 precision."""
++    w = w.float()
++    hi = w.bfloat16()
++    r = w - hi.float()
++    mid = r.bfloat16()
++    lo = (r - mid.float()).bfloat16()
++    return torch.stack([hi, mid, lo]).contiguous()
++
++
++# --------------------------------------------------------------------------- #
++# Fused router: the bf16 tokens [T, H, D] against the fp32 gate [H*E, D] split
++# into three bf16 terms, so the dot runs on tensor cores at fp32 precision (no
++# TF32), then sigmoid, +bias for selection, top-k, gather, L1 norm and scale on
++# the tile in registers, so logits never reach memory.
++# --------------------------------------------------------------------------- #
++@triton.jit
++def _route_tokens_kernel(
++    tok_ptr,
++    gate_ptr,
++    bias_ptr,
++    ids_ptr,
++    w_ptr,
++    cnt_ptr,
++    rank_ptr,
++    tokens,
++    heads,
++    route_scale,
++    norm_eps,
++    D: tl.constexpr,
++    E: tl.constexpr,
++    TOP_K: tl.constexpr,
++    NORM: tl.constexpr,
++    BT: tl.constexpr,
++    BD: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    GSTRIDE: tl.constexpr,
++    RANK: tl.constexpr = False,
++):
++    head = tl.program_id(0).to(tl.int64)
++    t = tl.program_id(1).to(tl.int64) * BT + tl.arange(0, BT)
++    tmask = t < tokens
++    e = tl.arange(0, E)
++    dd = tl.arange(0, BD)
++    acc = tl.zeros([BT, E], dtype=tl.float32)
++    for d0 in tl.static_range(0, D, BD):
++        x = tl.load(
++            tok_ptr + (t[:, None] * heads + head) * D + d0 + dd[None, :],
++            mask=tmask[:, None],
++            other=0.0,
++        )
++        off = (head * E + e[None, :]) * D + d0 + dd[:, None]
++        # fp32 gate as three bf16 terms (8 + 8 + 8 mantissa bits): bf16 tokens are
++        # exact, each product is exact in the fp32 accumulator.
++        acc = tl.dot(x, tl.load(gate_ptr + off), acc)
++        acc = tl.dot(x, tl.load(gate_ptr + GSTRIDE + off), acc)
++        acc = tl.dot(x, tl.load(gate_ptr + 2 * GSTRIDE + off), acc)
++    score = tl.sigmoid(acc)
++    bias = tl.load(bias_ptr + head * E + e)
++    biased = score + bias[None, :]
++    kk = tl.arange(0, BLOCK_K)
++    sel_ids = tl.zeros([BT, BLOCK_K], dtype=tl.int32)
++    sel_w = tl.zeros([BT, BLOCK_K], dtype=tl.float32)
++    for k in tl.static_range(TOP_K):
++        best = tl.max(biased, axis=1)
++        idx = tl.min(tl.where(biased == best[:, None], e[None, :], E), axis=1)
++        hit = e[None, :] == idx[:, None]
++        wk = tl.sum(tl.where(hit, score, 0.0), axis=1)
++        sel_ids = tl.where(kk[None, :] == k, idx[:, None], sel_ids)
++        sel_w = tl.where(kk[None, :] == k, wk[:, None], sel_w)
++        biased = tl.where(hit, float("-inf"), biased)
++        if RANK:
++            # Histogram for the MoE sort: the slot takes a distinct position in its expert.
++            rank = tl.atomic_add(cnt_ptr + head * E + idx, 1, mask=tmask, sem="relaxed")
++            tl.store(rank_ptr + (t * heads + head) * TOP_K + k, rank, mask=tmask)
++    if NORM:
++        total = tl.sum(tl.abs(sel_w), axis=1)
++        sel_w = sel_w / tl.maximum(total, norm_eps)[:, None]
++    sel_w = sel_w * route_scale
++    row = t * heads + head
++    m = tmask[:, None] & (kk[None, :] < TOP_K)
++    tl.store(
++        ids_ptr + row[:, None] * TOP_K + kk[None, :],
++        (sel_ids + (head * E).to(tl.int32)).to(ids_ptr.dtype.element_ty),
++        mask=m,
++    )
++    tl.store(w_ptr + row[:, None] * TOP_K + kk[None, :], sel_w, mask=m)
++
++
++def magi2_route_tokens(
++    tokens,
++    gate3,
++    expert_bias,
++    top_k,
++    route_scale,
++    route_norm,
++    norm_eps,
++    ids_dtype=torch.int64,
++    with_ranks=False,
++):
++    """``tokens`` [T, H, D] bf16; ``gate3`` = ``magi2_split_bf16x3(gate)`` of the fp32
++    [H * E, D] gate. Returns token-major [T * H, k], or None for non-bf16 tokens.
++
++    ``with_ranks`` also returns int32 ``ranks`` [T * H, k] and ``counts`` [H * E]:
++    the per-expert histogram, and for each slot a distinct position below its
++    expert's count (atomic order, so not deterministic; the output of
++    ``magi2_moe_bf16_ranked`` does not depend on it)."""
++    num_tokens, heads, dim = tokens.shape
++    experts = gate3.shape[1] // heads
++    tokens = tokens.contiguous()
++    if tokens.dtype != torch.bfloat16:
++        return None  # the split below is exact only for bf16 tokens
++    if dim % 64 or experts < 16 or experts & (experts - 1):
++        return None  # 64-wide unmasked D steps; tl.arange over a power-of-2 E
++    ids = torch.empty(
++        (num_tokens * heads, top_k), dtype=ids_dtype, device=tokens.device
++    )
++    weights = torch.empty(
++        (num_tokens * heads, top_k), dtype=torch.float32, device=tokens.device
++    )
++    if with_ranks:
++        counts = torch.zeros(
++            (heads * experts,), dtype=torch.int32, device=tokens.device
++        )
++        ranks = torch.empty(
++            (num_tokens * heads, top_k), dtype=torch.int32, device=tokens.device
++        )
++    else:
++        counts = ranks = ids
++    BT = 64
++    _route_tokens_kernel[(heads, triton.cdiv(num_tokens, BT))](
++        tokens,
++        gate3,
++        expert_bias,
++        ids,
++        weights,
++        counts,
++        ranks,
++        num_tokens,
++        heads,
++        route_scale,
++        norm_eps,
++        D=dim,
++        E=experts,
++        TOP_K=top_k,
++        NORM=route_norm and top_k > 1,
++        BT=BT,
++        BD=64,
++        BLOCK_K=triton.next_power_of_2(top_k),
++        GSTRIDE=gate3[0].numel(),
++        RANK=with_ranks,
++        num_warps=8,
++    )
++    if with_ranks:
++        return ids, weights, ranks, counts
++    return ids, weights
+diff --git a/python/sglang/multimodal_gen/runtime/models/dits/magi2_moe.py b/python/sglang/multimodal_gen/runtime/models/dits/magi2_moe.py
+index cb523a5a..80cbc2c9 100644
+--- a/python/sglang/multimodal_gen/runtime/models/dits/magi2_moe.py
++++ b/python/sglang/multimodal_gen/runtime/models/dits/magi2_moe.py
+@@ -7,6 +7,8 @@ import torch.distributed as dist
+ import torch.nn.functional as F
+ from torch import nn
+ 
++from sglang.multimodal_gen.runtime.managers.forward_context import request_allows
++
+ # gate * sigmoid(alpha * gate) * (up + 1), gate clamped above and up both ways;
+ # swiglu_no_interleaved_with_alpha_and_limit in the Triton runner.
+ SWIGLU7_ALPHA = 1.702
+@@ -21,6 +23,34 @@ ROUTE_NORM_EPS = 1e-12
+ MAX_KERNEL_EXPERTS = 1023
+ 
+ 
++def _tensor_key(t):
++    # Inference tensors carry no version counter (and cannot be mutated in place).
++    try:
++        version = t._version
++    except RuntimeError:
++        version = 0
++    return (t.data_ptr(), version, tuple(t.shape))
++
++
++class DerivedWeight:
++    """A weight derived from parameters, owned by the module that uses it.
++
++    Rebuilt whenever a source parameter's storage or version changes (reload,
++    offload round trip, in-place update), so it can never outlive its source.
++    """
++
++    def __init__(self) -> None:
++        self._key = None
++        self._value = None
++
++    def get(self, build, *sources):
++        key = tuple(_tensor_key(t) for t in sources)
++        if key != self._key:
++            self._value = build()
++            self._key = key
++        return self._value
++
++
+ class Magi2MultiHeadRouter(nn.Module):
+     """``gate`` is ``[num_heads * num_experts, head_dim]``; returned ids are flattened global ids."""
+ 
+@@ -53,6 +83,33 @@ class Magi2MultiHeadRouter(nn.Module):
+             torch.zeros(num_heads * num_experts, dtype=torch.float32),
+             persistent=True,
+         )
++        # bf16x3 split of the fp32 gate for the fused CUDA router.
++        self._gate_bf16x3 = DerivedWeight()
++
++    def route_ranked(self, tokens: torch.Tensor):
++        """Fused CUDA routing that also histograms the experts for the grouped
++        GEMMs: ``(ids int32, weights, ranks, counts)``, or None where it does not
++        apply. The gate GEMM runs at fp32 precision on bf16x3 terms."""
++        if not (
++            tokens.is_cuda
++            and tokens.dtype == torch.bfloat16
++            and self.score_func == "sigmoid"
++        ):
++            return None
++        from sglang.kernels.ops.diffusion import magi2_route_tokens, magi2_split_bf16x3
++
++        gate3 = self._gate_bf16x3.get(lambda: magi2_split_bf16x3(self.gate), self.gate)
++        return magi2_route_tokens(
++            tokens,
++            gate3,
++            self.expert_bias,
++            self.top_k,
++            self.route_scale,
++            self.route_norm,
++            ROUTE_NORM_EPS,
++            torch.int32,
++            with_ranks=True,
++        )
+ 
+     def forward(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+         """Rows are token-major so a later view collapses the head axis back into the hidden axis."""
+@@ -214,6 +271,24 @@ class Magi2MultiHeadExperts(nn.Module):
+             out[:, start:stop] = chunk.view(num_tokens, stop - start, self.head_dim)
+         return out.reshape(-1, self.head_dim)
+ 
++    def forward_ranked(self, tokens, topk_ids, topk_weights, ranks, counts):
++        """All local heads in one call on ids from ``route_ranked``: its histogram
++        replaces the align sort, so there is no expert-count limit and no head
++        chunking."""
++        from sglang.kernels.ops.diffusion import magi2_moe_bf16_ranked
++
++        return magi2_moe_bf16_ranked(
++            tokens.contiguous().bfloat16(),
++            topk_ids,
++            ranks,
++            counts,
++            topk_weights,
++            self.w13_weight.bfloat16(),
++            self.w2.bfloat16(),
++            SWIGLU7_ALPHA,
++            SWIGLU7_LIMIT,
++        ).type_as(tokens)
++
+ 
+ class Magi2MultiHeadMoE(nn.Module):
+     """A rank owns a contiguous run of whole heads, keeping top-k rank-local so no expert score crosses a rank."""
+@@ -273,12 +348,36 @@ class Magi2MultiHeadMoE(nn.Module):
+         num_tokens = hidden_states.shape[0]
+ 
+         owned = self._gather_owned_heads(hidden_states)
+-        topk_ids, topk_weights = self.router(owned)
+         flat = owned.reshape(-1, self.head_dim)
+-        out = self.experts(flat, topk_ids, topk_weights)
++        out = self._ranked_moe(owned, flat)
++        if out is None:
++            topk_ids, topk_weights = self.router(owned)
++            out = self.experts(flat, topk_ids, topk_weights)
+         out = out.view(owned.shape[0], self.local_num_heads, self.head_dim)
+         return self._scatter_owned_heads(out, num_tokens=num_tokens)
+ 
++    # Opaque to dynamo, like the experts: the router histogram is an atomic side
++    # output consumed by the expert sort.
++    @torch._dynamo.disable()
++    def _ranked_moe(
++        self, owned: torch.Tensor, flat: torch.Tensor
++    ) -> torch.Tensor | None:
++        """Fused routing and grouped expert GEMMs, or None for the unfused path.
++        Same math in bf16 with fp32 accumulation, but not the summation order of
++        ``fused_experts``, so only requests that allow lossless run it."""
++        if not (owned.is_cuda and request_allows("lossless")):
++            return None
++        from sglang.kernels.ops.diffusion import magi2_moe_ranked_supported
++
++        if not magi2_moe_ranked_supported(
++            owned.device, self.head_dim, self.experts.intermediate_size
++        ):
++            return None
++        routed = self.router.route_ranked(owned)
++        if routed is None:
++            return None
++        return self.experts.forward_ranked(flat, *routed)
++
+     def _gather_owned_heads(self, hidden_states: torch.Tensor) -> torch.Tensor:
+         """Trade the sequence shard for a head shard, giving ``[num_tokens * ep_size, local_num_heads, head_dim]``."""
+         heads = hidden_states.view(-1, self.num_heads, self.head_dim)
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/magi2/denoising.py b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/magi2/denoising.py
+index e8e89e86..c2ddae80 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/magi2/denoising.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/magi2/denoising.py
+@@ -8,6 +8,7 @@ import torch
+ from sglang.multimodal_gen.configs.sample.magi2 import MAGI2_REFINER_FPS
+ from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+ from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
++from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+ from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+@@ -276,7 +277,13 @@ class Magi2DenoisingStage(DenoisingStage):
+         _reject_unsupported_overrides(batch)
+         if self.refiner_only and not batch.extra["magi2_enable_refiner"]:
+             return batch
+-        with self._offload_for_torch_compile_warmup(batch):
++        # The request's quality tier reaches the DiT through the forward context.
++        with (
++            self._offload_for_torch_compile_warmup(batch),
++            set_forward_context(
++                current_timestep=0, attn_metadata=None, forward_batch=batch
++            ),
++        ):
+             return self._denoise(batch, server_args)
+ 
+     def _denoise(self, batch: Req, server_args: ServerArgs) -> Req:
+diff --git a/python/sglang/multimodal_gen/test/unit/test_magi2_moe_kernels.py b/python/sglang/multimodal_gen/test/unit/test_magi2_moe_kernels.py
+new file mode 100644
+index 00000000..b45927e9
+--- /dev/null
++++ b/python/sglang/multimodal_gen/test/unit/test_magi2_moe_kernels.py
+@@ -0,0 +1,258 @@
++# SPDX-License-Identifier: Apache-2.0
++"""MAGI-2 fused router and grouped expert GEMMs against torch references, and the
++request gate that decides which MoE path runs."""
++
++import unittest
++from types import SimpleNamespace
++from unittest import mock
++
++import torch
++
++from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
++from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
++    SWIGLU7_ALPHA,
++    SWIGLU7_LIMIT,
++    Magi2MultiHeadMoE,
++    Magi2MultiHeadRouter,
++)
++
++# Small problems, but each expert row is one real MoE head wide (3072 / 12).
++HEADS, EXPERTS, HEAD_DIM, INTER, TOP_K = 3, 16, 256, 384, 4
++
++
++def _ranked_supported(head_dim=HEAD_DIM, inter=INTER) -> bool:
++    if not torch.cuda.is_available():
++        return False
++    from sglang.kernels.ops.diffusion import magi2_moe_ranked_supported
++
++    return magi2_moe_ranked_supported(torch.device("cuda"), head_dim, inter)
++
++
++def _swiglu7(gate, up):
++    gate = gate.clamp(max=SWIGLU7_LIMIT)
++    up = up.clamp(-SWIGLU7_LIMIT, SWIGLU7_LIMIT)
++    return gate * torch.sigmoid(SWIGLU7_ALPHA * gate) * (up + 1)
++
++
++def moe_reference(tokens, ids, weights, w13, w2):
++    """fp32 per-expert loop; w13 rows interleave gate and up, as the module stores them."""
++    out = torch.zeros(
++        tokens.shape[0], w2.shape[1], dtype=torch.float32, device=tokens.device
++    )
++    x = tokens.float()
++    for e in ids.unique().tolist():
++        rows, slot = (ids == e).nonzero(as_tuple=True)
++        h = x[rows] @ w13[e].float().T
++        y = _swiglu7(h[:, 0::2], h[:, 1::2]) @ w2[e].float().T
++        out.index_add_(0, rows, y * weights[rows, slot, None].float())
++    return out
++
++
++def _problem(tokens, n_exp=HEADS * EXPERTS, d=HEAD_DIM, inter=INTER, k=TOP_K):
++    dev = torch.device("cuda")
++    g = torch.Generator(device=dev).manual_seed(0)
++    x = torch.randn(tokens, d, device=dev, generator=g).bfloat16()
++    w13 = (torch.randn(n_exp, 2 * inter, d, device=dev, generator=g) / 16).bfloat16()
++    w2 = (torch.randn(n_exp, d, inter, device=dev, generator=g) / 20).bfloat16()
++    ids = torch.stack(
++        [torch.randperm(n_exp, device=dev, generator=g)[:k] for _ in range(tokens)]
++    )
++    weights = torch.rand(tokens, k, device=dev, generator=g)
++    return x, ids, weights, w13, w2
++
++
++def _ranks(ids, num_experts, shuffle=False):
++    """A valid rank assignment: each slot a distinct position below its expert's
++    count. ``shuffle`` permutes them within each expert, as the router's atomics may."""
++    flat = ids.reshape(-1).long()
++    counts = torch.bincount(flat, minlength=num_experts)
++    order = torch.argsort(flat, stable=True)
++    start = torch.cumsum(counts, 0) - counts
++    ranks = torch.empty_like(flat)
++    ranks[order] = torch.arange(flat.numel(), device=ids.device) - start[flat[order]]
++    ranks = ranks.view(ids.shape)
++    if shuffle:
++        g = torch.Generator(device=ids.device).manual_seed(1)
++        for e in range(num_experts):
++            hit = ids == e
++            perm = torch.randperm(int(hit.sum()), device=ids.device, generator=g)
++            ranks[hit] = ranks[hit][perm]
++    return ranks.int(), counts.int()
++
++
++def _router(num_heads=HEADS, num_experts=EXPERTS, head_dim=HEAD_DIM):
++    router = Magi2MultiHeadRouter(
++        num_heads=num_heads,
++        num_experts=num_experts,
++        head_dim=head_dim,
++        top_k=TOP_K,
++        route_scale=2.5,
++    )
++    with torch.no_grad():
++        router.gate.normal_(std=0.05)
++        router.expert_bias.normal_(std=0.01)
++    return router
++
++
++@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
++class TestMagi2FusedRouter(unittest.TestCase):
++    def test_matches_the_torch_router(self):
++        router = _router().cuda()
++        tokens = torch.randn(1029, HEADS, HEAD_DIM, device="cuda").bfloat16()
++        ids, w = router(tokens)
++        r_ids, r_w, ranks, counts = router.route_ranked(tokens)
++        # Exact-fp32 gate GEMM on both sides: the same experts per row. The torch
++        # router's top-k is unsorted, so compare in expert order.
++        order, r_order = ids.argsort(-1), r_ids.long().argsort(-1)
++        self.assertTrue(
++            torch.equal(r_ids.long().gather(-1, r_order), ids.gather(-1, order))
++        )
++        torch.testing.assert_close(
++            r_w.gather(-1, r_order), w.gather(-1, order), rtol=1e-6, atol=1e-6
++        )
++        self.assertTrue(
++            torch.equal(
++                counts.long(),
++                torch.bincount(ids.view(-1), minlength=HEADS * EXPERTS),
++            )
++        )
++        # Per expert, the ranks are exactly 0..count-1 (slots in the fused order).
++        flat_ids = r_ids.view(-1).long()
++        key = flat_ids * flat_ids.numel() + ranks.view(-1).long()
++        self.assertEqual(key.unique().numel(), flat_ids.numel())
++        self.assertTrue(bool((ranks.view(-1).long() < counts.long()[flat_ids]).all()))
++
++    def test_declines_what_it_cannot_route(self):
++        router = _router().cuda()
++        tokens = torch.randn(9, HEADS, HEAD_DIM, device="cuda")
++        self.assertIsNone(router.route_ranked(tokens))  # fp32 tokens
++        self.assertIsNone(router.cpu().route_ranked(tokens.cpu().bfloat16()))
++
++
++@unittest.skipUnless(_ranked_supported(), "requires sm90 with Gluon or sm100")
++class TestMagi2MoeRanked(unittest.TestCase):
++    def _run(self, x, ids, w, w13, w2, shuffle=True):
++        from sglang.kernels.ops.diffusion import magi2_moe_bf16_ranked
++
++        ranks, counts = _ranks(ids, w13.shape[0], shuffle=shuffle)
++        got = magi2_moe_bf16_ranked(
++            x, ids.int(), ranks, counts, w, w13, w2, SWIGLU7_ALPHA, SWIGLU7_LIMIT
++        )
++        ref = moe_reference(x, ids, w, w13, w2)
++        return ((got.float() - ref).norm() / ref.norm()).item()
++
++    def test_matches_the_fp32_reference(self):
++        # fp32 accumulate; only the bf16 h between the GEMMs and the output round.
++        for tokens in (300, 1, 2000):
++            with self.subTest(tokens=tokens):
++                self.assertLess(self._run(*_problem(tokens)), 4e-3)
++
++    def test_rank_order_within_an_expert_does_not_change_the_bits(self):
++        from sglang.kernels.ops.diffusion import magi2_moe_bf16_ranked
++
++        x, ids, w, w13, w2 = _problem(300)
++        outs = []
++        for shuffle in (False, True):
++            ranks, counts = _ranks(ids, w13.shape[0], shuffle=shuffle)
++            outs.append(
++                magi2_moe_bf16_ranked(
++                    x,
++                    ids.int(),
++                    ranks,
++                    counts,
++                    w,
++                    w13,
++                    w2,
++                    SWIGLU7_ALPHA,
++                    SWIGLU7_LIMIT,
++                )
++            )
++        self.assertTrue(torch.equal(*outs))
++
++    def test_past_the_align_limit(self):
++        # 12 heads x 256 experts in one call; moe_align_block_size stops at 1023.
++        self.assertLess(
++            self._run(*_problem(600, n_exp=12 * 256, d=128, inter=128)), 4e-3
++        )
++
++    def test_head_dim_128(self):
++        self.assertLess(self._run(*_problem(900, n_exp=64, d=128, inter=256)), 4e-3)
++
++
++def _moe():
++    moe = Magi2MultiHeadMoE(
++        num_heads=HEADS,
++        num_experts=EXPERTS,
++        hidden_size=HEADS * HEAD_DIM,
++        intermediate_size=INTER,
++        top_k=TOP_K,
++        route_scale=2.5,
++    ).cuda()
++    with torch.no_grad():
++        moe.router.gate.normal_(std=0.05)
++        moe.router.expert_bias.normal_(std=0.01)
++        moe.experts.w13_weight.normal_(std=1 / 16)
++        moe.experts.w2.normal_(std=1 / 20)
++    moe = moe.to(torch.bfloat16)
++    moe.router.float()  # the gate and bias stay fp32, as the loader keeps them
++    return moe
++
++
++def _request(quality):
++    return SimpleNamespace(sampling_params=SimpleNamespace(quality=quality))
++
++
++@unittest.skipUnless(_ranked_supported(), "requires sm90 with Gluon or sm100")
++class TestMagi2MoeQualityGate(unittest.TestCase):
++    """The grouped GEMMs do not sum in the order of ``fused_experts``, so only a
++    request that allows lossless may take them; anything else, including a call
++    with no request in sight, keeps the unfused path."""
++
++    def _path(self, moe, x, context):
++        unfused = torch.zeros(x.shape[0] * HEADS, HEAD_DIM, device="cuda").bfloat16()
++        with (
++            mock.patch.object(moe.experts, "forward", return_value=unfused) as fwd,
++            mock.patch.object(
++                moe.experts, "forward_ranked", wraps=moe.experts.forward_ranked
++            ) as ranked,
++        ):
++            if context is None:
++                moe(x)
++            else:
++                with set_forward_context(0, None, forward_batch=_request(context)):
++                    moe(x)
++        return ("ranked" if ranked.called else None), (
++            "unfused" if fwd.called else None
++        )
++
++    def test_paths_by_request(self):
++        moe = _moe()
++        x = torch.randn(64, HEADS * HEAD_DIM, device="cuda").bfloat16()
++        with torch.no_grad():
++            self.assertEqual(self._path(moe, x, None), (None, "unfused"))
++            self.assertEqual(self._path(moe, x, "exact"), (None, "unfused"))
++            self.assertEqual(self._path(moe, x, "lossless"), ("ranked", None))
++            self.assertEqual(self._path(moe, x, "high"), ("ranked", None))
++
++    def test_ranked_module_matches_the_reference(self):
++        moe = _moe()
++        x = torch.randn(517, HEADS * HEAD_DIM, device="cuda").bfloat16()
++        with (
++            torch.no_grad(),
++            set_forward_context(0, None, forward_batch=_request("lossless")),
++        ):
++            got = moe(x)
++            owned = x.view(-1, HEADS, HEAD_DIM)
++            ids, w = moe.router(owned)
++            ref = moe_reference(
++                owned.reshape(-1, HEAD_DIM),
++                ids,
++                w,
++                moe.experts.w13_weight,
++                moe.experts.w2,
++            ).view(-1, HEADS * HEAD_DIM)
++        self.assertLess(((got.float() - ref).norm() / ref.norm()).item(), 4e-3)
++
++
++if __name__ == "__main__":
++    unittest.main()
