@@ -1,0 +1,1278 @@
+diff --git a/docs/docs/advanced_features/quantization.mdx b/docs/docs/advanced_features/quantization.mdx
+index 628dba5b02f3..102d85f9f920 100644
+--- a/docs/docs/advanced_features/quantization.mdx
++++ b/docs/docs/advanced_features/quantization.mdx
+@@ -437,7 +437,12 @@ Several limitations currently affect offline quantized model loading in sglang,
+ 
+ 1. Mixed-bit Quantization Limitations
+ 
+-    Mixed-bit quantization is not fully supported. Due to vLLM's layer fusion (e.g., QKV fusion), applying different bit-widths to components within the same fused layer can lead to compatibility issues.
++    Mixed-bit quantization is not fully supported by the generic fused-layer
++    path. Due to vLLM's layer fusion (e.g., QKV fusion), applying different
++    bit-widths to components within the same fused layer can lead to
++    compatibility issues. The Intel AMX CPU path described below supports
++    per-layer mixed W4/W8/W16 when all components of a fused module use the
++    same width.
+ 
+ 
+ 2. Limited Support for Quantized MoE Models
+@@ -466,16 +471,54 @@ Several limitations currently affect offline quantized model loading in sglang,
+ 
+ - CPU serving
+ 
+-    With [SGLang installed for CPU](../hardware-platforms/cpu_server#installation), AutoRound INT4 checkpoints (both `auto_round:auto_gptq` and `auto_round:auto_awq` packing formats) can be served on Intel CPUs with AMX support:
++    With [SGLang installed for CPU](../hardware-platforms/cpu_server#installation), AutoRound checkpoints can be served on Intel CPUs with AMX support. The CPU backend supports:
++
++    - 4-bit and 8-bit INT checkpoints in `auto_round:auto_gptq` packing format.
++    - 4-bit INT checkpoints in `auto_round:auto_awq` packing format.
++    - Mixed-precision checkpoints that keep some decoder layers at 16-bit (BF16/FP16).
++
++    AMX executes every INT checkpoint with dynamic per-token INT8 activations:
++    4-bit weights use the W4A8 kernel and 8-bit weights use the W8A8 kernel.
++    SGLang logs this policy once at startup, including the `act_bits` and
++    `act_dynamic` values declared by the checkpoint.
++
++    For 8-bit layers, SGLang dequantizes AutoRound's group-wise weights and
++    requantizes them to per-channel INT8 at load time so they can use the
++    existing AMX W8A8 GEMM. W4 layers keep using the AMX W4A8 kernel, so mixed
++    checkpoints dispatch each layer to its declared precision. W8 remains the
++    higher-accuracy option; the load-time step adds one small additional
++    rounding. Exact group-scale W8 execution would require a separate
++    grouped-scale AMX kernel.
++
++    W4A16 checkpoint example (executed as W4A8 on AMX):
+ 
+     ```bash
+-    python3 -m sglang.launch_server \
++    sglang serve \
+         --model-path OPEA/Qwen2.5-0.5B-Instruct-int4-sym-inc \
+         --quantization auto-round \
+         --device cpu --trust-remote-code
+     ```
+ 
+-    The current SGLang CPU backend supports only 4-bit AutoRound checkpoints on Intel AMX. Other AutoRound bit-widths and non-AMX CPU backends are not supported by this path.
++    W8A16 checkpoint example (executed as W8A8 on AMX):
++
++    ```bash
++    sglang serve \
++        --model-path INCModel4/Phi-4-multimodal-instruct-W8A16-AutoRound \
++        --quantization auto-round \
++        --device cpu --dtype bfloat16 --trust-remote-code
++    ```
++
++    Mixed W4A16/W8A16 checkpoint example:
++
++    ```bash
++    sglang serve \
++        --model-path INCModel4/Phi-4-multimodal-instruct-W4A16-Mixed-AutoRound \
++        --quantization auto-round \
++        --device cpu --dtype bfloat16 --trust-remote-code
++    ```
++
++    Limitations: 8-bit AutoRound MoE experts, 8-bit AWQ, and non-AMX CPU
++    backends are not supported by this path.
+ 
+ 
+ #### Using [GPTQModel](https://github.com/ModelCloud/GPTQModel)
+diff --git a/python/sglang/srt/hardware_backend/cpu/quantization/gptq_kernels.py b/python/sglang/srt/hardware_backend/cpu/quantization/gptq_kernels.py
+index 310cf0a42c83..81f1fae317dc 100644
+--- a/python/sglang/srt/hardware_backend/cpu/quantization/gptq_kernels.py
++++ b/python/sglang/srt/hardware_backend/cpu/quantization/gptq_kernels.py
+@@ -18,11 +18,170 @@
+ __all__ = ["GPTQIntelAMXLinearKernel", "GPTQIntelAMXMoEKernel"]
+ 
+ 
++def _unpack_gptq_uint8(
++    qweight: torch.Tensor,
++    output_channels: int,
++    input_channels: int,
++    *,
++    packed_dim: int = 0,
++) -> torch.Tensor:
++    """Unpack a GPTQ ``bits=8`` tensor four uint8 values per int32.
++
++    ``qweight`` packs along the input dimension and ``qzeros`` packs along the
++    output dimension, so the caller selects the packed dimension explicitly.
++    """
++
++    shifts = torch.arange(0, 32, 8, dtype=torch.int32, device=qweight.device)
++    unpacked = (qweight.unsqueeze(-1) >> shifts) & 0xFF
++    if packed_dim == 1:
++        return unpacked.reshape(input_channels, output_channels).contiguous()
++    return (
++        unpacked.permute(0, 2, 1).reshape(input_channels, output_channels).contiguous()
++    )
++
++
++@torch.no_grad()
++def _gptq_w8_to_channelwise_w8a8(
++    qweight: torch.Tensor,
++    qzeros: torch.Tensor,
++    scales: torch.Tensor,
++    *,
++    is_symmetric: bool,
++    chunk_size: int = 256,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Convert a GPTQ-packed group-scaled W8 tensor to per-channel INT8.
++
++    AutoRound's ``auto_round:auto_gptq`` W8 export stores four uint8 values per
++    int32 and applies one FP16 scale per quantization group (typically 128
++    input channels). The CPU AMX W8A8 GEMM consumes one FP32 scale per output
++    channel. We therefore dequantize the checkpoint representation and
++    requantize each output channel to INT8 once at model-load time.
++
++    The additional rounding is small for W8 checkpoints (the first W8 level
++    already bounds per-group error), and this keeps the existing AMX W8A8 GEMM
++    for 8-bit layers while W4 layers continue to use the AMX W4A8 kernel. Exact
++    group-scale W8 execution would require a separate grouped-scale AMX kernel.
++    """
++
++    input_channels_packed, output_channels = qweight.shape
++    input_channels = input_channels_packed * 4
++    num_groups = scales.shape[0]
++    if scales.shape[1] != output_channels:
++        raise ValueError(
++            "AutoRound W8 scale shape does not match qweight: "
++            f"scales={tuple(scales.shape)}, qweight={tuple(qweight.shape)}."
++        )
++    if qzeros.shape != (num_groups, output_channels // 4):
++        raise ValueError(
++            "AutoRound W8 qzeros shape does not match qweight scales: "
++            f"qzeros={tuple(qzeros.shape)}, expected="
++            f"{(num_groups, output_channels // 4)}."
++        )
++    if input_channels % num_groups != 0:
++        raise ValueError(
++            "AutoRound W8 input channels must be divisible by the group count, "
++            f"got input_channels={input_channels}, num_groups={num_groups}."
++        )
++    group_size = input_channels // num_groups
++    if group_size % 4 != 0:
++        raise ValueError(
++            f"AutoRound W8 group_size must be a multiple of 4, got {group_size}."
++        )
++    if output_channels % 4 != 0:
++        raise ValueError(
++            "AutoRound W8 output channels must be a multiple of 4, "
++            f"got {output_channels}."
++        )
++
++    weight = torch.empty(
++        (output_channels, input_channels), dtype=torch.int8, device=qweight.device
++    )
++    weight_scale = torch.empty(
++        (output_channels, 1), dtype=torch.float32, device=qweight.device
++    )
++    zero_point = 1 << 7
++
++    for output_start in range(0, output_channels, chunk_size):
++        output_end = min(output_start + chunk_size, output_channels)
++        chunk_channels = output_end - output_start
++
++        qweight_chunk = qweight[:, output_start:output_end]
++        unpacked_weight = _unpack_gptq_uint8(
++            qweight_chunk, chunk_channels, input_channels
++        )
++
++        if is_symmetric:
++            unpacked_zeros = torch.full(
++                (num_groups, chunk_channels),
++                zero_point,
++                dtype=torch.int32,
++                device=qweight.device,
++            )
++        else:
++            packed_zeros = qzeros[:, output_start // 4 : output_end // 4]
++            unpacked_zeros = _unpack_gptq_uint8(
++                packed_zeros,
++                chunk_channels,
++                num_groups,
++                packed_dim=1,
++            )
++            unpacked_zeros = unpacked_zeros.to(torch.int32) + 1
++
++        scale_chunk = scales[:, output_start:output_end].to(torch.float32)
++        values = unpacked_weight.to(torch.int32).reshape(
++            num_groups, group_size, chunk_channels
++        )
++        values = values - unpacked_zeros[:, None, :]
++        dequantized = values.to(torch.float32) * scale_chunk[:, None, :]
++
++        per_channel_scale = dequantized.abs().amax(dim=(0, 1)) / 127.0
++        per_channel_scale = torch.where(
++            per_channel_scale > 0,
++            per_channel_scale,
++            torch.ones_like(per_channel_scale),
++        )
++        quantized = torch.round(dequantized / per_channel_scale[None, None, :])
++        quantized = quantized.clamp_(-127, 127).to(torch.int8)
++        weight[output_start:output_end] = quantized.reshape(
++            input_channels, chunk_channels
++        ).t()
++        weight_scale[output_start:output_end, 0] = per_channel_scale
++
++    return weight, weight_scale
++
++
+ class GPTQIntelAMXLinearKernel:
+     def __init__(self, quant_config: GPTQConfig):
+         self.quant_config = quant_config
+ 
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        if self.quant_config.weight_bits == 8:
++            if self.quant_config.desc_act:
++                raise ValueError(
++                    "AutoRound W8 CPU AMX conversion requires desc_act=False "
++                    "because the group-wise to per-channel requantization does "
++                    "not apply GPTQ g_idx."
++                )
++            weight, weight_scale = _gptq_w8_to_channelwise_w8a8(
++                layer.qweight.data,
++                layer.qzeros.data,
++                layer.scales.data,
++                is_symmetric=self.quant_config.is_sym,
++            )
++            layer.weight = torch.nn.Parameter(weight, requires_grad=False)
++            layer.weight_scale = torch.nn.Parameter(weight_scale, requires_grad=False)
++            for name in ("qweight", "qzeros", "scales", "g_idx"):
++                delattr(layer, name)
++            _amx_process_weight_after_loading(layer, ["weight"])
++            if not layer.use_intel_amx_backend:
++                raise ValueError(
++                    "AutoRound W8 CPU AMX packing requires the input dimension "
++                    "to be a multiple of 32 and the output dimension to be a "
++                    f"multiple of 16 (or smaller than 16); got weight shape "
++                    f"{tuple(layer.weight.shape)}."
++                )
++            return
++
+         _amx_process_weight_after_loading(
+             layer,
+             ["qweight", "qzeros", "scales"],
+@@ -40,6 +199,15 @@ def apply(
+         x: torch.Tensor,
+         bias: Optional[torch.Tensor] = None,
+     ) -> torch.Tensor:
++        if self.quant_config.weight_bits == 8:
++            return torch.ops.sgl_kernel.int8_scaled_mm_with_quant(
++                x,
++                layer.weight,
++                layer.weight_scale,
++                bias,
++                x.dtype,
++                True,
++            )
+         return torch.ops.sgl_kernel.int4_scaled_mm_cpu(
+             x,
+             layer.qweight,
+@@ -60,6 +228,9 @@ def create_moe_runner(
+         self.moe_runner_config = moe_runner_config
+ 
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        assert self.quant_config.weight_bits == 4, (
++            "AutoRound CPU AMX MoE supports 4-bit experts only."
++        )
+         _amx_process_weight_after_loading(
+             layer,
+             ["w13_qweight", "w13_qzeros", "w13_scales"],
+diff --git a/python/sglang/srt/hf_transformers/processor.py b/python/sglang/srt/hf_transformers/processor.py
+index 9e8314e34f72..23d4dcd3fe0f 100644
+--- a/python/sglang/srt/hf_transformers/processor.py
++++ b/python/sglang/srt/hf_transformers/processor.py
+@@ -201,6 +201,54 @@ def _build_processor_manually(
+     return proc_cls(**init_kwargs)
+ 
+ 
++def _build_phi4mm_processor(model_path, trust_remote_code, revision):
++    """Work around transformers v5 processor_config.json for Phi-4-MM."""
++    from transformers import AutoTokenizer
++    from transformers.dynamic_module_utils import get_class_from_dynamic_module
++
++    if not trust_remote_code:
++        raise ValueError(
++            "The Phi-4-MM processor requires loading the model's processor code; "
++            "pass --trust-remote-code to enable it."
++        )
++
++    pp_file = _resolve_local_or_cached_file(
++        model_path, "preprocessor_config.json", revision
++    )
++    with open(pp_file) as f:
++        raw = json.load(f)
++    auto_map = raw["auto_map"]
++
++    def load_cls(key):
++        return get_class_from_dynamic_module(
++            auto_map[key], model_path, code_revision=revision
++        )
++
++    image_processor = load_cls("AutoImageProcessor")(dynamic_hd=raw["dynamic_hd"])
++    audio_processor = load_cls("AutoFeatureExtractor")(
++        audio_compression_rate=raw["audio_compression_rate"],
++        audio_downsample_rate=raw["audio_downsample_rate"],
++        audio_feat_stride=raw["audio_feat_stride"],
++    )
++    tokenizer = AutoTokenizer.from_pretrained(
++        model_path, trust_remote_code=trust_remote_code, revision=revision
++    )
++    return load_cls("AutoProcessor")(
++        image_processor=image_processor,
++        audio_processor=audio_processor,
++        tokenizer=tokenizer,
++    )
++
++
++def _is_phi4mm_audio_processor_type_error(error: TypeError) -> bool:
++    message = str(error)
++    return (
++        "Phi4MMAudioFeatureExtractor" in message
++        and "missing" in message
++        and "audio_compression_rate" in message
++    )
++
++
+ def _get_minimax_m31_processor(model_path, config, revision):
+     from transformers import MiniMaxM3VLProcessor
+ 
+@@ -384,6 +432,13 @@ def _get_processor(
+                     **kwargs,
+                 )
+ 
++    except TypeError as e:
++        if config.model_type != "phi4mm" or not _is_phi4mm_audio_processor_type_error(
++            e
++        ):
++            raise
++        logger.info("Building Phi4MM processor manually for %s", tokenizer_name)
++        processor = _build_phi4mm_processor(tokenizer_name, trust_remote_code, revision)
+     except ValueError as e:
+         error_message = str(e)
+         if "Unrecognized feature extractor" in error_message:
+diff --git a/python/sglang/srt/layers/quantization/auto_round.py b/python/sglang/srt/layers/quantization/auto_round.py
+index f81973396441..60e03f11ba27 100644
+--- a/python/sglang/srt/layers/quantization/auto_round.py
++++ b/python/sglang/srt/layers/quantization/auto_round.py
+@@ -35,13 +35,49 @@
+     "static_groups": False,
+ }
+ 
++_REGEX_SPECIAL_CHARS = set(r"*+?^$()[]{}|\\")
++
++
++def _canonicalize_auto_round_layer_name(name: str) -> str:
++    """Normalize checkpoint and runtime module names for config matching.
++
++    AutoRound exports commonly wrap quantized linear layers in a
++    ``.base_layer`` module and omit the multimodal ``language_model`` prefix.
++    SGLang strips ``base_layer`` while loading and keeps the wrapper prefix in
++    module names, so both sides need to be normalized before exact/regex
++    matching. Without this, mixed-bit configs silently fall back to the
++    checkpoint default bit width.
++    """
++
++    name = name.lstrip(".").replace(".base_layer.", ".")
++    if name.endswith(".base_layer"):
++        name = name[: -len(".base_layer")]
++    for prefix in (
++        "model.language_model.",
++        "language_model.model.",
++        "language_model.",
++        "model.",
++    ):
++        if name.startswith(prefix):
++            name = name[len(prefix) :]
++            break
++    return name
++
++
++def _is_regex_key(name: object) -> bool:
++    return isinstance(name, str) and any(c in _REGEX_SPECIAL_CHARS for c in name)
++
++
++def _normalize_auto_round_regex(pattern: str) -> str:
++    return pattern.replace(r"\.base_layer", "").replace(".base_layer", "")
++
+ 
+ class AutoRoundConfig(QuantizationConfig):
+     """Config class for AutoRound.
+ 
+-    CPU support is limited to 4-bit AWQ/GPTQ checkpoints on the
+-    Intel AMX backend. This is a limitation of SGLang's current CPU backend,
+-    not a general AutoRound limitation.
++    CPU support covers 4-bit and 8-bit integer GPTQ-packed checkpoints on the
++    Intel AMX backend, including per-layer mixed W4/W8/W16 checkpoints. AWQ
++    remains 4-bit only on CPU.
+ 
+     Reference: https://arxiv.org/pdf/2309.05516
+     """
+@@ -69,6 +105,8 @@ def __init__(
+         static_groups: bool = False,
+         gptq_defaulted_config_keys: Optional[tuple[str, ...]] = None,
+         packed_modules_mapping: Optional[dict[str, list[str]]] = None,
++        act_bits: Optional[int] = None,
++        act_dynamic: Optional[bool] = None,
+     ) -> None:
+         super().__init__()
+         self.packed_modules_mapping = packed_modules_mapping or {}
+@@ -97,12 +135,35 @@ def __init__(
+         self.group_size = group_size
+         self.sym = sym
+         self.packing_format = packing_format
+-        self.block_name_to_quantize = (
++        block_names = (
+             block_name_to_quantize.split(",")
+             if isinstance(block_name_to_quantize, str)
+             else block_name_to_quantize
+         )
++        self.block_name_to_quantize = (
++            [_canonicalize_auto_round_layer_name(name) for name in block_names]
++            if block_names
++            else block_names
++        )
+         self.extra_config = extra_config
++        self._exact_extra_config: dict[str, dict[str, Any]] = {}
++        self._regex_extra_config: list[tuple[str, str, dict[str, Any]]] = []
++        for key, cfg in (extra_config or {}).items():
++            if not isinstance(key, str):
++                continue
++            if _is_regex_key(key):
++                self._regex_extra_config.append(
++                    (key, _normalize_auto_round_regex(key), cfg)
++                )
++                continue
++            normalized_key = _canonicalize_auto_round_layer_name(key)
++            previous = self._exact_extra_config.get(normalized_key)
++            if previous is not None and previous != cfg:
++                raise ValueError(
++                    "Conflicting AutoRound extra_config entries after module-name "
++                    f"normalization for '{normalized_key}': {previous} vs {cfg}."
++                )
++            self._exact_extra_config[normalized_key] = cfg
+         self.data_type = data_type
+         self.backend = backend
+         self.pack_factor = Fraction(32, weight_bits)
+@@ -112,8 +173,11 @@ def __init__(
+         self.checkpoint_format = checkpoint_format
+         self.true_sequential = true_sequential
+         self.static_groups = static_groups
++        self.act_bits = act_bits
++        self.act_dynamic = act_dynamic
+         self.gptq_defaulted_config_keys = gptq_defaulted_config_keys or ()
+         self._logged_gptq_default_assumptions = False
++        self._logged_cpu_amx_activation_hint = False
+ 
+     def __repr__(self) -> str:
+         return (
+@@ -183,6 +247,8 @@ def has_any_key(keys: list[str]) -> bool:
+             packed_modules_mapping=cls.get_from_keys_or(
+                 config, ["packed_modules_mapping"], {}
+             ),
++            act_bits=cls.get_from_keys_or(config, ["act_bits"], None),
++            act_dynamic=cls.get_from_keys_or(config, ["act_dynamic"], None),
+         )
+ 
+     def get_scaled_act_names(self) -> list[str]:
+@@ -196,19 +262,31 @@ def get_layer_config(self, layer, layer_name: str):
+         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+         from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+ 
+-        def find_extra_config(name: str):
+-            if name in self.extra_config:
+-                return self.extra_config[name]
+-
+-            REGEX_SPECIAL_CHARS = set(r"*+?^$()[]{}|\\")
+-            for pattern, cfg in self.extra_config.items():
+-                if not isinstance(pattern, str) or not any(
+-                    c in REGEX_SPECIAL_CHARS for c in pattern
+-                ):
+-                    continue
++        canonical_layer_name = _canonicalize_auto_round_layer_name(layer_name)
+ 
++        def find_extra_config(name: str):
++            canonical_name = _canonicalize_auto_round_layer_name(name)
++
++            # Exact match first
++            cfg = self._exact_extra_config.get(canonical_name)
++            if cfg is not None:
++                return cfg
++
++            # Both the raw runtime name and the checkpoint-style name can be
++            # meaningful for user-supplied regexes (some are anchored with
++            # ``model.`` while SGLang module prefixes vary by architecture).
++            name_candidates = (
++                name,
++                canonical_name,
++                f"model.{canonical_name}",
++            )
++            for pattern, normalized_pattern, cfg in self._regex_extra_config:
+                 try:
+-                    if re.fullmatch(pattern, name):
++                    if any(
++                        re.fullmatch(pattern, candidate)
++                        or re.fullmatch(normalized_pattern, candidate)
++                        for candidate in name_candidates
++                    ):
+                         return cfg
+                 except re.error:
+                     # Invalid regex, ignore.
+@@ -217,27 +295,28 @@ def find_extra_config(name: str):
+ 
+         def get_config(name: str, quantized: bool = True):
+             cfg = find_extra_config(name) if self.extra_config else None
+-            if cfg is None:
++            if cfg is not None:
+                 return (
+-                    self.weight_bits if quantized else 16,
+-                    self.group_size if quantized else -1,
+-                    self.sym if quantized else True,
++                    cfg.get("bits", self.weight_bits if quantized else 16),
++                    cfg.get("group_size", self.group_size if quantized else -1),
++                    cfg.get("sym", self.sym if quantized else True),
+                 )
+             return (
+-                cfg.get("bits", self.weight_bits if quantized else 16),
+-                cfg.get("group_size", self.group_size if quantized else -1),
+-                cfg.get("sym", self.sym if quantized else True),
++                self.weight_bits if quantized else 16,
++                self.group_size if quantized else -1,
++                self.sym if quantized else True,
+             )
+ 
+         # 1. Exact match from config
+-        if self.extra_config and layer_name in self.extra_config:
++        if self.extra_config and canonical_layer_name in self._exact_extra_config:
+             return get_config(layer_name)
+ 
+         # 2. Determine whether layer should be quantized
+         quantized = not isinstance(layer, ParallelLMHead)
+         if self.block_name_to_quantize:
+             quantized = any(
+-                layer_name.startswith(name) for name in self.block_name_to_quantize
++                canonical_layer_name.startswith(name)
++                for name in self.block_name_to_quantize
+             )
+ 
+         # 3. Handle fused MoE
+@@ -247,8 +326,8 @@ def get_config(name: str, quantized: bool = True):
+         ):
+             moe_configs = [
+                 get_config(name, quantized)
+-                for name in self.extra_config
+-                if name.startswith(layer_name)
++                for name in self._exact_extra_config
++                if name.startswith(canonical_layer_name)
+             ]
+             if moe_configs:
+                 if len(set(moe_configs)) == 1:
+@@ -258,12 +337,18 @@ def get_config(name: str, quantized: bool = True):
+                     f"consistent quant config for all sub-layers"
+                 )
+ 
+-        # 4. Handle fused QKV or other patterns
++        # 4. Handle fused QKV or other patterns. A rule that matches the fused
++        # module itself takes precedence over expanding it into checkpoint
++        # shards, which may not carry the same rule.
+         if self.extra_config and find_extra_config(layer_name) is None:
+             for fusion_key, sub_keys in self.packed_modules_mapping.items():
+-                if fusion_key in layer_name and layer_name.count(fusion_key) == 1:
++                if (
++                    fusion_key in canonical_layer_name
++                    and canonical_layer_name.count(fusion_key) == 1
++                ):
+                     sub_names = [
+-                        layer_name.replace(fusion_key, sub_key) for sub_key in sub_keys
++                        canonical_layer_name.replace(fusion_key, sub_key)
++                        for sub_key in sub_keys
+                     ]
+                     sub_configs = [get_config(name, quantized) for name in sub_names]
+                     if len(set(sub_configs)) == 1:
+@@ -279,15 +364,41 @@ def get_config(name: str, quantized: bool = True):
+     def check_quantized(self, weight_bits: int) -> bool:
+         return weight_bits < 16
+ 
+-    def check_cpu_support(self, weight_bits: int) -> None:
+-        if weight_bits != 4:
++    def check_cpu_support(self, weight_bits: int, *, is_moe: bool = False) -> None:
++        if weight_bits not in (4, 8):
+             raise ValueError(
+                 "SGLang's AutoRound CPU inference path currently supports "
+-                "only 4-bit AWQ/GPTQ checkpoints because it uses the Intel "
+-                f"AMX INT4 backend, but got {weight_bits}-bit."
++                "4-bit AWQ/GPTQ and 8-bit GPTQ checkpoints on Intel AMX, "
++                f"but got {weight_bits}-bit."
++            )
++        if weight_bits == 8 and not (
++            "gptq" in self.packing_format or "gptq" in self.backend
++        ):
++            raise ValueError(
++                "AutoRound 8-bit CPU inference requires the GPTQ packing "
++                f"format, but got packing_format={self.packing_format!r}."
++            )
++        if is_moe and weight_bits != 4:
++            raise ValueError(
++                "SGLang's AutoRound CPU AMX MoE path supports 4-bit experts "
++                "only; 8-bit AutoRound MoE is not implemented yet."
+             )
+         if not _is_cpu_amx_available:
+             raise ValueError(_CPU_AMX_REQUIRED_MSG)
++        self.log_cpu_amx_activation_hint_once()
++
++    def log_cpu_amx_activation_hint_once(self) -> None:
++        if self._logged_cpu_amx_activation_hint:
++            return
++        self._logged_cpu_amx_activation_hint = True
++        logger.info(
++            "AutoRound CPU AMX executes INT weight checkpoints with dynamic "
++            "per-token INT8 activations: W4A16 runs as W4A8 and W8A16 runs as "
++            "W8A8. The checkpoint declares act_bits=%s and act_dynamic=%s; the "
++            "AMX runtime activation policy is act_bits=8, act_dynamic=True.",
++            self.act_bits,
++            self.act_dynamic,
++        )
+ 
+     def log_gptq_default_assumptions_once(self) -> None:
+         if self._logged_gptq_default_assumptions or not self.gptq_defaulted_config_keys:
+@@ -352,7 +463,7 @@ def apply_awq_quant_layer(self, layer, prefix: str, backend: str = "auto"):
+             sym,
+         )
+         if _is_cpu:
+-            self.check_cpu_support(weight_bits)
++            self.check_cpu_support(weight_bits, is_moe=isinstance(layer, FusedMoE))
+             from sglang.srt.layers.quantization.awq import (
+                 AWQCPUConfig,
+                 AWQLinearMethod,
+@@ -492,7 +603,7 @@ def apply_gptq_quant_layer(
+             return None
+ 
+         if _is_cpu:
+-            self.check_cpu_support(weight_bits)
++            self.check_cpu_support(weight_bits, is_moe=isinstance(layer, FusedMoE))
+             from sglang.srt.layers.quantization.gptq import CPUGPTQConfig
+ 
+             quant_args = CPUGPTQConfig(
+diff --git a/python/sglang/srt/layers/quantization/gptq/schemes/gptq_cpu.py b/python/sglang/srt/layers/quantization/gptq/schemes/gptq_cpu.py
+index de1f307acbcc..ed6771f2d490 100644
+--- a/python/sglang/srt/layers/quantization/gptq/schemes/gptq_cpu.py
++++ b/python/sglang/srt/layers/quantization/gptq/schemes/gptq_cpu.py
+@@ -27,7 +27,13 @@
+ __all__ = ["GPTQIntelAMXLinearScheme", "GPTQIntelAMXMoEScheme"]
+ 
+ 
+-def _check_cpu_amx_support(quant_config: GPTQConfig) -> None:
++def _check_cpu_amx_support(quant_config: GPTQConfig, *, is_moe: bool = False) -> None:
++    if quant_config.weight_bits == 8 and quant_config.desc_act:
++        raise ValueError(
++            "8-bit weights with desc_act=True are not supported on CPU with AMX. "
++            "W8 load-time requantization assumes sequential groups and does not "
++            "apply GPTQ g_idx."
++        )
+     if quant_config.desc_act and not (
+         quant_config.true_sequential and quant_config.static_groups
+     ):
+@@ -35,8 +41,12 @@ def _check_cpu_amx_support(quant_config: GPTQConfig) -> None:
+             "Currently, desc_act (True) is only supported with sequential "
+             "and static group on CPU with AMX."
+         )
+-    if quant_config.weight_bits != 4:
+-        raise ValueError("Currently, only 4bits is supported on CPU with AMX.")
++    if quant_config.weight_bits not in (4, 8):
++        raise ValueError(
++            "Currently, only 4-bit and 8-bit weights are supported on CPU with AMX."
++        )
++    if is_moe and quant_config.weight_bits != 4:
++        raise ValueError("Currently, only 4-bit MoE is supported on CPU with AMX.")
+     if quant_config.checkpoint_format == "gptq_v2":
+         raise ValueError("Currently, gptq_v2 is not supported on CPU with AMX.")
+ 
+@@ -155,7 +165,7 @@ def create_weights(
+     ):
+         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
+ 
+-        _check_cpu_amx_support(self.quant_config)
++        _check_cpu_amx_support(self.quant_config, is_moe=True)
+         pack_factor = self.quant_config.pack_factor
+ 
+         if self.quant_config.group_size != -1:
+diff --git a/test/manual/quant/test_autoround_cpu_w4_w8.py b/test/manual/quant/test_autoround_cpu_w4_w8.py
+new file mode 100644
+index 000000000000..23784f078848
+--- /dev/null
++++ b/test/manual/quant/test_autoround_cpu_w4_w8.py
+@@ -0,0 +1,71 @@
++"""Manual AMX validation for AutoRound W8A16 and mixed W4/W8 checkpoints."""
++
++import unittest
++from types import SimpleNamespace
++
++from sglang.srt.utils import cpu_has_amx_support
++from sglang.test.sgl_eval_utils import run_sgl_eval
++from sglang.test.test_utils import (
++    DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
++    DEFAULT_URL_FOR_TEST,
++    CustomTestCase,
++    popen_launch_server,
++    terminate_and_kill_process_tree,
++)
++
++AUTOROUND_CPU_MIXED_MODELS = (
++    "INCModel4/Phi-4-multimodal-instruct-W8A16-AutoRound",
++    "INCModel4/Phi-4-multimodal-instruct-W4A16-Mixed-AutoRound",
++)
++
++
++@unittest.skipUnless(
++    cpu_has_amx_support(),
++    "AutoRound W4A8/W8A8 CPU inference requires the Intel AMX CPU backend.",
++)
++class TestAutoRoundCPUW4W8(CustomTestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.base_url = DEFAULT_URL_FOR_TEST
++
++    def test_mmlu(self):
++        for model in AUTOROUND_CPU_MIXED_MODELS:
++            with self.subTest(model=model):
++                process = popen_launch_server(
++                    model,
++                    self.base_url,
++                    timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
++                    other_args=[
++                        "--trust-remote-code",
++                        "--quantization",
++                        "auto-round",
++                        "--device",
++                        "cpu",
++                        "--dtype",
++                        "bfloat16",
++                        "--disable-overlap-schedule",
++                        "--context-length",
++                        "4096",
++                        "--mem-fraction-static",
++                        "0.5",
++                    ],
++                    device="cpu",
++                )
++                try:
++                    args = SimpleNamespace(
++                        base_url=self.base_url,
++                        model=model,
++                        eval_name="mmlu",
++                        num_examples=128,
++                        num_threads=32,
++                        max_tokens=256,
++                        device="cpu",
++                    )
++                    metrics = run_sgl_eval(args)
++                    self.assertGreaterEqual(metrics["score"], 0.5)
++                finally:
++                    terminate_and_kill_process_tree(process)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/cpu/quant/test_autoround.py b/test/registered/cpu/quant/test_autoround.py
+index 8ad90e738a1a..2aea7a0184fc 100644
+--- a/test/registered/cpu/quant/test_autoround.py
++++ b/test/registered/cpu/quant/test_autoround.py
+@@ -1,9 +1,14 @@
+-"""CPU accuracy test for AutoRound INT4 checkpoints in both packing formats
+-(auto_round:auto_gptq / auto_round:auto_awq)."""
++"""CPU tests for AutoRound W4/W8 checkpoints and both packing formats."""
+ 
+ import unittest
+ from types import SimpleNamespace
+ 
++import torch
++
++from sglang.srt.hardware_backend.cpu.quantization.gptq_kernels import (
++    GPTQIntelAMXLinearKernel,
++    _gptq_w8_to_channelwise_w8a8,
++)
+ from sglang.srt.layers.linear import LinearBase
+ from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
+ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+@@ -101,7 +106,57 @@ def test_fused_layer_regex_rule_wins_over_shard_expansion(self):
+ 
+ @unittest.skipUnless(
+     cpu_has_amx_support(),
+-    "AutoRound INT4 CPU inference requires the Intel AMX CPU backend.",
++    "AutoRound W8 CPU inference requires the Intel AMX CPU backend.",
++)
++class TestAutoRoundCPUW8Kernel(CustomTestCase):
++    def test_w8_load_time_conversion_matches_amx_gemm(self):
++        torch.manual_seed(0)
++        output_channels, input_channels, group_size = 128, 256, 128
++        groups = input_channels // group_size
++        qvalue = torch.randint(
++            0, 256, (input_channels, output_channels), dtype=torch.int32
++        )
++        scales = torch.rand(groups, output_channels, dtype=torch.float16) * 0.01 + 0.001
++        packed = torch.zeros((input_channels // 4, output_channels), dtype=torch.int32)
++        qvalue_u8 = qvalue.to(torch.uint8)
++        for byte_index in range(4):
++            packed |= qvalue_u8[byte_index::4].to(torch.int32) << (8 * byte_index)
++        qzeros = torch.full((groups, output_channels // 4), 127, dtype=torch.int32)
++        expected_weight, expected_scale = _gptq_w8_to_channelwise_w8a8(
++            packed, qzeros, scales, is_symmetric=True
++        )
++
++        module = torch.nn.Module()
++        module.qweight = torch.nn.Parameter(packed, requires_grad=False)
++        module.qzeros = torch.nn.Parameter(qzeros, requires_grad=False)
++        module.scales = torch.nn.Parameter(scales, requires_grad=False)
++        module.g_idx = torch.nn.Parameter(
++            torch.arange(input_channels, dtype=torch.int32), requires_grad=False
++        )
++        kernel = GPTQIntelAMXLinearKernel(
++            SimpleNamespace(weight_bits=8, is_sym=True, desc_act=False)
++        )
++        kernel.process_weights_after_loading(module)
++        self.assertTrue(module.use_intel_amx_backend)
++        for name in ("qweight", "qzeros", "scales", "g_idx"):
++            self.assertFalse(hasattr(module, name))
++
++        x = torch.randn(4, input_channels, dtype=torch.bfloat16)
++        output = kernel.apply(module, x)
++
++        x_fp32 = x.float()
++        x_scale = x_fp32.abs().amax(dim=1, keepdim=True) / 127.0
++        x_quant = torch.round(x_fp32 / x_scale).clamp(-127, 127)
++        reference = (
++            (x_quant @ expected_weight.float().T) * x_scale * expected_scale.flatten()
++        )
++        relative_error = (output.float() - reference).norm() / reference.norm()
++        self.assertLess(relative_error.item(), 0.01)
++
++
++@unittest.skipUnless(
++    cpu_has_amx_support(),
++    "AutoRound W4/W8 CPU inference requires the Intel AMX CPU backend.",
+ )
+ class TestAutoRoundCPU(CustomTestCase):
+     @classmethod
+diff --git a/test/registered/unit/layers/quantization/test_auto_round_cpu.py b/test/registered/unit/layers/quantization/test_auto_round_cpu.py
+new file mode 100644
+index 000000000000..354d7fb04c4f
+--- /dev/null
++++ b/test/registered/unit/layers/quantization/test_auto_round_cpu.py
+@@ -0,0 +1,354 @@
++"""Unit tests for AutoRound mixed-precision CPU loading."""
++
++import unittest
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import torch
++
++from sglang.srt.hardware_backend.cpu.quantization.gptq_kernels import (
++    GPTQIntelAMXLinearKernel,
++    _gptq_w8_to_channelwise_w8a8,
++    _unpack_gptq_uint8,
++)
++from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
++from sglang.srt.layers.quantization.gptq.schemes.gptq_cpu import (
++    _check_cpu_amx_support,
++)
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cpu_ci(est_time=8, suite="base-a-test-cpu")
++
++
++def _pack_gptq_uint8(values: torch.Tensor, pack_dim: int) -> torch.Tensor:
++    """Pack uint8 ``values`` four-per-int32 along ``pack_dim``."""
++
++    values = values.to(torch.int32)
++    if pack_dim == 0:
++        values = values.reshape(values.shape[0] // 4, 4, values.shape[1])
++        packed = torch.zeros(values.shape[0], values.shape[2], dtype=torch.int32)
++        chunks = [values[:, byte_index, :] for byte_index in range(4)]
++    else:
++        values = values.reshape(values.shape[0], values.shape[1] // 4, 4)
++        packed = torch.zeros(values.shape[0], values.shape[1], dtype=torch.int32)
++        chunks = [values[:, :, byte_index] for byte_index in range(4)]
++    for byte_index, chunk in enumerate(chunks):
++        packed |= chunk.to(torch.int32) << (8 * byte_index)
++    return packed
++
++
++def _make_mixed_config(**overrides):
++    config = {
++        "bits": 4,
++        "group_size": 128,
++        "sym": True,
++        "packing_format": "auto_round:auto_gptq",
++        "block_name_to_quantize": "model.layers",
++        "packed_modules_mapping": {
++            "qkv_proj": ["q_proj", "k_proj", "v_proj"],
++            "gate_up_proj": ["gate_proj", "up_proj"],
++        },
++        "extra_config": {
++            "model.layers.0.self_attn.qkv_proj.base_layer": {"bits": 8},
++            "model.layers.0.self_attn.o_proj.base_layer": {"bits": 8},
++            "model.layers.0.mlp.gate_up_proj.base_layer": {"bits": 8},
++            "model.layers.1.mlp.gate_up_proj.base_layer": {"bits": 8},
++            "model.layers.16.mlp.gate_up_proj.base_layer": {"bits": 4},
++            "model.layers.0.mlp.down_proj.base_layer": {"bits": 4},
++            "model.layers.0.self_attn.qkv_proj.lora_A.vision": {"bits": 16},
++        },
++    }
++    config.update(overrides)
++    return AutoRoundConfig.from_config(config)
++
++
++class TestAutoRoundMixedConfig(CustomTestCase):
++    def test_mixed_checkpoint_resolves_per_layer_bits(self):
++        quant_config = _make_mixed_config()
++        layer = torch.nn.Module()
++
++        expected = {
++            "model.layers.0.self_attn.qkv_proj": 8,
++            "model.layers.0.self_attn.o_proj": 8,
++            "model.layers.0.self_attn.qkv_proj.lora_A.vision": 16,
++            "model.layers.0.mlp.gate_up_proj": 8,
++            "model.layers.0.mlp.down_proj": 4,
++            "model.layers.16.mlp.gate_up_proj": 4,
++        }
++        for name, bits in expected.items():
++            with self.subTest(name=name):
++                self.assertEqual(quant_config.get_layer_config(layer, name)[0], bits)
++
++    def test_checkpoint_and_runtime_prefixes_resolve_equally(self):
++        quant_config = _make_mixed_config()
++        layer = torch.nn.Module()
++        names = (
++            "model.layers.0.self_attn.qkv_proj",
++            "model.layers.0.self_attn.qkv_proj.base_layer",
++            "language_model.model.layers.0.self_attn.qkv_proj",
++            "model.language_model.layers.0.self_attn.qkv_proj",
++            "layers.0.self_attn.qkv_proj",
++        )
++        self.assertEqual(
++            {quant_config.get_layer_config(layer, name)[0] for name in names}, {8}
++        )
++
++    def test_base_layer_regex_matches_runtime_name(self):
++        for pattern in (
++            r".*layers\.(2)\.mlp\.gate_up_proj\.base_layer$",
++            r".*layers\.(2)\.mlp\.gate_up_proj.base_layer$",
++        ):
++            with self.subTest(pattern=pattern):
++                quant_config = _make_mixed_config(extra_config={pattern: {"bits": 8}})
++                layer = torch.nn.Module()
++                self.assertEqual(
++                    quant_config.get_layer_config(
++                        layer, "language_model.model.layers.2.mlp.gate_up_proj"
++                    )[0],
++                    8,
++                )
++                self.assertEqual(
++                    quant_config.get_layer_config(
++                        layer, "language_model.model.layers.3.mlp.gate_up_proj"
++                    )[0],
++                    4,
++                )
++
++    def test_non_decoder_layers_stay_unquantized(self):
++        quant_config = _make_mixed_config()
++        layer = torch.nn.Module()
++        for name in (
++            "model.embed_tokens",
++            "model.vision_embed_tokens",
++            "model.embed_tokens_extend.audio_embed",
++        ):
++            with self.subTest(name=name):
++                self.assertEqual(quant_config.get_layer_config(layer, name)[0], 16)
++
++    def test_fused_shards_expand_through_packed_modules_mapping(self):
++        quant_config = _make_mixed_config(
++            extra_config={
++                "model.layers.0.self_attn.q_proj.base_layer": {"bits": 8},
++                "model.layers.0.self_attn.k_proj.base_layer": {"bits": 8},
++                "model.layers.0.self_attn.v_proj.base_layer": {"bits": 8},
++            }
++        )
++        layer = torch.nn.Module()
++        self.assertEqual(
++            quant_config.get_layer_config(layer, "model.layers.0.self_attn.qkv_proj")[
++                0
++            ],
++            8,
++        )
++
++    def test_inconsistent_fused_shards_are_rejected(self):
++        quant_config = _make_mixed_config(
++            extra_config={
++                "model.layers.0.self_attn.q_proj.base_layer": {"bits": 8},
++                "model.layers.0.self_attn.k_proj.base_layer": {"bits": 8},
++                "model.layers.0.self_attn.v_proj.base_layer": {"bits": 4},
++            }
++        )
++        layer = torch.nn.Module()
++        with self.assertRaisesRegex(ValueError, "consistent quant config"):
++            quant_config.get_layer_config(layer, "model.layers.0.self_attn.qkv_proj")
++
++    def test_direct_fused_rule_wins_over_shard_expansion(self):
++        for extra_config in (
++            {
++                "model.layers.0.self_attn.qkv_proj.base_layer": {"bits": 8},
++                "model.layers.0.self_attn.q_proj.base_layer": {"bits": 4},
++                "model.layers.0.self_attn.k_proj.base_layer": {"bits": 4},
++                "model.layers.0.self_attn.v_proj.base_layer": {"bits": 4},
++            },
++            {
++                r".*self_attn\.qkv_proj\.base_layer$": {"bits": 8},
++                "model.layers.0.self_attn.q_proj.base_layer": {"bits": 4},
++                "model.layers.0.self_attn.k_proj.base_layer": {"bits": 4},
++                "model.layers.0.self_attn.v_proj.base_layer": {"bits": 4},
++            },
++        ):
++            with self.subTest(extra_config=extra_config):
++                quant_config = _make_mixed_config(extra_config=extra_config)
++                layer = torch.nn.Module()
++                self.assertEqual(
++                    quant_config.get_layer_config(
++                        layer, "model.layers.0.self_attn.qkv_proj"
++                    )[0],
++                    8,
++                )
++
++    def test_conflicting_normalized_exact_entries_are_rejected(self):
++        with self.assertRaisesRegex(ValueError, "Conflicting AutoRound extra_config"):
++            _make_mixed_config(
++                extra_config={
++                    "model.layers.0.mlp.down_proj.base_layer": {"bits": 4},
++                    "language_model.model.layers.0.mlp.down_proj": {"bits": 8},
++                }
++            )
++
++    def test_amx_activation_hint_is_logged_once(self):
++        quant_config = _make_mixed_config(act_bits=16, act_dynamic=False)
++        logger_name = "sglang.srt.layers.quantization.auto_round"
++        with patch(
++            "sglang.srt.layers.quantization.auto_round._is_cpu_amx_available", True
++        ):
++            with self.assertLogs(logger_name, level="INFO") as captured:
++                quant_config.check_cpu_support(4)
++                quant_config.check_cpu_support(8)
++
++        hint_records = [
++            record
++            for record in captured.records
++            if "dynamic per-token INT8 activations" in record.getMessage()
++        ]
++        self.assertEqual(len(hint_records), 1)
++        message = hint_records[0].getMessage()
++        self.assertIn("act_bits=16", message)
++        self.assertIn("act_dynamic=False", message)
++        self.assertIn("act_bits=8, act_dynamic=True", message)
++
++    def test_unsupported_cpu_precisions_are_rejected(self):
++        quant_config = _make_mixed_config()
++        with patch(
++            "sglang.srt.layers.quantization.auto_round._is_cpu_amx_available", True
++        ):
++            with self.assertRaisesRegex(ValueError, "4-bit experts only"):
++                quant_config.check_cpu_support(8, is_moe=True)
++            with self.assertRaisesRegex(ValueError, "GPTQ packing format"):
++                _make_mixed_config(
++                    packing_format="auto_round:auto_awq",
++                ).check_cpu_support(8)
++
++
++class TestAutoRoundW8Conversion(CustomTestCase):
++    def test_w8_desc_act_is_rejected_by_scheme(self):
++        quant_config = SimpleNamespace(
++            desc_act=True,
++            true_sequential=True,
++            static_groups=True,
++            weight_bits=8,
++            checkpoint_format="",
++        )
++        with self.assertRaisesRegex(ValueError, "does not apply GPTQ g_idx"):
++            _check_cpu_amx_support(quant_config)
++
++    def test_w8_desc_act_is_rejected_by_kernel(self):
++        kernel = GPTQIntelAMXLinearKernel(SimpleNamespace(weight_bits=8, desc_act=True))
++        with self.assertRaisesRegex(ValueError, "requires desc_act=False"):
++            kernel.process_weights_after_loading(torch.nn.Module())
++
++    def test_unpack_preserves_checkpoint_order(self):
++        qweight = torch.tensor(
++            [[1 | (2 << 8) | (3 << 16) | (4 << 24)]], dtype=torch.int32
++        )
++        unpacked = _unpack_gptq_uint8(qweight, output_channels=1, input_channels=4)
++        self.assertEqual(unpacked.flatten().tolist(), [1, 2, 3, 4])
++
++    def test_symmetric_conversion_requantizes_per_channel(self):
++        torch.manual_seed(0)
++        output_channels, input_channels, group_size = 64, 256, 128
++        groups = input_channels // group_size
++        qvalue = torch.randint(
++            0, 256, (input_channels, output_channels), dtype=torch.int16
++        )
++        scales = torch.rand(groups, output_channels, dtype=torch.float16) * 0.01 + 0.001
++        scales[1::2].neg_()
++        qweight = _pack_gptq_uint8(qvalue.to(torch.uint8), pack_dim=0)
++        qzeros = torch.full((groups, output_channels // 4), 127, dtype=torch.int32)
++
++        weight, weight_scale = _gptq_w8_to_channelwise_w8a8(
++            qweight, qzeros, scales, is_symmetric=True
++        )
++
++        self.assertEqual(tuple(weight.shape), (output_channels, input_channels))
++        self.assertEqual(weight.dtype, torch.int8)
++        self.assertEqual(tuple(weight_scale.shape), (output_channels, 1))
++        self.assertEqual(weight_scale.dtype, torch.float32)
++
++        dequantized = (
++            (
++                (qvalue.reshape(groups, group_size, output_channels) - 128).float()
++                * scales.float()[..., None, :]
++            )
++            .permute(2, 0, 1)
++            .reshape(output_channels, input_channels)
++        )
++        requantized = weight.float() * weight_scale
++        relative_error = (requantized - dequantized).norm() / dequantized.norm()
++        self.assertLess(relative_error.item(), 0.02)
++
++        expected_scale = dequantized.abs().amax(dim=1, keepdim=True) / 127.0
++        torch.testing.assert_close(weight_scale, expected_scale, rtol=1e-5, atol=1e-8)
++
++    def test_asymmetric_conversion_applies_stored_zero_plus_one(self):
++        torch.manual_seed(1)
++        output_channels, input_channels, group_size = 32, 128, 128
++        groups = input_channels // group_size
++        actual_zero = torch.randint(
++            64, 192, (groups, output_channels), dtype=torch.int32
++        )
++        qvalue = torch.randint(
++            0, 256, (input_channels, output_channels), dtype=torch.int32
++        )
++        scales = torch.rand(groups, output_channels, dtype=torch.float16) * 0.01
++        qweight = _pack_gptq_uint8(qvalue.to(torch.uint8), pack_dim=0)
++        qzeros = _pack_gptq_uint8((actual_zero - 1).to(torch.uint8), pack_dim=1)
++
++        weight, weight_scale = _gptq_w8_to_channelwise_w8a8(
++            qweight, qzeros, scales, is_symmetric=False
++        )
++
++        dequantized = (
++            (
++                (
++                    qvalue.reshape(groups, group_size, output_channels)
++                    - actual_zero[:, None, :]
++                ).float()
++                * scales.float()[..., None, :]
++            )
++            .permute(2, 0, 1)
++            .reshape(output_channels, input_channels)
++        )
++        requantized = weight.float() * weight_scale
++        relative_error = (requantized - dequantized).norm() / dequantized.norm()
++        self.assertLess(relative_error.item(), 0.02)
++
++    def test_invalid_shapes_are_rejected(self):
++        qweight = torch.zeros((8, 32), dtype=torch.int32)
++        scales = torch.ones((2, 32), dtype=torch.float16)
++        qzeros = torch.full((2, 8), 127, dtype=torch.int32)
++
++        with self.assertRaisesRegex(ValueError, "scale shape"):
++            _gptq_w8_to_channelwise_w8a8(
++                qweight,
++                qzeros,
++                torch.ones((2, 31), dtype=torch.float16),
++                is_symmetric=True,
++            )
++        with self.assertRaisesRegex(ValueError, "qzeros shape"):
++            _gptq_w8_to_channelwise_w8a8(
++                qweight,
++                torch.full((2, 7), 127, dtype=torch.int32),
++                scales,
++                is_symmetric=True,
++            )
++        with self.assertRaisesRegex(ValueError, "output channels"):
++            _gptq_w8_to_channelwise_w8a8(
++                torch.zeros((8, 30), dtype=torch.int32),
++                torch.full((2, 7), 127, dtype=torch.int32),
++                torch.ones((2, 30), dtype=torch.float16),
++                is_symmetric=True,
++            )
++        with self.assertRaisesRegex(ValueError, "multiple of 4"):
++            _gptq_w8_to_channelwise_w8a8(
++                torch.zeros((1, 32), dtype=torch.int32),
++                torch.full((2, 8), 127, dtype=torch.int32),
++                torch.ones((2, 32), dtype=torch.float16),
++                is_symmetric=True,
++            )
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/utils/test_hf_transformers.py b/test/registered/unit/utils/test_hf_transformers.py
+index 093f5087934f..4ac88ee3e97f 100644
+--- a/test/registered/unit/utils/test_hf_transformers.py
++++ b/test/registered/unit/utils/test_hf_transformers.py
+@@ -148,6 +148,61 @@ def test_normalization_preserves_source_and_does_not_shift_ids_twice(self):
+ 
+ 
+ class TestGetProcessor(CustomTestCase):
++    def test_phi4mm_missing_audio_args_uses_manual_processor(self):
++        config = SimpleNamespace(model_type="phi4mm", auto_map={})
++        loaded_processor = SimpleNamespace(tokenizer=MagicMock(chat_template="x"))
++        auto_config = MagicMock()
++        auto_config.from_pretrained.return_value = config
++        auto_processor = MagicMock()
++        auto_processor.from_pretrained.side_effect = TypeError(
++            "Phi4MMAudioFeatureExtractor.__init__() missing 3 required "
++            "positional arguments: 'audio_compression_rate', "
++            "'audio_downsample_rate', and 'audio_feat_stride'"
++        )
++        manual_processor = MagicMock(return_value=loaded_processor)
++
++        with patch.multiple(
++            processor_utils,
++            AutoConfig=auto_config,
++            AutoProcessor=auto_processor,
++            _build_phi4mm_processor=manual_processor,
++            get_tokenizer_from_processor=lambda processor: processor.tokenizer,
++            _install_tokenizer_warnings_filter=MagicMock(),
++            patch_mistral_common_tokenizer=MagicMock(),
++            _fix_special_tokens_pattern=MagicMock(),
++            _fix_added_tokens_encoding=MagicMock(),
++            attach_additional_stop_token_ids=MagicMock(),
++        ):
++            processor = processor_utils.get_processor(
++                "test-phi4mm", trust_remote_code=True
++            )
++
++        self.assertIs(processor, loaded_processor)
++        manual_processor.assert_called_once_with("test-phi4mm", True, None)
++
++    def test_phi4mm_unrelated_type_error_is_not_masked(self):
++        config = SimpleNamespace(model_type="phi4mm", auto_map={})
++        auto_config = MagicMock()
++        auto_config.from_pretrained.return_value = config
++        auto_processor = MagicMock()
++        auto_processor.from_pretrained.side_effect = TypeError("unrelated failure")
++        manual_processor = MagicMock()
++
++        with patch.multiple(
++            processor_utils,
++            AutoConfig=auto_config,
++            AutoProcessor=auto_processor,
++            _build_phi4mm_processor=manual_processor,
++        ):
++            with self.assertRaisesRegex(TypeError, "unrelated failure"):
++                processor_utils.get_processor("test-phi4mm")
++
++        manual_processor.assert_not_called()
++
++    def test_phi4mm_manual_processor_requires_trust_remote_code(self):
++        with self.assertRaisesRegex(ValueError, "trust-remote-code"):
++            processor_utils._build_phi4mm_processor("test-phi4mm", False, None)
++
+     def test_applies_v5_bos_eos_fix_to_processor_tokenizer(self):
+         class ProcessorTokenizer:
+             chat_template = "template"
