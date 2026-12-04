@@ -1,0 +1,668 @@
+diff --git a/tests/v1/kv_connector/unit/test_offloading_connector.py b/tests/v1/kv_connector/unit/test_offloading_connector.py
+index d87fa002705f..719f17648a3f 100644
+--- a/tests/v1/kv_connector/unit/test_offloading_connector.py
++++ b/tests/v1/kv_connector/unit/test_offloading_connector.py
+@@ -20,6 +20,7 @@
+ from vllm.platforms import current_platform
+ from vllm.utils.math_utils import cdiv
+ from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
++from vllm.v1.metrics.reader import Gauge
+ 
+ # The offloaded block size must stay a whole number of GPU blocks.
+ CPU_BLOCK_SIZES: int
+@@ -843,3 +844,57 @@ def stepped() -> bool:
+         assert output.num_cached_tokens == len(prefix)
+     finally:
+         del llm
++
++
++def test_p2p_cache_reset_with_absent_decoder(monkeypatch):
++    """A real prefill engine can reset while its decoder never fetches KV."""
++    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
++    llm = LLM(
++        model="facebook/opt-125m",
++        max_model_len=256,
++        max_num_batched_tokens=256,
++        gpu_memory_utilization=0.2,
++        attention_config={"backend": "TRITON_ATTN"},
++        enforce_eager=True,
++        async_scheduling=False,
++        disable_log_stats=False,
++        kv_transfer_config=KVTransferConfig(
++            kv_connector="OffloadingConnector",
++            kv_role="kv_both",
++            kv_connector_extra_config={
++                "cpu_bytes_to_use": 8 << 20,
++                "block_size": 16,
++                "spec_name": "TieringOffloadingSpec",
++                "secondary_tiers": [{"type": "p2p", "host": "127.0.0.1", "port": 0}],
++            },
++        ),
++    )
++    prompt = TokensPrompt(prompt_token_ids=list(range(100, 165)))
++    params = SamplingParams(
++        temperature=0,
++        max_tokens=1,
++        extra_args={
++            "kv_transfer_params": {"remote_decoder": {"kv_request_id": "absent"}}
++        },
++    )
++
++    def has_parked_cascade():
++        llm.llm_engine.step()
++        return any(
++            isinstance(m, Gauge)
++            and m.name == "vllm:kv_offload_tiering_active_cascade_jobs"
++            and m.value > 0
++            for m in llm.get_metrics()
++        )
++
++    try:
++        before = llm.generate(prompt, params, use_tqdm=False)[0]
++        _poll_until(has_parked_cascade, timeout_s=10, what="a parked P2P store")
++        _wait_for_prefix_cache_reset(llm, reset_connector=True)
++        after = llm.generate(
++            prompt, SamplingParams(temperature=0, max_tokens=1), use_tqdm=False
++        )[0]
++        assert after.num_cached_tokens == 0
++        assert after.outputs[0].token_ids == before.outputs[0].token_ids
++    finally:
++        llm.llm_engine.engine_core.shutdown()
+diff --git a/tests/v1/kv_offload/tiering/p2p/test_manager.py b/tests/v1/kv_offload/tiering/p2p/test_manager.py
+index 8d1a38b83ff4..4a66bc75c302 100644
+--- a/tests/v1/kv_offload/tiering/p2p/test_manager.py
++++ b/tests/v1/kv_offload/tiering/p2p/test_manager.py
+@@ -8,6 +8,7 @@
+ 
+ from __future__ import annotations
+ 
++import mmap
+ import threading
+ import time
+ import uuid
+@@ -17,6 +18,7 @@
+ import numpy as np
+ import pytest
+ 
++from tests.v1.kv_offload.conftest import make_offloading_config
+ from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_region
+ from vllm.utils.hashing import sha256
+ from vllm.v1.core.kv_cache_utils import DEFAULT_NONE_HASH_SEED, init_none_hash
+@@ -27,6 +29,8 @@
+     ReqContext,
+     ScheduleEndContext,
+ )
++from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
++from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+ from vllm.v1.kv_offload.tiering.base import (
+     JobResult,
+     TieringOffloadingMetrics,
+@@ -57,6 +61,7 @@
+     ConnectMsg,
+     DisconnectMsg,
+ )
++from vllm.v1.kv_offload.tiering.p2p.session.server import StoreDrainResult
+ 
+ # ---------------------------------------------------------------------------
+ # Helpers
+@@ -884,6 +889,9 @@ def poll(self):
+         self._new_fetch_ids = []
+         return result
+ 
++    def drain_stores(self, kv_request_ids=None):
++        return StoreDrainResult([], set())
++
+     def request_blocks(self, job_id, kv_request_id, keys, block_ids):
+         self.requests.append((job_id, kv_request_id))
+ 
+@@ -3084,3 +3092,234 @@ def test_pinned_peer_hit_without_poll_thread_is_pending(self):
+             assert tiering.has_pending_work() is True
+         finally:
+             tiering.shutdown()
++
++
++class _ControlledDrainData(_FakeData):
++    """Hold external transfers and inject peer traffic at an exact poll."""
++
++    def __init__(self, local_id):
++        super().__init__(local_id)
++        self.hold = False
++        self.on_poll = None
++
++    def poll(self, peer_id=None):
++        from vllm.v1.kv_offload.tiering.p2p.data.base import PollResult
++
++        if self.on_poll is not None:
++            self.on_poll()
++        if self.hold:
++            return PollResult(done=[], failed=[])
++        return super().poll(peer_id)
++
++
++@pytest.fixture
++def drain_transports():
++    return [_ControlledDrainData("A:1"), _ControlledDrainData("B:2")]
++
++
++@pytest.fixture
++def drain_peers(monkeypatch, drain_transports):
++    """Real managers and sessions; only the wire transports are in memory."""
++    init_none_hash(sha256)
++    a = _LoopbackControl("A:1")
++    b = _LoopbackControl("B:2")
++    a.pair(b)
++    controls = {"A:1": a, "B:2": b}
++    monkeypatch.setattr(
++        manager_module, "ZmqTransport", lambda local_id, *_: controls[local_id]
++    )
++    transports = iter(drain_transports)
++    monkeypatch.setattr(
++        manager_module, "NixlTransport", lambda *_, **__: next(transports)
++    )
++    spec = CPUOffloadingSpec(make_offloading_config())
++    peers = [
++        P2PSecondaryTierManager(
++            spec, memoryview(bytearray(65536)), host=host, port=port
++        )
++        for host, port in [("A", 1), ("B", 2)]
++    ]
++    try:
++        yield peers
++    finally:
++        for peer in peers:
++            peer.shutdown()
++
++
++@pytest.mark.parametrize("bound", [False, True])
++def test_drain_fails_unfetched_stores_and_rejects_late_fetch(drain_peers, bound):
++    """Reset must release every queued pin without offering stale chunk ids."""
++    consumer, producer = drain_peers
++    ctx = _req_context(_remote_prefiller_kv_params("B", 2))
++    consumer.on_new_request(ctx)
++    for _ in range(3):
++        list(consumer.get_finished_jobs())
++        list(producer.get_finished_jobs())
++
++    key = OffloadKey(b"unfetched")
++    if bound:
++        first = OffloadKey(b"first")
++        consumer.submit_load(_job_metadata(10, [first], [0], ctx.kv_transfer_params))
++        list(producer.get_finished_jobs())
++        producer.submit_store(
++            _job_metadata(11, [first], [0], _remote_decoder_kv_params())
++        )
++        assert list(producer.get_finished_jobs()) == [JobResult(11, True)]
++        assert list(consumer.get_finished_jobs()) == [JobResult(10, True)]
++
++    for job_id in (20, 21):
++        producer.submit_store(
++            _job_metadata(job_id, [key], [job_id - 20], _remote_decoder_kv_params())
++        )
++    producer.drain_jobs()
++    assert sorted(producer.get_finished_jobs(), key=lambda result: result.job_id) == [
++        JobResult(20, False),
++        JobResult(21, False),
++    ]
++    producer.drain_jobs()
++    assert list(producer.get_finished_jobs()) == []
++
++    consumer.submit_load(_job_metadata(30, [key], [1], ctx.kv_transfer_params))
++    list(producer.get_finished_jobs())
++    assert list(consumer.get_finished_jobs()) == [JobResult(30, False)]
++    producer.submit_store(_job_metadata(31, [key], [0], _remote_decoder_kv_params()))
++    assert list(producer.get_finished_jobs()) == [JobResult(31, False)]
++
++
++def test_reset_cache_releases_parked_p2p_slots(drain_peers):
++    """The real tiering reset can reclaim every slot held for an absent decoder."""
++    _, producer = drain_peers
++    region = SharedOffloadRegion(
++        engine_id=str(uuid.uuid4()),
++        num_chunks=8,
++        rank=0,
++        kv_bytes_per_chunk=mmap.PAGESIZE,
++        cpu_page_size=mmap.PAGESIZE,
++    )
++    tiering = TieringOffloadingManager(
++        CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=region),
++        [producer],
++        tier_poll_interval_s=0,
++    )
++    ctx = _req_context(_remote_decoder_kv_params())
++    keys = [OffloadKey(b"one"), OffloadKey(b"two")]
++    try:
++        tiering.on_new_request(ctx)
++        store = tiering.prepare_store(keys, ctx)
++        assert store is not None
++        tiering.complete_store(store.keys_to_store, ctx)
++        tiering.on_schedule_end(ScheduleEndContext([], ()))
++        tiering.reset_cache()
++        tiering.on_reset_flushed()
++        assert all(tiering.lookup(key, ctx) is LookupResult.MISS for key in keys)
++        replacement = tiering.prepare_store(
++            [OffloadKey(str(i).encode()) for i in range(8)], ctx
++        )
++        assert replacement is not None
++        assert len(replacement.keys_to_store) == 8
++    finally:
++        tiering.shutdown()
++        region.cleanup()
++
++
++def test_drain_rejects_fetch_arriving_mid_poll(drain_peers, drain_transports):
++    """A fetch arriving during drain must not leave a live producer binding."""
++    consumer, producer = drain_peers
++    ctx = _req_context(_remote_prefiller_kv_params("B", 2, "active"))
++    consumer.on_new_request(ctx)
++    for _ in range(3):
++        list(consumer.get_finished_jobs())
++        list(producer.get_finished_jobs())
++    key = OffloadKey(b"active")
++    consumer.submit_load(_job_metadata(1, [key], [0], ctx.kv_transfer_params))
++    list(producer.get_finished_jobs())
++    producer.submit_store(
++        _job_metadata(2, [key], [0], _remote_decoder_kv_params("active"))
++    )
++    data = drain_transports[1]
++    data.hold = True
++    late_ctx = _req_context(_remote_prefiller_kv_params("B", 2, "late"))
++    consumer.on_new_request(late_ctx)
++    polls = 0
++
++    def peer_traffic():
++        nonlocal polls
++        polls += 1
++        if polls == 1:
++            consumer.submit_load(
++                _job_metadata(3, [key], [1], late_ctx.kv_transfer_params)
++            )
++        elif polls == 3:
++            data.hold = False
++
++    data.on_poll = peer_traffic
++    producer.drain_jobs()
++    assert list(producer.get_finished_jobs()) == [JobResult(2, True)]
++    assert sorted(consumer.get_finished_jobs(), key=lambda result: result.job_id) == [
++        JobResult(1, True),
++        JobResult(3, False),
++    ]
++    producer.submit_store(
++        _job_metadata(4, [key], [1], _remote_decoder_kv_params("late"))
++    )
++    assert list(producer.get_finished_jobs()) == [JobResult(4, False)]
++
++
++@pytest.mark.parametrize("fetch_before_reset", [False, True])
++def test_reset_symmetric_lookup_rounds(drain_peers, fetch_before_reset):
++    """Old HITs fail promptly after reset; fresh lookups can reuse a completed id."""
++    consumer, producer = drain_peers
++    region = SharedOffloadRegion(
++        engine_id=str(uuid.uuid4()),
++        num_chunks=8,
++        rank=0,
++        kv_bytes_per_chunk=mmap.PAGESIZE,
++        cpu_page_size=mmap.PAGESIZE,
++    )
++    tiering = TieringOffloadingManager(
++        CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=region),
++        [producer],
++        tier_poll_interval_s=0,
++    )
++    key = OffloadKey(b"symmetric")
++    local_ctx = ReqContext(req_id="local")
++    ctx = _req_context(_remote_kv_source_kv_params("B", 2, "symmetric"))
++    step = ScheduleEndContext([], ())
++
++    def store():
++        output = tiering.prepare_store([key], local_ctx)
++        assert output is not None
++        tiering.complete_store(output.keys_to_store, local_ctx)
++        tiering.on_schedule_end(step)
++
++    def lookup():
++        assert consumer.lookup(key, ctx) is LookupResult.RETRY
++        consumer.on_schedule_end(step)
++        tiering.on_schedule_end(step)
++        list(consumer.get_finished_jobs())
++        assert consumer.lookup(key, ctx) is LookupResult.HIT
++
++    try:
++        tiering.on_new_request(local_ctx)
++        consumer.on_new_request(ctx)
++        for _ in range(3):
++            list(consumer.get_finished_jobs())
++            tiering.on_schedule_end(step)
++        store()
++        lookup()
++        if fetch_before_reset:
++            consumer.submit_load(_job_metadata(1, [key], [0], ctx.kv_transfer_params))
++            tiering.on_schedule_end(step)
++            assert list(consumer.get_finished_jobs()) == [JobResult(1, True)]
++
++        tiering.reset_cache()
++        tiering.on_reset_flushed()
++        if fetch_before_reset:
++            store()
++            lookup()
++        consumer.submit_load(_job_metadata(2, [key], [0], ctx.kv_transfer_params))
++        tiering.on_schedule_end(step)
++        assert list(consumer.get_finished_jobs()) == [JobResult(2, fetch_before_reset)]
++    finally:
++        tiering.shutdown()
++        region.cleanup()
+diff --git a/tests/v1/kv_offload/tiering/p2p/test_sessions.py b/tests/v1/kv_offload/tiering/p2p/test_sessions.py
+index d08e1c47c3fe..439b52772851 100644
+--- a/tests/v1/kv_offload/tiering/p2p/test_sessions.py
++++ b/tests/v1/kv_offload/tiering/p2p/test_sessions.py
+@@ -3831,3 +3831,116 @@ def test_first_death_reason_wins(self):
+         transport._peer_faults["peer:8000"] = "late"
+         session.poll()
+         assert session.death_reason == "peer disconnected"
++
++
++@pytest.mark.parametrize("success", [False, True])
++def test_drain_stores_keeps_inflight_pins_until_transport_finishes(success):
++    """Drain fails queued jobs once, but cannot release slots read by a WRITE."""
++    session, conn, transport = _make_session()
++    _activate(session, conn)
++    session.add_stored_blocks(
++        "req-1", [OffloadKey(b"active"), OffloadKey(b"extra")], [0, 1], job_id=1
++    )
++    session.add_stored_blocks("req-1", [OffloadKey(b"queued")], [2], job_id=2)
++    _fetch(conn, "req-1", [b"active"], [5])
++    assert session.poll().stores == []
++    (tid,) = transport._transfers
++
++    assert session.drain_stores().stores == [StoreResult(2, False)]
++    assert session.has_pending_work
++    assert session.drain_stores().stores == []
++    assert session.poll().stores == []
++    assert transport._cancel_calls == []
++
++    (transport._poll_done if success else transport._poll_failed).append(tid)
++    assert session.poll().stores == [StoreResult(1, success)]
++    assert not session.has_pending_work
++    assert session.drain_stores().stores == []
++    _fetch(conn, "req-1", [b"extra"], [6])
++    session.poll()
++    assert len(transport._transfers) == 1
++    session.finish_request("req-1")
++    session.poll()
++    done = [m for m in conn._sent if m[TYPE_KEY] == TransferDoneMsg.TYPE]
++    assert done[-1][TransferDoneMsg.SUCCESS] is False
++    assert session.poll().stores == []
++
++
++def test_drain_rejects_unfetched_lookup_round_without_timeout():
++    """Withdrawn lookup supply must fail a late FetchMsg in one poll."""
++    session, conn, transport = _make_session()
++    _activate(session, conn)
++    key = OffloadKey(b"lookup")
++    parent = FakeParent(stored={key: 0})
++    conn.enqueue(
++        {
++            TYPE_KEY: LookupMsg.TYPE,
++            LookupMsg.KV_REQUEST_ID: "sym",
++            LookupMsg.KEYS: [key],
++            LookupMsg.ROUND_SEQ: 0,
++        }
++    )
++    session.poll()
++    _serve(session, parent)
++    assert conn._sent[-1][LookupRespMsg.HITS] == [True]
++    session.drain_stores()
++    _fetch(conn, "sym", [key], [0])
++    session.poll()
++    assert transport._transfers == {}
++    done = [m for m in conn._sent if m[TYPE_KEY] == TransferDoneMsg.TYPE]
++    assert len(done) == 1
++    assert done[0][TransferDoneMsg.SUCCESS] is False
++
++    conn.enqueue(
++        {
++            TYPE_KEY: LookupMsg.TYPE,
++            LookupMsg.KV_REQUEST_ID: "sym",
++            LookupMsg.KEYS: [key],
++            LookupMsg.ROUND_SEQ: 1,
++        }
++    )
++    session.poll()
++    _serve(session, parent)
++    assert conn._sent[-1][LookupRespMsg.HITS] == [True]
++    conn.enqueue(
++        {
++            TYPE_KEY: FetchMsg.TYPE,
++            FetchMsg.KV_REQUEST_ID: "sym",
++            FetchMsg.KEYS: [key],
++            FetchMsg.BLOCK_INDEXES: [1],
++            FetchMsg.ROUND_SEQ: 1,
++        }
++    )
++    session.poll()
++    (tid,) = transport._transfers
++    transport._poll_done.append(tid)
++    assert session.poll().stores == [StoreResult(1001, True)]
++    assert conn._sent[-1][TransferDoneMsg.SUCCESS] is True
++
++
++def test_drain_aborted_round_sends_only_abort_ack():
++    """An abort parked behind a WRITE must get exactly one terminal message."""
++    session, conn, transport = _make_session()
++    _activate(session, conn)
++    key = OffloadKey(b"active")
++    session.add_stored_blocks("req", [key], [0], job_id=1)
++    _fetch(conn, "req", [key], [0])
++    session.poll()
++    (tid,) = transport._transfers
++    transport._cancel_still_inflight.add(tid)
++    conn.enqueue(
++        {
++            TYPE_KEY: AbortFetchMsg.TYPE,
++            AbortFetchMsg.KV_REQUEST_ID: "req",
++            AbortFetchMsg.ROUND_SEQ: 0,
++        }
++    )
++    session.poll()
++    session.drain_stores()
++    transport._poll_done.append(tid)
++    result = session.poll()
++    assert result.stores == [StoreResult(1, False)]
++    terminals = [
++        m for m in conn._sent if m[TYPE_KEY] in (TransferDoneMsg.TYPE, AbortAckMsg.TYPE)
++    ]
++    assert [m[TYPE_KEY] for m in terminals] == [AbortAckMsg.TYPE]
+diff --git a/vllm/v1/kv_offload/tiering/p2p/manager.py b/vllm/v1/kv_offload/tiering/p2p/manager.py
+index 351300f52c72..8afde585718c 100644
+--- a/vllm/v1/kv_offload/tiering/p2p/manager.py
++++ b/vllm/v1/kv_offload/tiering/p2p/manager.py
+@@ -675,8 +675,8 @@ def has_pending_work(self) -> bool:
+     def drain_jobs(self) -> None:
+         """Block until every submitted load/store job has completed or failed.
+ 
+-        Loops calling ``_poll_once()`` until no session has outstanding
+-        inbound loads or in-flight outbound stores, and no reaped session's
++        Fail stores still waiting for a fetch, then poll until no session has
++        outstanding inbound loads or in-flight outbound stores, and no reaped session's
+         transfer is still retained (bounded by its hold cap). Mid-flight
+         transfers are NOT cancelled — the caller
+         (``TieringOffloadingManager.reset_cache``) needs the primary
+@@ -689,9 +689,14 @@ def drain_jobs(self) -> None:
+         the reap's close() sets the event, so every event is set on return.
+         """
+         start = time.monotonic()
++        self._reap_unbound_stores(force=True)
++        self._kv_to_session.clear()
++        for session in self._sessions.values():
++            self._drain_session_stores(session)
++
+         warned = False
+         while True:
+-            self._poll_once()
++            self._poll_once(draining=True)
+             pending = bool(self._retained) or any(
+                 s.has_pending_work for s in self._sessions.values()
+             )
+@@ -705,6 +710,18 @@ def drain_jobs(self) -> None:
+                 warned = True
+             time.sleep(_DRAIN_SLEEP_S)
+ 
++    def _drain_session_stores(
++        self, session: P2PSession, kv_request_ids: Iterable[str] | None = None
++    ) -> None:
++        result = session.drain_stores(kv_request_ids)
++        self._finished_jobs.extend(
++            JobResult(store.job_id, success=store.success) for store in result.stores
++        )
++        now = time.monotonic()
++        for kid in result.reaped_pd_ids:
++            self._reaped_stores[kid] = now
++            self._kv_to_session.pop(kid, None)
++
+     @override
+     def serve_external_requests(self, parent: ParentManager) -> None:
+         """Serve inbound peer lookups against the tiering manager.
+@@ -1004,7 +1021,7 @@ def _reconnect_wait(self, peer_id: str) -> float:
+         entry = self._reconnect_backoff.get(peer_id)
+         return 0.0 if entry is None else entry[1] - time.monotonic()
+ 
+-    def _reap_unbound_stores(self) -> None:
++    def _reap_unbound_stores(self, *, force: bool = False) -> None:
+         """Time out submit_store batches that no peer has ever fetched.
+ 
+         Walks `_unbound_stores` for entries whose oldest batch is older
+@@ -1032,7 +1049,7 @@ def _reap_unbound_stores(self) -> None:
+         expired: list[str] | None = None
+         for kid, batches in self._unbound_stores.items():
+             # Batches are appended in arrival order, so the head is oldest.
+-            if batches and batches[0].submitted_at <= deadline:
++            if batches and (force or batches[0].submitted_at <= deadline):
+                 if expired is None:
+                     expired = []
+                 expired.append(kid)
+@@ -1045,14 +1062,15 @@ def _reap_unbound_stores(self) -> None:
+                 self._finished_jobs.append(
+                     JobResult(job_id=batch.job_id, success=False)
+                 )
+-            logger.warning(
+-                "P2P %s: unbound store kv_request_id=%s timed out after %.0fs "
+-                "without a fetch — failing %d job(s)",
+-                self._local_id,
+-                kid,
+-                self._unbound_store_timeout_s,
+-                len(batches),
+-            )
++            if not force:
++                logger.warning(
++                    "P2P %s: unbound store kv_request_id=%s timed out after %.0fs "
++                    "without a fetch — failing %d job(s)",
++                    self._local_id,
++                    kid,
++                    self._unbound_store_timeout_s,
++                    len(batches),
++                )
+ 
+     def _reap_idle_sessions(self) -> None:
+         """Evict idle sessions when remaining peer slots are scarce.
+@@ -1106,7 +1124,7 @@ def _reap_idle_sessions(self) -> None:
+     # Polling
+     # ------------------------------------------------------------------
+ 
+-    def _poll_once(self) -> None:
++    def _poll_once(self, *, draining: bool = False) -> None:
+         """One sweep of the polling work.
+ 
+         Drains the control transport, polls every session, accumulates
+@@ -1141,6 +1159,10 @@ def _poll_once(self) -> None:
+                 self._finished_jobs.append(
+                     JobResult(job_id=sr.job_id, success=sr.success)
+                 )
++            if draining:
++                if result.new_fetch_ids:
++                    self._drain_session_stores(session, result.new_fetch_ids)
++                continue
+             # Bind kv_request_id → session for any FetchMsg this tick and
+             # replay any submit_store batches parked while no peer was
+             # asking. ServerRole.on_fetch already recorded the demand
+diff --git a/vllm/v1/kv_offload/tiering/p2p/session/server.py b/vllm/v1/kv_offload/tiering/p2p/session/server.py
+index 53aa6b4d2a65..0e0bdca42a0c 100644
+--- a/vllm/v1/kv_offload/tiering/p2p/session/server.py
++++ b/vllm/v1/kv_offload/tiering/p2p/session/server.py
+@@ -58,6 +58,13 @@ class StoreResult(NamedTuple):
+     success: bool
+ 
+ 
++class StoreDrainResult(NamedTuple):
++    """Failed queued stores and PD ids whose handoffs cannot be resumed."""
++
++    stores: list[StoreResult]
++    reaped_pd_ids: set[str]
++
++
+ class _MatchResult(NamedTuple):
+     """Result of block matching: pairs ready for transfer."""
+ 
+@@ -759,6 +766,30 @@ def finish(self, kv_request_id: str) -> None:
+                 continue
+             self._finalize_outbound(kv_request_id, key)
+ 
++    def drain_stores(
++        self, kv_request_ids: Iterable[str] | None = None
++    ) -> StoreDrainResult:
++        """Withdraw supply, keeping empty lookup rounds for their late fetch."""
++        reaped_pd_ids: set[str] = set()
++        ids = list(self._requests) if kv_request_ids is None else kv_request_ids
++        for kv_request_id in ids:
++            st = self._requests.get(kv_request_id)
++            if st is None:
++                continue
++            for round_key, rnd in list(st.outbound.items()):
++                if not rnd.lookup_supplied:
++                    reaped_pd_ids.add(kv_request_id)
++                rnd.available.clear()
++                rnd.finishing = True
++                self._pending_store_results.extend(self._fail_unwritten_round_jobs(rnd))
++                if not rnd.inflight and (
++                    rnd.demand_received or not rnd.lookup_supplied
++                ):
++                    self._finalize_cancelled(kv_request_id, round_key)
++        results = self._pending_store_results
++        self._pending_store_results = []
++        return StoreDrainResult(results, reaped_pd_ids)
++
+     def collect_results(self) -> list[StoreResult]:
+         """Drain timeouts, deferred results, and transport completions.
+ 
+diff --git a/vllm/v1/kv_offload/tiering/p2p/session/session.py b/vllm/v1/kv_offload/tiering/p2p/session/session.py
+index 52a2ce4692c2..77dfcbaae05c 100644
+--- a/vllm/v1/kv_offload/tiering/p2p/session/session.py
++++ b/vllm/v1/kv_offload/tiering/p2p/session/session.py
+@@ -22,7 +22,7 @@
+ 
+ import contextlib
+ import time
+-from collections.abc import Sequence
++from collections.abc import Iterable, Sequence
+ from concurrent.futures import Future
+ from typing import TYPE_CHECKING, NamedTuple
+ 
+@@ -45,6 +45,7 @@
+ )
+ from vllm.v1.kv_offload.tiering.p2p.session.server import (
+     ServerRole,
++    StoreDrainResult,
+     StoreResult,
+ )
+ 
+@@ -275,6 +276,12 @@ def add_stored_blocks(
+         """New blocks stored locally — match against pending fetch demand."""
+         self._server.add_stored_blocks(kv_request_id, keys, block_ids, job_id)
+ 
++    def drain_stores(
++        self, kv_request_ids: Iterable[str] | None = None
++    ) -> StoreDrainResult:
++        """Withdraw queued stores, optionally for fetches arriving during drain."""
++        return self._server.drain_stores(kv_request_ids)
++
+     def finish_request(self, kv_request_id: str) -> None:
+         """Called when the request is finishing locally.
+ 

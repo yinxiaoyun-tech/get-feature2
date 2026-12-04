@@ -1,0 +1,4553 @@
+diff --git a/python/sglang/kernels/jit/csrc/lora/trtllm_lora_temp/kimi_k2_moe_fused_gate.cuh b/python/sglang/kernels/jit/csrc/lora/trtllm_lora_temp/kimi_k2_moe_fused_gate.cuh
+deleted file mode 100644
+index 45cd0c3ba2df..000000000000
+--- a/python/sglang/kernels/jit/csrc/lora/trtllm_lora_temp/kimi_k2_moe_fused_gate.cuh
++++ /dev/null
+@@ -1,453 +0,0 @@
+-#include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
+-#include <sgl_kernel/utils.h>   // For RuntimeCheck, Panic, div_ceil
+-
+-#include <sgl_kernel/utils.cuh>  // For LaunchKernel
+-
+-#include <tvm/ffi/container/tensor.h>
+-
+-#include <cfloat>
+-#include <cstdint>
+-
+-namespace sglang {
+-
+-// Kimi K2 MoE fused gate, supports NUM_EXPERTS in {256 (MiMo V2 Flash), 384 (Kimi K2)}.
+-// Routing (DeepSeek "noaux_tc" with num_expert_group = 1):
+-//   1. sigmoid(gate_logit)
+-//   2. add per-expert correction bias (ranking only)
+-//   3. pick top-k by biased score
+-//   4. weights = sigmoid (no bias)
+-//   5. optional renorm; routed_scaling_factor folded into renorm (no-op when not renormalizing)
+-
+-__device__ __forceinline__ float sigmoid_accurate(float x) {
+-  return 1.0f / (1.0f + expf(-x));
+-}
+-
+-// Scalar widening: input/bias may arrive as fp32, bf16, or fp16; the kernel math
+-// always runs in fp32. Widening bf16/fp16 -> fp32 is exact, so results are
+-// bitwise identical to upcasting on the host first (the casts we are removing).
+-__device__ __forceinline__ float to_float(float x) {
+-  return x;
+-}
+-__device__ __forceinline__ float to_float(__nv_bfloat16 x) {
+-  return __bfloat162float(x);
+-}
+-__device__ __forceinline__ float to_float(__half x) {
+-  return __half2float(x);
+-}
+-
+-// Vectorized load of 4 consecutive elements of type T at vector index `vec_idx`,
+-// widened to a float4. fp32 reads a 16B float4; bf16/fp16 read an 8B float2 and
+-// expand. Used only by the large-token kernel's lane-strided loads.
+-template <typename T>
+-struct VecLoader;
+-
+-template <>
+-struct VecLoader<float> {
+-  __device__ __forceinline__ static float4 load(const float* base, int vec_idx) {
+-    return reinterpret_cast<const float4*>(base)[vec_idx];
+-  }
+-};
+-
+-template <>
+-struct VecLoader<__nv_bfloat16> {
+-  __device__ __forceinline__ static float4 load(const __nv_bfloat16* base, int vec_idx) {
+-    float2 raw = reinterpret_cast<const float2*>(base)[vec_idx];  // 4 bf16 = 8 bytes
+-    const __nv_bfloat162* packed = reinterpret_cast<const __nv_bfloat162*>(&raw);
+-    float2 lo = __bfloat1622float2(packed[0]);
+-    float2 hi = __bfloat1622float2(packed[1]);
+-    return make_float4(lo.x, lo.y, hi.x, hi.y);
+-  }
+-};
+-
+-template <>
+-struct VecLoader<__half> {
+-  __device__ __forceinline__ static float4 load(const __half* base, int vec_idx) {
+-    float2 raw = reinterpret_cast<const float2*>(base)[vec_idx];  // 4 fp16 = 8 bytes
+-    const __half2* packed = reinterpret_cast<const __half2*>(&raw);
+-    float2 lo = __half22float2(packed[0]);
+-    float2 hi = __half22float2(packed[1]);
+-    return make_float4(lo.x, lo.y, hi.x, hi.y);
+-  }
+-};
+-
+-template <int N>
+-struct GateConfig {
+-  static_assert(
+-      N == 256 || N == 384,
+-      "kimi_k2_moe_fused_gate currently only supports "
+-      "NUM_EXPERTS == 256 or 384");
+-  static constexpr int NUM_EXPERTS = N;
+-  static constexpr int WARP_SIZE = 32;
+-  static constexpr int WARPS_PER_CTA = 6;  // only used by the large-token kernel
+-  static constexpr int VPT = N / 32;       // 8 (256) or 12 (384)
+-  static constexpr int VEC_SIZE = 4;
+-  static constexpr int VEC_PER_LANE = VPT / VEC_SIZE;   // 2 or 3
+-  static constexpr int WARPS_PER_TOKEN_SMALL = N / 32;  // 8 or 12
+-  static constexpr int THREADS_PER_BLOCK_SMALL = N;     // 256 or 384
+-  static constexpr int SMALL_TOKEN_THRESHOLD = 512;
+-  static constexpr int MAX_TOPK = 8;  // must match RuntimeCheck(topk <= 8) at the host launcher
+-  static_assert(VPT % VEC_SIZE == 0, "VPT must be a multiple of VEC_SIZE for the float4 vec load");
+-};
+-
+-// Small-token kernel: 1 block per token, NUM_EXPERTS threads (1 thread = 1 expert).
+-template <int N, typename InputT, typename BiasT>
+-__global__ void kimi_k2_moe_fused_gate_kernel_small_token(
+-    const InputT* input,
+-    const BiasT* bias,
+-    float* output_ptr,
+-    int32_t* indices_ptr,
+-    int64_t num_rows,
+-    int64_t topk,
+-    bool renormalize,
+-    double routed_scaling_factor,
+-    bool apply_routed_scaling_factor_on_output) {
+-  using Cfg = GateConfig<N>;
+-  constexpr int NUM_EXPERTS = Cfg::NUM_EXPERTS;
+-  constexpr int WARP_SIZE = Cfg::WARP_SIZE;
+-  constexpr int WARPS_PER_TOKEN_SMALL = Cfg::WARPS_PER_TOKEN_SMALL;
+-  constexpr int MAX_TOPK = Cfg::MAX_TOPK;
+-
+-  int64_t row_idx = blockIdx.x;
+-  if (row_idx >= num_rows) return;
+-
+-  int tid = threadIdx.x;
+-  int warp_id = tid / WARP_SIZE;
+-  int lane_id = tid % WARP_SIZE;
+-
+-  // Sigmoid weights (no bias) for final lookup, indexed by expert id.
+-  __shared__ float shared_original_scores[NUM_EXPERTS];
+-  __shared__ float warp_maxs[WARPS_PER_TOKEN_SMALL];
+-  __shared__ int warp_experts[WARPS_PER_TOKEN_SMALL];
+-  __shared__ int selected_experts[MAX_TOPK];
+-
+-  // Keep biased_val in register; mask the winner in-place each iteration to
+-  // avoid round-tripping through shared memory.
+-  float input_val = to_float(input[row_idx * NUM_EXPERTS + tid]);
+-  float bias_val = to_float(bias[tid]);
+-  float sigmoid_val = sigmoid_accurate(input_val);
+-  float biased_val = sigmoid_val + bias_val;
+-  shared_original_scores[tid] = sigmoid_val;
+-
+-  __syncthreads();
+-
+-  // Lane 0 of warp 0 accumulates the renorm sum as it picks each winner,
+-  // saving a second pass over selected_experts during writeback.
+-  float sum_for_renorm = 0.0f;
+-
+-  for (int k = 0; k < topk; k++) {
+-    // Stage 1: per-warp argmax.
+-    float warp_max_val = biased_val;
+-    int warp_max_expert = tid;
+-#pragma unroll
+-    for (int offset = 16; offset > 0; offset /= 2) {
+-      float other_val = __shfl_down_sync(0xFFFFFFFF, warp_max_val, offset);
+-      int other_expert = __shfl_down_sync(0xFFFFFFFF, warp_max_expert, offset);
+-      if (other_val > warp_max_val) {
+-        warp_max_val = other_val;
+-        warp_max_expert = other_expert;
+-      }
+-    }
+-    if (lane_id == 0) {
+-      warp_maxs[warp_id] = warp_max_val;
+-      warp_experts[warp_id] = warp_max_expert;
+-    }
+-    __syncthreads();
+-
+-    // Stage 2: warp 0 merges warp-leaders into a single winner.
+-    if (warp_id == 0) {
+-      float final_max = (lane_id < WARPS_PER_TOKEN_SMALL) ? warp_maxs[lane_id] : -FLT_MAX;
+-      int final_expert = (lane_id < WARPS_PER_TOKEN_SMALL) ? warp_experts[lane_id] : -1;
+-#pragma unroll
+-      for (int offset = 16; offset > 0; offset /= 2) {
+-        float other_val = __shfl_down_sync(0xFFFFFFFF, final_max, offset);
+-        int other_expert = __shfl_down_sync(0xFFFFFFFF, final_expert, offset);
+-        if (other_val > final_max) {
+-          final_max = other_val;
+-          final_expert = other_expert;
+-        }
+-      }
+-      if (lane_id == 0) {
+-        selected_experts[k] = final_expert;
+-        if (renormalize && final_expert >= 0 && final_expert < NUM_EXPERTS) {
+-          sum_for_renorm += shared_original_scores[final_expert];
+-        }
+-      }
+-    }
+-    __syncthreads();
+-
+-    int selected = selected_experts[k];
+-    if (tid == selected) biased_val = -FLT_MAX;
+-  }
+-
+-  // Lane 0 of warp 0 writes the output. sum_for_renorm was accumulated
+-  // during the topk loop, so we just fold it into rcp.
+-  if (warp_id == 0 && lane_id == 0) {
+-    float rcp = 1.0f;
+-    if (renormalize && sum_for_renorm > 0.0f) {
+-      rcp = 1.0f / sum_for_renorm;
+-      if (apply_routed_scaling_factor_on_output) {
+-        rcp *= static_cast<float>(routed_scaling_factor);
+-      }
+-    }
+-
+-    for (int k = 0; k < topk; k++) {
+-      int expert_id = selected_experts[k];
+-      bool valid = (expert_id >= 0 && expert_id < NUM_EXPERTS);
+-      output_ptr[row_idx * topk + k] = valid ? shared_original_scores[expert_id] * rcp : 0.0f;
+-      indices_ptr[row_idx * topk + k] = valid ? expert_id : 0;
+-    }
+-  }
+-}
+-
+-// Large-token kernel: 1 warp per token, WARPS_PER_CTA warps per block.
+-template <int N, typename InputT, typename BiasT>
+-__global__ void kimi_k2_moe_fused_gate_kernel(
+-    const InputT* input,
+-    const BiasT* bias,
+-    float* output_ptr,
+-    int32_t* indices_ptr,
+-    int64_t num_rows,
+-    int64_t topk,
+-    bool renormalize,
+-    double routed_scaling_factor,
+-    bool apply_routed_scaling_factor_on_output) {
+-  using Cfg = GateConfig<N>;
+-  constexpr int NUM_EXPERTS = Cfg::NUM_EXPERTS;
+-  constexpr int WARP_SIZE = Cfg::WARP_SIZE;
+-  constexpr int WARPS_PER_CTA = Cfg::WARPS_PER_CTA;
+-  constexpr int VEC_SIZE = Cfg::VEC_SIZE;
+-  constexpr int VEC_PER_LANE = Cfg::VEC_PER_LANE;
+-  constexpr int MAX_TOPK = Cfg::MAX_TOPK;
+-
+-  int64_t row_idx = blockIdx.x * WARPS_PER_CTA + threadIdx.y;
+-  if (row_idx >= num_rows) return;
+-
+-  int lane_id = threadIdx.x;
+-  int warp_id = threadIdx.y;
+-
+-  __shared__ float shared_scores[NUM_EXPERTS * WARPS_PER_CTA];
+-  __shared__ float shared_original_scores[NUM_EXPERTS * WARPS_PER_CTA];
+-  float* warp_scores = shared_scores + warp_id * NUM_EXPERTS;
+-  float* warp_original_scores = shared_original_scores + warp_id * NUM_EXPERTS;
+-  float4* warp_scores_v4 = reinterpret_cast<float4*>(warp_scores);
+-  float4* warp_original_scores_v4 = reinterpret_cast<float4*>(warp_original_scores);
+-
+-  const InputT* input_row = input + row_idx * NUM_EXPERTS;
+-
+-  // Lane-strided vec_idx (each lane k stores at vec_idx k, k+32, k+64, ...) so each
+-  // iteration's STS.128 is lane-contiguous, avoiding shared-mem bank conflicts.
+-#pragma unroll
+-  for (int i = 0; i < VEC_PER_LANE; i++) {
+-    int vec_idx = lane_id + i * WARP_SIZE;
+-    float4 input_val = VecLoader<InputT>::load(input_row, vec_idx);
+-    float4 bias_val = VecLoader<BiasT>::load(bias, vec_idx);
+-
+-    float4 sigmoid_v4;
+-    float4 biased_v4;
+-#pragma unroll
+-    for (int j = 0; j < VEC_SIZE; j++) {
+-      float inp = ((float*)&input_val)[j];
+-      float b = ((float*)&bias_val)[j];
+-      float sigmoid_val = sigmoid_accurate(inp);
+-      ((float*)&sigmoid_v4)[j] = sigmoid_val;
+-      ((float*)&biased_v4)[j] = sigmoid_val + b;
+-    }
+-    warp_original_scores_v4[vec_idx] = sigmoid_v4;
+-    warp_scores_v4[vec_idx] = biased_v4;
+-  }
+-
+-  __syncwarp();
+-
+-  // Lane 0 records the picked expert ids and accumulates the renorm sum as
+-  // it goes; the global write is a single pass after the loop.
+-  int top_indices[MAX_TOPK];
+-  float sum_for_renorm = 0.0f;
+-
+-  for (int k = 0; k < topk; k++) {
+-    float max_val = -FLT_MAX;
+-    int max_expert = -1;
+-
+-    for (int expert = lane_id; expert < NUM_EXPERTS; expert += WARP_SIZE) {
+-      if (warp_scores[expert] > max_val) {
+-        max_val = warp_scores[expert];
+-        max_expert = expert;
+-      }
+-    }
+-
+-    // warp shfl reduce; tie-break by lower expert id
+-#pragma unroll
+-    for (int offset = 16; offset > 0; offset /= 2) {
+-      float other_val = __shfl_down_sync(0xFFFFFFFF, max_val, offset);
+-      int other_expert = __shfl_down_sync(0xFFFFFFFF, max_expert, offset);
+-      if (other_val > max_val || (other_val == max_val && other_expert < max_expert)) {
+-        max_val = other_val;
+-        max_expert = other_expert;
+-      }
+-    }
+-
+-    if (lane_id == 0) {
+-      bool valid = (max_expert >= 0 && max_expert < NUM_EXPERTS);
+-      top_indices[k] = valid ? max_expert : -1;
+-      if (renormalize && valid) {
+-        sum_for_renorm += warp_original_scores[max_expert];
+-      }
+-      if (valid) warp_scores[max_expert] = -FLT_MAX;
+-    }
+-    __syncwarp();
+-  }
+-
+-  if (lane_id == 0) {
+-    float rcp = 1.0f;
+-    if (renormalize && sum_for_renorm > 0.0f) {
+-      rcp = 1.0f / sum_for_renorm;
+-      if (apply_routed_scaling_factor_on_output) {
+-        rcp *= static_cast<float>(routed_scaling_factor);
+-      }
+-    }
+-
+-    for (int k = 0; k < topk; k++) {
+-      int e = top_indices[k];
+-      bool valid = (e >= 0);
+-      output_ptr[row_idx * topk + k] = valid ? warp_original_scores[e] * rcp : 0.0f;
+-      indices_ptr[row_idx * topk + k] = valid ? e : 0;
+-    }
+-  }
+-}
+-
+-// Bundles the dtype-agnostic launch parameters so the templated dispatch below
+-// only has to thread the typed input/bias pointers.
+-struct GateLaunchArgs {
+-  float* output;
+-  int32_t* indices;
+-  int64_t num_rows;
+-  int64_t topk;
+-  bool renormalize;
+-  double routed_scaling_factor;
+-  bool apply_routed_scaling_factor_on_output;
+-  DLDevice device;
+-};
+-
+-template <int N, typename InputT, typename BiasT>
+-void launch_for_n(const InputT* input, const BiasT* bias, const GateLaunchArgs& args) {
+-  using namespace host;
+-  using Cfg = GateConfig<N>;
+-  bool use_small_token_kernel = args.num_rows <= Cfg::SMALL_TOKEN_THRESHOLD;
+-
+-  if (use_small_token_kernel) {
+-    LaunchKernel(
+-        static_cast<uint32_t>(args.num_rows), static_cast<uint32_t>(Cfg::THREADS_PER_BLOCK_SMALL), args.device)(
+-        kimi_k2_moe_fused_gate_kernel_small_token<N, InputT, BiasT>,
+-        input,
+-        bias,
+-        args.output,
+-        args.indices,
+-        args.num_rows,
+-        args.topk,
+-        args.renormalize,
+-        args.routed_scaling_factor,
+-        args.apply_routed_scaling_factor_on_output);
+-  } else {
+-    uint32_t num_blocks = div_ceil(args.num_rows, static_cast<int64_t>(Cfg::WARPS_PER_CTA));
+-    dim3 block_dim(Cfg::WARP_SIZE, Cfg::WARPS_PER_CTA);
+-    LaunchKernel(num_blocks, block_dim, args.device)(
+-        kimi_k2_moe_fused_gate_kernel<N, InputT, BiasT>,
+-        input,
+-        bias,
+-        args.output,
+-        args.indices,
+-        args.num_rows,
+-        args.topk,
+-        args.renormalize,
+-        args.routed_scaling_factor,
+-        args.apply_routed_scaling_factor_on_output);
+-  }
+-}
+-
+-// input/bias each independently arrive as fp32, bf16, or fp16; widen both to
+-// fp32 inside the kernel so the host no longer has to upcast. Dispatch is nested:
+-// num_experts -> input dtype -> bias dtype.
+-template <int N, typename InputT>
+-void dispatch_bias(
+-    const InputT* input, const void* bias, const host::SymbolicDType& bias_dtype, const GateLaunchArgs& args) {
+-  using namespace host;
+-  if (bias_dtype.is_type<float>()) {
+-    launch_for_n<N, InputT, float>(input, static_cast<const float*>(bias), args);
+-  } else if (bias_dtype.is_type<bf16_t>()) {
+-    launch_for_n<N, InputT, bf16_t>(input, static_cast<const bf16_t*>(bias), args);
+-  } else {
+-    launch_for_n<N, InputT, fp16_t>(input, static_cast<const fp16_t*>(bias), args);
+-  }
+-}
+-
+-template <int N>
+-void dispatch_input(
+-    const void* input,
+-    const host::SymbolicDType& input_dtype,
+-    const void* bias,
+-    const host::SymbolicDType& bias_dtype,
+-    const GateLaunchArgs& args) {
+-  using namespace host;
+-  if (input_dtype.is_type<float>()) {
+-    dispatch_bias<N, float>(static_cast<const float*>(input), bias, bias_dtype, args);
+-  } else if (input_dtype.is_type<bf16_t>()) {
+-    dispatch_bias<N, bf16_t>(static_cast<const bf16_t*>(input), bias, bias_dtype, args);
+-  } else {
+-    dispatch_bias<N, fp16_t>(static_cast<const fp16_t*>(input), bias, bias_dtype, args);
+-  }
+-}
+-
+-struct KimiK2MoEFusedGateKernel {
+-  static void
+-  run(const tvm::ffi::TensorView input,
+-      const tvm::ffi::TensorView bias,
+-      const tvm::ffi::TensorView output,
+-      const tvm::ffi::TensorView indices,
+-      int64_t topk,
+-      bool renormalize,
+-      double routed_scaling_factor,
+-      bool apply_routed_scaling_factor_on_output) {
+-    using namespace host;
+-
+-    auto N = SymbolicSize{"num_rows"};
+-    auto E = SymbolicSize{"num_experts"};
+-    auto K = SymbolicSize{"topk"};
+-    auto input_dtype = SymbolicDType{};
+-    auto bias_dtype = SymbolicDType{};
+-    auto device = SymbolicDevice{};
+-    K.set_value(topk);
+-    device.set_options<kDLGPU>();
+-
+-    TensorMatcher({N, E}).with_dtype<float, bf16_t, fp16_t>(input_dtype).with_device(device).verify(input);
+-    TensorMatcher({E}).with_dtype<float, bf16_t, fp16_t>(bias_dtype).with_device(device).verify(bias);
+-    TensorMatcher({N, K}).with_dtype<float>().with_device(device).verify(output);
+-    TensorMatcher({N, K}).with_dtype<int32_t>().with_device(device).verify(indices);
+-
+-    const auto num_rows = static_cast<int64_t>(N.unwrap());
+-    const auto num_experts = static_cast<int64_t>(E.unwrap());
+-
+-    RuntimeCheck(topk <= 8, "kimi_k2_moe_fused_gate only supports topk <= 8, got ", topk);
+-
+-    const GateLaunchArgs args{
+-        .output = static_cast<float*>(output.data_ptr()),
+-        .indices = static_cast<int32_t*>(indices.data_ptr()),
+-        .num_rows = num_rows,
+-        .topk = topk,
+-        .renormalize = renormalize,
+-        .routed_scaling_factor = routed_scaling_factor,
+-        .apply_routed_scaling_factor_on_output = apply_routed_scaling_factor_on_output,
+-        .device = device.unwrap()};
+-
+-    switch (num_experts) {
+-      case 256:
+-        dispatch_input<256>(input.data_ptr(), input_dtype, bias.data_ptr(), bias_dtype, args);
+-        break;
+-      case 384:
+-        dispatch_input<384>(input.data_ptr(), input_dtype, bias.data_ptr(), bias_dtype, args);
+-        break;
+-      default:
+-        Panic("kimi_k2_moe_fused_gate only supports num_experts in {256, 384}, got ", num_experts);
+-    }
+-  }
+-};
+-
+-}  // namespace sglang
+diff --git a/python/sglang/kernels/jit/csrc/lora/trtllm_lora_temp/topk_softmax_pack.cuh b/python/sglang/kernels/jit/csrc/lora/trtllm_lora_temp/topk_softmax_pack.cuh
+deleted file mode 100644
+index 71db42d4f940..000000000000
+--- a/python/sglang/kernels/jit/csrc/lora/trtllm_lora_temp/topk_softmax_pack.cuh
++++ /dev/null
+@@ -1,412 +0,0 @@
+-/*
+- * Fused top-k gating softmax WITH routed-pack output.
+- *
+- * JIT port of the power-of-2 fast path of sgl-kernel's
+- * csrc/moe/moe_topk_softmax_kernels.cu (`topkGatingSoftmax`, itself adapted from
+- * vLLM v0.7.3 / TensorRT-LLM v0.7.1, Apache-2.0), extended with a third output:
+- * the FlashInfer routed-MoE packed format
+- *
+- *     packed[idx] = (topk_id << 16) | bf16_bits(topk_weight)
+- *
+- * computed in the kernel epilogue AFTER renormalization — bit-identical to the
+- * standalone `fused_pack_topk` triton kernel applied to the (post-processed)
+- * topk_ids/topk_weights, including the padded-region mask: rows at or beyond
+- * `num_token_non_padded` pack id = -1 (the `_mask_topk_ids_padded_region`
+- * sentinel), matching what the separate pack would produce after the mask.
+- * This removes the per-MoE-layer `_pack_topk_kernel` launch from the decode
+- * critical path entirely (fusion instead of stream overlap).
+- *
+- * Scope intentionally narrowed vs the AOT kernel (callers fall back to the AOT
+- * topk_softmax + separate pack otherwise):
+- *   - power-of-2 num_experts in [1, 512] only (no cub workspace fallback)
+- *   - no softcapping / correction bias (the Qwen3-MoE softmax path uses neither)
+- */
+-#include <sgl_kernel/tensor.h>  // TensorMatcher, SymbolicSize, SymbolicDevice
+-#include <sgl_kernel/utils.h>   // RuntimeCheck
+-
+-#include <sgl_kernel/utils.cuh>  // LaunchKernel, fp32_t/fp16_t/bf16_t, is_type
+-
+-#include <dlpack/dlpack.h>
+-#include <tvm/ffi/container/tensor.h>
+-
+-#include <cfloat>
+-#include <cstdint>
+-
+-namespace sglang {
+-
+-static constexpr int WARP_SIZE = 32;
+-
+-#define TSP_MAX(a, b) ((a) > (b) ? (a) : (b))
+-#define TSP_MIN(a, b) ((a) < (b) ? (a) : (b))
+-
+-/// Aligned array type (mirrors the AOT kernel's CUTLASS-free aligned array)
+-template <typename T, int N, int Alignment = sizeof(T) * N>
+-class alignas(Alignment) AlignedArray {
+-  T data[N];
+-};
+-
+-template <typename T>
+-__device__ float convert_to_float(T x) {
+-  if constexpr (std::is_same_v<T, __half>) {
+-    return __half2float(x);
+-  } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+-    return __bfloat162float(x);
+-  } else if constexpr (std::is_same_v<T, float>) {
+-    return x;
+-  } else {
+-    return static_cast<float>(x);
+-  }
+-}
+-
+-// Reference pack (bit-identical to kernels/ops/lora/moe/trtllm_lora_temp/topk_pack.py):
+-// low 16 bits = bf16(weight) bits (round-to-nearest-even, same as torch/triton
+-// `.to(bfloat16)`), high 16 bits = int16 expert id.
+-__device__ __forceinline__ int32_t pack_routed(int32_t id, float w) {
+-  const uint32_t wbits = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(w)));
+-  return static_cast<int32_t>((static_cast<uint32_t>(id) << 16) | wbits);
+-}
+-
+-template <typename T, int VPT, int NUM_EXPERTS, int WARPS_PER_CTA, int BYTES_PER_LDG>
+-__launch_bounds__(WARPS_PER_CTA* WARP_SIZE) __global__ void topkGatingSoftmaxPack(
+-    const T* input,
+-    float* output,
+-    const int num_rows,
+-    int* indices,
+-    int* packed_output,
+-    const int32_t* num_token_non_padded,
+-    const int k,
+-    const bool renormalize) {
+-  static_assert(VPT == (VPT & -VPT), "VPT must be power of 2");
+-  static_assert(NUM_EXPERTS == (NUM_EXPERTS & -NUM_EXPERTS), "NUM_EXPERTS must be power of 2");
+-  static_assert(BYTES_PER_LDG == (BYTES_PER_LDG & -BYTES_PER_LDG), "BYTES_PER_LDG must be power of 2");
+-  static_assert(BYTES_PER_LDG <= 16, "BYTES_PER_LDG must be leq 16");
+-
+-  static constexpr int ELTS_PER_LDG = BYTES_PER_LDG / sizeof(T);
+-  static constexpr int ELTS_PER_ROW = NUM_EXPERTS;
+-  static constexpr int THREADS_PER_ROW = ELTS_PER_ROW / VPT;
+-  static constexpr int LDG_PER_THREAD = VPT / ELTS_PER_LDG;
+-
+-  static_assert(VPT % ELTS_PER_LDG == 0, "The elements per thread must be a multiple of the elements per ldg");
+-  static_assert(WARP_SIZE % THREADS_PER_ROW == 0, "The threads per row must cleanly divide the threads per warp");
+-  static_assert(THREADS_PER_ROW == (THREADS_PER_ROW & -THREADS_PER_ROW), "THREADS_PER_ROW must be power of 2");
+-  static_assert(THREADS_PER_ROW <= WARP_SIZE, "THREADS_PER_ROW can be at most warp size");
+-
+-  static constexpr int ELTS_PER_WARP = WARP_SIZE * VPT;
+-  static constexpr int ROWS_PER_WARP = ELTS_PER_WARP / ELTS_PER_ROW;
+-  static constexpr int ROWS_PER_CTA = WARPS_PER_CTA * ROWS_PER_WARP;
+-
+-  static_assert(ELTS_PER_WARP % ELTS_PER_ROW == 0, "The elts per row must cleanly divide the total elt per warp");
+-
+-  const int cta_base_row = blockIdx.x * ROWS_PER_CTA;
+-  const int warp_base_row = cta_base_row + threadIdx.y * ROWS_PER_WARP;
+-  const int thread_row_in_warp = threadIdx.x / THREADS_PER_ROW;
+-  const int thread_row = warp_base_row + thread_row_in_warp;
+-  if (thread_row >= num_rows) {
+-    return;
+-  }
+-
+-  const T* thread_row_ptr = input + thread_row * ELTS_PER_ROW;
+-  const int thread_group_idx = threadIdx.x % THREADS_PER_ROW;
+-  const int first_elt_read_by_thread = thread_group_idx * ELTS_PER_LDG;
+-  const T* thread_read_ptr = thread_row_ptr + first_elt_read_by_thread;
+-
+-  using AccessType = AlignedArray<T, ELTS_PER_LDG>;
+-
+-  T row_chunk_temp[VPT];
+-  AccessType* row_chunk_vec_ptr = reinterpret_cast<AccessType*>(&row_chunk_temp);
+-  const AccessType* vec_thread_read_ptr = reinterpret_cast<const AccessType*>(thread_read_ptr);
+-#pragma unroll
+-  for (int ii = 0; ii < LDG_PER_THREAD; ++ii) {
+-    row_chunk_vec_ptr[ii] = vec_thread_read_ptr[ii * THREADS_PER_ROW];
+-  }
+-
+-  float row_chunk[VPT];
+-#pragma unroll
+-  for (int ii = 0; ii < VPT; ++ii) {
+-    row_chunk[ii] = convert_to_float<T>(row_chunk_temp[ii]);
+-  }
+-
+-  float thread_max = row_chunk[0];
+-#pragma unroll
+-  for (int ii = 1; ii < VPT; ++ii) {
+-    thread_max = max(thread_max, row_chunk[ii]);
+-  }
+-
+-#pragma unroll
+-  for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+-    thread_max = max(thread_max, __shfl_xor_sync(0xffffffffu, thread_max, mask, THREADS_PER_ROW));
+-  }
+-
+-  float row_sum = 0;
+-#pragma unroll
+-  for (int ii = 0; ii < VPT; ++ii) {
+-    row_chunk[ii] = expf(row_chunk[ii] - thread_max);
+-    row_sum += row_chunk[ii];
+-  }
+-
+-#pragma unroll
+-  for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+-    row_sum += __shfl_xor_sync(0xffffffffu, row_sum, mask, THREADS_PER_ROW);
+-  }
+-
+-  const float reciprocal_row_sum = 1.f / row_sum;
+-
+-#pragma unroll
+-  for (int ii = 0; ii < VPT; ++ii) {
+-    row_chunk[ii] = row_chunk[ii] * reciprocal_row_sum;
+-  }
+-
+-  int start_col = first_elt_read_by_thread;
+-  static constexpr int COLS_PER_GROUP_LDG = ELTS_PER_LDG * THREADS_PER_ROW;
+-
+-  float row_sum_for_renormalize = 0;
+-
+-  for (int k_idx = 0; k_idx < k; ++k_idx) {
+-    float max_val = row_chunk[0];
+-    int expert = start_col;
+-#pragma unroll
+-    for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD; ++ldg, col += COLS_PER_GROUP_LDG) {
+-#pragma unroll
+-      for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+-        float val = row_chunk[ldg * ELTS_PER_LDG + ii];
+-        if (val > max_val) {
+-          max_val = val;
+-          expert = col + ii;
+-        }
+-      }
+-    }
+-
+-#pragma unroll
+-    for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+-      float other_max = __shfl_xor_sync(0xffffffffu, max_val, mask, THREADS_PER_ROW);
+-      int other_expert = __shfl_xor_sync(0xffffffffu, expert, mask, THREADS_PER_ROW);
+-      if (other_max > max_val || (other_max == max_val && other_expert < expert)) {
+-        max_val = other_max;
+-        expert = other_expert;
+-      }
+-    }
+-
+-    if (thread_group_idx == 0) {
+-      const int idx = k * thread_row + k_idx;
+-      output[idx] = max_val;
+-      indices[idx] = expert;
+-      row_sum_for_renormalize += max_val;
+-    }
+-
+-    if (k_idx + 1 < k) {
+-      const int ldg_group_for_expert = expert / COLS_PER_GROUP_LDG;
+-      const int thread_to_clear_in_group = (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
+-      if (thread_group_idx == thread_to_clear_in_group) {
+-        const int offset_for_expert = expert % ELTS_PER_LDG;
+-        row_chunk[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = -10000.f;
+-      }
+-    }
+-  }
+-
+-  if (thread_group_idx == 0) {
+-    // Fused renormalization (same as the AOT kernel).
+-    if (renormalize) {
+-      float row_sum_for_renormalize_inv = 1.f / row_sum_for_renormalize;
+-#pragma unroll
+-      for (int k_idx = 0; k_idx < k; ++k_idx) {
+-        const int idx = k * thread_row + k_idx;
+-        output[idx] = output[idx] * row_sum_for_renormalize_inv;
+-      }
+-    }
+-    // Fused routed pack: pack the FINAL (post-renorm) weights. Padded rows
+-    // (>= *num_token_non_padded) pack id = -1, mirroring the in-place
+-    // `_mask_topk_ids_padded_region` sentinel that the separate pack kernel
+-    // would otherwise observe. The plain `indices` output is left unmasked
+-    // here exactly like the AOT kernel — the existing python post-process
+-    // masks it afterwards; only the packed tensor needs the mask baked in
+-    // because it is produced BEFORE that post-process runs.
+-    const bool row_padded = (num_token_non_padded != nullptr) && (thread_row >= *num_token_non_padded);
+-#pragma unroll
+-    for (int k_idx = 0; k_idx < k; ++k_idx) {
+-      const int idx = k * thread_row + k_idx;
+-      const int32_t id = row_padded ? -1 : indices[idx];
+-      packed_output[idx] = pack_routed(id, output[idx]);
+-    }
+-  }
+-}
+-
+-namespace detail {
+-template <typename T, int EXPERTS, int BYTES_PER_LDG>
+-struct TopkConstants {
+-  static constexpr int ELTS_PER_LDG = BYTES_PER_LDG / sizeof(T);
+-  static_assert(EXPERTS / (ELTS_PER_LDG * WARP_SIZE) == 0 || EXPERTS % (ELTS_PER_LDG * WARP_SIZE) == 0, "");
+-  static constexpr int VECs_PER_THREAD = TSP_MAX(1, EXPERTS / (ELTS_PER_LDG * WARP_SIZE));
+-  static constexpr int VPT = VECs_PER_THREAD * ELTS_PER_LDG;
+-  static constexpr int THREADS_PER_ROW = EXPERTS / VPT;
+-  static constexpr int ROWS_PER_WARP = WARP_SIZE / THREADS_PER_ROW;
+-};
+-}  // namespace detail
+-
+-template <typename T, int EXPERTS, int WARPS_PER_TB>
+-void launchTopkGatingSoftmaxPack(
+-    const T* input,
+-    float* output,
+-    int* indices,
+-    int* packed_output,
+-    const int32_t* num_token_non_padded,
+-    const int num_rows,
+-    const int k,
+-    const bool renormalize,
+-    DLDevice device) {
+-  static constexpr std::size_t MAX_BYTES_PER_LDG = 16;
+-  static constexpr int BYTES_PER_LDG = TSP_MIN(MAX_BYTES_PER_LDG, sizeof(T) * EXPERTS);
+-  using Constants = detail::TopkConstants<T, EXPERTS, BYTES_PER_LDG>;
+-  static constexpr int VPT = Constants::VPT;
+-  static constexpr int ROWS_PER_WARP = Constants::ROWS_PER_WARP;
+-  const int num_warps = (num_rows + ROWS_PER_WARP - 1) / ROWS_PER_WARP;
+-  const int num_blocks = (num_warps + WARPS_PER_TB - 1) / WARPS_PER_TB;
+-
+-  dim3 block_dim(WARP_SIZE, WARPS_PER_TB);
+-  host::LaunchKernel(dim3(num_blocks), block_dim, device)(
+-      topkGatingSoftmaxPack<T, VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG>,
+-      input,
+-      output,
+-      num_rows,
+-      indices,
+-      packed_output,
+-      num_token_non_padded,
+-      k,
+-      renormalize);
+-}
+-
+-template <typename T>
+-void dispatchExperts(
+-    const T* input,
+-    float* output,
+-    int* indices,
+-    int* packed_output,
+-    const int32_t* num_token_non_padded,
+-    const int num_rows,
+-    const int num_experts,
+-    const int k,
+-    const bool renormalize,
+-    DLDevice device) {
+-  static constexpr int WARPS_PER_TB = 4;
+-#define TSP_LAUNCH(E)                              \
+-  launchTopkGatingSoftmaxPack<T, E, WARPS_PER_TB>( \
+-      input, output, indices, packed_output, num_token_non_padded, num_rows, k, renormalize, device)
+-  switch (num_experts) {
+-    case 1:
+-      TSP_LAUNCH(1);
+-      break;
+-    case 2:
+-      TSP_LAUNCH(2);
+-      break;
+-    case 4:
+-      TSP_LAUNCH(4);
+-      break;
+-    case 8:
+-      TSP_LAUNCH(8);
+-      break;
+-    case 16:
+-      TSP_LAUNCH(16);
+-      break;
+-    case 32:
+-      TSP_LAUNCH(32);
+-      break;
+-    case 64:
+-      TSP_LAUNCH(64);
+-      break;
+-    case 128:
+-      TSP_LAUNCH(128);
+-      break;
+-    case 256:
+-      TSP_LAUNCH(256);
+-      break;
+-    case 512:
+-      TSP_LAUNCH(512);
+-      break;
+-    default:
+-      host::RuntimeCheck(false, "topk_softmax_pack: num_experts must be a power of 2 in [1, 512], got ", num_experts);
+-  }
+-#undef TSP_LAUNCH
+-}
+-
+-// ─────────────────────────────────────────────────────────────────────────────
+-// Launcher
+-// ─────────────────────────────────────────────────────────────────────────────
+-void topk_softmax_pack(
+-    tvm::ffi::TensorView topk_weights,
+-    tvm::ffi::TensorView topk_indices,
+-    tvm::ffi::TensorView packed,
+-    tvm::ffi::TensorView gating_output,
+-    tvm::ffi::Optional<tvm::ffi::TensorView> num_token_non_padded,
+-    bool renormalize) {
+-  using namespace host;
+-
+-  SymbolicSize N{"num_tokens"};
+-  SymbolicSize E{"num_experts"};
+-  SymbolicSize K{"topk"};
+-  SymbolicDevice device_;
+-  device_.set_options<kDLGPU>();
+-
+-  TensorMatcher({N, E}).with_dtype<fp32_t, fp16_t, bf16_t>().with_device<kDLGPU>(device_).verify(gating_output);
+-  TensorMatcher({N, K}).with_dtype<fp32_t>().with_device<kDLGPU>(device_).verify(topk_weights);
+-  TensorMatcher({N, K}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(topk_indices);
+-  TensorMatcher({N, K}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(packed);
+-
+-  const int32_t* ntnp_ptr = nullptr;
+-  if (num_token_non_padded.has_value()) {
+-    SymbolicSize One{"ntnp_numel"};
+-    TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(num_token_non_padded.value());
+-    RuntimeCheck(One.unwrap() == 1, "num_token_non_padded must be a 1-element tensor");
+-    ntnp_ptr = static_cast<const int32_t*>(num_token_non_padded.value().data_ptr());
+-  }
+-
+-  const int num_tokens = static_cast<int>(N.unwrap());
+-  const int num_experts = static_cast<int>(E.unwrap());
+-  const int topk = static_cast<int>(K.unwrap());
+-  DLDevice device = device_.unwrap();
+-
+-  RuntimeCheck(topk <= num_experts, "topk must be <= num_experts");
+-  if (num_tokens == 0) return;
+-
+-  auto* weights_ptr = static_cast<float*>(topk_weights.data_ptr());
+-  auto* indices_ptr = static_cast<int*>(topk_indices.data_ptr());
+-  auto* packed_ptr = static_cast<int*>(packed.data_ptr());
+-
+-  if (is_type<fp32_t>(gating_output.dtype())) {
+-    dispatchExperts<float>(
+-        static_cast<const float*>(gating_output.data_ptr()),
+-        weights_ptr,
+-        indices_ptr,
+-        packed_ptr,
+-        ntnp_ptr,
+-        num_tokens,
+-        num_experts,
+-        topk,
+-        renormalize,
+-        device);
+-  } else if (is_type<fp16_t>(gating_output.dtype())) {
+-    dispatchExperts<__half>(
+-        static_cast<const __half*>(gating_output.data_ptr()),
+-        weights_ptr,
+-        indices_ptr,
+-        packed_ptr,
+-        ntnp_ptr,
+-        num_tokens,
+-        num_experts,
+-        topk,
+-        renormalize,
+-        device);
+-  } else {
+-    dispatchExperts<__nv_bfloat16>(
+-        static_cast<const __nv_bfloat16*>(gating_output.data_ptr()),
+-        weights_ptr,
+-        indices_ptr,
+-        packed_ptr,
+-        ntnp_ptr,
+-        num_tokens,
+-        num_experts,
+-        topk,
+-        renormalize,
+-        device);
+-  }
+-}
+-
+-}  // namespace sglang
+diff --git a/python/sglang/kernels/jit/csrc/moe/moe_topk_softmax.cuh b/python/sglang/kernels/jit/csrc/moe/moe_topk_softmax.cuh
+deleted file mode 100644
+index 59bb78df54f0..000000000000
+--- a/python/sglang/kernels/jit/csrc/moe/moe_topk_softmax.cuh
++++ /dev/null
+@@ -1,685 +0,0 @@
+-// Adapt from https://github.com/vllm-project/vllm/blob/v0.7.3/csrc/moe/topk_softmax_kernels.cu
+-// which is originally adapted from
+-// https://github.com/NVIDIA/TensorRT-LLM/blob/v0.7.1/cpp/tensorrt_llm/kernels/mixtureOfExperts/moe_kernels.cu
+-//
+-// JIT port: the CUDA kernels are unchanged from the sgl-kernel implementation; only
+-// the host launcher is adapted to the tvm-ffi TensorView API. The softmax workspace
+-// (needed for non-power-of-two / >256 expert counts) is allocated by the Python
+-// wrapper and passed in.
+-#pragma once
+-
+-#include <sgl_kernel/tensor.h>  // For TensorMatcher, SymbolicSize, SymbolicDevice
+-#include <sgl_kernel/utils.h>   // For RuntimeCheck
+-
+-#include <sgl_kernel/utils.cuh>  // For LaunchKernel, fp16_t/bf16_t/fp32_t
+-
+-#include <cub/cub.cuh>
+-#include <cub/util_type.cuh>
+-#include <dlpack/dlpack.h>
+-#include <tvm/ffi/container/tensor.h>
+-#include <tvm/ffi/optional.h>
+-
+-// CUDA 12.9+ deprecated cub::Max/Min in favour of cuda::maximum/minimum
+-#if CUDA_VERSION >= 12090
+-#include <cuda/functional>
+-#endif
+-
+-#include <cfloat>
+-#include <cstdint>
+-#include <type_traits>
+-
+-namespace sglang {
+-
+-// Namespaced so the macro cannot collide with a WARP_SIZE defined by another
+-// translation unit pulled into the same JIT module.
+-#define MOE_TOPK_SOFTMAX_WARP_SIZE 32
+-static constexpr int WARP_SIZE = MOE_TOPK_SOFTMAX_WARP_SIZE;
+-
+-#define SGL_MAX(a, b) ((a) > (b) ? (a) : (b))
+-#define SGL_MIN(a, b) ((a) < (b) ? (a) : (b))
+-
+-#define SGLANG_SHFL_XOR_SYNC_WIDTH(mask, var, lane_mask, width) __shfl_xor_sync(mask, var, lane_mask, width)
+-
+-// CUDA 13 (12.9+) deprecated cub::Max/Min in favor of cuda::maximum/minimum.
+-#if CUDA_VERSION >= 12090
+-using MaxReduceOp = cuda::maximum<>;
+-using MinReduceOp = cuda::minimum<>;
+-#else
+-using MaxReduceOp = cub::Max;
+-using MinReduceOp = cub::Min;
+-#endif
+-
+-using cub_kvp = cub::KeyValuePair<int, float>;
+-
+-/// Aligned array type
+-template <typename T, int N, int Alignment = sizeof(T) * N>
+-class alignas(Alignment) AlignedArray {
+-  T data[N];
+-};
+-
+-template <typename T>
+-__device__ float convert_to_float(T x) {
+-  if constexpr (std::is_same_v<T, __half>) {
+-    return __half2float(x);
+-  } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+-    return __bfloat162float(x);
+-  } else if constexpr (std::is_same_v<T, float>) {
+-    return x;
+-  } else {
+-    return static_cast<float>(x);
+-  }
+-}
+-
+-// ====================== Softmax things ===============================
+-template <typename T, int TPB>
+-__launch_bounds__(TPB) __global__ void moeSoftmax(
+-    const T* input,
+-    const bool* finished,
+-    float* output,
+-    const int num_cols,
+-    const float moe_softcapping,
+-    const float* correction_bias) {
+-  using BlockReduce = cub::BlockReduce<float, TPB>;
+-  __shared__ typename BlockReduce::TempStorage tmpStorage;
+-
+-  __shared__ float normalizing_factor;
+-  __shared__ float float_max;
+-
+-  const int thread_row_offset = blockIdx.x * num_cols;
+-
+-  float threadData(-FLT_MAX);
+-
+-  if ((finished != nullptr) && finished[blockIdx.x]) {
+-    return;
+-  }
+-
+-  for (int ii = threadIdx.x; ii < num_cols; ii += TPB) {
+-    const int idx = thread_row_offset + ii;
+-    float val = convert_to_float<T>(input[idx]);
+-
+-    if (moe_softcapping != 0.0f) {
+-      val = tanhf(val / moe_softcapping) * moe_softcapping;
+-    }
+-
+-    if (correction_bias != nullptr) {
+-      val = val + correction_bias[ii];
+-    }
+-
+-    output[idx] = val;
+-    threadData = max(val, threadData);
+-  }
+-
+-  const float maxElem = BlockReduce(tmpStorage).Reduce(threadData, MaxReduceOp());
+-
+-  if (threadIdx.x == 0) {
+-    float_max = maxElem;
+-  }
+-  __syncthreads();
+-
+-  threadData = 0;
+-  for (int ii = threadIdx.x; ii < num_cols; ii += TPB) {
+-    const int idx = thread_row_offset + ii;
+-    threadData += exp((output[idx] - float_max));
+-  }
+-
+-  const auto Z = BlockReduce(tmpStorage).Sum(threadData);
+-
+-  if (threadIdx.x == 0) {
+-    normalizing_factor = 1.f / Z;
+-  }
+-  __syncthreads();
+-
+-  for (int ii = threadIdx.x; ii < num_cols; ii += TPB) {
+-    const int idx = thread_row_offset + ii;
+-    const float softmax_val = exp((output[idx] - float_max)) * normalizing_factor;
+-    output[idx] = softmax_val;
+-  }
+-}
+-
+-namespace moe {
+-struct TopKPair {
+-  static const int PAIR = 2;
+-  static const int MAX_INDEX = 0;
+-  cub_kvp max;
+-  cub_kvp secondMax;
+-
+-  __device__ TopKPair() {}
+-  __device__ TopKPair(cub_kvp max, cub_kvp secondMax) : max(max), secondMax(secondMax) {}
+-};
+-
+-struct TopKPairArgMax {
+-  __device__ TopKPairArgMax() {}
+-  __device__ __forceinline__ TopKPair operator()(const TopKPair& candidate1, const TopKPair& candidate2) const {
+-    cub_kvp globalMax, globalSecondMax;
+-
+-    if (candidate1.max.value > candidate2.max.value) {
+-      globalMax = candidate1.max;
+-    } else {
+-      globalMax = candidate2.max;
+-    }
+-
+-    if (globalMax.key == candidate1.max.key) {
+-      globalSecondMax = (candidate1.secondMax.value > candidate2.max.value) ? candidate1.secondMax : candidate2.max;
+-    } else {
+-      globalSecondMax = (candidate2.secondMax.value > candidate1.max.value) ? candidate2.secondMax : candidate1.max;
+-    }
+-    return TopKPair(globalMax, globalSecondMax);
+-  }
+-};
+-}  // namespace moe
+-
+-template <int TPB>
+-__launch_bounds__(TPB) __global__ void moeTopKFast(
+-    float* inputs_after_softmax,
+-    const bool* finished,
+-    float* output,
+-    int* indices,
+-    const int num_experts,
+-    const int k,
+-    const int start_expert,
+-    const int end_expert,
+-    const bool renormalize) {
+-  using namespace moe;
+-  using BlockReduce = cub::BlockReduce<TopKPair, TPB>;
+-  __shared__ typename BlockReduce::TempStorage tmpStorage;
+-  TopKPair thread_pair;
+-
+-  const int block_row = blockIdx.x;
+-
+-  const bool row_is_active = finished ? !finished[block_row] : true;
+-  const int thread_read_offset = blockIdx.x * num_experts;
+-  float row_sum_for_renormalize = 0;
+-  for (int k_idx = 0; k_idx < (k + TopKPair::PAIR - 1) / TopKPair::PAIR; ++k_idx) {
+-    thread_pair.max.key = 0;
+-    thread_pair.max.value = -1.f;
+-    thread_pair.secondMax.key = 0;
+-    thread_pair.secondMax.value = -1.f;
+-
+-    cub_kvp inp_kvp;
+-    for (int expert = threadIdx.x; expert < num_experts; expert += TPB) {
+-      const int idx = thread_read_offset + expert;
+-      inp_kvp.key = expert;
+-      inp_kvp.value = inputs_after_softmax[idx];
+-      if (inp_kvp.value > thread_pair.max.value) {
+-        thread_pair.secondMax = thread_pair.max;
+-        thread_pair.max = inp_kvp;
+-      } else if (inp_kvp.value > thread_pair.secondMax.value) {
+-        thread_pair.secondMax = inp_kvp;
+-      }
+-    }
+-
+-    TopKPairArgMax reducer;
+-    const TopKPair result_pair = BlockReduce(tmpStorage).Reduce(thread_pair, reducer);
+-    if (threadIdx.x == 0) {
+-#pragma unroll
+-      for (int i = 0; i < TopKPair::PAIR; i++) {
+-        if (k_idx * 2 + i >= k) break;
+-        cub_kvp result = (i == TopKPair::MAX_INDEX) ? result_pair.max : result_pair.secondMax;
+-        int expert = result.key;
+-        bool node_uses_expert = expert >= start_expert && expert < end_expert;
+-        bool should_process_row = row_is_active && node_uses_expert;
+-        inputs_after_softmax[thread_read_offset + expert] = -1.f;
+-        int idx = k * block_row + k_idx * 2 + i;
+-        output[idx] = result.value;
+-        indices[idx] = should_process_row ? (expert - start_expert) : num_experts;
+-        assert(indices[idx] >= 0);
+-        row_sum_for_renormalize += result.value;
+-      }
+-    }
+-    __syncthreads();
+-  }
+-
+-  if (renormalize && threadIdx.x == 0) {
+-    float row_sum_for_renormalize_inv = 1.f / row_sum_for_renormalize;
+-    for (int k_idx = 0; k_idx < k; ++k_idx) {
+-      const int idx = k * block_row + k_idx;
+-      output[idx] = output[idx] * row_sum_for_renormalize_inv;
+-    }
+-  }
+-}
+-
+-template <int TPB>
+-__launch_bounds__(TPB) __global__ void moeTopK(
+-    float* inputs_after_softmax,
+-    const bool* finished,
+-    float* output,
+-    int* indices,
+-    const int num_experts,
+-    const int k,
+-    const int start_expert,
+-    const int end_expert,
+-    const bool renormalize) {
+-  using BlockReduce = cub::BlockReduce<cub_kvp, TPB>;
+-  __shared__ typename BlockReduce::TempStorage tmpStorage;
+-
+-  cub_kvp thread_kvp;
+-  cub::ArgMax arg_max;
+-
+-  const int block_row = blockIdx.x;
+-
+-  const bool row_is_active = finished ? !finished[block_row] : true;
+-  const int thread_read_offset = blockIdx.x * num_experts;
+-  float row_sum_for_renormalize = 0;
+-  for (int k_idx = 0; k_idx < k; ++k_idx) {
+-    thread_kvp.key = 0;
+-    thread_kvp.value = -1.f;
+-
+-    cub_kvp inp_kvp;
+-    for (int expert = threadIdx.x; expert < num_experts; expert += TPB) {
+-      const int idx = thread_read_offset + expert;
+-      inp_kvp.key = expert;
+-      inp_kvp.value = inputs_after_softmax[idx];
+-      thread_kvp = arg_max(inp_kvp, thread_kvp);
+-    }
+-
+-    const cub_kvp result_kvp = BlockReduce(tmpStorage).Reduce(thread_kvp, arg_max);
+-    if (threadIdx.x == 0) {
+-      const int expert = result_kvp.key;
+-      const bool node_uses_expert = expert >= start_expert && expert < end_expert;
+-      const bool should_process_row = row_is_active && node_uses_expert;
+-
+-      const int idx = k * block_row + k_idx;
+-      output[idx] = result_kvp.value;
+-      indices[idx] = should_process_row ? (expert - start_expert) : num_experts;
+-      assert(indices[idx] >= 0);
+-      row_sum_for_renormalize += result_kvp.value;
+-      inputs_after_softmax[thread_read_offset + expert] = -1.f;
+-    }
+-    __syncthreads();
+-  }
+-
+-  if (renormalize && threadIdx.x == 0) {
+-    float row_sum_for_renormalize_inv = 1.f / row_sum_for_renormalize;
+-    for (int k_idx = 0; k_idx < k; ++k_idx) {
+-      const int idx = k * block_row + k_idx;
+-      output[idx] = output[idx] * row_sum_for_renormalize_inv;
+-    }
+-  }
+-}
+-
+-// ====================== TopK softmax things ===============================
+-template <typename T, int VPT, int NUM_EXPERTS, int WARPS_PER_CTA, int BYTES_PER_LDG>
+-__launch_bounds__(WARPS_PER_CTA* WARP_SIZE) __global__ void topkGatingSoftmax(
+-    const T* input,
+-    const bool* finished,
+-    float* output,
+-    const int num_rows,
+-    int* indices,
+-    const int k,
+-    const int start_expert,
+-    const int end_expert,
+-    const bool renormalize,
+-    const float moe_softcapping,
+-    const float* correction_bias) {
+-  static_assert(VPT == (VPT & -VPT), "VPT must be power of 2");
+-  static_assert(NUM_EXPERTS == (NUM_EXPERTS & -NUM_EXPERTS), "NUM_EXPERTS must be power of 2");
+-  static_assert(BYTES_PER_LDG == (BYTES_PER_LDG & -BYTES_PER_LDG), "BYTES_PER_LDG must be power of 2");
+-  static_assert(BYTES_PER_LDG <= 16, "BYTES_PER_LDG must be leq 16");
+-
+-  static constexpr int ELTS_PER_LDG = BYTES_PER_LDG / sizeof(T);
+-  static constexpr int ELTS_PER_ROW = NUM_EXPERTS;
+-  static constexpr int THREADS_PER_ROW = ELTS_PER_ROW / VPT;
+-  static constexpr int LDG_PER_THREAD = VPT / ELTS_PER_LDG;
+-
+-  static_assert(VPT % ELTS_PER_LDG == 0, "The elements per thread must be a multiple of the elements per ldg");
+-  static_assert(WARP_SIZE % THREADS_PER_ROW == 0, "The threads per row must cleanly divide the threads per warp");
+-  static_assert(THREADS_PER_ROW == (THREADS_PER_ROW & -THREADS_PER_ROW), "THREADS_PER_ROW must be power of 2");
+-  static_assert(THREADS_PER_ROW <= WARP_SIZE, "THREADS_PER_ROW can be at most warp size");
+-
+-  static constexpr int ELTS_PER_WARP = WARP_SIZE * VPT;
+-  static constexpr int ROWS_PER_WARP = ELTS_PER_WARP / ELTS_PER_ROW;
+-  static constexpr int ROWS_PER_CTA = WARPS_PER_CTA * ROWS_PER_WARP;
+-
+-  static_assert(ELTS_PER_WARP % ELTS_PER_ROW == 0, "The elts per row must cleanly divide the total elt per warp");
+-
+-  const int cta_base_row = blockIdx.x * ROWS_PER_CTA;
+-  const int warp_base_row = cta_base_row + threadIdx.y * ROWS_PER_WARP;
+-  const int thread_row_in_warp = threadIdx.x / THREADS_PER_ROW;
+-  const int thread_row = warp_base_row + thread_row_in_warp;
+-
+-  if (thread_row >= num_rows) {
+-    return;
+-  }
+-  const bool row_is_active = finished ? !finished[thread_row] : true;
+-
+-  const T* thread_row_ptr = input + thread_row * ELTS_PER_ROW;
+-  const int thread_group_idx = threadIdx.x % THREADS_PER_ROW;
+-  const int first_elt_read_by_thread = thread_group_idx * ELTS_PER_LDG;
+-  const T* thread_read_ptr = thread_row_ptr + first_elt_read_by_thread;
+-
+-  using AccessType = AlignedArray<T, ELTS_PER_LDG>;
+-
+-  T row_chunk_temp[VPT];
+-  AccessType* row_chunk_vec_ptr = reinterpret_cast<AccessType*>(&row_chunk_temp);
+-  const AccessType* vec_thread_read_ptr = reinterpret_cast<const AccessType*>(thread_read_ptr);
+-#pragma unroll
+-  for (int ii = 0; ii < LDG_PER_THREAD; ++ii) {
+-    row_chunk_vec_ptr[ii] = vec_thread_read_ptr[ii * THREADS_PER_ROW];
+-  }
+-
+-  float row_chunk[VPT];
+-#pragma unroll
+-  for (int ii = 0; ii < VPT; ++ii) {
+-    row_chunk[ii] = convert_to_float<T>(row_chunk_temp[ii]);
+-  }
+-
+-  if (moe_softcapping != 0.0f || correction_bias != nullptr) {
+-#pragma unroll
+-    for (int ii = 0; ii < VPT; ++ii) {
+-      float val = row_chunk[ii];
+-
+-      if (moe_softcapping != 0.0f) {
+-        val = tanhf(val / moe_softcapping) * moe_softcapping;
+-      }
+-
+-      if (correction_bias != nullptr) {
+-        const int group_id = ii / ELTS_PER_LDG;
+-        const int local_id = ii % ELTS_PER_LDG;
+-        const int expert_idx = first_elt_read_by_thread + group_id * THREADS_PER_ROW * ELTS_PER_LDG + local_id;
+-        val = val + correction_bias[expert_idx];
+-      }
+-
+-      row_chunk[ii] = val;
+-    }
+-  }
+-
+-  float thread_max = row_chunk[0];
+-#pragma unroll
+-  for (int ii = 1; ii < VPT; ++ii) {
+-    thread_max = max(thread_max, row_chunk[ii]);
+-  }
+-
+-#pragma unroll
+-  for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+-    thread_max = max(thread_max, SGLANG_SHFL_XOR_SYNC_WIDTH(0xffffffff, thread_max, mask, THREADS_PER_ROW));
+-  }
+-
+-  float row_sum = 0;
+-#pragma unroll
+-  for (int ii = 0; ii < VPT; ++ii) {
+-    row_chunk[ii] = expf(row_chunk[ii] - thread_max);
+-    row_sum += row_chunk[ii];
+-  }
+-
+-#pragma unroll
+-  for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+-    row_sum += SGLANG_SHFL_XOR_SYNC_WIDTH(0xffffffff, row_sum, mask, THREADS_PER_ROW);
+-  }
+-
+-  const float reciprocal_row_sum = 1.f / row_sum;
+-
+-#pragma unroll
+-  for (int ii = 0; ii < VPT; ++ii) {
+-    row_chunk[ii] = row_chunk[ii] * reciprocal_row_sum;
+-  }
+-
+-  int start_col = first_elt_read_by_thread;
+-  static constexpr int COLS_PER_GROUP_LDG = ELTS_PER_LDG * THREADS_PER_ROW;
+-
+-  float row_sum_for_renormalize = 0;
+-
+-  for (int k_idx = 0; k_idx < k; ++k_idx) {
+-    float max_val = row_chunk[0];
+-    int expert = start_col;
+-#pragma unroll
+-    for (int ldg = 0, col = start_col; ldg < LDG_PER_THREAD; ++ldg, col += COLS_PER_GROUP_LDG) {
+-#pragma unroll
+-      for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+-        float val = row_chunk[ldg * ELTS_PER_LDG + ii];
+-
+-        if (val > max_val) {
+-          max_val = val;
+-          expert = col + ii;
+-        }
+-      }
+-    }
+-
+-#pragma unroll
+-    for (int mask = THREADS_PER_ROW / 2; mask > 0; mask /= 2) {
+-      float other_max = SGLANG_SHFL_XOR_SYNC_WIDTH(0xffffffff, max_val, mask, THREADS_PER_ROW);
+-      int other_expert = SGLANG_SHFL_XOR_SYNC_WIDTH(0xffffffff, expert, mask, THREADS_PER_ROW);
+-
+-      if (other_max > max_val || (other_max == max_val && other_expert < expert)) {
+-        max_val = other_max;
+-        expert = other_expert;
+-      }
+-    }
+-
+-    if (thread_group_idx == 0) {
+-      const bool node_uses_expert = expert >= start_expert && expert < end_expert;
+-      const bool should_process_row = row_is_active && node_uses_expert;
+-
+-      const int idx = k * thread_row + k_idx;
+-      output[idx] = max_val;
+-      indices[idx] = should_process_row ? (expert - start_expert) : NUM_EXPERTS;
+-      row_sum_for_renormalize += max_val;
+-    }
+-
+-    if (k_idx + 1 < k) {
+-      const int ldg_group_for_expert = expert / COLS_PER_GROUP_LDG;
+-      const int thread_to_clear_in_group = (expert / ELTS_PER_LDG) % THREADS_PER_ROW;
+-
+-      if (thread_group_idx == thread_to_clear_in_group) {
+-        const int offset_for_expert = expert % ELTS_PER_LDG;
+-        row_chunk[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = -10000.f;
+-      }
+-    }
+-  }
+-
+-  if (renormalize && thread_group_idx == 0) {
+-    float row_sum_for_renormalize_inv = 1.f / row_sum_for_renormalize;
+-#pragma unroll
+-    for (int k_idx = 0; k_idx < k; ++k_idx) {
+-      const int idx = k * thread_row + k_idx;
+-      output[idx] = output[idx] * row_sum_for_renormalize_inv;
+-    }
+-  }
+-}
+-
+-namespace detail {
+-template <typename T, int EXPERTS, int BYTES_PER_LDG>
+-struct TopkConstants {
+-  static constexpr int ELTS_PER_LDG = BYTES_PER_LDG / sizeof(T);
+-  static_assert(EXPERTS / (ELTS_PER_LDG * WARP_SIZE) == 0 || EXPERTS % (ELTS_PER_LDG * WARP_SIZE) == 0, "");
+-  static constexpr int VECs_PER_THREAD = SGL_MAX(1, EXPERTS / (ELTS_PER_LDG * WARP_SIZE));
+-  static constexpr int VPT = VECs_PER_THREAD * ELTS_PER_LDG;
+-  static constexpr int THREADS_PER_ROW = EXPERTS / VPT;
+-  static constexpr int ROWS_PER_WARP = WARP_SIZE / THREADS_PER_ROW;
+-};
+-}  // namespace detail
+-
+-template <typename T, int EXPERTS, int WARPS_PER_TB>
+-void topkGatingSoftmaxLauncherHelper(
+-    const T* input,
+-    const bool* finished,
+-    float* output,
+-    int* indices,
+-    const int num_rows,
+-    const int k,
+-    const int start_expert,
+-    const int end_expert,
+-    const bool renormalize,
+-    const float moe_softcapping,
+-    const float* correction_bias,
+-    cudaStream_t stream) {
+-  static constexpr std::size_t MAX_BYTES_PER_LDG = 16;
+-
+-  static constexpr int BYTES_PER_LDG = SGL_MIN(MAX_BYTES_PER_LDG, sizeof(T) * EXPERTS);
+-  using Constants = detail::TopkConstants<T, EXPERTS, BYTES_PER_LDG>;
+-  static constexpr int VPT = Constants::VPT;
+-  static constexpr int ROWS_PER_WARP = Constants::ROWS_PER_WARP;
+-  const int num_warps = (num_rows + ROWS_PER_WARP - 1) / ROWS_PER_WARP;
+-  const int num_blocks = (num_warps + WARPS_PER_TB - 1) / WARPS_PER_TB;
+-
+-  dim3 block_dim(WARP_SIZE, WARPS_PER_TB);
+-  host::LaunchKernel(dim3(num_blocks), block_dim, stream)(
+-      topkGatingSoftmax<T, VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG>,
+-      input,
+-      finished,
+-      output,
+-      num_rows,
+-      indices,
+-      k,
+-      start_expert,
+-      end_expert,
+-      renormalize,
+-      moe_softcapping,
+-      correction_bias);
+-}
+-
+-#define LAUNCH_SOFTMAX(TYPE, NUM_EXPERTS, WARPS_PER_TB)             \
+-  topkGatingSoftmaxLauncherHelper<TYPE, NUM_EXPERTS, WARPS_PER_TB>( \
+-      gating_output,                                                \
+-      nullptr,                                                      \
+-      topk_weights,                                                 \
+-      topk_indices,                                                 \
+-      num_tokens,                                                   \
+-      topk,                                                         \
+-      0,                                                            \
+-      num_experts,                                                  \
+-      renormalize,                                                  \
+-      moe_softcapping,                                              \
+-      correction_bias,                                              \
+-      stream);
+-
+-template <typename T>
+-void topkGatingSoftmaxKernelLauncher(
+-    const T* gating_output,
+-    float* topk_weights,
+-    int* topk_indices,
+-    float* softmax_workspace,
+-    const int num_tokens,
+-    const int num_experts,
+-    const int topk,
+-    const bool renormalize,
+-    const float moe_softcapping,
+-    const float* correction_bias,
+-    cudaStream_t stream) {
+-  static constexpr int WARPS_PER_TB = 4;
+-  switch (num_experts) {
+-    case 1:
+-      LAUNCH_SOFTMAX(T, 1, WARPS_PER_TB);
+-      break;
+-    case 2:
+-      LAUNCH_SOFTMAX(T, 2, WARPS_PER_TB);
+-      break;
+-    case 4:
+-      LAUNCH_SOFTMAX(T, 4, WARPS_PER_TB);
+-      break;
+-    case 8:
+-      LAUNCH_SOFTMAX(T, 8, WARPS_PER_TB);
+-      break;
+-    case 16:
+-      LAUNCH_SOFTMAX(T, 16, WARPS_PER_TB);
+-      break;
+-    case 32:
+-      LAUNCH_SOFTMAX(T, 32, WARPS_PER_TB);
+-      break;
+-    case 64:
+-      LAUNCH_SOFTMAX(T, 64, WARPS_PER_TB);
+-      break;
+-    case 128:
+-      LAUNCH_SOFTMAX(T, 128, WARPS_PER_TB);
+-      break;
+-    case 256:
+-      LAUNCH_SOFTMAX(T, 256, WARPS_PER_TB);
+-      break;
+-    case 512:
+-      LAUNCH_SOFTMAX(T, 512, WARPS_PER_TB);
+-      break;
+-    default: {
+-      host::RuntimeCheck(
+-          softmax_workspace != nullptr,
+-          "softmax_workspace must be provided for num_experts that are not a power of 2.");
+-      static constexpr int TPB = 256;
+-      host::LaunchKernel(dim3(num_tokens), dim3(TPB), stream)(
+-          moeSoftmax<T, TPB>,
+-          gating_output,
+-          (const bool*)nullptr,
+-          softmax_workspace,
+-          num_experts,
+-          moe_softcapping,
+-          correction_bias);
+-      if (topk == 1) {
+-        host::LaunchKernel(dim3(num_tokens), dim3(TPB), stream)(
+-            moeTopK<TPB>,
+-            softmax_workspace,
+-            (const bool*)nullptr,
+-            topk_weights,
+-            topk_indices,
+-            num_experts,
+-            topk,
+-            0,
+-            num_experts,
+-            renormalize);
+-      } else {
+-        host::LaunchKernel(dim3(num_tokens), dim3(TPB), stream)(
+-            moeTopKFast<TPB>,
+-            softmax_workspace,
+-            (const bool*)nullptr,
+-            topk_weights,
+-            topk_indices,
+-            num_experts,
+-            topk,
+-            0,
+-            num_experts,
+-            renormalize);
+-      }
+-    }
+-  }
+-}
+-
+-template <typename T>
+-void topk_softmax(
+-    tvm::ffi::TensorView topk_weights,       // [num_tokens, topk]  (float32, out)
+-    tvm::ffi::TensorView topk_indices,       // [num_tokens, topk]  (int32, out)
+-    tvm::ffi::TensorView gating_output,      // [num_tokens, num_experts] (T, in)
+-    tvm::ffi::TensorView softmax_workspace,  // [num_tokens * num_experts] or [0] (float32)
+-    bool renormalize,
+-    double moe_softcapping,
+-    tvm::ffi::Optional<tvm::ffi::TensorView> correction_bias) {
+-  using namespace host;
+-
+-  auto device = SymbolicDevice{};
+-  auto N = SymbolicSize{"num_tokens"};
+-  auto E = SymbolicSize{"num_experts"};
+-  auto K = SymbolicSize{"topk"};
+-  device.set_options<kDLCUDA>();
+-
+-  TensorMatcher({N, E}).with_dtype<T>().with_device(device).verify(gating_output);
+-  TensorMatcher({N, K}).with_dtype<fp32_t>().with_device(device).verify(topk_weights);
+-  TensorMatcher({N, K}).with_dtype<int32_t>().with_device(device).verify(topk_indices);
+-
+-  const int num_tokens = static_cast<int>(N.unwrap());
+-  const int num_experts = static_cast<int>(E.unwrap());
+-  const int topk = static_cast<int>(K.unwrap());
+-
+-  if (num_tokens == 0) return;
+-
+-  const float* bias_ptr = nullptr;
+-  if (correction_bias.has_value()) {
+-    const auto& bias = correction_bias.value();
+-    RuntimeCheck(bias.dtype().code == kDLFloat && bias.dtype().bits == 32, "correction_bias must be float32");
+-    bias_ptr = static_cast<const float*>(bias.data_ptr());
+-  }
+-
+-  float* workspace_ptr = (softmax_workspace.numel() > 0) ? static_cast<float*>(softmax_workspace.data_ptr()) : nullptr;
+-
+-  const cudaStream_t stream = LaunchKernel::resolve_device(device.unwrap());
+-  const float moe_softcapping_f = static_cast<float>(moe_softcapping);
+-
+-  topkGatingSoftmaxKernelLauncher<T>(
+-      static_cast<const T*>(gating_output.data_ptr()),
+-      static_cast<float*>(topk_weights.data_ptr()),
+-      static_cast<int*>(topk_indices.data_ptr()),
+-      workspace_ptr,
+-      num_tokens,
+-      num_experts,
+-      topk,
+-      renormalize,
+-      moe_softcapping_f,
+-      bias_ptr,
+-      stream);
+-}
+-
+-}  // namespace sglang
+diff --git a/python/sglang/kernels/jit/csrc/moe/route_warp.cuh b/python/sglang/kernels/jit/csrc/moe/route_warp.cuh
+new file mode 100644
+index 000000000000..9a5a8e7251ec
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/moe/route_warp.cuh
+@@ -0,0 +1,543 @@
++// MoE router: scoring + (grouped) top-k + renormalize, one warp per token.
++//
++// Scoring is sigmoid or sqrtsoftplus plus a correction bias, or softmax of the
++// logits plus an optional correction bias (weights keep the bias). Each lane
++// owns E / 32 contiguous experts as order-preserving u32 keys, sorts them once,
++// and every selection round only looks at the 32 lane heads: redux max of the
++// heads, redux min of the lanes holding it (lowest expert id wins ties), pop.
++
++#pragma once
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/algorithm.cuh>
++#include <sgl_kernel/runtime.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <tvm/ffi/container/tensor.h>
++
++#include <algorithm>
++#include <bit>
++#include <cstdint>
++
++namespace sglang {
++
++namespace device::route_warp::ptx {
++
++SGL_DEVICE float ex2_approx_ftz(float x) {
++  float y;
++  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
++  return y;
++}
++
++SGL_DEVICE float rcp_approx_ftz(float x) {
++  float y;
++  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
++  return y;
++}
++
++SGL_DEVICE float sqrt_approx_ftz(float x) {
++  float y;
++  asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
++  return y;
++}
++
++// a * rcp(b), with b rescaled when it is subnormal or above 2^126.
++SGL_DEVICE float div_full(float a, float b) {
++  float y;
++  asm("div.full.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
++  return y;
++}
++
++}  // namespace device::route_warp::ptx
++
++namespace moe::route_warp {
++
++namespace ptx = device::route_warp::ptx;
++
++struct Params {
++  const void* __restrict__ logits;             // [T, E], row stride `logits_stride`
++  const void* __restrict__ bias;               // [E] fp32 / bf16 / fp16, optional for softmax
++  float* __restrict__ out_w;                   // [T, K + num_shared]
++  int32_t* __restrict__ out_i;                 // [T, K + num_shared]
++  int32_t* __restrict__ out_packed;            // optional [T, K + num_shared]: id << 16 | bf16(w)
++  const int32_t* __restrict__ num_non_padded;  // optional device scalar
++  int64_t logits_stride;
++  uint32_t num_tokens;
++  uint32_t num_shared;
++  float scale;          // routed_scaling_factor
++  float shared_weight;  // weight of the fused shared-expert slots
++  float renorm_eps;     // > 0: sum + eps instead of the zero-sum guard
++  bool renormalize;
++  bool apply_scale;
++  // kMuseSpark only
++  float logit_scale;                       // router_output_multiplier, applied before the sigmoid
++  const int32_t* __restrict__ expert_map;  // optional [E]: EP global -> local expert id
++  // kTokenBias only: rows whose input id is `bias_alt_token_id` rank with `bias_alt`
++  const int32_t* __restrict__ input_ids;  // int32 or the low words of int64 ids
++  const void* __restrict__ bias_alt;      // [E], same dtype as `bias`
++  int32_t input_ids_stride;               // in int32 words
++  int32_t bias_alt_token_id;
++};
++
++// Larger value -> larger key. NaN is floored and -0 canonicalized before.
++SGL_DEVICE uint32_t order_key(float x) {
++  const auto u = __float_as_uint(x);
++  return u ^ (static_cast<uint32_t>(static_cast<int32_t>(u) >> 31) | 0x80000000u);
++}
++
++SGL_DEVICE float key_to_float(uint32_t k) {
++  return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
++}
++
++inline constexpr float kLog2e = 1.4426950408889634f;
++inline constexpr float kLn2 = 0.6931471805599453f;
++
++// 1 + e >= 1: rcp.approx equals div.full, except a result below 2^-126 flushes to 0.
++SGL_DEVICE float sigmoid(float x) {
++  return ptx::rcp_approx_ftz(1.0f + ptx::ex2_approx_ftz(x * -kLog2e));
++}
++
++SGL_DEVICE float softmax_exp(float x, float mx) {
++  return ptx::ex2_approx_ftz((x - mx) * kLog2e);
++}
++
++// sqrt(max(x, 0) + log1p(exp(-|x|))), branch-free: w = exp(-|x| / 2) = 2^n * 2^f with
++// a degree-7 polynomial for 2^f, z = w^2, log1p(z) = 2 atanh(z / (2 + z)) as an odd
++// series. For x <= 0 the result is w * sqrt(log1p(z) / z), which stays normal down to
++// x = -174 where z itself underflows; below about -176, where w underflows, it is 0.
++SGL_DEVICE float sqrtsoftplus(float x) {
++  constexpr float kHalfL2e = 0.5f * kLog2e;
++  constexpr float kHalfL2eLo = 0.5f * 1.925963033500011e-08f;  // (log2(e) - kLog2e) / 2
++  // Bounds n for the exponent add below (also maps -inf and NaN to finite values).
++  const auto nx = fmaxf(-fabsf(x), -500.0f);
++  // n = rint(nx * kHalfL2e) via 1.5 * 2^23, whose low mantissa bits then hold n.
++  const auto n_shift = nx * kHalfL2e + 12582912.0f;
++  const auto n = n_shift - 12582912.0f;
++  // f = nx * log2(e) / 2 - n: the fma rounds once, |f| <= 1/2.
++  const auto f = fmaf(nx, kHalfL2eLo, fmaf(nx, kHalfL2e, -n));
++  // 2^f = e^(f ln2), Taylor to degree 7 (error < 5e-9 for |f| <= 1/2).
++  auto e = 1.0f / 5040.0f;
++  e = fmaf(e, f * kLn2, 1.0f / 720.0f);
++  e = fmaf(e, f * kLn2, 1.0f / 120.0f);
++  e = fmaf(e, f * kLn2, 1.0f / 24.0f);
++  e = fmaf(e, f * kLn2, 1.0f / 6.0f);
++  e = fmaf(e, f * kLn2, 0.5f);
++  e = fmaf(e, f * kLn2, 1.0f);
++  e = fmaf(e, f * kLn2, 1.0f);
++  // w = e * 2^n by an exponent add (1.5 * 2^23 << 23 wraps to 0). When 2^n underflows
++  // (n >= -181 here), the exponent borrows into the sign: a negative value or NaN, which
++  // fmaxf turns into 0.
++  const auto w = fmaxf(__int_as_float(__float_as_int(e) + (__float_as_int(n_shift) << 23)), 0.0f);
++  const auto z = w * w;
++  // 1 / (2 + z): rcp.approx and one Newton step, ~0.5 ulp.
++  const auto d = 2.0f + z;
++  const auto inv0 = ptx::rcp_approx_ftz(d);
++  const auto inv = fmaf(inv0, fmaf(-d, inv0, 1.0f), inv0);
++  const auto s = z * inv;
++  const auto s2 = s * s;
++  auto poly = 1.0f / 13.0f;
++  poly = fmaf(poly, s2, 1.0f / 11.0f);
++  poly = fmaf(poly, s2, 1.0f / 9.0f);
++  poly = fmaf(poly, s2, 1.0f / 7.0f);
++  poly = fmaf(poly, s2, 1.0f / 5.0f);
++  poly = fmaf(poly, s2, 1.0f / 3.0f);
++  // r = log1p(z) / z = 2 / (2 + z) * (1 + s^2 poly).
++  const auto two_inv = 2.0f * inv;
++  const auto r = fmaf(two_inv * s2, poly, two_inv);
++  // NaN takes the x > 0 side and stays NaN. Selecting before the MUFU keeps it
++  // unconditional; a select after it makes nvcc branch around the MUFU.
++  const bool pos = !(x <= 0.0f);
++  return ptx::sqrt_approx_ftz(pos ? fmaf(z, r, x) : r) * (pos ? 1.0f : w);
++}
++
++enum class Scoring : uint32_t { SIGMOID = 0, SOFTMAX = 1, SQRTSOFTPLUS = 2 };
++
++// Lane row pitch in words: an odd number of 16 B units when L is a multiple of 8.
++constexpr uint32_t smem_pitch(uint32_t L) {
++  return L % 8 == 0 ? L + 4 : L;
++}
++
++// Keys reserved below every real value (the smallest real key, -inf's, is 0x007fffff).
++inline constexpr uint32_t kKeyTaken = 0;
++inline constexpr uint32_t kKeyDropped = 1;
++
++// Widest vector that divides a lane's L elements.
++template <typename T, uint32_t L>
++inline constexpr uint32_t kVecSize = [] {
++  uint32_t v = 1;
++  while (L % (v * 2) == 0 && v * 2 * sizeof(T) <= device::kMaxVecBytes) {
++    v *= 2;
++  }
++  return v;
++}();
++
++template <
++    uint32_t E,
++    uint32_t K,
++    uint32_t G,
++    uint32_t TG,
++    Scoring kScoring,
++    typename T,
++    typename TB,
++    bool kBias,
++    bool kUsePDL,
++    bool kMuseSpark,
++    bool kTokenBias,
++    uint32_t kNumWarps>
++__global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid_constant__ Params p) {
++  using namespace device;
++  constexpr bool kSoftmax = kScoring == Scoring::SOFTMAX;
++  constexpr uint32_t L = E / 32;          // experts per lane
++  constexpr uint32_t M = std::min(L, K);  // pops one lane can take
++  constexpr uint32_t V = kVecSize<T, L>;
++  constexpr uint32_t VB = kVecSize<TB, L>;
++  static_assert(E % 32 == 0 && L <= 16 && K >= 1 && K <= 32);
++  static_assert(!kMuseSpark || kScoring == Scoring::SIGMOID);
++  static_assert(kBias || kSoftmax);
++  static_assert(!kTokenBias || (kBias && !kMuseSpark));
++
++  // Lane rows padded so 128-bit accesses stay conflict-free.
++  constexpr uint32_t kPitch = smem_pitch(L);
++  __shared__ float s_val[kNumWarps][32 * kPitch];     // weights (sigmoid) or logits (softmax)
++  __shared__ uint32_t s_key[kNumWarps][32 * kPitch];  // unsorted keys, for the id lookup
++
++  const uint32_t lane_id = threadIdx.x % 32;
++  const uint32_t warp_id = threadIdx.x / 32;
++  const uint32_t token = blockIdx.x * kNumWarps + warp_id;
++  const uint32_t base = lane_id * L;
++  const uint32_t k_total = K + p.num_shared;
++
++  if (token >= p.num_tokens) return;
++  auto bias = static_cast<const TB*>(p.bias);
++  if constexpr (kTokenBias) {
++    // Before the wait: input ids are written before the layer stack, never by a PDL predecessor.
++    if (p.input_ids[token * p.input_ids_stride] == p.bias_alt_token_id) {
++      bias = static_cast<const TB*>(p.bias_alt);
++    }
++  }
++  PDLWaitPrimary<kUsePDL>();
++
++  const auto out_w = p.out_w + static_cast<int64_t>(token) * k_total;
++  const auto out_i = p.out_i + static_cast<int64_t>(token) * k_total;
++  if (p.num_non_padded != nullptr && token >= static_cast<uint32_t>(*p.num_non_padded)) {
++    if (lane_id < k_total) {
++      if constexpr (!kMuseSpark) out_w[lane_id] = 0.0f;
++      out_i[lane_id] = -1;
++      if (p.out_packed != nullptr) {
++        p.out_packed[static_cast<int64_t>(token) * k_total + lane_id] = static_cast<int32_t>(0xffff0000u);
++      }
++    }
++    return;
++  }
++
++  // ---- load and score ----
++  const auto row = static_cast<const T*>(p.logits) + static_cast<int64_t>(token) * p.logits_stride + base;
++  AlignedVector<T, V> xv[L / V];
++#pragma unroll
++  for (uint32_t i = 0; i < L / V; ++i) {
++    xv[i].load(row, i);
++  }
++  AlignedVector<TB, VB> bv[L / VB];
++  if constexpr (kBias) {
++#pragma unroll
++    for (uint32_t i = 0; i < L / VB; ++i) {
++      bv[i].load(bias + base, i);
++    }
++  }
++
++  float val[L];
++  float biased[L];
++  uint32_t key[L];
++#pragma unroll
++  for (uint32_t j = 0; j < L; ++j) {
++    auto x = cast<float>(xv[j / V][j % V]);
++    if constexpr (kMuseSpark) x *= p.logit_scale;
++    if constexpr (kSoftmax) {
++      // Softmax ranks and weighs the biased logit.
++      val[j] = kBias ? x + cast<float>(bv[j / VB][j % VB]) : x;
++      biased[j] = val[j];
++    } else {
++      val[j] = kScoring == Scoring::SIGMOID ? sigmoid(x) : sqrtsoftplus(x);
++      biased[j] = val[j] + cast<float>(bv[j / VB][j % VB]);
++    }
++    // NaN ranks last (as DeepGEMM's mega-gate); + 0 turns -0 into +0.
++    biased[j] = (biased[j] == biased[j]) ? biased[j] + 0.0f : -1e30f;
++    key[j] = order_key(biased[j]);
++    s_val[warp_id][lane_id * kPitch + j] = val[j];
++  }
++
++  // ---- group selection (noaux_tc): keep TG groups by the sum of their top two ----
++  if constexpr (G > 1) {
++    constexpr uint32_t kLanesPerGroup = 32 / G;
++    static_assert(32 % G == 0 && E / G == kLanesPerGroup * L, "a group must span whole lanes");
++    float t1 = -INFINITY, t2 = -INFINITY;
++#pragma unroll
++    for (uint32_t j = 0; j < L; ++j) {
++      t2 = fmaxf(t2, fminf(t1, biased[j]));
++      t1 = fmaxf(t1, biased[j]);
++    }
++#pragma unroll
++    for (uint32_t off = 1; off < kLanesPerGroup; off *= 2) {
++      const auto o1 = __shfl_xor_sync(0xffffffffu, t1, off);
++      const auto o2 = __shfl_xor_sync(0xffffffffu, t2, off);
++      t2 = fmaxf(fminf(t1, o1), fmaxf(t2, o2));
++      t1 = fmaxf(t1, o1);
++    }
++    const auto score = t1 + t2;
++    const uint32_t group = lane_id / kLanesPerGroup;
++    uint32_t rank = 0;
++#pragma unroll
++    for (uint32_t g = 0; g < G; ++g) {
++      const auto s = __shfl_sync(0xffffffffu, score, g * kLanesPerGroup);
++      rank += (s > score || (s == score && g < group)) ? 1u : 0u;
++    }
++    if (rank >= TG) {
++#pragma unroll
++      for (uint32_t j = 0; j < L; ++j) {
++        key[j] = kKeyDropped;
++      }
++    }
++  }
++
++  // ---- top-K over the lane heads ----
++  // Lane k records round k's (key, lane, earlier pops of the same key from that
++  // lane) and looks the expert id up after the loop.
++#pragma unroll
++  for (uint32_t j = 0; j < L; ++j) {
++    s_key[warp_id][lane_id * kPitch + j] = key[j];
++  }
++  merge_sort(key);
++  uint32_t my_key = 0, my_lane = 0, my_run = 0;
++  uint32_t top_key = 0, prev_key = 0, prev_lane = 32, run = 0;
++#pragma unroll
++  for (uint32_t k = 0; k < K; ++k) {
++    const auto m = warp::reduce_max(key[0]);
++    const auto winner = warp::reduce_min(key[0] == m ? lane_id : 32u);
++    const bool pop = lane_id == winner;
++#pragma unroll
++    for (uint32_t i = 0; i + 1 < M; ++i) {
++      key[i] = pop ? key[i + 1] : key[i];
++    }
++    key[M - 1] = pop ? kKeyTaken : key[M - 1];
++    run = (m == prev_key && winner == prev_lane) ? run + 1 : 0;
++    prev_key = m;
++    prev_lane = winner;
++    my_key = (lane_id == k) ? m : my_key;
++    my_lane = (lane_id == k) ? winner : my_lane;
++    my_run = (lane_id == k) ? run : my_run;
++    if (k == 0) top_key = m;
++  }
++
++  __syncwarp();
++  uint32_t expert = 0;
++  float w = 0.0f;
++  if (lane_id < K) {
++    uint32_t hits = 0;
++#pragma unroll
++    for (uint32_t j = 0; j < L; ++j) {
++      hits |= (s_key[warp_id][my_lane * kPitch + j] == my_key ? 1u : 0u) << j;
++    }
++    // Equal keys of one lane pop in id order.
++    for (uint32_t r = 0; r < my_run; ++r) {
++      hits &= hits - 1;
++    }
++    const uint32_t j = __ffs(hits) - 1;
++    expert = my_lane * L + j;
++    w = s_val[warp_id][my_lane * kPitch + j];
++  }
++
++  // ---- weights ----
++  if constexpr (kMuseSpark) {
++    // MuseSpark: weights summed in selection order, `scale / (sum + eps)` applied once.
++    float sum = __shfl_sync(0xffffffffu, w, 0);
++#pragma unroll
++    for (uint32_t k = 1; k < K; ++k) {
++      sum += __shfl_sync(0xffffffffu, w, k);
++    }
++    w *= ptx::div_full(p.scale, sum + p.renorm_eps);
++    if (lane_id < K && p.expert_map != nullptr) expert = static_cast<uint32_t>(p.expert_map[expert]);
++  } else if constexpr (kSoftmax) {
++    const auto mx = key_to_float(top_key);
++    if (lane_id < K) w = softmax_exp(w, mx);
++    if (!p.renormalize) {
++      float part = 0.0f;
++#pragma unroll
++      for (uint32_t j = 0; j < L; ++j) {
++        part += softmax_exp(val[j], mx);
++      }
++      w = ptx::div_full(w, warp::reduce_sum(part));
++    }
++  }
++  if (!kMuseSpark && p.renormalize) {
++    const auto sum = warp::reduce_sum<std::bit_ceil(K)>(w);
++    const auto norm = p.renorm_eps > 0.0f ? sum + p.renorm_eps : (sum > 0.0f ? sum : 1.0f);
++    w = ptx::div_full(w, norm);
++  }
++  if (!kMuseSpark && p.apply_scale) w *= p.scale;
++  if (lane_id >= K) {
++    expert = E + (lane_id - K);
++    w = p.shared_weight;
++  }
++  if (lane_id < k_total) {
++    out_w[lane_id] = w;
++    out_i[lane_id] = static_cast<int32_t>(expert);
++    if (p.out_packed != nullptr) {
++      const auto w_bits = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(w)));
++      p.out_packed[static_cast<int64_t>(token) * k_total + lane_id] = static_cast<int32_t>((expert << 16) | w_bits);
++    }
++  }
++  // No launch_dependents: an explicit trigger let the expert GEMMs overlap the
++  // shared-expert stream and run slower (Moonlight bs1 decode on H200).
++}
++
++template <
++    uint32_t E,
++    uint32_t K,
++    uint32_t G,
++    uint32_t TG,
++    Scoring kScoring,
++    typename T,
++    typename TB,
++    bool kBias,
++    bool kUsePDL,
++    bool kMuseSpark,
++    bool kTokenBias>
++struct RouteWarpKernel {
++  static void
++  run(const tvm::ffi::TensorView logits,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> bias,
++      const tvm::ffi::TensorView out_w,
++      const tvm::ffi::TensorView out_i,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> out_packed,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> num_non_padded,
++      const int32_t num_shared,
++      const float scale,
++      const float renorm_eps,
++      const bool renormalize,
++      const bool apply_scale,
++      const float logit_scale,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> expert_map,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> input_ids,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> bias_alt,
++      const int32_t bias_alt_token_id) {
++    using namespace host;
++    constexpr uint32_t L = E / 32;
++    const auto k_total = static_cast<int64_t>(K) + num_shared;
++    auto N_ = SymbolicSize{"num_tokens"};
++    auto device_sym = SymbolicDevice{};
++    device_sym.set_options<kDLCUDA>();
++    TensorMatcher({N_, E})  //
++        .with_strides({-1, 1})
++        .with_dtype<T>()
++        .with_device(device_sym)
++        .ensure_alignment(kVecSize<T, L> * sizeof(T))
++        .verify(logits);
++    TensorMatcher({N_, k_total})  //
++        .with_dtype<float>()
++        .with_device(device_sym)
++        .verify(out_w);
++    TensorMatcher({N_, k_total})  //
++        .with_dtype<int32_t>()
++        .with_device(device_sym)
++        .verify(out_i);
++    CHECK_HOST(k_total <= 32) << "route_warp: topk + shared slots must fit in a warp";
++    if (out_packed.has_value()) {
++      TensorMatcher({N_, k_total})  //
++          .with_dtype<int32_t>()
++          .with_device(device_sym)
++          .verify(out_packed.value());
++    }
++
++    auto p = Params{};
++    if constexpr (kBias) {
++      CHECK_HOST(bias.has_value()) << "route_warp: the biased instantiation needs a bias";
++      TensorMatcher({E})  //
++          .with_dtype<TB>()
++          .with_device(device_sym)
++          .ensure_alignment(kVecSize<TB, L> * sizeof(TB))
++          .verify(bias.value());
++      p.bias = bias.value().data_ptr();
++    } else {
++      CHECK_HOST(!bias.has_value()) << "route_warp: a bias needs the biased instantiation";
++    }
++    if (num_non_padded.has_value()) {
++      // A 0-d or [1] device scalar, so no shape matcher.
++      const auto& n = num_non_padded.value();
++      CHECK_HOST(is_type<int32_t>(n.dtype()) && n.numel() == 1 && n.device().device_type == kDLCUDA);
++      p.num_non_padded = static_cast<const int32_t*>(num_non_padded.value().data_ptr());
++    }
++    p.logits = logits.data_ptr();
++    p.out_w = static_cast<float*>(out_w.data_ptr());
++    p.out_i = static_cast<int32_t*>(out_i.data_ptr());
++    if (out_packed.has_value()) p.out_packed = static_cast<int32_t*>(out_packed.value().data_ptr());
++    p.logits_stride = logits.stride(0);
++    p.num_tokens = static_cast<uint32_t>(logits.size(0));
++    p.num_shared = static_cast<uint32_t>(num_shared);
++    p.scale = scale;
++    p.shared_weight = apply_scale ? 1.0f : 1.0f / scale;
++    p.renorm_eps = renorm_eps;
++    p.renormalize = renormalize;
++    p.apply_scale = apply_scale;
++    if constexpr (kMuseSpark) {
++      CHECK_HOST(num_shared == 0) << "route_warp: MuseSpark routing has no fused shared experts";
++      p.logit_scale = logit_scale;
++      if (expert_map.has_value()) {
++        TensorMatcher({E})  //
++            .with_dtype<int32_t>()
++            .with_device(device_sym)
++            .verify(expert_map.value());
++        p.expert_map = static_cast<const int32_t*>(expert_map.value().data_ptr());
++      }
++    } else {
++      CHECK_HOST(!expert_map.has_value()) << "route_warp: the expert map is MuseSpark only";
++    }
++    if constexpr (kTokenBias) {
++      CHECK_HOST(input_ids.has_value() && bias_alt.has_value())
++          << "route_warp: token bias needs input_ids and bias_alt";
++      TensorMatcher({N_})  //
++          .with_strides({-1})
++          .with_dtype<int32_t, int64_t>()
++          .with_device(device_sym)
++          .verify(input_ids.value());
++      TensorMatcher({E})  //
++          .with_dtype<TB>()
++          .with_device(device_sym)
++          .ensure_alignment(kVecSize<TB, L> * sizeof(TB))
++          .verify(bias_alt.value());
++      // Token ids are non-negative and below 2^31: an int64 id is its low (little-endian) word.
++      const auto words = is_type<int64_t>(input_ids.value().dtype()) ? 2 : 1;
++      p.input_ids = static_cast<const int32_t*>(input_ids.value().data_ptr());
++      p.input_ids_stride = static_cast<int32_t>(input_ids.value().stride(0) * words);
++      p.bias_alt = bias_alt.value().data_ptr();
++      p.bias_alt_token_id = bias_alt_token_id;
++    } else {
++      CHECK_HOST(!input_ids.has_value()) << "route_warp: input_ids need the token-bias instantiation";
++    }
++    if (p.num_tokens == 0) return;
++    const auto device = device_sym.unwrap();
++    const auto kernel_1 = route_warp_kernel<E, K, G, TG, kScoring, T, TB, kBias, kUsePDL, kMuseSpark, kTokenBias, 1>;
++    const auto kernel_4 = route_warp_kernel<E, K, G, TG, kScoring, T, TB, kBias, kUsePDL, kMuseSpark, kTokenBias, 4>;
++    // One warp per CTA (64 registers under a 32-thread bound, vs 40) while all tokens
++    // fit in one wave; past that, four warps per CTA (B200 sweep, 256..16384 tokens).
++    static const uint32_t s_single_warp_occupancy = runtime::get_blocks_per_sm(kernel_1, 32);
++    if (p.num_tokens <= s_single_warp_occupancy * runtime::get_sm_count(device.device_id)) {
++      const auto num_blocks = p.num_tokens;
++      LaunchKernel(num_blocks, 32, device).enable_pdl(kUsePDL)(kernel_1, p);
++    } else {
++      const auto num_blocks = div_ceil(p.num_tokens, 4u);
++      LaunchKernel(num_blocks, 128, device).enable_pdl(kUsePDL)(kernel_4, p);
++    }
++  }
++};
++
++}  // namespace moe::route_warp
++
++// The JIT module names and wrappers spell the scoring as a bare enumerator.
++using enum moe::route_warp::Scoring;
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/jit/csrc/muse_spark/routing.cuh b/python/sglang/kernels/jit/csrc/muse_spark/routing.cuh
+deleted file mode 100644
+index 825548943502..000000000000
+--- a/python/sglang/kernels/jit/csrc/muse_spark/routing.cuh
++++ /dev/null
+@@ -1,359 +0,0 @@
+-// Fused MuseSpark MoE routing: normalize -> bias -> iterative top-k -> renormalize.
+-//
+-// Drop-in replacement for the Triton `fused_muse_spark_routing_kernel_topk8`
+-// (python/sglang/kernels/ops/moe/muse_spark_routing.py). One warp owns one token
+-// row; the whole row lives in registers (kExpertsPerLane per lane), each lane
+-// sorts its slice once, and each of the kTopK rounds pops one head.
+-//
+-// Bit-exactness with Triton is a hard requirement (the emitted expert ids must
+-// match, so every float op must round identically). The float helpers below
+-// reproduce the exact PTX Triton emits for `tl.sigmoid` / `tl.exp` / `/`.
+-
+-#pragma once
+-
+-#include <sgl_kernel/tensor.h>
+-#include <sgl_kernel/utils.h>
+-
+-#include <sgl_kernel/type.cuh>
+-#include <sgl_kernel/utils.cuh>
+-#include <sgl_kernel/warp.cuh>
+-
+-#include <tvm/ffi/container/tensor.h>
+-#include <tvm/ffi/optional.h>
+-
+-#include <cstdint>
+-
+-namespace sglang {
+-
+-namespace muse_spark {
+-
+-inline constexpr float kNegInf = -__builtin_huge_valf();
+-// fp32(log2(e)) == 0x3FB8AA3B, the constant Triton folds into tl.exp.
+-inline constexpr float kLog2e = 1.4426950408889634f;
+-
+-SGL_DEVICE float ex2_approx(float x) {
+-  float r;
+-  asm("ex2.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+-  return r;
+-}
+-
+-// Triton lowers `a / b` on fp32 to div.full.f32, not the div.rn.f32 nvcc emits.
+-SGL_DEVICE float div_full(float a, float b) {
+-  float r;
+-  asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+-  return r;
+-}
+-
+-// triton/language/standard.py:50 -- `1 / (1 + exp(-x))`, lowered as
+-// sub.f32 / mul.f32 / ex2.approx.f32 / add.f32 / div.full.f32.
+-SGL_DEVICE float triton_sigmoid(float x) {
+-  return div_full(1.0f, ex2_approx((0.0f - x) * kLog2e) + 1.0f);
+-}
+-
+-SGL_DEVICE float triton_exp(float x) {
+-  return ex2_approx(x * kLog2e);
+-}
+-
+-// kExpertsPerLane must be a multiple of 4 (128-bit row loads) and covers
+-// kExpertsPerLane * 32 experts. Lane `l` holds expert v*128 + l*4 + j at
+-// register slot v*4 + j, monotone in the slot -- both the stable sort and the
+-// group-ballot tie-break rely on that to reproduce tl.argmax.
+-template <int kTopK_, int kExpertsPerLane_, int kNormMode_, int kWarpsPerBlock_>
+-struct RoutingTrait {
+-  static constexpr int kTopK = kTopK_;
+-  static constexpr int kExpertsPerLane = kExpertsPerLane_;
+-  static constexpr int kVecsPerLane = kExpertsPerLane_ / 4;
+-  static constexpr int kNormMode = kNormMode_;  // 0 = sigmoid, 1 = softmax
+-  static constexpr int kWarpsPerBlock = kWarpsPerBlock_;
+-  static constexpr int kMaxExperts = kExpertsPerLane_ * 32;
+-
+-  static_assert(kExpertsPerLane_ % 4 == 0);
+-  static_assert(kTopK_ >= 1 && kTopK_ <= 32);
+-};
+-
+-struct RoutingParams {
+-  const float* __restrict__ gating_output;
+-  const float* __restrict__ bias;
+-  float* __restrict__ topk_weights;
+-  int32_t* __restrict__ topk_ids;
+-  int32_t* __restrict__ packed_topk_ids;             // nullptr => not requested
+-  const int32_t* __restrict__ local_expert_mapping;  // nullptr => identity
+-  const int32_t* __restrict__ num_valid_tokens;      // nullptr => all rows real
+-  int num_tokens;
+-  int num_experts;
+-  int64_t stride_gm;
+-  int64_t stride_wm;
+-  int64_t stride_im;
+-  int64_t stride_pm;
+-  float router_output_multiplier;
+-  float route_scale;
+-  float division_eps;
+-};
+-
+-/// \brief TRT-LLM packed routing slot: expert id in the high half, the bf16 bits
+-/// of the weight in the low half. Matches ``_pack_id_weight`` in the Triton op.
+-SGL_DEVICE int32_t pack_id_weight(int32_t expert_id, float weight) {
+-  const auto w = DTypeTrait<bf16_t>::from(weight);
+-  uint16_t bits;
+-  __builtin_memcpy(&bits, &w, sizeof(bits));
+-  return (expert_id << 16) | static_cast<int32_t>(bits);
+-}
+-
+-template <typename Trait, bool kUsePDL>
+-__global__ void routing_kernel(const RoutingParams __grid_constant__ params) {
+-  using namespace device;
+-  constexpr int kEPL = Trait::kExpertsPerLane;
+-  constexpr int kTopK = Trait::kTopK;
+-  constexpr int kGroupExperts = 4 * kWarpThreads;
+-
+-  const int lane = threadIdx.x % kWarpThreads;
+-  const int token = blockIdx.x * Trait::kWarpsPerBlock + static_cast<int>(threadIdx.x / kWarpThreads);
+-  if (token >= params.num_tokens) return;
+-
+-  // Read before the PDL wait: num_valid_tokens comes from an earlier kernel.
+-  if (params.num_valid_tokens != nullptr && token >= *params.num_valid_tokens) {
+-    if (lane < kTopK) {
+-      params.topk_ids[token * params.stride_im + lane] = -1;
+-      // The Triton op emits the id sentinel with a zero weight half.
+-      if (params.packed_topk_ids != nullptr) {
+-        params.packed_topk_ids[token * params.stride_pm + lane] = -1 << 16;
+-      }
+-    }
+-    return;
+-  }
+-
+-  PDLWaitPrimary<kUsePDL>();
+-
+-  const float* __restrict__ row = params.gating_output + static_cast<int64_t>(token) * params.stride_gm;
+-  float score[kEPL];
+-  int expert[kEPL];
+-
+-#pragma unroll
+-  for (int v = 0; v < Trait::kVecsPerLane; ++v) {
+-    const int base = v * kGroupExperts + lane * 4;
+-    float4 g = make_float4(kNegInf, kNegInf, kNegInf, kNegInf);
+-    if (base < params.num_experts) g = *reinterpret_cast<const float4*>(row + base);
+-    score[v * 4 + 0] = g.x;
+-    score[v * 4 + 1] = g.y;
+-    score[v * 4 + 2] = g.z;
+-    score[v * 4 + 3] = g.w;
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j)
+-      expert[v * 4 + j] = base + j;
+-  }
+-
+-#pragma unroll
+-  for (int s = 0; s < kEPL; ++s)
+-    score[s] *= params.router_output_multiplier;
+-
+-  if constexpr (Trait::kNormMode == 0) {
+-#pragma unroll
+-    for (int s = 0; s < kEPL; ++s)
+-      score[s] = triton_sigmoid(score[s]);
+-  } else {
+-    float lane_max = kNegInf;
+-#pragma unroll
+-    for (int s = 0; s < kEPL; ++s)
+-      if (expert[s] < params.num_experts && score[s] > lane_max) lane_max = score[s];
+-    const float row_max = warp::reduce_max(lane_max);
+-    float lane_sum = 0.0f;
+-#pragma unroll
+-    for (int s = 0; s < kEPL; ++s) {
+-      score[s] = (expert[s] < params.num_experts) ? triton_exp(score[s] - row_max) : 0.0f;
+-      lane_sum += score[s];
+-    }
+-    const float row_sum = warp::reduce_sum(lane_sum);
+-#pragma unroll
+-    for (int s = 0; s < kEPL; ++s)
+-      score[s] = div_full(score[s], row_sum);
+-  }
+-
+-  float biased[kEPL];
+-#pragma unroll
+-  for (int v = 0; v < Trait::kVecsPerLane; ++v) {
+-    const int base = v * kGroupExperts + lane * 4;
+-    float4 b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+-    if (base < params.num_experts) b = *reinterpret_cast<const float4*>(params.bias + base);
+-    biased[v * 4 + 0] = b.x;
+-    biased[v * 4 + 1] = b.y;
+-    biased[v * 4 + 2] = b.z;
+-    biased[v * 4 + 3] = b.w;
+-  }
+-
+-  PDLTriggerSecondary<kUsePDL>();
+-
+-  float key[kEPL];
+-#pragma unroll
+-  for (int s = 0; s < kEPL; ++s) {
+-    if (expert[s] < params.num_experts) {
+-      key[s] = biased[s] + score[s];
+-    } else {
+-      score[s] = 0.0f;
+-      key[s] = kNegInf;
+-    }
+-  }
+-
+-  // Must be a stable sort: equal keys keep their slot order and slots are
+-  // monotone in expert id, which is tl.argmax's lowest-index-wins tie-break.
+-#pragma unroll
+-  for (int r = 0; r < kEPL; ++r) {
+-#pragma unroll
+-    for (int i = r % 2; i + 1 < kEPL; i += 2) {
+-      const bool swap = key[i + 1] > key[i];
+-      const float k0 = swap ? key[i + 1] : key[i];
+-      const float k1 = swap ? key[i] : key[i + 1];
+-      const int e0 = swap ? expert[i + 1] : expert[i];
+-      const int e1 = swap ? expert[i] : expert[i + 1];
+-      const float s0 = swap ? score[i + 1] : score[i];
+-      const float s1 = swap ? score[i] : score[i + 1];
+-      key[i] = k0;
+-      key[i + 1] = k1;
+-      expert[i] = e0;
+-      expert[i + 1] = e1;
+-      score[i] = s0;
+-      score[i + 1] = s1;
+-    }
+-  }
+-
+-  float score_sum = 0.0f;
+-  int out_id = 0;
+-  float out_score = 0.0f;
+-
+-#pragma unroll
+-  for (int k = 0; k < kTopK; ++k) {
+-    const float round_max = warp::reduce_max(key[0]);
+-    const bool is_head = key[0] == round_max;
+-
+-    // Lowest expert id among the tied heads: within one kGroupExperts-wide
+-    // group the id is monotone in the lane, so the lowest set bit of the lowest
+-    // non-empty group's ballot owns the round.
+-    unsigned owners = 0;
+-#pragma unroll
+-    for (int g = Trait::kVecsPerLane - 1; g >= 0; --g) {
+-      const unsigned m = __ballot_sync(warp::kFullMask, is_head && expert[0] / kGroupExperts == g);
+-      owners = (m != 0u) ? m : owners;
+-    }
+-    const int owner = __ffs(owners) - 1;
+-    const int winner = __shfl_sync(warp::kFullMask, expert[0], owner);
+-    const float selected = __shfl_sync(warp::kFullMask, score[0], owner);
+-
+-    // Tapered pop: after round k a lane can be popped at most kTopK-1-k more
+-    // times, so slots past that can never surface and need not be maintained.
+-    const bool pop = expert[0] == winner;
+-#pragma unroll
+-    for (int s = 0; s + 1 < kEPL; ++s)
+-      if (s + k <= kTopK - 2) {
+-        key[s] = pop ? key[s + 1] : key[s];
+-        expert[s] = pop ? expert[s + 1] : expert[s];
+-        score[s] = pop ? score[s + 1] : score[s];
+-      }
+-    // Only reachable when kTopK > kEPL: a lane popped kEPL times is exhausted
+-    // and must stop winning rounds.
+-    if (kEPL - 1 + k <= kTopK - 2) key[kEPL - 1] = pop ? kNegInf : key[kEPL - 1];
+-
+-    score_sum += selected;
+-    if (lane == k) {
+-      out_id = winner;
+-      out_score = selected;
+-    }
+-  }
+-
+-  score_sum += params.division_eps;
+-  const float inv_sum_scaled = div_full(params.route_scale, score_sum);
+-  if (lane < kTopK) {
+-    const int32_t id =
+-        (params.local_expert_mapping != nullptr) ? params.local_expert_mapping[out_id] : static_cast<int32_t>(out_id);
+-    const float weight = out_score * inv_sum_scaled;
+-    params.topk_ids[token * params.stride_im + lane] = id;
+-    params.topk_weights[token * params.stride_wm + lane] = weight;
+-    if (params.packed_topk_ids != nullptr) {
+-      params.packed_topk_ids[token * params.stride_pm + lane] = pack_id_weight(id, weight);
+-    }
+-  }
+-}
+-
+-}  // namespace muse_spark
+-
+-template <int kTopK, int kExpertsPerLane, int kNormMode, int kWarpsPerBlock, bool kUsePDL>
+-void fused_muse_spark_routing(
+-    tvm::ffi::TensorView gating_output,                        // [T, E] fp32
+-    tvm::ffi::TensorView bias,                                 // [E] fp32
+-    tvm::ffi::TensorView topk_weights,                         // [T, K] fp32 (out)
+-    tvm::ffi::TensorView topk_ids,                             // [T, K] int32 (out)
+-    tvm::ffi::Optional<tvm::ffi::TensorView> packed_topk_ids,  // [T, K] int32 (out)
+-    tvm::ffi::Optional<tvm::ffi::TensorView> local_expert_mapping,
+-    tvm::ffi::Optional<tvm::ffi::TensorView> num_valid_tokens,
+-    double router_output_multiplier,
+-    double route_scale,
+-    double division_eps) {
+-  using namespace host;
+-  using Trait = muse_spark::RoutingTrait<kTopK, kExpertsPerLane, kNormMode, kWarpsPerBlock>;
+-
+-  SymbolicSize T{"num_tokens"};
+-  SymbolicSize E{"num_experts"};
+-  SymbolicSize K{"topk"};
+-  SymbolicDevice device_;
+-  device_.set_options<kDLCUDA>();
+-
+-  TensorMatcher({T, E}).with_dtype<fp32_t>().with_device(device_).verify(gating_output);
+-  TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_).verify(bias);
+-  TensorMatcher({T, K}).with_dtype<fp32_t>().with_device(device_).verify(topk_weights);
+-  TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(topk_ids);
+-
+-  const int num_tokens = static_cast<int>(T.unwrap());
+-  const int num_experts = static_cast<int>(E.unwrap());
+-  const DLDevice device = device_.unwrap();
+-
+-  RuntimeCheck(static_cast<int>(K.unwrap()) == kTopK, "topk mismatch: got ", K.unwrap(), ", compiled for ", kTopK);
+-  RuntimeCheck(num_experts <= Trait::kMaxExperts, "num_experts ", num_experts, " exceeds ", Trait::kMaxExperts);
+-  // 128-bit row loads: rows must stay 16B aligned and whole vectors in-bounds.
+-  RuntimeCheck(num_experts % 4 == 0, "num_experts must be a multiple of 4, got ", num_experts);
+-  RuntimeCheck(gating_output.stride(0) % 4 == 0, "gating_output row stride must be a multiple of 4");
+-  RuntimeCheck(gating_output.stride(1) == 1 && bias.stride(0) == 1, "gating_output / bias must be row-contiguous");
+-  RuntimeCheck(topk_weights.stride(1) == 1 && topk_ids.stride(1) == 1, "topk outputs must be row-contiguous");
+-
+-  muse_spark::RoutingParams params{
+-      .gating_output = static_cast<const float*>(gating_output.data_ptr()),
+-      .bias = static_cast<const float*>(bias.data_ptr()),
+-      .topk_weights = static_cast<float*>(topk_weights.data_ptr()),
+-      .topk_ids = static_cast<int32_t*>(topk_ids.data_ptr()),
+-      .packed_topk_ids = nullptr,
+-      .local_expert_mapping = nullptr,
+-      .num_valid_tokens = nullptr,
+-      .num_tokens = num_tokens,
+-      .num_experts = num_experts,
+-      .stride_gm = gating_output.stride(0),
+-      .stride_wm = topk_weights.stride(0),
+-      .stride_im = topk_ids.stride(0),
+-      .stride_pm = 0,
+-      .router_output_multiplier = static_cast<float>(router_output_multiplier),
+-      .route_scale = static_cast<float>(route_scale),
+-      .division_eps = static_cast<float>(division_eps),
+-  };
+-
+-  if (packed_topk_ids.has_value()) {
+-    const auto& packed = packed_topk_ids.value();
+-    TensorMatcher({T, K}).with_dtype<int32_t>().with_device(device_).verify(packed);
+-    RuntimeCheck(packed.stride(1) == 1, "packed_topk_ids must be row-contiguous");
+-    params.packed_topk_ids = static_cast<int32_t*>(packed.data_ptr());
+-    params.stride_pm = packed.stride(0);
+-  }
+-  if (local_expert_mapping.has_value()) {
+-    TensorMatcher({E}).with_dtype<int32_t>().with_device(device_).verify(local_expert_mapping.value());
+-    params.local_expert_mapping = static_cast<const int32_t*>(local_expert_mapping.value().data_ptr());
+-  }
+-  if (num_valid_tokens.has_value()) {
+-    SymbolicSize One{"num_valid_numel"};
+-    TensorMatcher({One}).with_dtype<int32_t>().with_device(device_).verify(num_valid_tokens.value());
+-    RuntimeCheck(One.unwrap() == 1, "num_valid_tokens must be a 1-element tensor");
+-    params.num_valid_tokens = static_cast<const int32_t*>(num_valid_tokens.value().data_ptr());
+-  }
+-
+-  if (num_tokens == 0) return;
+-
+-  const dim3 grid(static_cast<unsigned>((num_tokens + kWarpsPerBlock - 1) / kWarpsPerBlock));
+-  LaunchKernel(grid, kWarpsPerBlock * device::kWarpThreads, device, 0)
+-      .enable_pdl(kUsePDL)(muse_spark::routing_kernel<Trait, kUsePDL>, params);
+-}
+-
+-}  // namespace sglang
+diff --git a/python/sglang/kernels/jit/include/sgl_kernel/algorithm.cuh b/python/sglang/kernels/jit/include/sgl_kernel/algorithm.cuh
+new file mode 100644
+index 000000000000..6228395f5ea1
+--- /dev/null
++++ b/python/sglang/kernels/jit/include/sgl_kernel/algorithm.cuh
+@@ -0,0 +1,90 @@
++#pragma once
++#include <sgl_kernel/math.cuh>
++
++#include <bit>
++#include <cstdint>
++
++namespace sglang {
++
++namespace device {
++
++/**
++ * \brief Batcher odd-even merge sorting network over L keys, built at compile time.
++ *
++ * The network is padded to a power of two; compare-exchanges that touch the
++ * padding are dropped. A constexpr pair table is used because nvcc does not
++ * fully unroll the nested loop form for 16 inputs (stack frame + local loop).
++ * \tparam L Number of keys, at least 1.
++ */
++template <uint32_t L>
++struct MergeSortNetwork {
++ private:
++  // Visits every compare-exchange (a, b), a < b, in network order.
++  template <typename F>
++  static constexpr void for_each_pair(F&& f) {
++    const auto n = std::bit_ceil(L);
++    for (uint32_t p = 1; p < n; p <<= 1) {
++      for (uint32_t k = p; k >= 1; k >>= 1) {
++        for (uint32_t j = k % p; j + k < n; j += 2 * k) {
++          for (uint32_t i = 0; i < k; ++i) {
++            const auto a = i + j, b = i + j + k;
++            if (b < L && a / (2 * p) == b / (2 * p)) f(a, b);
++          }
++        }
++      }
++    }
++  }
++
++  static constexpr uint32_t count_pairs() {
++    uint32_t count = 0;
++    for_each_pair([&](uint32_t, uint32_t) { ++count; });
++    return count;
++  }
++
++ public:
++  static_assert(L >= 1);
++  static constexpr uint32_t kSize = count_pairs();
++  // One spare slot keeps the arrays non-empty for L == 1.
++  uint32_t x[kSize + 1]{};
++  uint32_t y[kSize + 1]{};
++
++  constexpr MergeSortNetwork() {
++    uint32_t c = 0;
++    for_each_pair([&](uint32_t a, uint32_t b) {
++      x[c] = a;
++      y[c] = b;
++      ++c;
++    });
++  }
++};
++
++/**
++ * \brief Sorts a[0, N) in descending order with a fully unrolled merge network.
++ *
++ * Keep `a` in registers (compile-time indices only). When only a prefix of the
++ * result is read, ptxas drops the compare-exchanges that cannot reach it.
++ * \tparam N Number of elements.
++ * \tparam T Element type with `math::max` / `math::min`.
++ * \param a Elements, sorted in place.
++ */
++template <uint32_t N, typename T>
++SGL_DEVICE void merge_sort(T* a) {
++  constexpr MergeSortNetwork<N> kNet{};
++#pragma unroll
++  for (uint32_t c = 0; c < kNet.kSize; ++c) {
++    const auto hi = math::max(a[kNet.x[c]], a[kNet.y[c]]);
++    const auto lo = math::min(a[kNet.x[c]], a[kNet.y[c]]);
++    a[kNet.x[c]] = hi;
++    a[kNet.y[c]] = lo;
++  }
++}
++
++/// \brief Array overload of `merge_sort`; N is deduced.
++template <uint32_t N, typename T>
++SGL_DEVICE void merge_sort(T (&a)[N]) {
++  return merge_sort<N>(static_cast<T*>(a));
++}
++
++}  // namespace device
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/ops/lora/moe/trtllm_lora_temp/kimi_k2_moe_fused_gate.py b/python/sglang/kernels/ops/lora/moe/trtllm_lora_temp/kimi_k2_moe_fused_gate.py
+deleted file mode 100644
+index 17a79b0dc316..000000000000
+--- a/python/sglang/kernels/ops/lora/moe/trtllm_lora_temp/kimi_k2_moe_fused_gate.py
++++ /dev/null
+@@ -1,70 +0,0 @@
+-from __future__ import annotations
+-
+-from typing import TYPE_CHECKING, Tuple
+-
+-import torch
+-
+-from sglang.kernels.jit.utils import cache_once, load_jit
+-
+-if TYPE_CHECKING:
+-    from tvm_ffi.module import Module
+-
+-
+-@cache_once
+-def _jit_kimi_k2_moe_fused_gate_module() -> Module:
+-    return load_jit(
+-        "kimi_k2_moe_fused_gate",
+-        cuda_files=["lora/trtllm_lora_temp/kimi_k2_moe_fused_gate.cuh"],
+-        cuda_wrappers=[
+-            ("kimi_k2_moe_fused_gate", "KimiK2MoEFusedGateKernel::run"),
+-        ],
+-    )
+-
+-
+-def kimi_k2_moe_fused_gate(
+-    input: torch.Tensor,
+-    bias: torch.Tensor,
+-    topk: int,
+-    renormalize: bool,
+-    routed_scaling_factor: float | None = 1.0,
+-    apply_routed_scaling_factor_on_output: bool = False,
+-) -> Tuple[torch.Tensor, torch.Tensor]:
+-    """
+-    Kimi K2 MoE fused gate (num_expert_group=1, DeepSeek noaux_tc routing).
+-
+-    Supports num_experts in {256, 384} and topk <= 8. input and bias are CUDA
+-    tensors of float32, bfloat16, or float16 (dtypes may differ between the two);
+-    they are widened to fp32 inside the kernel, so callers no longer need to
+-    upcast bf16/fp16 router logits or correction bias on the host. Returns
+-    (output_weights, expert_indices).
+-    """
+-    _supported = (torch.float32, torch.bfloat16, torch.float16)
+-    assert input.dtype in _supported, (
+-        f"input must be float32/bfloat16/float16, got {input.dtype}"
+-    )
+-    assert bias.dtype in _supported, (
+-        f"bias must be float32/bfloat16/float16, got {bias.dtype}"
+-    )
+-    assert input.ndim == 2, "input must be 2D"
+-    assert bias.ndim == 1, "bias must be 1D"
+-    assert input.size(1) == bias.size(0), "input and bias must have same num_experts"
+-
+-    num_rows = input.size(0)
+-    device = input.device
+-
+-    output = torch.empty(num_rows, topk, dtype=torch.float32, device=device)
+-    indices = torch.empty(num_rows, topk, dtype=torch.int32, device=device)
+-
+-    module = _jit_kimi_k2_moe_fused_gate_module()
+-    module.kimi_k2_moe_fused_gate(
+-        input,
+-        bias,
+-        output,
+-        indices,
+-        topk,
+-        renormalize,
+-        float(routed_scaling_factor) if routed_scaling_factor is not None else 1.0,
+-        apply_routed_scaling_factor_on_output,
+-    )
+-
+-    return output, indices
+diff --git a/python/sglang/kernels/ops/lora/moe/trtllm_lora_temp/topk_softmax_pack.py b/python/sglang/kernels/ops/lora/moe/trtllm_lora_temp/topk_softmax_pack.py
+deleted file mode 100644
+index a2b710381fb9..000000000000
+--- a/python/sglang/kernels/ops/lora/moe/trtllm_lora_temp/topk_softmax_pack.py
++++ /dev/null
+@@ -1,95 +0,0 @@
+-"""Fused top-k gating softmax with routed-pack output (JIT).
+-
+-JIT port of sgl-kernel's AOT ``topk_softmax`` power-of-2 fast path
+-(``topkGatingSoftmax``) extended with a third output: the FlashInfer routed-MoE
+-packed format ``(topk_id << 16) | bf16_bits(topk_weight)`` computed in the
+-kernel epilogue after renormalization — bit-identical to running the standalone
+-``fused_pack_topk`` triton kernel on the post-processed topk_ids/topk_weights
+-(including the ``_mask_topk_ids_padded_region`` id=-1 sentinel for rows at or
+-beyond ``num_token_non_padded``). This removes the per-MoE-layer
+-``_pack_topk_kernel`` launch from the decode critical path.
+-
+-Scope (callers must fall back to the AOT ``topk_softmax`` + separate pack
+-otherwise): power-of-2 ``num_experts`` in [1, 512]; no softcapping or
+-correction bias (the Qwen3-MoE softmax routing uses neither).
+-"""
+-
+-from __future__ import annotations
+-
+-from typing import TYPE_CHECKING, Optional
+-
+-import torch
+-
+-from sglang.kernels.jit.utils import cache_once, load_jit
+-from sglang.srt.utils.custom_op import register_custom_op
+-
+-if TYPE_CHECKING:
+-    from tvm_ffi.module import Module
+-
+-
+-@cache_once
+-def _jit_topk_softmax_pack_module() -> Module:
+-    return load_jit(
+-        "topk_softmax_pack",
+-        cuda_files=["lora/trtllm_lora_temp/topk_softmax_pack.cuh"],
+-        cuda_wrappers=[("topk_softmax_pack", "topk_softmax_pack")],
+-    )
+-
+-
+-@register_custom_op(mutates_args=["topk_weights", "topk_indices", "packed"])
+-def _jit_topk_softmax_pack_op(
+-    topk_weights: torch.Tensor,
+-    topk_indices: torch.Tensor,
+-    packed: torch.Tensor,
+-    gating_output: torch.Tensor,
+-    num_token_non_padded: Optional[torch.Tensor],
+-    renormalize: bool,
+-) -> None:
+-    module = _jit_topk_softmax_pack_module()
+-    module.topk_softmax_pack(
+-        topk_weights,
+-        topk_indices,
+-        packed,
+-        gating_output,
+-        num_token_non_padded,
+-        renormalize,
+-    )
+-
+-
+-def topk_softmax_pack(
+-    topk_weights: torch.Tensor,
+-    topk_indices: torch.Tensor,
+-    packed: torch.Tensor,
+-    gating_output: torch.Tensor,
+-    renormalize: bool,
+-    num_token_non_padded: Optional[torch.Tensor] = None,
+-) -> None:
+-    """Drop-in for the AOT ``topk_softmax`` that ALSO writes ``packed``.
+-
+-    ``packed`` is int32 ``[num_tokens, topk]``, ``(id << 16) | bf16_bits(w)``
+-    with the final (renormalized) weights; rows >= ``num_token_non_padded``
+-    pack id = -1 (the padded-region sentinel). ``topk_weights``/``topk_indices``
+-    are written exactly like the AOT kernel (indices NOT masked here — the
+-    regular python post-process handles them).
+-
+-    The real-row count may be a scalar or a one-element vector. A scalar is
+-    viewed as the vector expected by the native launcher without copying it.
+-    """
+-    assert gating_output.dim() == 2
+-    num_experts = gating_output.shape[-1]
+-    assert num_experts & (num_experts - 1) == 0 and num_experts <= 512, (
+-        "topk_softmax_pack supports power-of-2 num_experts in [1, 512] only; "
+-        "fall back to topk_softmax + fused_pack_topk"
+-    )
+-    if gating_output.shape[0] == 0:
+-        return
+-    if num_token_non_padded is not None and num_token_non_padded.dim() == 0:
+-        num_token_non_padded = num_token_non_padded.view(1)
+-    _jit_topk_softmax_pack_op(
+-        topk_weights,
+-        topk_indices,
+-        packed,
+-        gating_output.contiguous(),
+-        num_token_non_padded,
+-        renormalize,
+-    )
+diff --git a/python/sglang/kernels/ops/moe/__init__.py b/python/sglang/kernels/ops/moe/__init__.py
+index 036782931af3..c7f54b83fc9b 100644
+--- a/python/sglang/kernels/ops/moe/__init__.py
++++ b/python/sglang/kernels/ops/moe/__init__.py
+@@ -61,14 +61,6 @@
+         capabilities=_HIP,
+     )
+ )
+-register_kernel(
+-    KernelSpec(
+-        op="moe.topk_softmax",
+-        backend=KernelBackend.JIT,
+-        target="sglang.kernels.ops.moe.moe_topk_softmax:topk_softmax",
+-        capabilities=CUDA_ONLY,
+-    )
+-)
+ 
+ 
+ register_kernel(
+diff --git a/python/sglang/kernels/ops/moe/moe_fused_gate.py b/python/sglang/kernels/ops/moe/moe_fused_gate.py
+index decf739b4277..43bd5dca351c 100644
+--- a/python/sglang/kernels/ops/moe/moe_fused_gate.py
++++ b/python/sglang/kernels/ops/moe/moe_fused_gate.py
+@@ -10,7 +10,7 @@
+ from sglang.kernels.arch import current_arch
+ from sglang.kernels.jit.utils import is_arch_support_pdl
+ from sglang.kernels.kernel_api_logging import debug_kernel_api
+-from sglang.kernels.ops.moe import moe_route_radix
++from sglang.kernels.ops.moe import moe_route_radix, moe_route_warp
+ 
+ _SCORING_FUNC_MAP = {
+     "sigmoid": 0,
+@@ -380,7 +380,8 @@ def moe_fused_gate(
+     ``packed_out`` ([M, topk] int32, optional) receives the FlashInfer routed-MoE form
+     ``(id << 16) | bf16_bits(weight)``, bitwise identical to ``fused_pack_topk``.
+     """
+-    scoring_func_int = _SCORING_FUNC_MAP.get(scoring_func.lower())
++    scoring_func = scoring_func.lower()
++    scoring_func_int = _SCORING_FUNC_MAP.get(scoring_func)
+     assert scoring_func_int is not None, (
+         f"Unknown scoring_func '{scoring_func}', must be one of {list(_SCORING_FUNC_MAP.keys())}"
+     )
+@@ -396,9 +397,7 @@ def moe_fused_gate(
+         scores = scores[0]
+     assert scores.ndim == 2, "scores must be 2D, or 3D split-K partials"
+     if bias is None:
+-        assert scoring_func.lower() == "softmax", (
+-            "bias is required for non-softmax routing"
+-        )
++        assert scoring_func == "softmax", "bias is required for non-softmax routing"
+     else:
+         # The kernel loads the bias and upcasts it to fp32 in-register (see
+         # _router_triton_kernel), so a non-fp32 bias (DeepSeek-V4 stores the
+@@ -443,7 +442,7 @@ def moe_fused_gate(
+         and bias.dtype == torch.float32
+         and bias.is_contiguous()
+         and topk == 22
+-        and scoring_func.lower() == "sigmoid"
++        and scoring_func == "sigmoid"
+         and num_fused_shared_experts == 0
+         and num_expert_group <= 1
+         and moe_softcapping == 0.0
+@@ -471,7 +470,7 @@ def moe_fused_gate(
+     # kernel at [1..8192, 896] top-16 on B200.
+     if (
+         split_k == 1
+-        and scoring_func.lower() == "sigmoid"
++        and scoring_func == "sigmoid"
+         and num_fused_shared_experts == 0
+         and num_expert_group <= 1
+         and moe_softcapping == 0.0
+@@ -492,6 +491,42 @@ def moe_fused_gate(
+         if moe_route_radix.covered(scores, bias, topk):
+             return moe_route_radix.route_radix(*radix_args, sorted=False)
+ 
++    # One-warp-per-token CUDA router: same selection, order and padding contract
++    # as the Triton kernel below.
++    if (
++        split_k == 1
++        and moe_softcapping == 0.0
++        and moe_route_warp.covered(
++            scores.dtype,
++            scores.shape[1],
++            topk,
++            scoring_func,
++            num_fused_shared_experts,
++            num_expert_group,
++            topk_group,
++            scores.device.index,
++        )
++        and moe_route_warp.bias_layout_ok(bias, bias_alt)
++    ):
++        return moe_route_warp.moe_route_warp(
++            scores,
++            bias,
++            topk,
++            scoring_func=scoring_func,
++            num_fused_shared_experts=num_fused_shared_experts,
++            renormalize=renormalize,
++            routed_scaling_factor=routed_scaling_factor,
++            apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
++            num_expert_group=num_expert_group,
++            topk_group=topk_group,
++            num_token_non_padded=num_token_non_padded,
++            renormalize_epsilon=renormalize_epsilon,
++            packed_out=packed_out,
++            input_ids=input_ids,
++            bias_alt=bias_alt,
++            bias_alt_token_id=bias_alt_token_id,
++        )
++
+     M, N = scores.shape
+     K = topk
+     K_routed = topk - num_fused_shared_experts
+diff --git a/python/sglang/kernels/ops/moe/moe_route_warp.py b/python/sglang/kernels/ops/moe/moe_route_warp.py
+new file mode 100644
+index 000000000000..34a95e9569ec
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/moe_route_warp.py
+@@ -0,0 +1,270 @@
++"""One-warp-per-token CUDA MoE router (sigmoid / sqrtsoftplus + bias, softmax).
++
++Softmax with a correction bias ranks and weighs ``softmax(logits + bias)``, as
++the Triton router in ``moe_fused_gate``.
++
++Same contract as the router in ``moe_fused_gate`` for the inputs ``covered``
++accepts: fp32 weights and int32 ids in descending ranking order, lowest expert
++id wins ties, rows past ``num_token_non_padded`` get zero weights and id -1,
++fused shared-expert slots follow the routed ones. NaN logits rank last. Grouped
++routing scores a group by the sum of its two largest biased values, a duplicated
++maximum counted twice (DeepSeek reference and flashinfer ``fused_topk_deepseek``).
++"""
++
++from __future__ import annotations
++
++import enum
++import functools
++from typing import TYPE_CHECKING, Optional, Tuple
++
++import torch
++
++from sglang.kernels.jit.utils import (
++    cache_once,
++    is_arch_support_pdl,
++    load_jit,
++    make_cpp_args,
++)
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++
++class Scoring(str, enum.Enum):
++    """Router scoring; the value is the ``scoring_func`` string srt passes."""
++
++    SIGMOID = "sigmoid"
++    SOFTMAX = "softmax"
++    SQRTSOFTPLUS = "sqrtsoftplus"
++
++    @property
++    def cpp_name(self) -> str:
++        return self.name
++
++
++_SCORING_FUNCS = frozenset(s.value for s in Scoring)
++
++
++@cache_once
++def _jit_route_warp_module(
++    num_experts: int,
++    topk: int,
++    num_groups: int,
++    topk_groups: int,
++    scoring_func: str,
++    dtype: torch.dtype,
++    bias_dtype: torch.dtype,
++    has_bias: bool,
++    muse_spark: bool,
++    token_bias: bool,
++) -> Module:
++    args = make_cpp_args(
++        num_experts,
++        topk,
++        num_groups,
++        topk_groups,
++        Scoring(scoring_func).cpp_name,
++        dtype,
++        bias_dtype,
++        has_bias,
++        is_arch_support_pdl(),
++        muse_spark,
++        token_bias,
++    )
++    return load_jit(
++        "moe_route_warp",
++        *args,
++        cuda_files=["moe/route_warp.cuh"],
++        cuda_wrappers=[("run", f"moe::route_warp::RouteWarpKernel<{args}>::run")],
++    )
++
++
++@functools.cache
++def _device_ok(device_index: Optional[int]) -> bool:
++    # redux.sync needs SM80+; the kernel is CUDA-only.
++    return (
++        torch.version.hip is None
++        and torch.cuda.get_device_capability(device_index)[0] >= 8
++    )
++
++
++@functools.cache
++def covered(
++    scores_dtype: torch.dtype,
++    num_experts: int,
++    topk: int,
++    scoring_func: str,
++    num_fused_shared_experts: int = 0,
++    num_expert_group: int = 1,
++    topk_group: int = 1,
++    device_index: Optional[int] = None,
++) -> bool:
++    """Whether :func:`moe_route_warp` serves this router config. Static facts
++    only; the launcher rejects misaligned or non-row-major logits."""
++    if not _device_ok(device_index) or scoring_func not in _SCORING_FUNCS:
++        return False
++    if scores_dtype not in (torch.float32, torch.bfloat16):
++        return False
++    # Moonlight (64 experts) bs1 decode on H200 lost 20-30 us per step: the earlier
++    # expert GEMM shares SMs with the shared-expert stream. Arbitrary cutoff.
++    if num_experts % 32 or not 128 <= num_experts <= 512:
++        return False
++    k_routed = topk - num_fused_shared_experts
++    if k_routed < 1 or topk > 32:
++        return False
++    if num_expert_group > 1:
++        experts_per_group = num_experts // num_expert_group
++        if scoring_func == Scoring.SOFTMAX or 32 % num_expert_group:
++            return False
++        if experts_per_group != (32 // num_expert_group) * (num_experts // 32):
++            return False
++        if topk_group * experts_per_group < k_routed:
++            return False
++    return True
++
++
++def bias_layout_ok(*biases: Optional[torch.Tensor]) -> bool:
++    """Whether every given bias has the layout the kernel loads: contiguous and
++    16-byte aligned (the widest bias vector). Other views stay on Triton."""
++    return all(
++        b is None or (b.is_contiguous() and b.data_ptr() % 16 == 0) for b in biases
++    )
++
++
++def moe_route_warp(
++    scores: torch.Tensor,
++    bias: Optional[torch.Tensor],
++    topk: int,
++    scoring_func: str = "sigmoid",
++    num_fused_shared_experts: int = 0,
++    renormalize: bool = True,
++    routed_scaling_factor: Optional[float] = 1.0,
++    apply_routed_scaling_factor_on_output: bool = False,
++    num_expert_group: int = 1,
++    topk_group: int = 1,
++    num_token_non_padded: Optional[torch.Tensor] = None,
++    renormalize_epsilon: float = 0.0,
++    packed_out: Optional[torch.Tensor] = None,
++    input_ids: Optional[torch.Tensor] = None,
++    bias_alt: Optional[torch.Tensor] = None,
++    bias_alt_token_id: Optional[int] = None,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """Returns (weights [T, topk] fp32, ids [T, topk] int32); ``topk`` counts the
++    fused shared-expert slots. ``bias`` is optional for softmax, which then
++    ranks and weighs ``logits + bias``. ``num_token_non_padded`` is an int32
++    device scalar. ``packed_out`` ([T, topk] int32) also receives ``id << 16 |
++    bf16_bits(weight)``. Rows whose ``input_ids`` equal ``bias_alt_token_id``
++    rank with ``bias_alt`` instead of ``bias``. Caller must have checked
++    :func:`covered` and :func:`bias_layout_ok`."""
++    num_tokens, num_experts = scores.shape
++    if routed_scaling_factor is None:
++        routed_scaling_factor = 1.0
++    grouped = num_expert_group > 1
++    module = _jit_route_warp_module(
++        num_experts,
++        topk - num_fused_shared_experts,
++        num_expert_group if grouped else 1,
++        topk_group if grouped else 1,
++        scoring_func,
++        scores.dtype,
++        torch.float32 if bias is None else bias.dtype,
++        has_bias=bias is not None,
++        muse_spark=False,
++        token_bias=input_ids is not None,
++    )
++    out_w = torch.empty((num_tokens, topk), dtype=torch.float32, device=scores.device)
++    out_i = torch.empty((num_tokens, topk), dtype=torch.int32, device=scores.device)
++    module.run(
++        scores,
++        bias,
++        out_w,
++        out_i,
++        packed_out,
++        num_token_non_padded,
++        num_fused_shared_experts,
++        float(routed_scaling_factor),
++        float(renormalize_epsilon),
++        bool(renormalize),
++        bool(apply_routed_scaling_factor_on_output),
++        1.0,
++        None,
++        input_ids,
++        bias_alt,
++        0 if bias_alt_token_id is None else int(bias_alt_token_id),
++    )
++    return out_w, out_i
++
++
++@functools.cache
++def muse_spark_route_warp_covered(
++    num_experts: int, topk: int, device_index: Optional[int] = None
++) -> bool:
++    """Whether :func:`muse_spark_route_warp` serves this MuseSpark router config
++    (fp32 logits and bias, sigmoid scoring: the caller's checks)."""
++    return (
++        _device_ok(device_index)
++        and num_experts % 32 == 0
++        and num_experts <= 512
++        and 1 <= topk <= 32
++    )
++
++
++def muse_spark_route_warp(
++    scores: torch.Tensor,
++    bias: torch.Tensor,
++    topk: int,
++    route_scale: float,
++    router_output_multiplier: Optional[float] = None,
++    division_eps: Optional[float] = None,
++    local_expert_mapping: Optional[torch.Tensor] = None,
++    num_valid_tokens: Optional[torch.Tensor] = None,
++    topk_weights: Optional[torch.Tensor] = None,
++    topk_ids: Optional[torch.Tensor] = None,
++    packed_out: Optional[torch.Tensor] = None,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """MuseSpark routing: ``sigmoid(scores * multiplier)`` ranked with ``+ bias``,
++    weights ``score * (route_scale / (sum + eps))``, ids through the optional EP
++    map; rows ``>= num_valid_tokens`` get id -1 and packed ``-1 << 16`` and keep
++    their weights. Caller must have checked :func:`muse_spark_route_warp_covered`."""
++    num_tokens, num_experts = scores.shape
++    module = _jit_route_warp_module(
++        num_experts,
++        topk,
++        1,
++        1,
++        Scoring.SIGMOID.value,
++        scores.dtype,
++        bias.dtype,
++        has_bias=True,
++        muse_spark=True,
++        token_bias=False,
++    )
++    if topk_weights is None:
++        topk_weights = torch.empty(
++            (num_tokens, topk), dtype=torch.float32, device=scores.device
++        )
++    if topk_ids is None:
++        topk_ids = torch.empty(
++            (num_tokens, topk), dtype=torch.int32, device=scores.device
++        )
++    module.run(
++        scores,
++        bias,
++        topk_weights,
++        topk_ids,
++        packed_out,
++        num_valid_tokens,
++        0,
++        float(route_scale),
++        float(division_eps if division_eps is not None else 0.0),
++        True,
++        True,
++        float(
++            router_output_multiplier if router_output_multiplier is not None else 1.0
++        ),
++        local_expert_mapping,
++        None,
++        None,
++        0,
++    )
++    return topk_weights, topk_ids
+diff --git a/python/sglang/kernels/ops/moe/moe_topk_softmax.py b/python/sglang/kernels/ops/moe/moe_topk_softmax.py
+deleted file mode 100644
+index 93bf1f77efd4..000000000000
+--- a/python/sglang/kernels/ops/moe/moe_topk_softmax.py
++++ /dev/null
+@@ -1,108 +0,0 @@
+-from __future__ import annotations
+-
+-from typing import TYPE_CHECKING, Optional
+-
+-import torch
+-
+-from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
+-from sglang.srt.utils.custom_op import register_custom_op
+-
+-if TYPE_CHECKING:
+-    from tvm_ffi.module import Module
+-
+-
+-@cache_once
+-def _jit_moe_topk_softmax_module(dtype: torch.dtype) -> Module:
+-    args = make_cpp_args(dtype)
+-    return load_jit(
+-        "moe_topk_softmax",
+-        *args,
+-        cuda_files=["moe/moe_topk_softmax.cuh"],
+-        cuda_wrappers=[("topk_softmax", f"topk_softmax<{args}>")],
+-        extra_cuda_cflags=["--use_fast_math"],
+-    )
+-
+-
+-@register_custom_op(
+-    op_name="moe_topk_softmax_out",
+-    mutates_args=["topk_weights", "topk_ids", "workspace"],
+-)
+-def moe_topk_softmax_out(
+-    topk_weights: torch.Tensor,
+-    topk_ids: torch.Tensor,
+-    gating_output: torch.Tensor,
+-    workspace: torch.Tensor,
+-    renormalize: bool,
+-    moe_softcapping: float,
+-    correction_bias: Optional[torch.Tensor],
+-) -> None:
+-    """
+-    Fused softmax top-k MoE gate (destination-passing style).
+-
+-    Args:
+-        topk_weights:  [num_tokens, topk], float32, pre-allocated output
+-        topk_ids:      [num_tokens, topk], int32,   pre-allocated output
+-        gating_output: [num_tokens, num_experts], fp32/fp16/bf16
+-        workspace:     [num_tokens * num_experts] float32 scratch (may be size 1
+-                       when num_experts is a supported power-of-2 <= 256)
+-        renormalize:   whether to renormalize weights to sum to 1 per row
+-        moe_softcapping: tanh softcapping value applied to the logits, 0 disables
+-        correction_bias: [num_experts] float32 per-expert bias, or None
+-    """
+-    module = _jit_moe_topk_softmax_module(gating_output.dtype)
+-    module.topk_softmax(
+-        topk_weights,
+-        topk_ids,
+-        gating_output,
+-        workspace,
+-        renormalize,
+-        moe_softcapping,
+-        correction_bias,
+-    )
+-
+-
+-def topk_softmax(
+-    topk_weights: torch.Tensor,
+-    topk_ids: torch.Tensor,
+-    gating_output: torch.Tensor,
+-    renormalize: bool = False,
+-    moe_softcapping: float = 0.0,
+-    correction_bias: Optional[torch.Tensor] = None,
+-) -> None:
+-    """
+-    Fused softmax top-k MoE gate with the same call signature as
+-    ``sgl_kernel.topk_softmax`` (destination-passing, in-place).
+-
+-    Args:
+-        topk_weights:  [num_tokens, topk] float32, written in-place
+-        topk_ids:      [num_tokens, topk] int32,   written in-place
+-        gating_output: [num_tokens, num_experts] fp32/fp16/bf16
+-        renormalize:   whether to renormalize weights to sum to 1 per row
+-        moe_softcapping: tanh softcapping value applied to the logits, 0 disables
+-        correction_bias: [num_experts] float32 per-expert bias, or None
+-    """
+-    num_tokens = gating_output.shape[0]
+-    num_experts = gating_output.shape[1]
+-
+-    # The warp-specialized fast path covers power-of-two expert counts up to 512
+-    # and needs no scratch; everything else goes through the two-pass
+-    # softmax + top-k path, which writes probabilities to the workspace first.
+-    # This threshold must stay in sync with the `case 512:` in the .cuh
+-    # dispatcher and with the AOT host entry in
+-    # kernels/aot/csrc/moe/moe_topk_softmax_kernels.cu.
+-    is_pow2 = num_experts != 0 and (num_experts & (num_experts - 1)) == 0
+-    needs_workspace = not is_pow2 or num_experts > 512
+-    workspace_size = num_tokens * num_experts if needs_workspace else 1
+-    workspace = torch.empty(
+-        workspace_size, dtype=torch.float32, device=gating_output.device
+-    )
+-
+-    moe_topk_softmax_out(
+-        topk_weights,
+-        topk_ids,
+-        gating_output,
+-        workspace,
+-        renormalize,
+-        moe_softcapping,
+-        correction_bias,
+-    )
+diff --git a/python/sglang/kernels/ops/moe/muse_spark_routing.py b/python/sglang/kernels/ops/moe/muse_spark_routing.py
+index 3bdfc60efa5d..75870cfa7125 100644
+--- a/python/sglang/kernels/ops/moe/muse_spark_routing.py
++++ b/python/sglang/kernels/ops/moe/muse_spark_routing.py
+@@ -30,6 +30,10 @@
+ 
+ from sglang.kernels.fused_op import BaseFusedOp
+ from sglang.kernels.jit.utils import is_arch_support_pdl
++from sglang.kernels.ops.moe.moe_route_warp import (
++    muse_spark_route_warp,
++    muse_spark_route_warp_covered,
++)
+ from sglang.kernels.spec import CapabilityRequirement, KernelBackend
+ from sglang.srt.environ import envs
+ from sglang.srt.utils import fast_topk
+@@ -754,12 +758,14 @@ def backend_eligible(
+             return False
+         if backend is not KernelBackend.JIT:
+             return True
+-        # 128-bit row loads need num_experts % 4; the rest are static_asserts
+-        # in routing.cuh that would otherwise fail at compile time.
++        # The warp router covers sigmoid scoring with num_experts a multiple of
++        # 32 (up to 512); softmax and other expert counts stay on Triton.
+         return (
+-            1 <= topk <= 32
+-            and gating_output.shape[-1] % 4 == 0
+-            and self.router_score_normalization in ("sigmoid", "softmax")
++            self.router_score_normalization == "sigmoid"
++            and gating_output.dtype == torch.float32
++            and muse_spark_route_warp_covered(
++                gating_output.shape[1], topk, gating_output.device.index
++            )
+         )
+ 
+     def forward_jit(
+@@ -770,37 +776,39 @@ def forward_jit(
+         renormalize: bool,
+         want_packed: bool = False,
+     ):
+-        """Fused JIT CUDA kernel implementation."""
++        """One-warp-per-token CUDA router (``moe_route_warp``)."""
+         assert renormalize, "MuseSpark routing requires renormalize=True"
+-        from sglang.kernels.ops.moe.muse_spark_routing_jit import (
+-            fused_muse_spark_routing_jit,
+-        )
+-
++        num_tokens = gating_output.shape[0]
+         # See forward_triton: the SoL buffer is written by the router itself.
+         cap = self.sol_topk_out
+-        if cap is not None and gating_output.shape[0] > cap.shape[0]:
++        if cap is not None and num_tokens > cap.shape[0]:
+             cap = None
+-        gating = gating_output.float().contiguous()
++        cap_view = cap[:num_tokens, :topk] if cap is not None else None
++        topk_ids = (
++            cap_view if cap_view is not None and cap_view.is_contiguous() else None
++        )
+         packed = (
+             torch.empty(
+-                (gating.shape[0], topk), dtype=torch.int32, device=gating.device
++                (num_tokens, topk), dtype=torch.int32, device=gating_output.device
+             )
+             if want_packed
+             else None
+         )
+-        topk_weights, topk_ids, packed = fused_muse_spark_routing_jit(
+-            gating,
++        topk_weights, topk_ids = muse_spark_route_warp(
++            gating_output,
+             self.expert_bias,
+             topk,
+             self.route_scale,
+             router_output_multiplier=self.router_output_multiplier,
+-            router_score_normalization=self.router_score_normalization,
+-            router_score_division_eps=self.router_score_division_eps,
+-            topk_ids=cap,
++            division_eps=self.router_score_division_eps,
+             local_expert_mapping=self.local_expert_mapping,
+             num_valid_tokens=self.num_valid_tokens,
+-            packed_topk_ids=packed,
++            topk_ids=topk_ids,
++            packed_out=packed,
+         )
++        if cap_view is not None and topk_ids is not cap_view:
++            cap_view.copy_(topk_ids)
++            topk_ids = cap_view
+         if want_packed:
+             return topk_weights, topk_ids, packed
+         return topk_weights, topk_ids
+diff --git a/python/sglang/kernels/ops/moe/muse_spark_routing_jit.py b/python/sglang/kernels/ops/moe/muse_spark_routing_jit.py
+deleted file mode 100644
+index a7d1bc0c9c26..000000000000
+--- a/python/sglang/kernels/ops/moe/muse_spark_routing_jit.py
++++ /dev/null
+@@ -1,118 +0,0 @@
+-"""Fused MuseSpark MoE routing (CUDA JIT).
+-
+-Drop-in replacement for the Triton ``fused_muse_spark_routing`` topk8 path in
+-``sglang.kernels.ops.moe.muse_spark_routing``: sigmoid/softmax normalization,
+-bias-scored iterative top-k, and renormalization by the selected unbiased score
+-sum, fused into one kernel with one warp per token.
+-
+-Bit-exact with the Triton kernel (same emitted expert ids, same fp32 weights)
+-for the sigmoid path; see ``routing.cuh``.
+-"""
+-
+-from __future__ import annotations
+-
+-from typing import TYPE_CHECKING, Optional, Tuple
+-
+-import torch
+-
+-from sglang.kernels.jit.utils import (
+-    cache_once,
+-    is_arch_support_pdl,
+-    load_jit,
+-    make_cpp_args,
+-)
+-
+-if TYPE_CHECKING:
+-    from tvm_ffi.module import Module
+-
+-_NORMALIZATION_MODES = {"sigmoid": 0, "softmax": 1}
+-# Measured on B300 over warps/CTA in {1, 2, 4, 8, 16}: a single warp per CTA
+-# wins up to ~2k tokens (finer-grained scheduling), 4 wins above it.
+-_LARGE_BATCH_TOKENS = 2048
+-
+-
+-def _warps_per_block(num_tokens: int) -> int:
+-    return 1 if num_tokens <= _LARGE_BATCH_TOKENS else 4
+-
+-
+-@cache_once
+-def _jit_module(
+-    topk: int, experts_per_lane: int, norm_mode: int, warps_per_block: int
+-) -> Module:
+-    args = make_cpp_args(
+-        topk, experts_per_lane, norm_mode, warps_per_block, is_arch_support_pdl()
+-    )
+-    return load_jit(
+-        "muse_spark_routing",
+-        *args,
+-        cuda_files=["muse_spark/routing.cuh"],
+-        cuda_wrappers=[
+-            ("fused_muse_spark_routing", f"fused_muse_spark_routing<{args}>")
+-        ],
+-    )
+-
+-
+-def _experts_per_lane(num_experts: int) -> int:
+-    per_lane = max(4, -(-num_experts // 32))
+-    return -(-per_lane // 4) * 4
+-
+-
+-def fused_muse_spark_routing_jit(
+-    gating_output: torch.Tensor,  # [num_tokens, num_experts] fp32
+-    bias: torch.Tensor,  # [num_experts] fp32
+-    topk: int,
+-    route_scale: float,
+-    router_output_multiplier: Optional[float] = None,
+-    router_score_normalization: str = "sigmoid",
+-    router_score_division_eps: Optional[float] = None,
+-    topk_weights: Optional[torch.Tensor] = None,  # [num_tokens, topk] fp32
+-    topk_ids: Optional[torch.Tensor] = None,  # [num_tokens, topk] int32
+-    local_expert_mapping: Optional[torch.Tensor] = None,  # [num_experts] int32
+-    num_valid_tokens: Optional[torch.Tensor] = None,  # [1] int32, device scalar
+-    packed_topk_ids: Optional[torch.Tensor] = None,  # [num_tokens, topk] int32
+-) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+-    assert gating_output.dim() == 2 and gating_output.is_contiguous()
+-    assert gating_output.dtype == torch.float32
+-    num_tokens, num_experts = gating_output.shape
+-    assert bias.shape[0] == num_experts and bias.is_contiguous()
+-
+-    norm_mode = _NORMALIZATION_MODES[router_score_normalization]
+-    bias_f32 = bias if bias.dtype == torch.float32 else bias.float()
+-
+-    if topk_weights is None:
+-        topk_weights = torch.empty(
+-            (num_tokens, topk), dtype=torch.float32, device=gating_output.device
+-        )
+-    if topk_ids is None:
+-        topk_ids = torch.empty(
+-            (num_tokens, topk), dtype=torch.int32, device=gating_output.device
+-        )
+-    topk_weights_view = topk_weights[:num_tokens, :topk]
+-    topk_ids_view = topk_ids[:num_tokens, :topk]
+-    packed_view = (
+-        packed_topk_ids[:num_tokens, :topk] if packed_topk_ids is not None else None
+-    )
+-
+-    module = _jit_module(
+-        topk,
+-        _experts_per_lane(num_experts),
+-        norm_mode,
+-        _warps_per_block(num_tokens),
+-    )
+-    module.fused_muse_spark_routing(
+-        gating_output,
+-        bias_f32,
+-        topk_weights_view,
+-        topk_ids_view,
+-        packed_view,
+-        local_expert_mapping,
+-        num_valid_tokens,
+-        float(
+-            router_output_multiplier if router_output_multiplier is not None else 1.0
+-        ),
+-        float(route_scale),
+-        float(
+-            router_score_division_eps if router_score_division_eps is not None else 0.0
+-        ),
+-    )
+-    return topk_weights_view, topk_ids_view, packed_view
+diff --git a/python/sglang/srt/layers/moe/topk.py b/python/sglang/srt/layers/moe/topk.py
+index 75cf27546dd1..6f281e660c6e 100644
+--- a/python/sglang/srt/layers/moe/topk.py
++++ b/python/sglang/srt/layers/moe/topk.py
+@@ -1360,19 +1360,20 @@ def fused_topk(
+                 )
+         # ===== TO BE REFACTORED ====
+         elif packed_out is not None:
+-            # Fused gating + routed pack (SGLANG_OPT_LORA_FUSED_TOPK_PACK): one JIT kernel
+-            # writes topk_weights/topk_ids AND the FlashInfer packed topk in one launch.
+-            from sglang.kernels.ops.lora.moe.trtllm_lora_temp.topk_softmax_pack import (
+-                topk_softmax_pack,
++            # Fused gating + routed pack (SGLANG_OPT_LORA_FUSED_TOPK_PACK): the router
++            # also writes the FlashInfer packed topk in the same launch.
++            from sglang.kernels.ops.moe.moe_fused_gate import (
++                moe_fused_gate as _jit_moe_fused_gate,
+             )
+ 
+-            topk_softmax_pack(
+-                topk_weights,
+-                topk_ids,
+-                packed_out,
++            topk_weights, topk_ids = _jit_moe_fused_gate(
+                 gating_output,
+-                renormalize,
++                None,
++                topk,
++                scoring_func="softmax",
++                renormalize=renormalize,
+                 num_token_non_padded=num_token_non_padded,
++                packed_out=packed_out,
+             )
+         # ===== END TO BE REFACTORED ====
+         elif _is_cuda or use_rocm_triton:
+@@ -2101,6 +2102,36 @@ def biased_grouped_topk_gpu(
+             num_expert_group=num_expert_group,
+             topk_group=topk_group,
+         )
++    if _is_cuda and not dynamic_bias and num_expert_group and num_expert_group > 1:
++        # One-warp-per-token CUDA router (same selection as flashinfer's
++        # fused_topk_deepseek, ties to the lowest id); shared columns carry
++        # fused_shared_expert_weight like the branch below.
++        from sglang.kernels.ops.moe import moe_route_warp
++
++        if moe_route_warp.covered(
++            gating_output.dtype,
++            gating_output.shape[1],
++            topk,
++            "sigmoid",
++            num_fused_shared_experts,
++            num_expert_group,
++            topk_group,
++            gating_output.device.index,
++        ) and moe_route_warp.bias_layout_ok(correction_bias):
++            return moe_route_warp.moe_route_warp(
++                gating_output,
++                correction_bias,
++                topk,
++                scoring_func="sigmoid",
++                num_fused_shared_experts=num_fused_shared_experts,
++                renormalize=renormalize,
++                routed_scaling_factor=routed_scaling_factor,
++                apply_routed_scaling_factor_on_output=bool(
++                    apply_routed_scaling_factor_on_output
++                ),
++                num_expert_group=num_expert_group,
++                topk_group=topk_group,
++            )
+     if (
+         _is_cuda
+         and fused_topk_deepseek is not None
+@@ -2265,30 +2296,6 @@ def biased_grouped_topk_gpu(
+             )
+         )
+         if _jit_gate_ok:
+-            # ===== TO BE REFACTORED ====
+-            _use_jit_bf16_gate = False
+-            if _SGLANG_EXPERIMENTAL_LORA_OPTI:
+-                from sglang.srt.lora.trtllm_lora_temp.environ import lora_envs
+-
+-                _use_jit_bf16_gate = (
+-                    lora_envs.SGLANG_OPT_USE_JIT_KERNEL_KIMI_GATE.get()
+-                    and lora_envs.SGLANG_OPT_KIMI_GATE_BF16_INPUT.get()
+-                )
+-            if _use_jit_bf16_gate:
+-                from sglang.kernels.ops.lora.moe.trtllm_lora_temp.kimi_k2_moe_fused_gate import (
+-                    kimi_k2_moe_fused_gate as _kimi_k2_moe_fused_gate,
+-                )
+-
+-                # bf16 pass-through: skip the two host-side fp32 upcast kernels.
+-                return _kimi_k2_moe_fused_gate(
+-                    gating_output,
+-                    correction_bias,
+-                    topk=topk,
+-                    renormalize=renormalize,
+-                    routed_scaling_factor=routed_scaling_factor,
+-                    apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+-                )
+-            # ===== END TO BE REFACTORED ====
+             from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate as jit_gate
+ 
+             # Pass BF16 logits through untouched for the automatic radix-select
+diff --git a/python/sglang/srt/lora/trtllm_lora_temp/environ.py b/python/sglang/srt/lora/trtllm_lora_temp/environ.py
+index 779ad40c7c4e..6e904ff54dd4 100644
+--- a/python/sglang/srt/lora/trtllm_lora_temp/environ.py
++++ b/python/sglang/srt/lora/trtllm_lora_temp/environ.py
+@@ -77,17 +77,8 @@ class _LoraEnvs:
+         "SGLANG_OPT_LORA_PREFILL_ROUTING_REUSE", True
+     )
+ 
+-    # ---- correctness fixes: on by default when experimental ----
+-    # Feed bf16 router logits straight to the JIT kimi gate (bitwise-identical).
+-    SGLANG_OPT_KIMI_GATE_BF16_INPUT = _GatedBool(
+-        "SGLANG_OPT_KIMI_GATE_BF16_INPUT", True
+-    )
+-
+     # ---- non-shared: default False, set explicitly in the launch env ----
+     # kimi (NVFP4):
+-    SGLANG_OPT_USE_JIT_KERNEL_KIMI_GATE = _GatedBool(
+-        "SGLANG_OPT_USE_JIT_KERNEL_KIMI_GATE", False
+-    )
+     SGLANG_OPT_USE_JIT_KERNEL_MOE_ALIGN = _GatedBool(
+         "SGLANG_OPT_USE_JIT_KERNEL_MOE_ALIGN", False
+     )
+diff --git a/test/registered/kernels/benchmark/moe/bench_moe_route_warp.py b/test/registered/kernels/benchmark/moe/bench_moe_route_warp.py
+new file mode 100644
+index 000000000000..d8ada7f677a3
+--- /dev/null
++++ b/test/registered/kernels/benchmark/moe/bench_moe_route_warp.py
+@@ -0,0 +1,53 @@
++from unittest.mock import patch
++
++import torch
++
++from sglang.kernels.jit.benchmark import marker
++from sglang.kernels.ops.moe import moe_route_warp as route_warp_module
++from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
++from sglang.kernels.ops.moe.moe_route_warp import moe_route_warp
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(
++    est_time=20, stage="base-b-kernel-benchmark", runner_config="1-gpu-large"
++)
++
++# name -> (experts, topk, scoring, groups, topk_groups, logits dtype)
++CONFIGS = {
++    "deepseek_v3": (256, 8, "sigmoid", 8, 4, torch.float32),
++    "kimi_k2": (384, 8, "sigmoid", 1, 1, torch.float32),
++    "glm4_5": (160, 8, "sigmoid", 1, 1, torch.float32),
++    "qwen3_moe": (128, 8, "softmax", 1, 1, torch.bfloat16),
++    "qwen3_5_moe": (512, 10, "softmax", 1, 1, torch.bfloat16),
++}
++
++
++def _triton(*args, **kwargs):
++    with patch.object(route_warp_module, "covered", lambda *args: False):
++        return moe_fused_gate(*args, **kwargs)
++
++
++@marker.parametrize("config", list(CONFIGS), ["deepseek_v3", "kimi_k2", "qwen3_moe"])
++@marker.parametrize("num_tokens", [1, 16, 64, 256, 1024, 4096, 16384], [16, 4096])
++@marker.benchmark("provider", ["triton", "warp"])
++def benchmark(num_tokens: int, config: str, provider: str):
++    num_experts, topk, scoring, groups, topk_groups, dtype = CONFIGS[config]
++    torch.manual_seed(0)
++    scores = (torch.randn(num_tokens, num_experts, device="cuda") * 2).to(dtype)
++    bias = (
++        torch.randn(num_experts, device="cuda") * 0.1 if scoring == "sigmoid" else None
++    )
++    kwargs = dict(
++        topk=topk,
++        scoring_func=scoring,
++        renormalize=True,
++        routed_scaling_factor=2.5,
++        num_expert_group=groups,
++        topk_group=topk_groups,
++    )
++    fn = _triton if provider == "triton" else moe_route_warp
++    return marker.do_bench(fn, input_args=(scores, bias), input_kwargs=kwargs)
++
++
++if __name__ == "__main__":
++    benchmark.run()
+diff --git a/test/registered/kernels/benchmark/moe/bench_moe_topk_softmax.py b/test/registered/kernels/benchmark/moe/bench_moe_topk_softmax.py
+deleted file mode 100644
+index f43b38ba3ed3..000000000000
+--- a/test/registered/kernels/benchmark/moe/bench_moe_topk_softmax.py
++++ /dev/null
+@@ -1,65 +0,0 @@
+-import torch
+-from sgl_kernel import topk_softmax as aot_topk_softmax
+-
+-from sglang.kernels.jit.benchmark import marker
+-from sglang.kernels.jit.benchmark.utils import create_random
+-from sglang.kernels.ops.moe.moe_topk_softmax import topk_softmax as jit_topk_softmax
+-from sglang.test.ci.ci_register import register_cuda_ci
+-
+-register_cuda_ci(
+-    est_time=20, stage="base-b-kernel-benchmark", runner_config="1-gpu-large"
+-)
+-
+-
+-def _jit(topk_weights, topk_ids, gating_output):
+-    jit_topk_softmax(topk_weights, topk_ids, gating_output)
+-
+-
+-def _aot(topk_weights, topk_ids, gating_output):
+-    aot_topk_softmax(
+-        topk_weights=topk_weights, topk_ids=topk_ids, gating_output=gating_output
+-    )
+-
+-
+-def _torch(topk_weights, topk_ids, gating_output):
+-    probs = torch.softmax(gating_output.float(), dim=-1)
+-    return probs.topk(topk_weights.shape[-1], dim=-1)
+-
+-
+-FN_MAP = {
+-    "jit": _jit,
+-    "aot": _aot,
+-    "torch": _torch,
+-}
+-
+-
+-# 32/128/256/512 take the warp-specialized power-of-two path; 12/160 fall back to
+-# the two-pass path through the softmax workspace. 512 is kept because it sits on
+-# the boundary between the two.
+-@marker.parametrize("num_tokens", [128, 512, 1024, 4096, 8192, 32768], [512, 4096])
+-@marker.parametrize("num_experts", [32, 128, 256, 512, 12, 160], [256, 160])
+-@marker.parametrize("topk", [1, 2, 4, 8], [2])
+-@marker.benchmark("impl", ["jit", "aot", "torch"])
+-def benchmark(num_tokens: int, num_experts: int, topk: int, impl: str):
+-    if topk > num_experts:
+-        marker.skip("topk must be <= num_experts")
+-
+-    gating_output = create_random(num_tokens, num_experts, dtype=torch.float32)
+-    topk_weights = torch.empty((num_tokens, topk), dtype=torch.float32, device="cuda")
+-    topk_ids = torch.empty((num_tokens, topk), dtype=torch.int32, device="cuda")
+-
+-    return marker.do_bench(
+-        FN_MAP[impl],
+-        input_args=(topk_weights, topk_ids, gating_output),
+-        # Only the gating logits are read, so they are the only arg worth
+-        # rotating to defeat the L2 cache; the two outputs are written every
+-        # iteration.
+-        graph_clone_args=(2,),
+-        # Routing is latency-bound at these sizes, so an achieved-bandwidth
+-        # number is not meaningful; report latency only.
+-        disable_log_bandwidth=True,
+-    )
+-
+-
+-if __name__ == "__main__":
+-    benchmark.run()
+diff --git a/test/registered/kernels/ops/moe/test_marlin_packed_topk_unpack.py b/test/registered/kernels/ops/moe/test_marlin_packed_topk_unpack.py
+index b5736171db40..da5cb2b38dc8 100644
+--- a/test/registered/kernels/ops/moe/test_marlin_packed_topk_unpack.py
++++ b/test/registered/kernels/ops/moe/test_marlin_packed_topk_unpack.py
+@@ -10,7 +10,6 @@
+ """
+ 
+ import sys
+-from unittest.mock import patch
+ 
+ import pytest
+ import torch
+@@ -89,78 +88,58 @@ def test_unpack_empty():
+ 
+ 
+ class TestPackedTopKRowCount(CustomTestCase):
+-    def test_scalar_and_vector_count_share_storage_and_replay_mask(self):
+-        """A captured packed router reads scalar/vector live counts as they change."""
+-        from sglang.kernels.ops.lora.moe.trtllm_lora_temp import topk_softmax_pack
++    def test_scalar_and_vector_count_replay_mask(self):
++        """A captured packed softmax router reads scalar/vector live counts as they change."""
++        from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
+ 
+         num_tokens, num_experts, top_k = 7, 8, 2
+         scores = torch.arange(num_experts, device="cuda", dtype=torch.float32)
+         scores = scores.repeat(num_tokens, 1) * 0.125
+         probs = scores.softmax(dim=-1)
+         ref_weights, ref_ids = probs.topk(top_k, dim=-1)
+-        real_op = topk_softmax_pack._jit_topk_softmax_pack_op
+         for shape in ((), (1,)):
+             for renormalize in (False, True):
+                 with self.subTest(shape=shape, renormalize=renormalize):
+                     count = torch.full(shape, 3, dtype=torch.int32, device="cuda")
+-                    weights = torch.empty(
+-                        (num_tokens, top_k), dtype=torch.float32, device="cuda"
++                    packed = torch.empty(
++                        (num_tokens, top_k), dtype=torch.int32, device="cuda"
+                     )
+-                    ids = torch.empty_like(weights, dtype=torch.int32)
+-                    packed = torch.empty_like(ids)
+-                    observed = []
+-
+-                    def observed_op(*args):
+-                        bound = args[4]
+-                        result = real_op(*args)
+-                        self.assertEqual(bound.shape, (1,))
+-                        self.assertEqual(bound.data_ptr(), count.data_ptr())
+-                        self.assertEqual(
+-                            bound.untyped_storage().data_ptr(),
+-                            count.untyped_storage().data_ptr(),
+-                        )
+-                        if shape == (1,):
+-                            self.assertIs(bound, count)
+-                        observed.append(bound.data_ptr())
+-                        return result
++                    out = {}
+ 
+                     def run():
+-                        topk_softmax_pack.topk_softmax_pack(
+-                            weights,
+-                            ids,
+-                            packed,
++                        out["w"], out["ids"] = moe_fused_gate(
+                             scores,
++                            None,
++                            top_k,
++                            scoring_func="softmax",
+                             renormalize=renormalize,
+                             num_token_non_padded=count,
++                            packed_out=packed,
+                         )
+ 
+                     def check(live):
+-                        expected_weights = ref_weights
++                        expected_weights = ref_weights.clone()
+                         if renormalize:
+-                            expected_weights = ref_weights / ref_weights.sum(
++                            expected_weights /= expected_weights.sum(
+                                 dim=-1, keepdim=True
+                             )
+-                        torch.testing.assert_close(
+-                            weights, expected_weights, rtol=1e-5, atol=1e-7
+-                        )
+-                        self.assertTrue(torch.equal(ids, ref_ids.to(torch.int32)))
+                         expected_ids = ref_ids.to(torch.int32).clone()
++                        expected_weights[live:] = 0
+                         expected_ids[live:] = -1
++                        torch.testing.assert_close(
++                            out["w"], expected_weights, rtol=1e-5, atol=1e-7
++                        )
++                        self.assertTrue(torch.equal(out["ids"], expected_ids))
+                         self.assertTrue(
+-                            torch.equal(packed, _torch_pack(expected_ids, weights))
++                            torch.equal(packed, _torch_pack(expected_ids, out["w"]))
+                         )
+-                        self.assertEqual(count.item(), live)
+ 
+-                    with patch.object(
+-                        topk_softmax_pack, "_jit_topk_softmax_pack_op", observed_op
+-                    ):
++                    run()
++                    check(3)
++                    torch.cuda.synchronize()
++                    graph = torch.cuda.CUDAGraph()
++                    with torch.cuda.graph(graph):
+                         run()
+-                        check(3)
+-                        torch.cuda.synchronize()
+-                        graph = torch.cuda.CUDAGraph()
+-                        with torch.cuda.graph(graph):
+-                            run()
+-                    self.assertEqual(len(observed), 2)
+                     for live in (0, num_tokens, 3, 0):
+                         count.fill_(live)
+                         graph.replay()
+diff --git a/test/registered/kernels/ops/moe/test_moe_route_warp.py b/test/registered/kernels/ops/moe/test_moe_route_warp.py
+new file mode 100644
+index 000000000000..f16a2c6bcab7
+--- /dev/null
++++ b/test/registered/kernels/ops/moe/test_moe_route_warp.py
+@@ -0,0 +1,443 @@
++"""The warp router must select the same experts as an fp64 reference (up to near
++ties) with weights within fp32 rounding, keep its own contracts (lowest id wins
++exact ties, padding, packed ids, fused shared slots), and srt must dispatch to it."""
++
++from __future__ import annotations
++
++import functools
++import sys
++from unittest.mock import patch
++
++import pytest
++import torch
++
++from sglang.kernels.jit.utils import parallel_compile
++from sglang.kernels.ops.moe import moe_route_warp as route_warp_module
++from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
++from sglang.kernels.ops.moe.moe_route_warp import covered, moe_route_warp
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-large")
++
++DEVICE = "cuda"
++
++# name -> (experts, topk, scoring, groups, topk_groups, logits dtype)
++CONFIGS = {
++    "deepseek_v3": (256, 8, "sigmoid", 8, 4, torch.float32),
++    "kimi_k2": (384, 8, "sigmoid", 1, 1, torch.float32),
++    "glm4_5": (160, 8, "sigmoid", 1, 1, torch.float32),
++    "glm5": (256, 8, "sigmoid", 1, 1, torch.float32),
++    "qwen3_moe": (128, 8, "softmax", 1, 1, torch.bfloat16),
++    "qwen3_5_moe": (512, 10, "softmax", 1, 1, torch.bfloat16),
++    "gpt_oss": (128, 4, "softmax", 1, 1, torch.bfloat16),
++    "deepseek_v4": (384, 6, "sqrtsoftplus", 1, 1, torch.float32),
++}
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _prebuild() -> None:
++    # (experts, routed topk, groups, topk_groups, scoring, logits, bias dtype, has_bias, token_bias)
++    f32, bf16 = torch.float32, torch.bfloat16
++    variants = set()
++    for experts, topk, scoring, groups, topk_groups, dtype in CONFIGS.values():
++        has_bias = scoring != "softmax"
++        variants.add(
++            (experts, topk, groups, topk_groups, scoring, dtype, f32, has_bias, False)
++        )
++        variants.add(
++            (experts, topk, groups, topk_groups, scoring, dtype, f32, True, False)
++        )
++    variants |= {
++        (384, 6, 1, 1, "sqrtsoftplus", f32, bf16, True, False),
++        (384, 8, 1, 1, "sigmoid", f32, bf16, True, False),
++        (384, 8, 1, 1, "sigmoid", f32, torch.float16, True, False),
++        (384, 6, 1, 1, "sqrtsoftplus", f32, f32, True, True),
++        (128, 8, 1, 1, "softmax", bf16, bf16, True, False),
++        (512, 10, 1, 1, "softmax", bf16, bf16, True, False),
++        (128, 4, 1, 1, "softmax", bf16, bf16, True, False),
++        (128, 8, 1, 1, "softmax", bf16, f32, True, True),
++    }
++    parallel_compile(
++        functools.partial(
++            route_warp_module._jit_route_warp_module,
++            *v[:8],
++            muse_spark=False,
++            token_bias=v[8],
++        )
++        for v in sorted(variants, key=str)
++    )
++
++
++def _inputs(config: str, num_tokens: int, seed: int = 0):
++    num_experts, _, scoring, _, _, dtype = CONFIGS[config]
++    g = torch.Generator(device=DEVICE).manual_seed(seed)
++    scores = torch.randn(num_tokens, num_experts, device=DEVICE, generator=g) * 2
++    bias = None
++    if scoring != "softmax":
++        bias = torch.randn(num_experts, device=DEVICE, generator=g) * 0.1
++    return scores.to(dtype), bias
++
++
++def _kwargs(config: str, **overrides):
++    _, topk, scoring, groups, topk_groups, _ = CONFIGS[config]
++    kwargs = dict(
++        topk=topk,
++        scoring_func=scoring,
++        renormalize=True,
++        routed_scaling_factor=2.5,
++        num_expert_group=groups,
++        topk_group=topk_groups,
++    )
++    kwargs.update(overrides)
++    return kwargs
++
++
++def _reference(
++    scores,
++    bias,
++    *,
++    topk,
++    scoring_func,
++    renormalize=True,
++    routed_scaling_factor=1.0,
++    apply_routed_scaling_factor_on_output=False,
++    num_expert_group=1,
++    topk_group=1,
++    num_fused_shared_experts=0,
++    renormalize_epsilon=0.0,
++):
++    """fp64 routing: (weights, ids, near_tie rows, ranking scores); ties go to the lowest id."""
++    x = scores.double()
++    if scoring_func == "softmax":
++        ranking = x if bias is None else x + bias.double()
++        act = ranking.softmax(-1)
++    else:
++        if scoring_func == "sigmoid":
++            act = x.sigmoid()
++        else:
++            act = (x.clamp(min=0) + torch.log1p(torch.exp(-x.abs()))).sqrt()
++        ranking = act + bias.double()
++    num_tokens, num_experts = x.shape
++    if num_expert_group > 1:
++        groups = ranking.view(num_tokens, num_expert_group, -1)
++        keep = torch.zeros(num_tokens, num_expert_group, device=x.device)
++        keep.scatter_(
++            1, groups.topk(2, -1).values.sum(-1).topk(topk_group, -1).indices, 1
++        )
++        keep = keep.repeat_interleave(num_experts // num_expert_group, dim=1)
++        ranking = ranking.masked_fill(keep == 0, float("-inf"))
++    k = topk - num_fused_shared_experts
++    order = torch.sort(ranking, dim=-1, descending=True, stable=True)
++    ids = order.indices[:, :k]
++    gap = (order.values[:, k - 1] - order.values[:, k]).abs()
++    near_tie = gap <= 1e-6 * order.values[:, k - 1].abs().clamp(min=1)
++    weights = act.gather(1, ids)
++    if renormalize:
++        total = weights.sum(-1, keepdim=True)
++        if renormalize_epsilon > 0:
++            weights = weights / (total + renormalize_epsilon)
++        else:
++            # Zero-sum guard of the routers: an all-zero row stays zero.
++            weights = weights / torch.where(total > 0, total, torch.ones_like(total))
++    if apply_routed_scaling_factor_on_output:
++        weights = weights * routed_scaling_factor
++    if num_fused_shared_experts:
++        shared = (
++            1.0
++            if apply_routed_scaling_factor_on_output
++            else 1.0 / routed_scaling_factor
++        )
++        weights = torch.cat(
++            [weights, weights.new_full((num_tokens, num_fused_shared_experts), shared)],
++            1,
++        )
++        extra = torch.arange(num_fused_shared_experts, device=x.device) + num_experts
++        ids = torch.cat([ids, extra.expand(num_tokens, -1)], 1)
++    return weights, ids, near_tie, ranking
++
++
++def _assert_matches(w, i, ref, k_routed):
++    rw, ri, near_tie, ranking = ref
++    i = i.long()
++    same = (i[:, :k_routed].sort(-1).values == ri[:, :k_routed].sort(-1).values).all(-1)
++    assert bool((same | near_tie).all())
++    assert torch.equal(i[:, k_routed:], ri[:, k_routed:])
++    # Descending ranking order.
++    ranked = ranking.gather(1, i[:, :k_routed])
++    assert bool((ranked[:, :-1] >= ranked[:, 1:] - 1e-6).all())
++    got = w.double().gather(1, i.argsort(-1))
++    want = rw.gather(1, ri.argsort(-1))
++    torch.testing.assert_close(got[same], want[same], rtol=1e-5, atol=1e-6)
++
++
++def _check(scores, bias, **kwargs):
++    w, i = moe_route_warp(scores, bias, **kwargs)
++    k_routed = kwargs["topk"] - kwargs.get("num_fused_shared_experts", 0)
++    _assert_matches(w, i, _reference(scores, bias, **kwargs), k_routed)
++
++
++@pytest.mark.parametrize("config", list(CONFIGS))
++@pytest.mark.parametrize("num_tokens", [1, 3, 64, 600, 5000])
++def test_matches_reference(config: str, num_tokens: int) -> None:
++    scores, bias = _inputs(config, num_tokens, seed=num_tokens)
++    kwargs = _kwargs(config)
++    assert covered(
++        scores.dtype,
++        scores.shape[1],
++        kwargs["topk"],
++        kwargs["scoring_func"],
++        0,
++        kwargs["num_expert_group"],
++        kwargs["topk_group"],
++    )
++    _check(scores, bias, **kwargs)
++
++
++@pytest.mark.parametrize(
++    "config", ["deepseek_v3", "kimi_k2", "qwen3_moe", "deepseek_v4"]
++)
++@pytest.mark.parametrize(
++    "overrides",
++    [
++        dict(apply_routed_scaling_factor_on_output=True),
++        dict(num_fused_shared_experts=1),
++        dict(num_fused_shared_experts=1, apply_routed_scaling_factor_on_output=True),
++        dict(renormalize=False),
++        dict(renormalize_epsilon=1e-20),
++    ],
++)
++def test_options_match_reference(config: str, overrides) -> None:
++    scores, bias = _inputs(config, 100, seed=11)
++    kwargs = _kwargs(config, **overrides)
++    kwargs["topk"] += overrides.get("num_fused_shared_experts", 0)
++    _check(scores, bias, **kwargs)
++
++
++@pytest.mark.parametrize("scale,shift", [(1, 0), (8, 0), (30, 0), (1, -12)])
++@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.bfloat16])
++def test_sqrtsoftplus_logit_ranges(scale: float, shift: float, bias_dtype) -> None:
++    # DeepSeek-V4: activation accuracy across the logit range.
++    g = torch.Generator(device=DEVICE).manual_seed(int(scale * 10 - shift))
++    scores = torch.randn(4000, 384, device=DEVICE, generator=g) * scale + shift
++    bias = (torch.randn(384, device=DEVICE, generator=g) * 0.1).to(bias_dtype)
++    _check(scores, bias, topk=6, scoring_func="sqrtsoftplus", renormalize=True)
++
++
++@pytest.mark.parametrize("shift", [-50, -88, -104, -120, -170])
++@pytest.mark.parametrize("zero_bias", [True, False])
++def test_sqrtsoftplus_negative_tail(shift: float, zero_bias: bool) -> None:
++    # exp(x) is subnormal or zero here, sqrt(softplus(x)) ~ exp(x / 2) is still normal.
++    g = torch.Generator(device=DEVICE).manual_seed(-shift)
++    scores = torch.randn(1000, 384, device=DEVICE, generator=g) + shift
++    bias = torch.randn(384, device=DEVICE, generator=g) * 0.1
++    if zero_bias:
++        bias.zero_()
++    kwargs = dict(topk=6, scoring_func="sqrtsoftplus", renormalize=True)
++    w, i = moe_route_warp(scores, bias, **kwargs)
++    rw, ri, _, _ = _reference(scores, bias, **kwargs)
++    assert torch.equal(i.long(), ri)
++    torch.testing.assert_close(w.double(), rw, rtol=1e-5, atol=1e-6)
++
++
++def test_sqrtsoftplus_uniform_tail() -> None:
++    scores = torch.full((4, 384), -88.0, device=DEVICE)
++    bias = torch.zeros(384, device=DEVICE)
++    w, i = moe_route_warp(scores, bias, topk=6, scoring_func="sqrtsoftplus")
++    assert torch.equal(
++        i, torch.arange(6, device=DEVICE, dtype=torch.int32).expand(4, 6)
++    )
++    torch.testing.assert_close(w, torch.full_like(w, 1 / 6))
++
++
++@pytest.mark.parametrize("renormalize_epsilon", [0.0, 1e-20])
++def test_sqrtsoftplus_underflow(renormalize_epsilon: float) -> None:
++    # exp(x / 2) underflows: the activation is 0, and an all-zero row stays zero.
++    scores = torch.full((6, 384), -1000.0, device=DEVICE)
++    scores[1, 7] = -50.0  # one live expert among underflowed ones
++    scores[2, [3, 90, 200]] = torch.tensor([-60.0, -20.0, 1.0], device=DEVICE)
++    scores[3] = torch.linspace(-300, -100, 384, device=DEVICE)  # partly underflowed
++    scores[4, ::2] = float("-inf")
++    scores[4, 1::2] = torch.randn(192, device=DEVICE)
++    bias = torch.zeros(384, device=DEVICE)
++    kwargs = dict(
++        topk=6,
++        scoring_func="sqrtsoftplus",
++        renormalize=True,
++        renormalize_epsilon=renormalize_epsilon,
++    )
++    w, i = moe_route_warp(scores, bias, **kwargs)
++    rw, ri, _, _ = _reference(scores, bias, **kwargs)
++    assert torch.equal(i.long(), ri)
++    torch.testing.assert_close(w.double(), rw, rtol=1e-5, atol=1e-6)
++    assert (w[0] == 0).all() and (w[5] == 0).all()
++    torch.testing.assert_close(w[1], torch.tensor([1.0, 0, 0, 0, 0, 0], device=DEVICE))
++
++
++def _softmax_bias(scores: torch.Tensor, dtype=torch.float32):
++    g = torch.Generator(device=DEVICE).manual_seed(scores.shape[0] + 17)
++    return (torch.randn(scores.shape[1], device=DEVICE, generator=g) * 2).to(dtype)
++
++
++@pytest.mark.parametrize("config", ["qwen3_moe", "qwen3_5_moe", "gpt_oss"])
++@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.bfloat16])
++@pytest.mark.parametrize(
++    "overrides",
++    [
++        dict(),
++        dict(renormalize=False),
++        dict(apply_routed_scaling_factor_on_output=True),
++        dict(num_fused_shared_experts=1),
++        dict(num_fused_shared_experts=1, renormalize=False),
++        dict(renormalize_epsilon=1e-20),
++    ],
++)
++def test_softmax_bias(config: str, bias_dtype, overrides) -> None:
++    scores, _ = _inputs(config, 600, seed=21)
++    bias = _softmax_bias(scores, bias_dtype)
++    kwargs = _kwargs(config, **overrides)
++    kwargs["topk"] += overrides.get("num_fused_shared_experts", 0)
++    w, i = moe_route_warp(scores, bias, **kwargs)
++    k_routed = kwargs["topk"] - overrides.get("num_fused_shared_experts", 0)
++    _assert_matches(w, i, _reference(scores, bias, **kwargs), k_routed)
++    # The bias must change the selection, or this test checks nothing.
++    _, i0 = moe_route_warp(scores, None, **kwargs)
++    assert not torch.equal(i, i0)
++    # Same selection and weights as the Triton router.
++    with patch.object(route_warp_module, "covered", lambda *args: False):
++        tw, ti = moe_fused_gate(scores, bias, **kwargs)
++    assert torch.equal(ti, i)
++    torch.testing.assert_close(tw, w, rtol=1e-5, atol=1e-7)
++
++
++def test_softmax_bias_dispatch() -> None:
++    scores, _ = _inputs("qwen3_moe", 64, seed=4)
++    bias = _softmax_bias(scores)
++    kwargs = _kwargs("qwen3_moe")
++    w, i = moe_fused_gate(scores, bias, **kwargs)
++    rw, ri = moe_route_warp(scores, bias, **kwargs)
++    assert torch.equal(i, ri) and torch.equal(w, rw)
++
++
++@pytest.mark.parametrize("config", ["kimi_k2", "qwen3_moe"])
++def test_strided_bias_falls_back(config: str) -> None:
++    # A non-contiguous bias view is not loaded by the kernel: Triton serves it.
++    scores, _ = _inputs(config, 64, seed=12)
++    num_experts = scores.shape[1]
++    g = torch.Generator(device=DEVICE).manual_seed(12)
++    full = torch.randn(2 * num_experts, device=DEVICE, generator=g)
++    bias = full[::2]
++    assert not route_warp_module.bias_layout_ok(bias)
++    assert not route_warp_module.bias_layout_ok(full[1 : num_experts + 1])
++    kwargs = _kwargs(config)
++    w, i = moe_fused_gate(scores, bias, **kwargs)
++    _assert_matches(w, i, _reference(scores, bias, **kwargs), kwargs["topk"])
++
++
++def test_softmax_bias_grouped_falls_back() -> None:
++    # Grouped softmax stays on the Triton router, bias included.
++    scores, _ = _inputs("qwen3_moe", 64, seed=6)
++    bias = _softmax_bias(scores)
++    kwargs = _kwargs("qwen3_moe", num_expert_group=8, topk_group=4)
++    assert not covered(scores.dtype, 128, 8, "softmax", 0, 8, 4)
++    w, i = moe_fused_gate(scores, bias, **kwargs)
++    _assert_matches(w, i, _reference(scores, bias, **kwargs), 8)
++
++
++def test_softmax_token_bias() -> None:
++    scores, _ = _inputs("qwen3_moe", 600, seed=8)
++    bias = _softmax_bias(scores)
++    bias_alt = bias.flip(0).contiguous()
++    g = torch.Generator(device=DEVICE).manual_seed(8)
++    input_ids = torch.randint(
++        0, 4, (600,), device=DEVICE, dtype=torch.int32, generator=g
++    )
++    kwargs = _kwargs("qwen3_moe")
++    token_kwargs = dict(input_ids=input_ids, bias_alt=bias_alt, bias_alt_token_id=2)
++    w, i = moe_route_warp(scores, bias, **kwargs, **token_kwargs)
++    row_bias = torch.where((input_ids == 2)[:, None], bias_alt, bias)
++    _assert_matches(w, i, _reference(scores, row_bias, **kwargs), 8)
++
++
++@pytest.mark.parametrize(
++    "config", ["kimi_k2", "glm4_5", "qwen3_moe", "qwen3_5_moe", "deepseek_v4"]
++)
++def test_exact_ties_lowest_id(config: str) -> None:
++    scores, bias = _inputs(config, 64, seed=3)
++    if bias is not None:
++        bias.zero_()
++    tied = (scores.float() * 2).round().div(2).to(scores.dtype)
++    kwargs = _kwargs(config)
++    _, i = moe_route_warp(tied, bias, **kwargs)
++    _, ri, _, _ = _reference(tied, bias, **kwargs)
++    assert torch.equal(i.long(), ri)
++
++
++def test_grouped_exact_ties_lowest_id() -> None:
++    # All-equal scores: groups 0..3 kept, experts 0..7 chosen.
++    scores = torch.zeros(4, 256, device=DEVICE)
++    bias = torch.zeros(256, device=DEVICE)
++    _, i = moe_route_warp(scores, bias, **_kwargs("deepseek_v3"))
++    assert torch.equal(
++        i, torch.arange(8, device=DEVICE, dtype=torch.int32).expand(4, 8)
++    )
++
++
++@pytest.mark.parametrize("config", ["kimi_k2", "qwen3_moe", "deepseek_v4"])
++def test_padding_and_packed(config: str) -> None:
++    scores, bias = _inputs(config, 48, seed=5)
++    kwargs = _kwargs(config)
++    n = torch.tensor(29, dtype=torch.int32, device=DEVICE)
++    packed = torch.empty(48, kwargs["topk"], dtype=torch.int32, device=DEVICE)
++    w, i = moe_route_warp(
++        scores, bias, num_token_non_padded=n, packed_out=packed, **kwargs
++    )
++    _assert_matches(
++        w[:29], i[:29], _reference(scores[:29], bias, **kwargs), kwargs["topk"]
++    )
++    assert (w[29:] == 0).all() and (i[29:] == -1).all()
++    bits = w.to(torch.bfloat16).view(torch.int16).to(torch.int32) & 0xFFFF
++    assert torch.equal(packed, (i << 16) | bits)
++
++
++@pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float16])
++def test_low_precision_bias(bias_dtype: torch.dtype) -> None:
++    scores, bias = _inputs("kimi_k2", 64, seed=9)
++    bias = bias.to(bias_dtype)
++    kwargs = _kwargs("kimi_k2")
++    w, i = moe_route_warp(scores, bias, **kwargs)
++    w32, i32 = moe_route_warp(scores, bias.float(), **kwargs)
++    assert torch.equal(i, i32) and torch.equal(w, w32)
++
++
++@pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
++def test_token_bias(id_dtype) -> None:
++    # DeepSeek-V4.1 VL: image-token rows rank with the vision correction bias.
++    g = torch.Generator(device=DEVICE).manual_seed(3)
++    scores = torch.randn(3000, 384, device=DEVICE, generator=g)
++    bias = torch.randn(384, device=DEVICE, generator=g) * 0.1
++    bias_alt = torch.randn(384, device=DEVICE, generator=g) * 0.1
++    input_ids = torch.randint(0, 4, (3000,), device=DEVICE, dtype=id_dtype, generator=g)
++    kwargs = dict(topk=6, scoring_func="sqrtsoftplus", renormalize=True)
++    token_kwargs = dict(input_ids=input_ids, bias_alt=bias_alt, bias_alt_token_id=2)
++    w, i = moe_route_warp(scores, bias, **kwargs, **token_kwargs)
++    row_bias = torch.where((input_ids == 2)[:, None], bias_alt, bias)
++    _assert_matches(w, i, _reference(scores, row_bias, **kwargs), 6)
++    fw, fi = moe_fused_gate(
++        scores, bias, sqrtsoftplus_log1p=True, **kwargs, **token_kwargs
++    )
++    assert torch.equal(fi, i) and torch.equal(fw, w)
++
++
++@pytest.mark.parametrize(
++    "config", ["deepseek_v3", "kimi_k2", "qwen3_moe", "deepseek_v4"]
++)
++def test_dispatch(config: str) -> None:
++    scores, bias = _inputs(config, 32, seed=1)
++    kwargs = _kwargs(config)
++    w, i = moe_fused_gate(scores, bias, **kwargs)
++    rw, ri = moe_route_warp(scores, bias, **kwargs)
++    assert torch.equal(i, ri) and torch.equal(w, rw)
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/kernels/ops/moe/test_moe_topk_softmax.py b/test/registered/kernels/ops/moe/test_moe_topk_softmax.py
+deleted file mode 100644
+index e90b49ff2eb4..000000000000
+--- a/test/registered/kernels/ops/moe/test_moe_topk_softmax.py
++++ /dev/null
+@@ -1,200 +0,0 @@
+-"""Correctness tests for the JIT :func:`topk_softmax` MoE router.
+-
+-The JIT kernel is a host-side port of the AOT ``sgl_kernel.topk_softmax``: the
+-device code is unchanged, only the host launcher moves to the tvm-ffi
+-``TensorView`` API and the softmax workspace is allocated by the Python wrapper.
+-
+-We validate it two ways:
+-
+-* against a definition-based torch reference (documents the math), and
+-* against the AOT kernel it replaces, when ``sgl_kernel`` is importable.
+-
+-Both expert-count regimes are covered: the warp-specialized fast path
+-(power-of-two ``num_experts`` <= 512, no scratch) and the two-pass
+-softmax + top-k path that everything else falls back to. 512 and 1024 are both
+-in the matrix so the boundary between them is pinned on either side.
+-
+-Against the torch reference, index comparisons are tie-robust: rather than
+-requiring identical index tensors, we check that the probability sitting at each
+-returned index matches the returned weight, so an arbitrary but valid tie-break
+-is accepted. Against the AOT kernel the comparison is exact, because the device
+-code is the same on both sides.
+-"""
+-
+-from __future__ import annotations
+-
+-import sys
+-from typing import Optional
+-
+-import pytest
+-import torch
+-
+-from sglang.kernels.jit.utils import get_ci_test_range
+-from sglang.kernels.ops.moe.moe_topk_softmax import topk_softmax
+-from sglang.test.ci.ci_register import register_cuda_ci
+-
+-# CI runs the trimmed matrix (17 cases, one dtype), but on a cold runner the
+-# single JIT compile is ~29s of the ~31s total -- the case count is nearly free.
+-register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+-
+-DEVICE = "cuda"
+-
+-try:
+-    from sgl_kernel import topk_softmax as aot_topk_softmax
+-
+-    AOT_AVAILABLE = True
+-except Exception:  # pragma: no cover - depends on the installed wheel
+-    aot_topk_softmax = None
+-    AOT_AVAILABLE = False
+-
+-DTYPES = get_ci_test_range(
+-    full_range=[torch.float32, torch.float16, torch.bfloat16],
+-    ci_range=[torch.bfloat16],
+-)
+-# 8/128/256/512 exercise the warp-specialized power-of-two fast path;
+-# 6/160/1024 exercise the workspace (two-pass) path. 512 and 1024 sit either
+-# side of the boundary between them, so both must stay in the list.
+-NUM_EXPERTS = get_ci_test_range(
+-    full_range=[8, 128, 256, 512, 6, 160, 1024],
+-    ci_range=[8, 160],
+-)
+-TOPKS = get_ci_test_range(full_range=[1, 2, 4, 8], ci_range=[2])
+-SOFTCAPS = get_ci_test_range(full_range=[0.0, 30.0], ci_range=[0.0])
+-
+-
+-def _reference_probs(
+-    gating_output: torch.Tensor,
+-    moe_softcapping: float,
+-    correction_bias: Optional[torch.Tensor],
+-) -> torch.Tensor:
+-    """Definition-based reference for the routing probabilities."""
+-    logits = gating_output.float()
+-    if moe_softcapping:
+-        logits = torch.tanh(logits / moe_softcapping) * moe_softcapping
+-    if correction_bias is not None:
+-        logits = logits + correction_bias.float()
+-    return torch.softmax(logits, dim=-1)
+-
+-
+-def _run_jit(gating_output: torch.Tensor, topk: int, renormalize: bool, softcap, bias):
+-    num_tokens = gating_output.shape[0]
+-    topk_weights = torch.empty(
+-        (num_tokens, topk), dtype=torch.float32, device=gating_output.device
+-    )
+-    topk_ids = torch.empty(
+-        (num_tokens, topk), dtype=torch.int32, device=gating_output.device
+-    )
+-    topk_softmax(topk_weights, topk_ids, gating_output, renormalize, softcap, bias)
+-    return topk_weights, topk_ids
+-
+-
+-@pytest.mark.parametrize("dtype", DTYPES)
+-@pytest.mark.parametrize("num_experts", NUM_EXPERTS)
+-@pytest.mark.parametrize("topk", TOPKS)
+-@pytest.mark.parametrize("moe_softcapping", SOFTCAPS)
+-@pytest.mark.parametrize("use_bias", [False, True])
+-@pytest.mark.parametrize("renormalize", [False, True])
+-def test_topk_softmax_vs_torch(
+-    dtype, num_experts, topk, moe_softcapping, use_bias, renormalize
+-):
+-    if topk > num_experts:
+-        pytest.skip("topk must be <= num_experts")
+-
+-    num_tokens = 200
+-    gating_output = torch.randn((num_tokens, num_experts), dtype=dtype, device=DEVICE)
+-    correction_bias = (
+-        torch.randn(num_experts, dtype=torch.float32, device=DEVICE)
+-        if use_bias
+-        else None
+-    )
+-
+-    weights, ids = _run_jit(
+-        gating_output, topk, renormalize, moe_softcapping, correction_bias
+-    )
+-
+-    probs = _reference_probs(gating_output, moe_softcapping, correction_bias)
+-    ref_weights, _ = probs.topk(topk, dim=-1)
+-    expected = (
+-        ref_weights / ref_weights.sum(-1, keepdim=True) if renormalize else ref_weights
+-    )
+-
+-    tol = 1e-3 if dtype == torch.float32 else 2e-2
+-    torch.testing.assert_close(weights, expected, rtol=tol, atol=tol)
+-
+-    # Tie-robust index check: the probability at each returned index must equal
+-    # the returned weight (undoing renormalization first).
+-    gathered = torch.gather(probs, 1, ids.long())
+-    unnormalized = (
+-        weights * ref_weights.sum(-1, keepdim=True) if renormalize else weights
+-    )
+-    torch.testing.assert_close(gathered, unnormalized, rtol=tol, atol=tol)
+-
+-    # Indices must be distinct within a row.
+-    sorted_ids, _ = ids.sort(dim=-1)
+-    assert (sorted_ids[:, 1:] != sorted_ids[:, :-1]).all(), "duplicate expert ids"
+-    assert ((ids >= 0) & (ids < num_experts)).all(), "expert id out of range"
+-
+-
+-@pytest.mark.skipif(not AOT_AVAILABLE, reason="sgl_kernel (AOT) is not importable")
+-@pytest.mark.parametrize("dtype", DTYPES)
+-@pytest.mark.parametrize("num_experts", NUM_EXPERTS)
+-@pytest.mark.parametrize("topk", TOPKS)
+-@pytest.mark.parametrize("renormalize", [False, True])
+-def test_topk_softmax_matches_aot(dtype, num_experts, topk, renormalize):
+-    """The JIT port must be numerically identical to the AOT kernel."""
+-    if topk > num_experts:
+-        pytest.skip("topk must be <= num_experts")
+-
+-    num_tokens = 512
+-    gating_output = torch.randn((num_tokens, num_experts), dtype=dtype, device=DEVICE)
+-
+-    jit_weights, jit_ids = _run_jit(gating_output, topk, renormalize, 0.0, None)
+-
+-    aot_weights = torch.empty((num_tokens, topk), dtype=torch.float32, device=DEVICE)
+-    aot_ids = torch.empty((num_tokens, topk), dtype=torch.int32, device=DEVICE)
+-    aot_topk_softmax(aot_weights, aot_ids, gating_output, renormalize, 0.0, None)
+-
+-    # The device code is unchanged from the AOT kernel and both dispatchers
+-    # agree on which path each expert count takes, so this is bit-identical --
+-    # on the warp-specialized path and on the two-pass path alike. Keeping the
+-    # tolerance at exactly zero is deliberate: it is what caught the dispatcher
+-    # falling out of sync with the AOT one at num_experts == 512.
+-    assert torch.equal(jit_ids, aot_ids)
+-    torch.testing.assert_close(jit_weights, aot_weights, rtol=0, atol=0)
+-
+-
+-@pytest.mark.parametrize("num_experts", [8, 160])
+-def test_topk_softmax_single_token(num_experts):
+-    gating_output = torch.randn((1, num_experts), dtype=torch.bfloat16, device=DEVICE)
+-    weights, ids = _run_jit(gating_output, 2, True, 0.0, None)
+-    torch.testing.assert_close(
+-        weights.sum(-1), torch.ones(1, device=DEVICE), rtol=1e-2, atol=1e-2
+-    )
+-    assert ids.shape == (1, 2)
+-
+-
+-@pytest.mark.parametrize("num_experts", [8, 160])
+-def test_topk_softmax_full_topk(num_experts):
+-    """topk == num_experts: weights must be a permutation of the full softmax."""
+-    gating_output = torch.randn((16, num_experts), dtype=torch.float32, device=DEVICE)
+-    weights, ids = _run_jit(gating_output, num_experts, False, 0.0, None)
+-    probs = _reference_probs(gating_output, 0.0, None)
+-    torch.testing.assert_close(
+-        weights.sort(dim=-1).values, probs.sort(dim=-1).values, rtol=1e-3, atol=1e-3
+-    )
+-    assert (
+-        ids.sort(dim=-1)
+-        .values.eq(torch.arange(num_experts, device=DEVICE, dtype=torch.int32))
+-        .all()
+-    )
+-
+-
+-def test_topk_softmax_zero_tokens():
+-    """An empty batch must be a no-op rather than a launch failure."""
+-    gating_output = torch.randn((0, 8), dtype=torch.bfloat16, device=DEVICE)
+-    weights, ids = _run_jit(gating_output, 2, False, 0.0, None)
+-    assert weights.shape == (0, 2) and ids.shape == (0, 2)
+-
+-
+-if __name__ == "__main__":
+-    sys.exit(pytest.main([__file__, "-v", "-s"]))
+diff --git a/test/registered/kernels/ops/moe/test_muse_spark_routing.py b/test/registered/kernels/ops/moe/test_muse_spark_routing.py
+index 56af25346060..4618cabf1ce8 100644
+--- a/test/registered/kernels/ops/moe/test_muse_spark_routing.py
++++ b/test/registered/kernels/ops/moe/test_muse_spark_routing.py
+@@ -59,17 +59,27 @@ def test_routing_matches_native(
+ 
+ 
+ @pytest.mark.parametrize("num_tokens", [1, 33, 4096])
+-def test_jit_routing_is_bitwise_triton(num_tokens):
++@pytest.mark.parametrize(
++    "eps, multiplier, ep_map, padded",
++    [(1e-20, 0.5, False, False), (None, None, False, False), (1e-15, 3.0, True, True)],
++)
++def test_jit_routing_matches_triton(num_tokens, eps, multiplier, ep_map, padded):
+     torch.manual_seed(num_tokens)
+-    op = _routing_op(256, 1e-20, 0.5, False, None)
++    num_valid = max(num_tokens - 3, 0) if padded else None
++    op = _routing_op(256, eps, multiplier, ep_map, num_valid)
+     logits = torch.randn(num_tokens, 256, device="cuda")
+     hidden = torch.empty(num_tokens, 1, device="cuda")
+-    triton_out = op(
++    triton_w, triton_ids, triton_packed = op(
+         hidden, logits, 8, True, want_packed=True, backend=KernelBackend.TRITON
+     )
+-    jit_out = op(hidden, logits, 8, True, want_packed=True, backend=KernelBackend.JIT)
+-    for a, b in zip(jit_out, triton_out):
+-        assert torch.equal(a, b)
++    jit_w, jit_ids, jit_packed = op(
++        hidden, logits, 8, True, want_packed=True, backend=KernelBackend.JIT
++    )
++    assert torch.equal(jit_ids, triton_ids)
++    assert torch.equal(jit_packed >> 16, triton_packed >> 16)
++    # Padded rows leave the weights unwritten.
++    valid = slice(None) if num_valid is None else slice(0, num_valid)
++    torch.testing.assert_close(jit_w[valid], triton_w[valid], rtol=1e-6, atol=1e-6)
+ 
+ 
+ def _post_expert_reference(x, scores, weight, eps, weight_first, ids):
+diff --git a/test/registered/kernels/ops/moe/test_sm120_topk_gate_small_m.py b/test/registered/kernels/ops/moe/test_sm120_topk_gate_small_m.py
+index d223cdc780da..330b3033dd7a 100644
+--- a/test/registered/kernels/ops/moe/test_sm120_topk_gate_small_m.py
++++ b/test/registered/kernels/ops/moe/test_sm120_topk_gate_small_m.py
+@@ -17,8 +17,12 @@
+ )
+ class TestSmallMTop22(CustomTestCase):
+     def route(self, scores, bias, enabled, **kwargs):
+-        with patch.dict(
+-            os.environ, {"SGLANG_OPT_SM120_MTP_ROUTER_TOP22": str(int(enabled))}
++        # The reference is the Triton router, so keep the warp router out of both paths.
++        with (
++            patch.dict(
++                os.environ, {"SGLANG_OPT_SM120_MTP_ROUTER_TOP22": str(int(enabled))}
++            ),
++            patch.object(gate.moe_route_warp, "covered", lambda *args: False),
+         ):
+             return gate.moe_fused_gate(scores, bias, topk=22, **kwargs)
+ 
