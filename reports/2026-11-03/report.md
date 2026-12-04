@@ -342,45 +342,45 @@ DeepSeekV3/KimiK3 使用 Q_FP8_DYNAMIC_KV_FP8，接通 MLAProlog、FIA v2 与 FP
 
 ### 特性 PR 适配分级汇总
 
-以下按报告日 Ascend 基线评估，每个特性 PR 一行。分级是基于本节证据的静态工作量判断；混合 PR 按接通完整能力所需的最高难度归级，已有基础模块不代表整个组合已可用。
+以下按本报告的历史 Ascend 基线评估，每个特性 PR 一行。分级来自本节证据的静态分析，不代表目标环境实测；混合 PR 按接通完整能力所需的最高难度归级，单独可复用的部分在表中说明。
 
-“无需适配”表示已有同类能力可复用，仍须核对具体模型和配置；“低难度”主要涉及上游版本同步、配置及设备无关接口；“中难度”涉及局部接口、元数据、权重格式或已有 NPU 路径的对接；“高难度”涉及算子、执行器、分布式通信或内存生命周期的较大改造。“无法适配（原实现）”表示该 PR 的指定 GPU 后端不能在 Ascend 上运行；实现同类能力需要另行设计 NPU 方案，不表示功能原理上无法实现。低难度项仍需升级或回移，不能视为当日基线已支持。
+“无需适配”表示已有同类能力可复用，仍须核对模型、芯片、镜像和配置；“低难度”主要涉及上游版本同步、配置及设备无关接口；“中难度”涉及局部接口、元数据、权重格式或已有 NPU 路径的对接；“高难度”涉及算子、执行器、分布式通信、内存生命周期或缺失模型/管线的较大改造。“无法适配（原实现）”限于绑定其他设备后端的原实现，同类能力可另行设计 NPU 方案；缺少模型或管线不能单独作为无法适配的依据。“待复核”表示现有证据不足以判断难度。低难度项仍需升级或回移，不能视为报告日基线已支持。
 
 | 特性 PR | 特性 | 适配等级 | 主要依据与边界 |
 | --- | --- | --- | --- |
-| [vLLM #61609](https://github.com/vllm-project/vllm/pull/61609) | FlashMLA sparse BF16 KV 的 DCP | 无需适配 | 复用 Ascend SFA/DSA context-parallel 能力；仅指已有 NPU 路径，具体模型的 BF16 KV、DCP/PCP 组合仍需核验。 |
-| [SGLang #44489](https://github.com/sgl-project/sglang/pull/44489) | gfx950 deterministic AITER decode | 无需适配 | 确定性目标可复用 Ascend batch-invariant attention；不移植 AITER，覆盖范围按 NPU 模型和配置验证。 |
-| [vLLM #63103](https://github.com/vllm-project/vllm/pull/63103) | 流式 derender | 低难度 | 同步 Python 前端与解析前置 #63148，主要验证工具、推理、取消及流式输出一致性。 |
-| [vLLM #64487](https://github.com/vllm-project/vllm/pull/64487) | Gemma3 设备端图像归一化 | 低难度 | 同步 Gemma3/BCHW 输入接入，可利用已有 forward_oot 原生 PyTorch 回退；需验证像素及 logits 精度。 |
-| [vLLM #63902](https://github.com/vllm-project/vllm/pull/63902) | Rust stateless Responses API | 低难度 | 同步 Rust 前端和构建，验证 NPU engine 事件通路；不包含完整 stateful Responses 服务。 |
-| [vLLM #60213](https://github.com/vllm-project/vllm/pull/60213) | 请求渲染耗时 histogram | 低难度 | 同步设备无关 OnlineRenderer 指标及 lazy 注册，核对 /metrics 标签与计数。 |
-| [vLLM #63420](https://github.com/vllm-project/vllm/pull/63420) | Mooncake selective lease | 中难度 | 对接 batch_probe_key、实际 load 集合与租约语义；先确认采用上游 StoreConnector 还是 Ascend 自有 connector。 |
-| [vLLM #64096](https://github.com/vllm-project/vllm/pull/64096) | KV connector lookahead block hash | 中难度 | 插件 connector 需同步 capability 接口及两端 hash 规则，验证旧缓存、部分块与 MultiConnector。 |
-| [vLLM #62802](https://github.com/vllm-project/vllm/pull/62802) | DeepSeek-V4.1 metadata-only EPD | 中难度 | 对接 llm_grid、embedding 引用、模型占位符与 EC 元数据，复用已有模型及 EPD 基础。 |
-| [vLLM #62367](https://github.com/vllm-project/vllm/pull/62367) | LFM2 ShortConv batch invariance | 中难度 | 在已有确定性基础上核对 ShortConv 后端声明、卷积窗口及模型级行为；若 NPU 卷积不满足确定性，则需重新评估成本。 |
-| [SGLang #47810](https://github.com/sgl-project/sglang/pull/47810) | DeepSeekRecipe 分步与前缀编码 | 中难度 | 将分步渲染接口映射到 vLLM，保持 tools、schema、thinking_mode 与 effort_budget 一致。 |
-| [SGLang #46921](https://github.com/sgl-project/sglang/pull/46921) | 950 ModelSlim MLA FP8 KVCache | 中难度 | 复用已有 FP8 MLA/FIA v2，补齐 recipe、scale、latent/RoPE 混合 dtype 与 tile 布局；限支持 FP8 attention 的 950 硬件。 |
-| [SGLang #47119](https://github.com/sgl-project/sglang/pull/47119) | Rust MiniMax-M3/M3.1 渲染 | 中难度 | 对齐 Rust/Python 模板与 tokenizer 语义；前端适配不解除 MiniMax 当日源码安装及专用镜像限制。 |
-| [vLLM #62270](https://github.com/vllm-project/vllm/pull/62270) | gfx942 MiniMax FP8 indexer cache | 高难度 | 需要匹配 NPU indexer 量化、scale、cache 布局及 attention kernel，不能直接复用 ROCm 实现。 |
-| [vLLM #64475](https://github.com/vllm-project/vllm/pull/64475) | NVFP4 KV 页 NIXL TP 重分片 | 高难度 | 需重新设计 NPU 页格式、按 head 的字节切分及 P/D 传输注册，已有 BF16 P/D 不足以覆盖。 |
-| [vLLM #62966](https://github.com/vllm-project/vllm/pull/62966) | 服务端强制 watermark | 高难度 | 请求标志覆盖本身改动小，但完整能力还缺少已核实的 NPU sampler 水印链路；本行按端到端生效评估。 |
-| [vLLM #60339](https://github.com/vllm-project/vllm/pull/60339) | MRV2 GPU suffix 推测解码 | 高难度 | Ascend 仅核实 V1 suffix；需补 V2 corpus matcher、历史更新、动态 draft 与图捕获。 |
-| [vLLM #61795](https://github.com/vllm-project/vllm/pull/61795) | UMBP standalone server | 高难度 | 控制服务之外还需替换 HIP IPC 数据面，并对接跨进程 pool ownership、故障与关闭协议。 |
-| [vLLM #65291](https://github.com/vllm-project/vllm/pull/65291) | 无 trainer 权重更新及源码快照 | 高难度 | 源码快照可单独复用，完整权重更新仍需替换 CUDA/NCCL、对齐 manifest 和事务；仅合入专用分支。 |
-| [vLLM #64312](https://github.com/vllm-project/vllm/pull/64312) | CSF 压缩 NVFP4 scales | 高难度 | 解码后仍需 NPU 权重格式转换与 MoE 消费链，现有 ModelOpt MXFP8 不能直接覆盖。 |
-| [vLLM #57245](https://github.com/vllm-project/vllm/pull/57245) | DeepSeek-V4.1 LoRA | 高难度 | 对接 Ascend 自定义 grouped projection、compressor、LoRA kernel 与图执行，并覆盖 TP/EP。 |
-| [vLLM #65175](https://github.com/vllm-project/vllm/pull/65175) | XPress + Acceptance Estimator | 高难度 | 需新增 NPU speculator 接入、Jacobi refine、logits 布局和估计器状态更新。 |
-| [vLLM #65033](https://github.com/vllm-project/vllm/pull/65033) | MRV2 Triton ReplaySSM | 高难度 | 需适配 Mamba ring state、planner 与 cache group；已有 KDA RecoverSSM 不等价。 |
-| [vLLM #65289](https://github.com/vllm-project/vllm/pull/65289) | indexer TopK 捕获与回放 | 高难度 | 需增加 NPU indexer hook、DBO offset、共享内存和回放链路；仅合入 rl/aux-output。 |
-| [vLLM #63672](https://github.com/vllm-project/vllm/pull/63672) | FP8/NVFP4 Fast Start 缓存重启 | 高难度 | 为 NPU quant method 建立预处理持久化与恢复契约，缓存须匹配芯片、算子、TP/EP 和布局。 |
-| [SGLang #47476](https://github.com/sgl-project/sglang/pull/47476) | Paged Experts 自动驻留容量 | 高难度 | 需补齐动态 expert paging、NPU 搬运与槽管理，再与 KV 预算联动；现有 CPU offload/EP 不等价。 |
-| [SGLang #40825](https://github.com/sgl-project/sglang/pull/40825) | Kimi-K3 NPU DCP/compact 通信 | 高难度 | 跨框架对齐混合 MLA/KDA、target 分片、draft 复制、LSE 归并、图回放及 P/D 生命周期。 |
-| [vLLM #64448](https://github.com/vllm-project/vllm/pull/64448) | AMD MiniMax DSpark7 NVFP4 CP | 无法适配（原实现） | 原路径绑定 gfx950 NVFP4 scorer 与 AMD CP kernel；同类能力需另做 NPU 量化、索引和通信方案。 |
-| [vLLM #65050](https://github.com/vllm-project/vllm/pull/65050) | SM110 CuteDSL GDN prefill | 无法适配（原实现） | SM110/CUDA13/CuteDSL 专用 kernel 不能在 NPU 执行；NPU 应采用自身 GDN 路径。 |
-| [vLLM #65152](https://github.com/vllm-project/vllm/pull/65152) | TRTLLM Step5 SwiGLU | 无法适配（原实现） | FlashInfer/TRTLLM BF16/NVFP4 backend 不可用于 NPU；另行对接 NPU MoE 激活与 clamp 公式。 |
-| [SGLang #44148](https://github.com/sgl-project/sglang/pull/44148) | CuTe DSL NVFP4 SiTU | 无法适配（原实现） | 原 CuTe DSL NVFP4 backend 不可用于 NPU；可参考 SiTU 参数语义验证 Ascend 既有 Kimi 激活路径。 |
+| [vllm-project/vllm#61609](https://github.com/vllm-project/vllm/pull/61609) | FlashMLA sparse BF16 KV 的 DCP | 无需适配 | 复用 Ascend SFA/DSA context-parallel 能力；仅指已有 NPU 路径，具体模型的 BF16 KV、DCP/PCP 组合仍需核验。 |
+| [sgl-project/sglang#44489](https://github.com/sgl-project/sglang/pull/44489) | gfx950 deterministic 模式 AITER decode | 无需适配 | 确定性目标可复用 Ascend batch-invariant attention；不移植 AITER，覆盖范围按 NPU 模型和配置验证。 |
+| [vllm-project/vllm#63103](https://github.com/vllm-project/vllm/pull/63103) | Token-in/token-out 流式 derender | 低难度 | 同步 Python 前端与解析前置 #63148，主要验证工具、推理、取消及流式输出一致性。 |
+| [vllm-project/vllm#64487](https://github.com/vllm-project/vllm/pull/64487) | Gemma3 设备端图像归一化 | 低难度 | 同步 Gemma3/BCHW 输入接入，可利用已有 forward_oot 原生 PyTorch 回退；需验证像素及 logits 精度。 |
+| [vllm-project/vllm#63902](https://github.com/vllm-project/vllm/pull/63902) | Rust stateless Responses API | 低难度 | 同步 Rust 前端和构建，验证 NPU engine 事件通路；不包含完整 stateful Responses 服务。 |
+| [vllm-project/vllm#60213](https://github.com/vllm-project/vllm/pull/60213) | 请求渲染耗时 histogram | 低难度 | 同步设备无关 OnlineRenderer 指标及 lazy 注册，核对 /metrics 标签与计数。 |
+| [vllm-project/vllm#63420](https://github.com/vllm-project/vllm/pull/63420) | Mooncake Store selective lease | 中难度 | 对接 batch_probe_key、实际 load 集合与租约语义；先确认采用上游 StoreConnector 还是 Ascend 自有 connector。 |
+| [vllm-project/vllm#64096](https://github.com/vllm-project/vllm/pull/64096) | KV connector lookahead block hash | 中难度 | 插件 connector 需同步 capability 接口及两端 hash 规则，验证旧缓存、部分块与 MultiConnector。 |
+| [vllm-project/vllm#62802](https://github.com/vllm-project/vllm/pull/62802) | DeepSeek-V4.1 metadata-only image EPD | 中难度 | 对接 llm_grid、embedding 引用、模型占位符与 EC 元数据，复用已有模型及 EPD 基础。 |
+| [vllm-project/vllm#62367](https://github.com/vllm-project/vllm/pull/62367) | LFM2 ShortConv batch invariance | 中难度 | 在已有确定性基础上核对 ShortConv 后端声明、卷积窗口及模型级行为；若 NPU 卷积不满足确定性，则需重新评估成本。 |
+| [sgl-project/sglang#47810](https://github.com/sgl-project/sglang/pull/47810) | DeepSeekRecipe 分步转换及会话前缀编码 | 中难度 | 将分步渲染接口映射到 vLLM，保持 tools、schema、thinking_mode 与 effort_budget 一致。 |
+| [sgl-project/sglang#46921](https://github.com/sgl-project/sglang/pull/46921) | 950 NPU ModelSlim MLA 静态 FP8 KVCache | 中难度 | 复用已有 FP8 MLA/FIA v2，补齐 recipe、scale、latent/RoPE 混合 dtype 与 tile 布局；限支持 FP8 attention 的 950 硬件。 |
+| [sgl-project/sglang#47119](https://github.com/sgl-project/sglang/pull/47119) | Rust router MiniMax-M3/M3.1 渲染 | 中难度 | 对齐 Rust/Python 模板与 tokenizer 语义；前端适配不解除 MiniMax 当日源码安装及专用镜像限制。 |
+| [vllm-project/vllm#62270](https://github.com/vllm-project/vllm/pull/62270) | gfx942 MiniMax FP8 indexer cache | 高难度 | 需要匹配 NPU indexer 量化、scale、cache 布局及 attention kernel，不能直接复用 ROCm 实现。 |
+| [vllm-project/vllm#64475](https://github.com/vllm-project/vllm/pull/64475) | NVFP4 KV head 连续页的 NIXL TP 重分片 | 高难度 | 需重新设计 NPU 页格式、按 head 的字节切分及 P/D 传输注册，已有 BF16 P/D 不足以覆盖。 |
+| [vllm-project/vllm#62966](https://github.com/vllm-project/vllm/pull/62966) | 服务端强制 watermark 请求标志 | 高难度 | 请求标志覆盖本身改动小，但完整能力还缺少已核实的 NPU sampler 水印链路；本行按端到端生效评估。 |
+| [vllm-project/vllm#60339](https://github.com/vllm-project/vllm/pull/60339) | MRV2 GPU suffix 推测解码 | 高难度 | Ascend 仅核实 V1 suffix；需补 V2 corpus matcher、历史更新、动态 draft 与图捕获。 |
+| [vllm-project/vllm#61795](https://github.com/vllm-project/vllm/pull/61795) | UMBP node-local standalone server | 高难度 | 控制服务之外还需替换 HIP IPC 数据面，并对接跨进程 pool ownership、故障与关闭协议。 |
+| [vllm-project/vllm#65291](https://github.com/vllm-project/vllm/pull/65291) | 无 trainer 权重更新和源码快照工具 | 高难度 | 源码快照可单独复用，完整权重更新仍需替换 CUDA/NCCL、对齐 manifest 和事务；仅合入专用分支。 |
+| [vllm-project/vllm#64312](https://github.com/vllm-project/vllm/pull/64312) | ModelOpt CSF 压缩 NVFP4 scales | 高难度 | 解码后仍需 NPU 权重格式转换与 MoE 消费链，现有 ModelOpt MXFP8 不能直接覆盖。 |
+| [vllm-project/vllm#57245](https://github.com/vllm-project/vllm/pull/57245) | DeepSeek-V4.1 语言模型 LoRA | 高难度 | 对接 Ascend 自定义 grouped projection、compressor、LoRA kernel 与图执行，并覆盖 TP/EP。 |
+| [vllm-project/vllm#65175](https://github.com/vllm-project/vllm/pull/65175) | XPress 与 Acceptance Estimator | 高难度 | 需新增 NPU speculator 接入、Jacobi refine、logits 布局和估计器状态更新。 |
+| [vllm-project/vllm#65033](https://github.com/vllm-project/vllm/pull/65033) | MRV2 Triton ReplaySSM | 高难度 | 需适配 Mamba ring state、planner 与 cache group；已有 KDA RecoverSSM 不等价。 |
+| [vllm-project/vllm#65289](https://github.com/vllm-project/vllm/pull/65289) | 辅助输出 indexer TopK 捕获与回放 | 高难度 | 需增加 NPU indexer hook、DBO offset、共享内存和回放链路；仅合入 rl/aux-output。 |
+| [vllm-project/vllm#63672](https://github.com/vllm-project/vllm/pull/63672) | 在线 FP8/NVFP4 Fast Start 权重缓存 | 高难度 | 为 NPU quant method 建立预处理持久化与恢复契约，缓存须匹配芯片、算子、TP/EP 和布局。 |
+| [sgl-project/sglang#47476](https://github.com/sgl-project/sglang/pull/47476) | Paged Experts 自动驻留容量 | 高难度 | 需补齐动态 expert paging、NPU 搬运与槽管理，再与 KV 预算联动；现有 CPU offload/EP 不等价。 |
+| [sgl-project/sglang#40825](https://github.com/sgl-project/sglang/pull/40825) | Kimi-K3 NPU DCP 与 compact 通信 | 高难度 | 跨框架对齐混合 MLA/KDA、target 分片、draft 复制、LSE 归并、图回放及 P/D 生命周期。 |
+| [vllm-project/vllm#64448](https://github.com/vllm-project/vllm/pull/64448) | AMD MiniMax DSpark7 NVFP4 indexer CP | 无法适配（原实现） | 原路径绑定 gfx950 NVFP4 scorer 与 AMD CP kernel；同类能力需另做 NPU 量化、索引和通信方案。 |
+| [vllm-project/vllm#65050](https://github.com/vllm-project/vllm/pull/65050) | SM110 CuteDSL GDN prefill | 无法适配（原实现） | SM110/CUDA13/CuteDSL 专用 kernel 不能在 NPU 执行；NPU 应采用自身 GDN 路径。 |
+| [vllm-project/vllm#65152](https://github.com/vllm-project/vllm/pull/65152) | TRTLLM MoE Step5 SwiGLU | 无法适配（原实现） | FlashInfer/TRTLLM BF16/NVFP4 backend 不可用于 NPU；另行对接 NPU MoE 激活与 clamp 公式。 |
+| [sgl-project/sglang#44148](https://github.com/sgl-project/sglang/pull/44148) | Kimi-K3 W4A16 CuTe DSL SiTU | 无法适配（原实现） | 原 CuTe DSL NVFP4 backend 不可用于 NPU；可参考 SiTU 参数语义验证 Ascend 既有 Kimi 激活路径。 |
 
-共 **31 个特性 PR**：无需适配 **2** 个、低难度 **4** 个、中难度 **7** 个、高难度 **14** 个、无法适配原实现 **4** 个。建议先同步低难度的前端与观测项，再验证中难度的 connector、EPD 与 950 FP8 KVCache；高难度项按具体模型和部署需求立项。
+共 **31 个特性 PR**：无需适配 **2** 个、低难度 **4** 个、中难度 **7** 个、高难度 **14** 个、无法适配（原实现） **4** 个、待复核 **0** 个。
 
 ## 性能增强
 

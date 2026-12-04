@@ -326,6 +326,47 @@ SGLang 新增模型注册、gated QKV、MoE 路由和权重加载。
 - 证据。[上游实现与测试](<https://github.com/sgl-project/sglang/pull/52071/files>)、[目标模型注册表](<https://github.com/vllm-project/vllm/blob/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/vllm/model_executor/models/registry.py>)、[vLLM 相关 parser 修复](<https://github.com/vllm-project/vllm/pull/69128>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/78eb4cfc181842da7ffcfee9d6613712366c63bf>)
 
 
+### 特性 PR 适配分级汇总
+
+以下按本报告的历史 Ascend 基线评估，每个特性 PR 一行。分级来自本节证据的静态分析，不代表目标环境实测；混合 PR 按接通完整能力所需的最高难度归级，单独可复用的部分在表中说明。
+
+“无需适配”表示已有同类能力可复用，仍须核对模型、芯片、镜像和配置；“低难度”主要涉及上游版本同步、配置及设备无关接口；“中难度”涉及局部接口、元数据、权重格式或已有 NPU 路径的对接；“高难度”涉及算子、执行器、分布式通信、内存生命周期或缺失模型/管线的较大改造。“无法适配（原实现）”限于绑定其他设备后端的原实现，同类能力可另行设计 NPU 方案；缺少模型或管线不能单独作为无法适配的依据。“待复核”表示现有证据不足以判断难度。低难度项仍需升级或回移，不能视为报告日基线已支持。
+
+| 特性 PR | 特性 | 适配等级 | 主要依据与边界 |
+| --- | --- | --- | --- |
+| [sgl-project/sglang#52774](https://github.com/sgl-project/sglang/pull/52774) | GLM-5.3-Flash RoPE0 C8 KV | 无需适配 | 当日 Ascend 已有 GLM-5.3-Flash RoPE0 C8 主 KV；按 checkpoint/SoC 选择 INT8 或 FP8 并验证精度。 |
+| [vllm-project/vllm#69211](https://github.com/vllm-project/vllm/pull/69211) | Responses 客户端工具搜索 | 低难度 | 同步 Responses 协议、renderer 与流式事件处理；需对齐工具模板，Rust 前端不在本 PR 范围。 |
+| [vllm-project/vllm#68635](https://github.com/vllm-project/vllm/pull/68635) | DP 协调器启动超时控制 | 低难度 | 同步 CLI、ParallelConfig 与协调器 poll 超时；验证 NPU DP 启动和超时行为即可。 |
+| [vllm-project/vllm#70748](https://github.com/vllm-project/vllm/pull/70748) | Rust speed-bench 发送 token IDs | 低难度 | 可独立升级 Rust benchmark 客户端，验证 tokenizer/BOS/截断和目标服务 token ID 输入兼容。 |
+| [vllm-project/vllm#68178](https://github.com/vllm-project/vllm/pull/68178) | CPU KV 驱逐指标 | 中难度 | 同步 CPU offload 驱逐指标，并确认部署真正使用的 manager、批量驱逐范围及 ever_used 语义。 |
+| [vllm-project/vllm#70011](https://github.com/vllm-project/vllm/pull/70011) | 多模态 Python Generate 的纯 KV 解码 | 中难度 | 接入 metadata-only Generate 协议与 scheduler 保护；验证 Mooncake 远端 KV 命中、缺块和回退。 |
+| [vllm-project/vllm#68598](https://github.com/vllm-project/vllm/pull/68598) | Intel XPU 上 DSpark 分片采样 | 中难度 | 复用 DSpark 基础，改接 HCCL 并核对分片采样、all-gather 和接受序列顺序，不能继承 XCCL 验证。 |
+| [vllm-project/vllm#70522](https://github.com/vllm-project/vllm/pull/70522) | Intel XPU CPU KV 异步初始化 | 中难度 | 目标已有 CPU/NPU offload，需独立核对 NPU 流、事件、内存注册和 ACL Graph 生命周期。 |
+| [vllm-project/vllm#70365](https://github.com/vllm-project/vllm/pull/70365) | 多视频 EPD 的逐视频参数 | 中难度 | 同步逐视频参数、EPD 处理器与缓存键，核对 HYV4 timing、位置元数据和目标 EC connector。 |
+| [vllm-project/vllm#63074](https://github.com/vllm-project/vllm/pull/63074) | dots.ocr 视觉编码器图执行 | 中难度 | 已有 dots.ocr 模型与 Encoder ACL Graph manager，需新增模型接口接入、动态图片尺寸及 RoPE 回退。 |
+| [vllm-project/vllm#68476](https://github.com/vllm-project/vllm/pull/68476) | Rust 前端共享内存多模态缓存 | 中难度 | 需同步 Rust 前端及共享缓存协议，与 NPU worker 联调；仅复用处理结果，不包含媒体解码跳过。 |
+| [sgl-project/sglang#53472](https://github.com/sgl-project/sglang/pull/53472) | Mooncake L3 支持分拆 MLA 页 | 中难度 | 已有 Mooncake layerwise/packed SFA C8 基础，需逐项对齐分拆 MLA 页、RoPE/indexer/scale 与恢复契约。 |
+| [sgl-project/sglang#39550](https://github.com/sgl-project/sglang/pull/39550) | NIXL 层级缓存吞吐指标 | 中难度 | 对接目标缓存池的预取/备份成功页数、统计窗口和字节单位；SGLang NIXL I/O 指标不能直接代表 AscendStore。 |
+| [sgl-project/sglang#41530](https://github.com/sgl-project/sglang/pull/41530) | NPU PLE embedding 的 UVA 卸载 | 中难度 | 已有 Qwen4Exp PLE UVA/DP 共享基础，仍需对齐 Qwen3.8 的模型封装、主存页及文件生命周期；限核实过的 A3/CANN 组合。 |
+| [vllm-project/vllm#70161](https://github.com/vllm-project/vllm/pull/70161) | W8A8 INT8 预处理权重缓存 | 高难度 | 需建立 NPU W8A8 预处理权重/scale 的缓存协议及跨进程内存生命周期，不能复用 CUTLASS/Triton 布局。 |
+| [vllm-project/vllm#70581](https://github.com/vllm-project/vllm/pull/70581) | Ampere/Ada 上 Inkling 2 的 E4M3 KV | 高难度 | 需先具备 NPU Inkling2 backend，再实现 E4M3 cache 编解码、attention 读写与匹配的页布局。 |
+| [vllm-project/vllm#70179](https://github.com/vllm-project/vllm/pull/70179) | INC FP8 预处理权重缓存 | 高难度 | 需对齐 INC checkpoint、NPU FP8 linear 预处理布局和 IPC 复用，不能只放开 wrapper 资格检查。 |
+| [sgl-project/sglang#43654](https://github.com/sgl-project/sglang/pull/43654) | 单 GPU LLaDA-Image Turbo FP8 | 高难度 | 缺少 LLaDA-Image Diffusion 管线，需先选定或建设 Ascend 扩散运行时，再适配 DiT loader 与 Turbo FP8。 |
+| [sgl-project/sglang#51156](https://github.com/sgl-project/sglang/pull/51156) | Rust 服务接收 Qwen3-VL 视频 | 高难度 | 将 SGLang Rust 视频 processor/schema 映射到 vLLM 前端，并保持抽帧、像素和提示词一致。 |
+| [sgl-project/sglang#51622](https://github.com/sgl-project/sglang/pull/51622) | Rust 多模态前端回退 Python processor | 高难度 | 需跨 Rust/Python 重建 processor 调用、worker 契约、线程生命周期及多模态缓存一致性。 |
+| [sgl-project/sglang#53972](https://github.com/sgl-project/sglang/pull/53972) | MiniMax H3 视频与音频 rollout | 高难度 | H3 diffusion RL rollout 与 LLM 服务不同，需另有扩散训练运行时及 audio/video 采样轨迹 hook。 |
+| [sgl-project/sglang#42388](https://github.com/sgl-project/sglang/pull/42388) | GDN 推测验证无损状态重放 | 高难度 | 上游显式排除 NPU；需在 NPU GDN runner 重做无损舍入、接受/拒绝边界、状态缓存及图捕获。 |
+| [sgl-project/sglang#51236](https://github.com/sgl-project/sglang/pull/51236) | ERNIE 5.5 Flash Preview 服务组合 | 高难度 | 当日配套未注册 ERNIE 5.5；需新增模型、路由专家、MXFP4 MoE 与 FP8 draft 投影。 |
+| [sgl-project/sglang#50187](https://github.com/sgl-project/sglang/pull/50187) | AMD MI35x 上的 Inkling-2-Small | 高难度 | 需为 Inkling-2-Small 补齐 NPU expert、attention、低精度布局及 DSpark 采样，不能直接使用 gfx950 kernel。 |
+| [sgl-project/sglang#52751](https://github.com/sgl-project/sglang/pull/52751) | AMD MI35x 上的 Inkling-2-Mini | 高难度 | 依赖 Small 的 NPU 模型/后端支持，额外适配 loop visit、attention cache、循环状态和 TP 通信。 |
+| [sgl-project/sglang#52071](https://github.com/sgl-project/sglang/pull/52071) | MiniCPM5-15B-A2.5B 原生推理 | 高难度 | 当日未注册 MiniCPM5，先补模型基座，再对接 gated QKV、expert 布局与 NPU MoE。 |
+| [vllm-project/vllm#63674](https://github.com/vllm-project/vllm/pull/63674) | EC CPU connector 可选 MoRI-IO | 无法适配（原实现） | 原 EC transport 依赖 AMD MoRI-IO；同类能力应使用已有 Ascend EC/传输数据面另行接入。 |
+| [sgl-project/sglang#49228](https://github.com/sgl-project/sglang/pull/49228) | MLU fused 算子接入 | 无法适配（原实现） | 原实现绑定 Cambricon MLU 二进制算子；同类融合语义应另行映射到 CANN/torch_npu。 |
+| [sgl-project/sglang#52622](https://github.com/sgl-project/sglang/pull/52622) | Intel XPU 运行路径扩面 | 无法适配（原实现） | 原实现绑定 Intel XPU kernel、oneCCL 和分页后端；Ascend 同类能力须按自身实现核验。 |
+| [sgl-project/sglang#51473](https://github.com/sgl-project/sglang/pull/51473) | SM120 DSA dense prefill | 无法适配（原实现） | 原 dispatch 和 dense prefill kernel 绑定 SM120/NVIDIA；NPU dense/sparse 阈值策略需另做验证。 |
+
+共 **30 个特性 PR**：无需适配 **1** 个、低难度 **3** 个、中难度 **10** 个、高难度 **12** 个、无法适配（原实现） **4** 个、待复核 **0** 个。
+
 ## 性能增强
 
 | PR | 分类 | 理由 |

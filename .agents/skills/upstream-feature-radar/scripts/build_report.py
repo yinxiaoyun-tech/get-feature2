@@ -20,6 +20,9 @@ CHOICES = {
     "verification": ("静态分析", "已有测试证据", "目标环境实测"),
 }
 FEATURE_FIELDS = ("name", "value", "assessment", "blocker", "next_step")
+ADAPTATION_GRADES = (
+    "无需适配", "低难度", "中难度", "高难度", "无法适配（原实现）", "待复核",
+)
 
 
 def require_text(row, field):
@@ -62,6 +65,13 @@ def validate(capture, analysis):
         features = row.get("features", [])
         if not isinstance(features, list) or bool(features) != (category == "feature"):
             raise ValueError(f"feature assessments must match the category for {key}")
+        if category == "feature":
+            adaptation = row.get("adaptation")
+            if not isinstance(adaptation, dict):
+                raise ValueError(f"missing PR adaptation grade for {key}")
+            if adaptation.get("grade") not in ADAPTATION_GRADES:
+                raise ValueError(f"invalid adaptation grade for {key}")
+            require_text(adaptation, "reason")
         for feature in features:
             for field in FEATURE_FIELDS:
                 require_text(feature, field)
@@ -77,6 +87,38 @@ def validate(capture, analysis):
 
 def cell(value):
     return " ".join(str(value).splitlines()).replace("|", "&#124;")
+
+
+def adaptation_summary(features):
+    lines = ["", "### 特性 PR 适配分级汇总", ""]
+    if not features:
+        return lines + ["本次没有特性 PR 需要分级。"]
+    lines += [
+        "以下按本报告的历史 Ascend 基线评估，每个特性 PR 一行。分级来自本节证据的静态分析，"
+        "不代表目标环境实测；混合 PR 按接通完整能力所需的最高难度归级，单独可复用的部分在表中说明。", "",
+        "“无需适配”表示已有同类能力可复用，仍须核对模型、芯片、镜像和配置；"
+        "“低难度”主要涉及上游版本同步、配置及设备无关接口；"
+        "“中难度”涉及局部接口、元数据、权重格式或已有 NPU 路径的对接；"
+        "“高难度”涉及算子、执行器、分布式通信、内存生命周期或缺失模型/管线的较大改造。"
+        "“无法适配（原实现）”限于绑定其他设备后端的原实现，同类能力可另行设计 NPU 方案；"
+        "缺少模型或管线不能单独作为无法适配的依据。“待复核”表示现有证据不足以判断难度。"
+        "低难度项仍需升级或回移，不能视为报告日基线已支持。", "",
+        "| 特性 PR | 特性 | 适配等级 | 主要依据与边界 |",
+        "| --- | --- | --- | --- |",
+    ]
+    counts = Counter()
+    for pr, row in sorted(
+        features, key=lambda item: ADAPTATION_GRADES.index(item[1]["adaptation"]["grade"])
+    ):
+        adaptation = row["adaptation"]
+        counts[adaptation["grade"]] += 1
+        ident = f"[{pr['repo']}#{pr['number']}]({pr['url']})"
+        cols = [ident, "；".join(f["name"] for f in row["features"]),
+                adaptation["grade"], adaptation["reason"]]
+        lines.append("| " + " | ".join(map(cell, cols)) + " |")
+    totals = "、".join(f"{grade} **{counts[grade]}** 个" for grade in ADAPTATION_GRADES)
+    lines += ["", f"共 **{len(features)} 个特性 PR**：{totals}。"]
+    return lines
 
 
 def render(capture, analysis):
@@ -134,6 +176,7 @@ def render(capture, analysis):
                 f"- 下一步。{feature['next_step']}",
                 f"- 证据。{evidence_links(feature['evidence'])}", "",
             ]
+    lines += adaptation_summary(features)
     for title, group in (("性能增强", performance), ("排除与待复核", other)):
         lines += ["", f"## {title}", ""]
         if not group:

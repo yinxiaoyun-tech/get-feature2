@@ -336,6 +336,48 @@ SenseNova dense 图像预测首次可对单图 BF16 denoising 预测使用 Break
 - 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/54038/files>)、[Step-5 原生区域稀疏 attention](<https://github.com/vllm-project/vllm-ascend/blob/8409f73f83748fa5500a237ccc990d6ca0b42314/vllm_ascend/models/step5/sparse_attention.py>)、[950DT Step-5 部署指南](<https://github.com/vllm-project/vllm-ascend/blob/8409f73f83748fa5500a237ccc990d6ca0b42314/docs/source/tutorials/models/Step-5-Preview.md>)、[配套 Step-5 注册](<https://github.com/vllm-project/vllm/blob/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/vllm/model_executor/models/registry.py>)
 
 
+### 特性 PR 适配分级汇总
+
+以下按本报告的历史 Ascend 基线评估，每个特性 PR 一行。分级来自本节证据的静态分析，不代表目标环境实测；混合 PR 按接通完整能力所需的最高难度归级，单独可复用的部分在表中说明。
+
+“无需适配”表示已有同类能力可复用，仍须核对模型、芯片、镜像和配置；“低难度”主要涉及上游版本同步、配置及设备无关接口；“中难度”涉及局部接口、元数据、权重格式或已有 NPU 路径的对接；“高难度”涉及算子、执行器、分布式通信、内存生命周期或缺失模型/管线的较大改造。“无法适配（原实现）”限于绑定其他设备后端的原实现，同类能力可另行设计 NPU 方案；缺少模型或管线不能单独作为无法适配的依据。“待复核”表示现有证据不足以判断难度。低难度项仍需升级或回移，不能视为报告日基线已支持。
+
+| 特性 PR | 特性 | 适配等级 | 主要依据与边界 |
+| --- | --- | --- | --- |
+| [sgl-project/sglang#51938](https://github.com/sgl-project/sglang/pull/51938) | Hunyuan-4-Flash DFly 推测解码 | 无需适配 | 已有 950DT 专用 hy4-flash-a5 镜像的 HY4-Flash DFly 指南；仅限其 FP8 checkpoint、draft 和 MRV2 组合，通用源码未证实。 |
+| [sgl-project/sglang#54038](https://github.com/sgl-project/sglang/pull/54038) | Step-5-Preview region DSA 内核 | 无需适配 | 当日已有原生 Step5 region DSA；按 950DT 指南、Ascend W8A8-MXFP8 checkpoint、页布局和拓扑使用。 |
+| [vllm-project/vllm#70224](https://github.com/vllm-project/vllm/pull/70224) | Rust gRPC 远程生成后端 | 低难度 | 同步 Rust generation RPC/适配层，核对 NPU worker 协议、模型别名和 max-model-len；健康探针另算。 |
+| [vllm-project/vllm#69934](https://github.com/vllm-project/vllm/pull/69934) | Transformers 多模态扁平 embedding getter | 低难度 | 同步 Transformers backend getter，核对 Transformers 5.19.0 输出契约及插件替换模型的扁平 embedding。 |
+| [vllm-project/vllm#70674](https://github.com/vllm-project/vllm/pull/70674) | Rust gRPC 输出权重版本区间 | 低难度 | 同步 gRPC weight_versions 字段和响应转换；依赖 engine 可靠版本标签及目标 NPU 权重更新。 |
+| [vllm-project/vllm#70662](https://github.com/vllm-project/vllm/pull/70662) | Rust gRPC 请求级 stream_interval | 低难度 | 同步 inference.proto、请求校验及流组包，验证旧客户端默认值和服务端 stream_interval 下限。 |
+| [vllm-project/vllm#70361](https://github.com/vllm-project/vllm/pull/70361) | Rust 生成就绪探针 | 低难度 | 同步 Rust readiness 入口及 worker RPC，验证 sleep、engine died、timeout 和探针开销。 |
+| [vllm-project/vllm#70342](https://github.com/vllm-project/vllm/pull/70342) | Inkling 2 的 TP batch-sharded sampling | 中难度 | 在 Inkling2 NPU 基座可运行的前提下，对齐本地 logits、采样器和 HCCL 结果归并。 |
+| [vllm-project/vllm#70286](https://github.com/vllm-project/vllm/pull/70286) | MoE 专家使用独立 LoRA rank | 中难度 | 复用 Punica/fused MoE LoRA，补配置、NPU buffer/rank 限制、TP/EP slicing 和 checkpoint 校验。 |
+| [vllm-project/vllm#68274](https://github.com/vllm-project/vllm/pull/68274) | Rust 多模态 render/generate 的 metadata-only 模式 | 中难度 | 同步 Rust metadata-only 协议及 #65018 前置，与目标 EC connector、keep_on_cpu 和缺块回退联调。 |
+| [vllm-project/vllm#55742](https://github.com/vllm-project/vllm/pull/55742) | ROCm W4A16 profiler 增加量化属性 | 中难度 | 将量化 profiler 属性映射到 NPU W4 kernel scope，核对精度模式和命名，不直接复用 RDNA 日志。 |
+| [vllm-project/vllm#68467](https://github.com/vllm-project/vllm/pull/68467) | MXFP4 gpt-oss 的 batch-invariant 可中断图 | 高难度 | CUDA breakable graph 和动态 tile 不能直接沿用；需匹配 NPU gpt-oss 量化、确定性 matmul 与 ACL Graph。 |
+| [vllm-project/vllm#67380](https://github.com/vllm-project/vllm/pull/67380) | ROCm Muse Spark Ulysses TEP prefill | 高难度 | 需先确认 Muse Spark NPU 模型，再重做 attention/MoE 投影布局与 HCCL Ulysses all-to-all。 |
+| [vllm-project/vllm#70786](https://github.com/vllm-project/vllm/pull/70786) | preload 保留 Qwen4Exp PLE 的 DP 共享主存 | 高难度 | Ascend 已有进程内 PLE UVA/共享表，但跨热重启 preload 仍需对齐 memfd、NPU host 注册和 FD 回收。 |
+| [vllm-project/vllm#68150](https://github.com/vllm-project/vllm/pull/68150) | ROCm MoE 在线量化到 group-32 INT4 | 高难度 | 需实现 group-32 INT4 NPU 权重布局、BF16 scale、在线重新量化和 fused experts，并验证峰值内存。 |
+| [sgl-project/sglang#52689](https://github.com/sgl-project/sglang/pull/52689) | DFly 固定接受长度压测 | 高难度 | 需先核实专用镜像 DFly 接受/提交接口，再加入固定接受长度模拟；不能从部署指南推断该压测开关已存在。 |
+| [sgl-project/sglang#53997](https://github.com/sgl-project/sglang/pull/53997) | Qwen3-VL 视频 Rust 服务回合入 | 高难度 | 发布分支回合入仍需把 Rust 视频 processor 映射到 vLLM，保持抽帧、媒体 schema 和像素结果一致。 |
+| [sgl-project/sglang#53998](https://github.com/sgl-project/sglang/pull/53998) | Rust Python 多模态处理器回退回合入 | 高难度 | 发布分支回合入的跨语言 fallback 需重接目标 processor、线程及缓存生命周期，依赖视频前端适配。 |
+| [sgl-project/sglang#53535](https://github.com/sgl-project/sglang/pull/53535) | Motubrain 2.0 机器人扩散策略 | 高难度 | 需先建设或选用支持 Motubrain2 的 Ascend 扩散策略运行时，再适配动作管线与算子。 |
+| [sgl-project/sglang#53880](https://github.com/sgl-project/sglang/pull/53880) | P/D prefill_complete 分配策略支持 decode DCP | 高难度 | 延迟分配的多端点协议需映射到 Mooncake 控制面，验证 fan-in、失败传播及 prefill TP 限制。 |
+| [sgl-project/sglang#51381](https://github.com/sgl-project/sglang/pull/51381) | HiCache KVCR L3 与同伴 DRAM 复用 | 高难度 | 需独立 KVCR connector 对接 request hint、私有池、peer 定位和多 rank 页面生命周期。 |
+| [sgl-project/sglang#53469](https://github.com/sgl-project/sglang/pull/53469) | Qwen-Image LightX2V rowwise FP8 checkpoint | 高难度 | 需先有 Ascend Qwen-Image Diffusion 管线，再对接 LightX2V rowwise scale、checkpoint loader 和 FP8 linear。 |
+| [sgl-project/sglang#50250](https://github.com/sgl-project/sglang/pull/50250) | 变长集合通信的 torch.distributed 回退 | 高难度 | 需在 HCCL 上重建变长 collective 契约，必要时补 padding/all-to-all，并处理预分配及 ACL Graph。 |
+| [sgl-project/sglang#48842](https://github.com/sgl-project/sglang/pull/48842) | DFLASH draft KV ring 接入 FA3 与 NIXL P/D | 高难度 | 将 DFlash draft KV ring 接入 NPU attention 和 Mooncake，核对滑窗、TP、checksum 及恢复顺序。 |
+| [sgl-project/sglang#54044](https://github.com/sgl-project/sglang/pull/54044) | AMD MI35x Inkling 2 确定性推理 | 高难度 | 需要 Inkling2 NPU 基座，并独立实现 attention 统一归约、LSE 后处理、路由及确定性 expert matmul。 |
+| [sgl-project/sglang#53990](https://github.com/sgl-project/sglang/pull/53990) | SenseNova dense 图像预测图执行 | 高难度 | 缺少 SenseNova Diffusion 管线，需新增目标模型、独立 CFG prefix KV 与 ACL Graph/live KV 访问。 |
+| [vllm-project/vllm#70551](https://github.com/vllm-project/vllm/pull/70551) | ROCm AITER 未调优 GEMM 形状摘要 | 无法适配（原实现） | 原摘要以 AITER 调优提示和 GPU worker 日志为输入；NPU 诊断需另接自身算子日志。 |
+| [vllm-project/vllm#70836](https://github.com/vllm-project/vllm/pull/70836) | CPU MXFP4 MoE 启用 DeepSeekV3 路由 | 无法适配（原实现） | 原资格判定作用于 CPU MXFP4 MoE kernel；NPU 应另核对 checkpoint、sigmoid/correction-bias 路由与专家格式。 |
+| [sgl-project/sglang#48653](https://github.com/sgl-project/sglang/pull/48653) | Cambricon MLU 同机 tensor IPC 权重更新 | 无法适配（原实现） | 原权重更新依赖 torch_mlu reducer、IPC handle/UUID；NPU 需另接 torch_npu IPC 及自身更新协议。 |
+| [sgl-project/sglang#46834](https://github.com/sgl-project/sglang/pull/46834) | MUSA 完整 FA3 attention backend | 无法适配（原实现） | 原 FA3 backend 绑定 MUSA attention 算子；Ascend 的 metadata、DCP/PCP 和 CANN 路径需独立验证。 |
+| [sgl-project/sglang#53116](https://github.com/sgl-project/sglang/pull/53116) | FlashInfer 多 rank autotune 管理存储 | 无法适配（原实现） | 原调优存储服务于 FlashInfer GPU kernel；NPU 需独立 autotune 数据源、硬件版本键和失效策略。 |
+
+共 **31 个特性 PR**：无需适配 **2** 个、低难度 **5** 个、中难度 **4** 个、高难度 **15** 个、无法适配（原实现） **5** 个、待复核 **0** 个。
+
 ## 性能增强
 
 | PR | 分类 | 理由 |

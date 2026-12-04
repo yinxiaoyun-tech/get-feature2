@@ -427,6 +427,57 @@ Prefill CP 的 page-interleaved DSA KV 只卸载和恢复本 rank 的页，支�
 - 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/51265/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/51265>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 
+### 特性 PR 适配分级汇总
+
+以下按本报告的历史 Ascend 基线评估，每个特性 PR 一行。分级来自本节证据的静态分析，不代表目标环境实测；混合 PR 按接通完整能力所需的最高难度归级，单独可复用的部分在表中说明。
+
+“无需适配”表示已有同类能力可复用，仍须核对模型、芯片、镜像和配置；“低难度”主要涉及上游版本同步、配置及设备无关接口；“中难度”涉及局部接口、元数据、权重格式或已有 NPU 路径的对接；“高难度”涉及算子、执行器、分布式通信、内存生命周期或缺失模型/管线的较大改造。“无法适配（原实现）”限于绑定其他设备后端的原实现，同类能力可另行设计 NPU 方案；缺少模型或管线不能单独作为无法适配的依据。“待复核”表示现有证据不足以判断难度。低难度项仍需升级或回移，不能视为报告日基线已支持。
+
+| 特性 PR | 特性 | 适配等级 | 主要依据与边界 |
+| --- | --- | --- | --- |
+| [sgl-project/sglang#53204](https://github.com/sgl-project/sglang/pull/53204) | DeepSeek-V4.1 Ascend 主存前缀卸载 | 无需适配 | 已有 950DT DeepSeek-V4.1 DRAM Memcache KV Pool；限指南组合且 use_layerwise=false，DSpark/页格式另验。 |
+| [sgl-project/sglang#54036](https://github.com/sgl-project/sglang/pull/54036) | Step-5 reasoning 与 tool-call parser | 无需适配 | 当日配套已注册 Step5 reasoning/tool parser，950DT 指南已启用；仍需匹配 checkpoint 模板与流式分隔符。 |
+| [sgl-project/sglang#48033](https://github.com/sgl-project/sglang/pull/48033) | Cohere Embed v2 API | 无需适配 | 配套 vLLM 已注册 /v2/embed；按实际 Ascend embedding 模型、输入模态与输出类型使用。 |
+| [vllm-project/vllm#71191](https://github.com/vllm-project/vllm/pull/71191) | Responses API 最小生成长度 | 低难度 | 同步 Responses min_tokens 协议和采样转换，验证 tokenizer、stop 与最小长度行为。 |
+| [vllm-project/vllm#64998](https://github.com/vllm-project/vllm/pull/64998) | Rust 前端兼容 Messages API | 低难度 | 同步 Rust Messages lowering/renderer 与 worker 协议；当日路由仍为 not_supported，不能直接启用。 |
+| [vllm-project/vllm#71095](https://github.com/vllm-project/vllm/pull/71095) | Rust Harmony parser 约束 gpt-oss 输出 | 低难度 | 同步 Rust Harmony renderer/parser 与约束逻辑，验证 NPU gpt-oss/xgrammar 组合及前置 #71094。 |
+| [vllm-project/vllm#69357](https://github.com/vllm-project/vllm/pull/69357) | 离线 pooling 多模态参数 | 低难度 | 同步离线 pooling 入口及 renderer，核对目标多模态模型、Python 输入与 prefix cache 键。 |
+| [vllm-project/vllm#61276](https://github.com/vllm-project/vllm/pull/61276) | Transformers 后端保留模型原生 causal 输出头 | 低难度 | 同步 Transformers backend 原生输出头逻辑，验证目标 head dtype、算子和分布式 logits 聚合。 |
+| [vllm-project/vllm#70151](https://github.com/vllm-project/vllm/pull/70151) | CPU KV 保留租约 | 中难度 | 同步 ReqContext.kv_hints 与 CPU manager 租约，验证到期、内存压力及实际部署的 offload 路径。 |
+| [vllm-project/vllm#70932](https://github.com/vllm-project/vllm/pull/70932) | CPU encoder 缓存事件 | 中难度 | 在真实 Ascend CPU EC 路径接入 event stream #67030，保证异步保存失败不先发布命中。 |
+| [vllm-project/vllm#65764](https://github.com/vllm-project/vllm/pull/65764) | Reflection Beam LoRA | 中难度 | 已有 Beam 注册及 Punica，需先确认 NPU 基座，再对齐 qkv/门控投影 LoRA 映射和融合路径。 |
+| [vllm-project/vllm#70615](https://github.com/vllm-project/vllm/pull/70615) | LLaVA-NeXT 设备端归一化 | 中难度 | 已有共享归一化运算，需分别对接 LLaVA 图像/视频输入、NPU 设备转移和 dtype，依赖 #50411。 |
+| [vllm-project/vllm#71032](https://github.com/vllm-project/vllm/pull/71032) | 混合模型 lazy CPU KV 细粒度命中 | 中难度 | 同步混合缓存细粒度命中逻辑，核对实际 CPU/NPU manager、状态块与 MRV2 partial hash 契约。 |
+| [vllm-project/vllm#70985](https://github.com/vllm-project/vllm/pull/70985) | SigLIP 设备端归一化 | 中难度 | 已有 SigLIP2 指南不等于全部 SigLIP 变体可用，需核对模型变体、NPU 预处理和图编译。 |
+| [vllm-project/vllm#70109](https://github.com/vllm-project/vllm/pull/70109) | 长前缀 prefill 压测 connector | 中难度 | 对接 benchmark connector 合成 KV、NPU 预分配、block 规格和 attention/MRV 组合。 |
+| [vllm-project/vllm#70974](https://github.com/vllm-project/vllm/pull/70974) | CLIP 设备端归一化 | 中难度 | 同步 CLIP 归一化接入并核对 NPU 图像 encoder 与输入路径，依赖通用预处理 #50411。 |
+| [vllm-project/vllm#70838](https://github.com/vllm-project/vllm/pull/70838) | Mamba/KDA 公共块边界检查点 | 中难度 | 将新版 scheduler 稀疏保留约定接到 NPU 混合状态块，核对释放/持有及新增预算，依赖 #67053。 |
+| [vllm-project/vllm#71029](https://github.com/vllm-project/vllm/pull/71029) | Rust 多模态 Generate 纯 KV 解码 | 中难度 | 同步 Rust KV-only Generate 及 #70011/#68274，联调 Mooncake 缓存完整性和缺块回退。 |
+| [sgl-project/sglang#48255](https://github.com/sgl-project/sglang/pull/48255) | MoE 路由结果按生成 token 返回 | 中难度 | 复用 routed-expert 基础，对齐服务 schema、展开后 prompt 长度、生成 token 行及 TP/推测返回顺序。 |
+| [sgl-project/sglang#52502](https://github.com/sgl-project/sglang/pull/52502) | Kimi K3/K3.1 纯文本启动 | 中难度 | Kimi-K3 已有 language-model-only；完整 K3/K3.1 范围仍需核实 K3.1 Pro 镜像和 P/D 两侧跳过视觉塔。 |
+| [sgl-project/sglang#54235](https://github.com/sgl-project/sglang/pull/54235) | 引擎进程启动时间字段 | 中难度 | 为目标 route schema 设计多 worker/分片统一启动 epoch，并对齐监控与路由字段。 |
+| [vllm-project/vllm#70955](https://github.com/vllm-project/vllm/pull/70955) | PaddleOCR-VL 语言及视觉 LoRA | 高难度 | 当日指南已停止支持 PaddleOCR-VL；需先恢复或维护基座支持，再同步语言/视觉 LoRA 并实测。 |
+| [vllm-project/vllm#71237](https://github.com/vllm-project/vllm/pull/71237) | AutoRound MXFP8 IPC 预处理权重 | 高难度 | 需为选中的 NPU MXFP8 kernel 建立预处理复用声明、scale 布局及 IPC 内存生命周期。 |
+| [vllm-project/vllm#70488](https://github.com/vllm-project/vllm/pull/70488) | Intel XPU FP8 W8A8 batch invariance | 高难度 | 不能沿用 XPU FP8 Triton kernel，需独立证明 NPU FP8 GEMM 和归约顺序的 batch invariance。 |
+| [sgl-project/sglang#46683](https://github.com/sgl-project/sglang/pull/46683) | 混合缓存 prompt-only 检查点策略 | 高难度 | 重建 prompt-only 检查点策略的 live state、可发布状态和调度语义，适配 vLLM block 管理。 |
+| [sgl-project/sglang#54409](https://github.com/sgl-project/sglang/pull/54409) | DFly grammar 与自定义 logit processor | 高难度 | 需核实专用 HY4-Flash 镜像的 DFly 验证器，再对接 grammar mask、自定义 logit processor 与候选状态提交。 |
+| [sgl-project/sglang#54522](https://github.com/sgl-project/sglang/pull/54522) | 扩散 rollout 顶层采样字段 | 高难度 | 需在承载 Miles diffusion rollout 的目标扩散训练运行时接入采样字段，LLM 服务本身不承载该流程。 |
+| [sgl-project/sglang#53186](https://github.com/sgl-project/sglang/pull/53186) | NVIDIA HND KV 写入与 HiCache | 高难度 | NVIDIA writer/mover 不能直接复用，需映射 NPU KV 维度、stride、scale、页面及主存搬运契约。 |
+| [sgl-project/sglang#49341](https://github.com/sgl-project/sglang/pull/49341) | Ascend MoE 多 A2A 后端共享专家融合 | 高难度 | 需对齐共享专家槽、路由和 MC2/A2A dispatch，处理 S=1 假设、EPLB 及排除的 ascend_fuseep。 |
+| [sgl-project/sglang#47891](https://github.com/sgl-project/sglang/pull/47891) | Intel XPU 图捕获上下文档位 | 高难度 | 将上下文分档策略接入 ACL Graph，重做 page table、图池、capture/replay 和回退接口。 |
+| [sgl-project/sglang#40822](https://github.com/sgl-project/sglang/pull/40822) | Intel CPU Ministral/Devstral 模型组合 | 高难度 | CPU 量化/TP6 不等于 NPU 组合；需补齐模型支持、权重映射、量化及视觉算子对接。 |
+| [sgl-project/sglang#43994](https://github.com/sgl-project/sglang/pull/43994) | Intel XPU FP8 MoE | 高难度 | 需重对齐 Xe2 FP8 MoE 的 scale、checkpoint 和 NPU fused expert 布局，按实际芯片验证。 |
+| [sgl-project/sglang#49782](https://github.com/sgl-project/sglang/pull/49782) | Intel XPU DiffusionGemma | 高难度 | 虽有模型注册，仍需核实 NPU block diffusion runner，适配 Renoise、mask、MoE 激活及双向 attention。 |
+| [sgl-project/sglang#53306](https://github.com/sgl-project/sglang/pull/53306) | Hopper 上的 Inkling 2 MXFP8 KV | 高难度 | 需在 Inkling2 NPU attention 中实现 MXFP8 页、scale 和 prefill/decode 读写，不能继承 Hopper 验证。 |
+| [sgl-project/sglang#54278](https://github.com/sgl-project/sglang/pull/54278) | Rust Generate 扁平 logprobs 和候选权重 | 高难度 | 需跨 Rust/Python/NPU 对齐扁平 logprobs、候选权重、序列化与候选采样契约。 |
+| [sgl-project/sglang#53662](https://github.com/sgl-project/sglang/pull/53662) | GLM-5.3-Flash KPool 索引量化与 HiCache | 高难度 | 已有 INT8/FP8 KPool，完整量化索引+HiCache 组合仍需补 FP8 Lightning Indexer offload 和恢复路径。 |
+| [sgl-project/sglang#53588](https://github.com/sgl-project/sglang/pull/53588) | Mooncake 外链与 Prefill CP KV 分片组合 | 高难度 | 已有 PCP/KV Pool/P-D 基础，但 external linker 的 shard placement、协商、同步与失败恢复需重接。 |
+| [sgl-project/sglang#51265](https://github.com/sgl-project/sglang/pull/51265) | DP Prefill Coalescer 调度模式 | 高难度 | 需重接 DP 调度同步、waiting queue 与 collective 布点，验证 KV 退让、TTFT 和稀疏 rank 无死锁。 |
+| [vllm-project/vllm#60025](https://github.com/vllm-project/vllm/pull/60025) | XPU NIXL 的 UCX ze_ipc 传输 | 无法适配（原实现） | 原 UCX ze_ipc 依赖 Intel Level Zero；NPU 同类传输应另接 Ascend 数据面。 |
+| [sgl-project/sglang#54510](https://github.com/sgl-project/sglang/pull/54510) | Marlin FP8 MoE W8A16 内核接口 | 无法适配（原实现） | 原 Marlin FP8 MoE kernel/runner 绑定 NVIDIA CUDA；等价 W8A16 需另做 NPU 权重和 scale 消费链。 |
+
+共 **40 个特性 PR**：无需适配 **3** 个、低难度 **5** 个、中难度 **13** 个、高难度 **17** 个、无法适配（原实现） **2** 个、待复核 **0** 个。
+
 ## 性能增强
 
 | PR | 分类 | 理由 |

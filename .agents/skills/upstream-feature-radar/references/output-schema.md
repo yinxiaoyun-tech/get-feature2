@@ -17,6 +17,7 @@
       "number": 1,
       "category": "feature",
       "reason": "实现或测试体现的能力变化",
+      "adaptation": {"grade": "中难度", "reason": "已有 NPU 路径，需对接元数据与量化 scale；具体模型组合待验证"},
       "features": [{
         "name": "特性名称",
         "value": "用户能新增什么能力",
@@ -36,3 +37,7 @@
 `category` 可用值见 [分类规则](classification.md)，三个评估字段可用值见 [评估规则](ascend-assessment.md)。`features` 仅用于 `feature` 类别。可选字段 `scope_notes` 为字符串列表，记录已知覆盖限制或需要跟踪的分支。输出由脚本校验覆盖和分类，默认写入同目录 `report.md`，显示基线、统计、特性评估、性能增强、排除项和待复核项。需从缺失数据中补齐的结论须记录实际来源。
 
 日报可以额外记录 `baseline.report_timezone`、`cutoff_utc_exclusive`、`ascend_main_sha`、`ascend_main_commit_time`、`paired_vllm_sha` 和 `paired_vllm_commit_time`。企业或用户指定环境也可在基线说明中写明实际依赖。完成 Git 祖先关系核对后，可在相应的 vLLM 特性 PR 上记录布尔字段 `paired_vllm_contains_merge_commit`。等价实现的支持结论继续在特性评估中记录。
+
+## 特性 PR 分级汇总
+
+每个 `feature` 类 PR 必须包含 PR 级 `adaptation` 对象，字段为 `grade` 和非空 `reason`。`grade` 可用「无需适配」「低难度」「中难度」「高难度」「无法适配（原实现）」「待复核」。分级口径见 [Ascend 评估规则](ascend-assessment.md)。`reason` 简述完整能力的主要改造点、已有等价能力范围、镜像/芯片限制或证据缺口。非特性 PR 不参与此表；同一 PR 有多个特性时合并为一行并说明混合能力范围。生成脚本在「特性与 Ascend 评估」末尾输出按等级排列的汇总表及 PR 数量，重新生成日报会保留这一部分。

@@ -427,6 +427,57 @@ KV cache sharding 的 prefill ranks 可把自己的页写到共享 File L3，新
 - 证据。[上游实现](<https://github.com/sgl-project/sglang/pull/54995/files>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/e4580829dd97eaa587af00172a367cec52e00606>)
 
 
+### 特性 PR 适配分级汇总
+
+以下按本报告的历史 Ascend 基线评估，每个特性 PR 一行。分级来自本节证据的静态分析，不代表目标环境实测；混合 PR 按接通完整能力所需的最高难度归级，单独可复用的部分在表中说明。
+
+“无需适配”表示已有同类能力可复用，仍须核对模型、芯片、镜像和配置；“低难度”主要涉及上游版本同步、配置及设备无关接口；“中难度”涉及局部接口、元数据、权重格式或已有 NPU 路径的对接；“高难度”涉及算子、执行器、分布式通信、内存生命周期或缺失模型/管线的较大改造。“无法适配（原实现）”限于绑定其他设备后端的原实现，同类能力可另行设计 NPU 方案；缺少模型或管线不能单独作为无法适配的依据。“待复核”表示现有证据不足以判断难度。低难度项仍需升级或回移，不能视为报告日基线已支持。
+
+| 特性 PR | 特性 | 适配等级 | 主要依据与边界 |
+| --- | --- | --- | --- |
+| [sgl-project/sglang#44851](https://github.com/sgl-project/sglang/pull/44851) | Gemma4 无视觉和音频塔的文本服务 | 无需适配 | 已有 Gemma4 塔标记及 language-model-only/StageMissingLayer；按模型变体核对 tokenizer 并拒绝媒体请求。 |
+| [sgl-project/sglang#41567](https://github.com/sgl-project/sglang/pull/41567) | Ascend 多模态 embedding 跨实例缓存 | 无需适配 | 已有 ECMooncakeConnector 和 ECMemcacheConnector，可跨实例复用 encoder 输出；核对模型键、地址及设备同步。 |
+| [vllm-project/vllm#68577](https://github.com/vllm-project/vllm/pull/68577) | Nomic BERT embedding 模型 LoRA | 低难度 | 同步 Nomic BERT 模型级 LoRA 标记与 packed 映射，复用现有注册和 NPU LoRA，验证 pooling 输出。 |
+| [vllm-project/vllm#71279](https://github.com/vllm-project/vllm/pull/71279) | Rust Messages 接入分离式推理传输参数 | 低难度 | 同步 Rust Messages #64998 及传输字段，验证与目标 P/D/EC connector 的协议兼容。 |
+| [vllm-project/vllm#71596](https://github.com/vllm-project/vllm/pull/71596) | Rust 前端导出 KVCR 存储层指标 | 低难度 | 同步 Rust KVCR telemetry 注册、labels 和采样时序；仅在实际启用兼容 KVCR tier 时生效。 |
+| [vllm-project/vllm#67704](https://github.com/vllm-project/vllm/pull/67704) | ROCm MTP draft 本地 argmax | 中难度 | 复用 NPU GLM/DeepSeek drafter，对齐 TP 本地 argmax、tie-break 和全局 winner 归并。 |
+| [vllm-project/vllm#70941](https://github.com/vllm-project/vllm/pull/70941) | Mooncake 混合缓存的 Mamba 检查点回退 | 中难度 | 同时适配检查点回退与默认关闭的 #71513，核对 Mamba 对齐块、strict/conditional P/D 路由。 |
+| [vllm-project/vllm#71179](https://github.com/vllm-project/vllm/pull/71179) | CPU KV resident 与 retained gauges | 中难度 | 在实际 CPU/NPU offload manager 同步 gauges 和 eviction 触发，区分 lease、active pin 与 resident，依赖 #70151。 |
+| [vllm-project/vllm#67535](https://github.com/vllm-project/vllm/pull/67535) | KV tiering 同步查询指标 | 中难度 | 按实际 TieringOffloadingSpec/AscendStore 同步查询边界统计，补指标并核对旧面板语义。 |
+| [vllm-project/vllm#71535](https://github.com/vllm-project/vllm/pull/71535) | DiffusionGemma 设备端归一化 | 中难度 | 复用 Gemma4 归一化基础，先确认 NPU DiffusionGemma runner，再对齐视觉 patch、图执行和 pixel dtype。 |
+| [sgl-project/sglang#46470](https://github.com/sgl-project/sglang/pull/46470) | weight-cache daemon 协议版本握手 | 中难度 | 在 vLLM preload daemon/loader 协议加入版本握手，定义升级、错误、重启和回退行为。 |
+| [sgl-project/sglang#53825](https://github.com/sgl-project/sglang/pull/53825) | P/D route 协商后端和 wire version | 中难度 | 在 Mooncake 控制面定义 backend/wire version 协商、兼容区间和错误传播；本 PR 尚未切换数据帧。 |
+| [vllm-project/vllm#71226](https://github.com/vllm-project/vllm/pull/71226) | Muse Spark online expert 与 MegaMoE 混合分派 | 高难度 | 需将 online scale 资格与 CANN MegaMoE/普通 kernel 分派对齐，不能直接沿用 NVFP4/TRTLLM。 |
+| [vllm-project/vllm#69998](https://github.com/vllm-project/vllm/pull/69998) | Kimi K3.1 低延迟 TP8/DCP8/DCP16 解码 | 高难度 | 已有专用镜像模型部署，低延迟 TP8/DCP8/DCP16 仍需匹配 NPU DSA/KDA/MoE 与 decode 聚合拓扑。 |
+| [vllm-project/vllm#63729](https://github.com/vllm-project/vllm/pull/63729) | ROCm Muse Spark 的 FP8/BF16 EPLB | 高难度 | 需先确认 Muse Spark NPU 基座，再对接 EPLB redundant expert、量化权重 staging 和专家迁移。 |
+| [vllm-project/vllm#57968](https://github.com/vllm-project/vllm/pull/57968) | 路由专家记录的共享对象存储 | 高难度 | 复用捕获 hook 后仍需对齐 aux-output 对象存储、span/布局、cache_salt 隔离、过期与取消生命周期。 |
+| [vllm-project/vllm#67585](https://github.com/vllm-project/vllm/pull/67585) | Alpamayo 2 Edge 文本推理 | 高难度 | 配套未注册 Alpamayo2Edge，需补模型、Cosmos3-Edge 视觉/文本、权重映射、attention 与停止标记。 |
+| [vllm-project/vllm#69369](https://github.com/vllm-project/vllm/pull/69369) | NIXL push 扩展混合缓存 PP 与同尺寸 DCP | 高难度 | 重接 NIXL push 的 PP stage 布局与 SSM 状态传输；SSM-only/异构 DCP 仍受限，不能泛化任意组合。 |
+| [sgl-project/sglang#53168](https://github.com/sgl-project/sglang/pull/53168) | 不建 KV cache 的单次 prefill 层栈接口 | 高难度 | 需新增适合 vLLM/NPU runner 的单次 prefill 层栈接口，保证无 paged KV 且模型层不依赖 decode 状态。 |
+| [sgl-project/sglang#52162](https://github.com/sgl-project/sglang/pull/52162) | FLUX.3 支持 diffusers 格式 LoRA | 高难度 | 需先有 Ascend FLUX.3 Diffusion 管线，再移植 diffusers LoRA 的 QKV/MLP adapter 命名与加载。 |
+| [sgl-project/sglang#43947](https://github.com/sgl-project/sglang/pull/43947) | sglang-miles routed experts 的 zstd 响应 | 高难度 | 需对齐 routed-expert aux-output 和 zstd HTTP 客户端，覆盖路由顺序、响应编码默认值与 replay 性能。 |
+| [sgl-project/sglang#36153](https://github.com/sgl-project/sglang/pull/36153) | Intel CPU Ulysses SP 打包 QKV | 高难度 | 不能复用 CPU kernel/SHM，需将 packed QKV、group-aware 通信映射到 NPU 内存与 HCCL。 |
+| [sgl-project/sglang#32602](https://github.com/sgl-project/sglang/pull/32602) | Ascend 在线 W4A4 MXFP4 MoE | 高难度 | 预量化 W4A4 已有基础，在线转换仍需 loader、W13/W2 分片完成标记、NPU 格式转换及峰值内存管理。 |
+| [sgl-project/sglang#52462](https://github.com/sgl-project/sglang/pull/52462) | 分片 KV 的 HiCache File L3 | 高难度 | 需重接共享单文件 key、page ownership、rank 迁移/重启、并发写和原子恢复语义。 |
+| [sgl-project/sglang#48390](https://github.com/sgl-project/sglang/pull/48390) | Ling3/Bailing MoE 的原生 TP-only FP8 | 高难度 | 已有 Bailing MoE 基础，Ling3 checkpoint 仍需对齐 clamp、TP 重新量化、per-rank scale 与 shared-expert partial-K。 |
+| [sgl-project/sglang#53351](https://github.com/sgl-project/sglang/pull/53351) | Intel AMX AutoRound W8A16 与 W4/W8/W16 混合 | 高难度 | AMX kernel 不可直接复用，需对齐 AutoRound checkpoint、逐层混合 dispatch、packed scale/bias 与原 dtype。 |
+| [sgl-project/sglang#47279](https://github.com/sgl-project/sglang/pull/47279) | Nemotron Bolt E4B 的 BF16 GGUF DFlash drafter | 高难度 | 需补齐 NPU GGUF 配置/权重兼容和 DFlash draft 路径，核对 target/draft attention 与滑窗。 |
+| [sgl-project/sglang#54803](https://github.com/sgl-project/sglang/pull/54803) | Qwen-Image 2.1 TP 的参考图 VAE 缓存 | 高难度 | 需先具备 Ascend Qwen-Image TP VAE 管线，再实现一致缓存键、rank 协商及 reference-image 回退。 |
+| [sgl-project/sglang#54909](https://github.com/sgl-project/sglang/pull/54909) | HiDream-O1 图像 denoising 图重放 | 高难度 | 需先补 HiDream-O1 Diffusion 管线，再实现 ACL Graph、live conditioning、position grid 与 shape 缓存。 |
+| [sgl-project/sglang#51578](https://github.com/sgl-project/sglang/pull/51578) | RL 权重更新接受预量化 MXFP8 experts | 高难度 | 将预量化 MXFP8 expert 更新接入 NPU loader/graph，保证 weight/scale 原子一致及 TP/shared-expert 切分。 |
+| [sgl-project/sglang#54995](https://github.com/sgl-project/sglang/pull/54995) | SANA-WM 相机条件 Stage 1 图重放 | 高难度 | 需先有 SANA-WM 运行时，再对接相机条件图回放，保证 rays/Plücker embedding 不跨请求误复用。 |
+| [vllm-project/vllm#67392](https://github.com/vllm-project/vllm/pull/67392) | Muse Spark PTPC FP8 可选 AITER experts | 无法适配（原实现） | 原 Muse Spark PTPC FP8 experts 绑定 AMD AITER；NPU 需另选兼容量化格式与专家 kernel。 |
+| [vllm-project/vllm#67891](https://github.com/vllm-project/vllm/pull/67891) | Intel XPU block FP8 的 W8A8/W8A16 选择 | 无法适配（原实现） | 原 W8A8/W8A16 选择绑定 Xe3p/XPU kernel；NPU 应依自身 FP8 硬件矩阵和 fallback 格式实现。 |
+| [vllm-project/vllm#71023](https://github.com/vllm-project/vllm/pull/71023) | FlashInfer CAKE attention backend | 无法适配（原实现） | 原 CAKE backend 绑定 NVIDIA FlashInfer 及 NVFP4 KV 构建；NPU 需独立 attention 实现。 |
+| [vllm-project/vllm#69179](https://github.com/vllm-project/vllm/pull/69179) | AMD AITER W4A16 支持 MiniMax MXFP4 checkpoint | 无法适配（原实现） | 原 Quark MXFP4/AITER 路径绑定 AMD；NPU MiniMax 需另核对模型版本、interleave、router 和 scale。 |
+| [sgl-project/sglang#34302](https://github.com/sgl-project/sglang/pull/34302) | dense linear 在线 NVFP4 | 无法适配（原实现） | 原 NVFP4 epilogue 绑定 NVIDIA FlashInfer SM10X；NPU MXFP4 布局与 scale 不等价，需另设量化方案。 |
+| [sgl-project/sglang#47588](https://github.com/sgl-project/sglang/pull/47588) | T-HEAD SAIL DeepGEMM GEMM/MoE 后端 | 无法适配（原实现） | 原 DeepGEMM backend 绑定 T-HEAD SAIL PPU 的 grouped-GEMM、布局和调优接口，不能在 NPU 执行。 |
+| [sgl-project/sglang#50651](https://github.com/sgl-project/sglang/pull/50651) | DeepSeek-V4.1 ratio-1/2 index top-k 支持 FlashInfer | 无法适配（原实现） | 原 top-k backend 依赖 FlashInfer；NPU 需另用 CANN 索引算子，并核对 ratio、tie-break、压缩与页表。 |
+| [vllm-project/vllm#71389](https://github.com/vllm-project/vllm/pull/71389) | EmbeddingGemma2 设备端归一化 | 待复核 | 模型已注册，但 NPU 完整 EmbeddingGemma2 执行及归一化路径缺直接依据，需先确认可部署性与 tensor/dtype 契约。 |
+| [vllm-project/vllm#71333](https://github.com/vllm-project/vllm/pull/71333) | Nemotron Shortcut 批次分片采样 | 待复核 | 模型和 MTP 注册不能证明 NPU 可部署；先核实 Nemotron Shortcut 主/草稿执行路径，再评估分片 logits 与归并。 |
+
+共 **40 个特性 PR**：无需适配 **2** 个、低难度 **3** 个、中难度 **7** 个、高难度 **19** 个、无法适配（原实现） **7** 个、待复核 **2** 个。
+
 ## 性能增强
 
 | PR | 分类 | 理由 |
