@@ -41,3 +41,9 @@
 ## 特性 PR 分级汇总
 
 每个 `feature` 类 PR 必须包含 PR 级 `adaptation` 对象，字段为 `grade` 和非空 `reason`。`grade` 可用「无需适配」「低难度」「中难度」「高难度」「无法适配（原实现）」「待复核」。分级口径见 [Ascend 评估规则](ascend-assessment.md)。`reason` 简述完整能力的主要改造点、已有等价能力范围、镜像/芯片限制或证据缺口。非特性 PR 不参与此表；同一 PR 有多个特性时合并为一行并说明混合能力范围。生成脚本在「特性与 Ascend 评估」末尾输出按等级排列的汇总表及 PR 数量，重新生成日报会保留这一部分。
+
+## 更换基线的独立重评
+
+指定最新代码或其他环境重评时，保留原报告，独立固定本次 Ascend/配套 vLLM SHA。可在 `analysis.json` 指定非空 `report_title`，以及 `baseline.assessment_mode`、`baseline.baseline_observed_at_utc`，明确统计日期与评估日期不同。复用采集证据时，`capture.json` 的 `diff_path` 可相对引用原归档，但须校验文件完整性并说明复用来源。
+
+可选 `baseline_comparison` 为列表，覆盖全部特性 PR，每项包含 `repo`、`number`、`old_grade`、`new_grade`；`new_grade` 必须与当前 PR 的 `adaptation.grade` 一致。生成器只在「相对原报告的分级变化」表中列出等级变化项。逐 PR 可保留 `previous_baseline_assessment` 记录原支持状态、接入判断与分级，便于复核。无此字段时按普通日报生成。

@@ -82,6 +82,25 @@ def validate(capture, analysis):
         reviewed[key] = row
     if captured.keys() != reviewed.keys():
         raise ValueError(f"missing PR assessments: {sorted(captured.keys() - reviewed.keys())}")
+    if "report_title" in analysis:
+        require_text(analysis, "report_title")
+    if "baseline_comparison" in analysis:
+        comparisons = analysis["baseline_comparison"]
+        if not isinstance(comparisons, list):
+            raise ValueError("baseline_comparison must be a list")
+        compared = set()
+        for item in comparisons:
+            key = (item["repo"], item["number"])
+            if key in compared or key not in reviewed or reviewed[key]["category"] != "feature":
+                raise ValueError(f"invalid or duplicate baseline comparison: {key}")
+            if item.get("old_grade") not in ADAPTATION_GRADES:
+                raise ValueError(f"invalid old adaptation grade for {key}")
+            if item.get("new_grade") != reviewed[key]["adaptation"]["grade"]:
+                raise ValueError(f"comparison grade differs from assessment for {key}")
+            compared.add(key)
+        expected = {key for key, row in reviewed.items() if row["category"] == "feature"}
+        if compared != expected:
+            raise ValueError("baseline comparison must cover all feature PRs")
     return reviewed
 
 
@@ -94,7 +113,7 @@ def adaptation_summary(features):
     if not features:
         return lines + ["本次没有特性 PR 需要分级。"]
     lines += [
-        "以下按本报告的历史 Ascend 基线评估，每个特性 PR 一行。分级来自本节证据的静态分析，"
+        "以下按本报告指定的 Ascend 基线评估，每个特性 PR 一行。分级来自本节证据的静态分析，"
         "不代表目标环境实测；混合 PR 按接通完整能力所需的最高难度归级，单独可复用的部分在表中说明。", "",
         "“无需适配”表示已有同类能力可复用，仍须核对模型、芯片、镜像和配置；"
         "“低难度”主要涉及上游版本同步、配置及设备无关接口；"
@@ -126,8 +145,9 @@ def render(capture, analysis):
     date_range = capture["first_date"]
     if capture["last_date"] != date_range:
         date_range += " 至 " + capture["last_date"]
+    title = analysis.get("report_title", f"上游推理特性日报 · {date_range}")
     lines = [
-        f"# 上游推理特性日报 · {date_range}", "",
+        f"# {title}", "",
         f"统计时区为 `{capture['timezone']}`。GitHub 合入时间窗口为 "
         f"`[{capture['utc_start']}, {capture['utc_end_exclusive']})`（UTC）。", "",
         require_text(analysis["baseline"], "description"), "",
@@ -162,6 +182,20 @@ def render(capture, analysis):
             lines += ["", f"- {repo['repo']} 的查询失败。{repo['error']}"]
     if analysis.get("highlights"):
         lines += ["", "## 适配优先项", ""] + [f"- {item}" for item in analysis["highlights"]]
+    changes = [item for item in analysis.get("baseline_comparison", [])
+               if item["old_grade"] != item["new_grade"]]
+    if changes:
+        lines += ["", "## 相对原报告的分级变化", "",
+                  "仅列出适配等级变化；未列出的项目仍按下文最新基线结论评估。", "",
+                  "| 特性 PR | 特性 | 原分级 | 本次分级 |",
+                  "| --- | --- | --- | --- |"]
+        for item in changes:
+            key = (item["repo"], item["number"])
+            pr = next(pr for pr, _ in features if (pr["repo"], pr["number"]) == key)
+            ident = f"[{pr['repo']}#{pr['number']}]({pr['url']})"
+            names = "；".join(f["name"] for f in reviewed[key]["features"])
+            cols = [ident, names, item["old_grade"], item["new_grade"]]
+            lines.append("| " + " | ".join(map(cell, cols)) + " |")
     lines += ["", "## 特性与 Ascend 评估", ""]
     if not features:
         lines.append("在本次已审查范围内没有确认的特性。")
