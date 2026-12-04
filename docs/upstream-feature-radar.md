@@ -13,7 +13,7 @@
 
 默认统计北京时间昨天的完整自然日，按 GitHub 的实际合入时间 `merged_at` 归属日期。采集范围包括 `vllm-project/vllm` 和 `sgl-project/sglang` 的所有目标分支。可以指定日期或日期区间，也可以提供其他 GitHub 仓库。
 
-若报告用于部署或适配决策，在提示词中给出目标 vLLM-Ascend 的 tag 或 commit、配套 vLLM 版本、Ascend 芯片型号，以及 CANN、PyTorch 和 torch_npu 版本。环境未指定时，Skill 以运行当天 GitHub 标记为 Latest 的 vLLM-Ascend 正式版及配套 vLLM 为静态评估基线。补跑历史日期时，报告同时记录 PR 的统计日期和实际采用的评估基线。
+每份日报默认使用统计日结束前官方 vLLM-Ascend `main` 上的最后一个提交。配套 vLLM SHA 从同一个 Ascend 提交的 `.github/vllm-main-verified.commit` 读取。补跑历史日期时重建当日快照，日期区间按日评估。若报告用于具体部署，也可以指定目标 tag 或 commit、配套 vLLM 版本、Ascend 芯片、CANN、PyTorch 和 torch_npu。
 
 ## 采集与分类
 
@@ -23,7 +23,7 @@ Codex 阅读实现和测试，依据实际能力变化进行分类。标题和�
 
 ## Ascend 评估
 
-对 vLLM PR，先检查配套 vLLM 是否包含合入提交或等价补丁，再追踪特性实际是否经过 Ascend 替换的模型、worker、attention、量化、通信或图执行路径。对 SGLang PR，先找 vLLM-Ascend 已有的等价能力，再分析跨框架接入所需的接口、算子、数据布局和硬件条件。
+对 vLLM PR，先用提交祖先关系核对当日配套 vLLM 是否包含该 PR，并检查 Ascend 是否已有等价补丁，再追踪模型、worker、attention、量化、通信或图执行路径。对 SGLang PR，在当日 Ascend 和配套 vLLM 源码中查找等价能力，再分析跨框架接入所需的接口、算子、数据布局和硬件条件。
 
 | 日报字段 | 怎样使用 |
 | --- | --- |
@@ -31,7 +31,7 @@ Codex 阅读实现和测试，依据实际能力变化进行分类。标题和�
 | 接入判断 | 判断是使用已有能力、随上游版本接入、进行小范围适配或较大改造，还是受基线或证据限制。 |
 | 验证程度 | 区分静态分析、已有测试证据和目标环境实测。上游 GPU CI 或 SGLang NPU 结果可作为移植线索。 |
 
-以 2026 年 11 月 30 日的日报为例，SGLang 新增 GLM-5.3-Flash 的 RoPE0 C8 KV cache 路径，而当时选用的 vLLM-Ascend v0.30.0 已有等价能力。日报引用了该正式版发布说明和 SFA 后端源码，并列出需要按芯片和 checkpoint 验证的条件。[日报示例](../reports/2026-11-30/report.md) · [Ascend 评估规则](../.agents/skills/upstream-feature-radar/references/ascend-assessment.md)
+以 2026 年 11 月 30 日的日报为例，报告从当天的 Ascend `main` 快照核对 GLM-5.3-Flash RoPE0 C8 KV cache，并列出需要按芯片和 checkpoint 验证的条件。代码证据链接固定到该日快照，便于复查。[日报示例](../reports/2026-11-30/report.md) · [Ascend 评估规则](../.agents/skills/upstream-feature-radar/references/ascend-assessment.md)
 
 ## 本地文件与复查
 

@@ -2,13 +2,14 @@
 
 统计时区为 `Asia/Shanghai`。GitHub 合入时间窗口为 `[2026-12-01T16:00:00Z, 2026-12-02T16:00:00Z)`（UTC）。
 
-采用截至 2026-12-03 GitHub 标记为 Latest 的正式版 vLLM-Ascend `v0.30.0`（`c09d3e20b9c45c80b34ae3781440d90904a44023`），配套 vLLM `v0.30.0`（`ced6857afa0ea7b2e3f0846a62e1394e90f15607`）。版本依赖为 CANN 9.2.1、PyTorch 2.10.0 和 torch_npu 2.10.0.post7。用户实际硬件与部署设置未指定，本次结论为静态判断；已有官方部署证据注明具体范围。
+以北京时间 2026-12-02 结束前 vLLM-Ascend 官方 `main` 第一父链的最后一个提交为基线。Ascend SHA 为 `b55f6b05f3313d2c5c54ab01df2d7e11632ceee7`（北京时间 22:54:59），按该快照的 `.github/vllm-main-verified.commit` 固定 vLLM `c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15`。快照依赖 PyTorch 2.10.0、torch_npu 2.10.0.post7、Transformers 5.19.0，910B 默认 Dockerfile 的 CANN 镜像为 `9.3.0_20261128161700-910b-ubuntu22.04-py3.12`。模型指南的专用镜像在相关条目单独标明。用户硬件未知，结论来自固定源码、文档和现有测试代码的静态复核。
 
-[Ascend 正式版发布说明](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)、[Ascend 运行时依赖](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/requirements.txt>)、[配套 vLLM 版本](<https://github.com/vllm-project/vllm/releases/tag/v0.30.0>)
+[当日 vLLM-Ascend main 提交](<https://github.com/vllm-project/vllm-ascend/commit/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)、[当日 CI 固定的配套 vLLM](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/.github/vllm-main-verified.commit>)、[配套 vLLM 提交](<https://github.com/vllm-project/vllm/commit/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15>)、[当日 Ascend 运行依赖](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/requirements.txt>)、[当日 910B 默认 Dockerfile](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/Dockerfile>)、[vLLM-Ascend 官方版本策略](<https://docs.vllm.ai/projects/ascend/en/latest/community/versioning_policy.html>)
 
 - vLLM 83 个 PR 全部合入 main。SGLang 124 个 PR 包括 main 122 个、sglang-miles 2 个。两个仓库均按北京时间上下半天核对 GitHub 计数。
 - 全部 207 个 PR 已覆盖。113 项使用 GitHub PR diff，93 项用官方 Git 历史对首父提交的差异补充，SGLang #54629 的合入提交与首父提交的树相同。捕获清单记录差异来源和合入 SHA。
 - 统计口径计入新增运行模式、设备支持、前端与工程能力。仅改进现有路径的性能单列；仅更新 recipe、文档或测试归为维护。
+- 配套提交祖先核对覆盖 19 个 vLLM 特性 PR，原合入提交均未进入当日 CI 配套 vLLM。每项仍按当日 Ascend 或配套 vLLM 中可核实的等价能力判定。
 
 | 仓库 | 查询状态 | 合入 | 差异可读 | 元数据缺失 | 特性 | 性能增强 | 修复 | 维护 | 重构 | 移除 | 待复核 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -17,11 +18,11 @@
 
 ## 适配优先项
 
-- 已有正式版路径。DeepSeek-V4.1-Flash 在 Ascend 950DT 可按官方指南使用 Memcache DRAM KV Pool，采用 bulk 模式。SGLang HiCache L2 的内存布局与 DSpark 组合需独立验证。[SGLang #53204](https://github.com/sgl-project/sglang/pull/53204) · [Ascend 950DT 指南](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1618)
-- 可用配套 vLLM 的现有接口。Cohere `/v2/embed` 已在正式版 vLLM v0.30.0 注册；实际模态与输出格式取决于所部署的 Ascend embedding 模型。[SGLang #48033](https://github.com/sgl-project/sglang/pull/48033) · [配套 vLLM API](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/pooling/embed/api_router.py#L47)
-- 优先验证新接口和 KV 接入。Responses `min_tokens` 适合随配套上游版本同步；CPU KV 保留租约和混合模型 lazy offload 细粒度命中需要核对 Ascend manager 和缓存布局。[vLLM #71191](https://github.com/vllm-project/vllm/pull/71191) · [vLLM #70151](https://github.com/vllm-project/vllm/pull/70151) · [vLLM #71032](https://github.com/vllm-project/vllm/pull/71032)
-- 重点跟踪 NPU 跨框架特性。GLM-5.3-Flash 的量化 KPool 是索引缓存，不应与正式版已有的 C8 主 KV 混用证据；MoE 多 A2A 共享专家融合要对照 Ascend 自身通信与槽映射。[SGLang #53662](https://github.com/sgl-project/sglang/pull/53662) · [SGLang #49341](https://github.com/sgl-project/sglang/pull/49341)
-- 性能改进单列。Qwen3.8-Flash-Next QSA prefill 在 Ascend 上按 TP 分摊 Indexer 和稀疏 attention，适合对照目标 QSA/TP 实现做基准。[SGLang #52834](https://github.com/sgl-project/sglang/pull/52834)
+- Step-5 的 reasoning 和 tool parser 已在当日配套 vLLM 注册，Ascend 指南给出启用它们的 950DT 启动参数。Cohere /v2/embed 也已在配套代码注册。 [SGLang #54036](https://github.com/sgl-project/sglang/pull/54036) · [SGLang #48033](https://github.com/sgl-project/sglang/pull/48033)
+- GLM-5.3-Flash 的 KPool 已具备 INT8/FP8 索引缓存，FP8 Lightning Indexer KV 明确不支持 offload。 [SGLang #53662](https://github.com/sgl-project/sglang/pull/53662)
+- DeepSeek-V4.1-Flash 可参考 950DT Memcache DRAM KV Pool 路径。AscendStore 与 PCP 已可组合，SGLang Mooncake 外链的分片契约仍需单独适配。 [SGLang #53204](https://github.com/sgl-project/sglang/pull/53204) · [SGLang #53588](https://github.com/sgl-project/sglang/pull/53588)
+- Responses min_tokens、CPU KV 保留租约和混合模型的细粒度命中尚未进入当日配套。Rust 原生 Messages 路由仍处于占位状态。 [vLLM #71191](https://github.com/vllm-project/vllm/pull/71191) · [vLLM #70151](https://github.com/vllm-project/vllm/pull/70151) · [vLLM #71032](https://github.com/vllm-project/vllm/pull/71032) · [vLLM #64998](https://github.com/vllm-project/vllm/pull/64998)
+- SGLang Qwen3.8-Flash-Next QSA prefill 的 Ascend TP 性能改动单列。 [SGLang #52834](https://github.com/sgl-project/sglang/pull/52834)
 
 ## 特性与 Ascend 评估
 
@@ -29,71 +30,71 @@
 
 请求可以用 cpu.retain/cpu.release 提示 CPU tier 尽力延迟淘汰指定 KV。
 
-**未发现支持 · 小范围适配 · 静态分析**。上游在 CPU primary 和 tiering manager 处理租约。Ascend Simple offload 拥有独立 worker 和缓存管理，需确认目标 manager 能否沿用。
+**未发现支持 · 小范围适配 · 静态分析**。当日上游 CPU manager 没有此次引入的保留租约。Ascend 采用原生 OffloadingConnector 和自身 CPU/NPU 复制后端，接入时需确认实际选用的 manager 以及租约处理路径。
 
 - 依赖或阻塞。需要 ReqContext.kv_hints、租约到期与内存压力下的行为约定。
 - 下一步。制造同一前缀的两次请求和内存挤压，测试续租、释放和逐出。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/70151>)、[Ascend Simple CPU offload](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/simple>)、[配套 vLLM CPU KV manager](<https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/v1/kv_offload/cpu/manager.py>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/70151/files>)、[Ascend 原生 KV 连接器](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/native/offloading_connector.py>)、[配套 CPU KV 管理器](<https://github.com/vllm-project/vllm/blob/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/vllm/v1/kv_offload/cpu/manager.py>)、[上游变更](<https://github.com/vllm-project/vllm/pull/70151>)、[Ascend 原生 CPU/NPU KV 卸载](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/native>)
 
 ### XPU NIXL 的 UCX ze_ipc 传输 · [vllm-project/vllm#60025](https://github.com/vllm-project/vllm/pull/60025)
 
 Intel XPU 的 P/D NIXL KV 传输可使用 UCX Level Zero IPC。
 
-**未发现支持 · 目标基线不可用 · 静态分析**。该传输依赖 Intel Level Zero IPC。Ascend 正式版已有自己的 Mooncake 等 KV 传输路径。
+**未发现支持 · 目标基线不可用 · 静态分析**。该传输依赖 Intel Level Zero IPC。当日 Ascend main 已有自己的 Mooncake 等 KV 传输路径。
 
 - 依赖或阻塞。ze_ipc 及对应 UCX 构建针对 XPU。
 - 下一步。在需要同类 P/D 时，用 Ascend Mooncake 验证同机到跨机的 KV 命中与回退。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/60025>)、[Ascend P/D 传输](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/connector.py>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/60025/files>)、[上游变更](<https://github.com/vllm-project/vllm/pull/60025>)、[Ascend P/D 传输](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/connector.py>)
 
 ### CPU encoder 缓存事件 · [vllm-project/vllm#70932](https://github.com/vllm-project/vllm/pull/70932)
 
 ECCPUConnector 在 CPU encoder 缓存就绪和逐出时发布 ECStored/ECRemoved。
 
-**未发现支持 · 小范围适配 · 静态分析**。Ascend 的 ECMemcacheConnector 是一条独立实现。可借用事件格式和完成时机，目标版本未发现对应的 CPU EC 事件。
+**部分支持 · 小范围适配 · 静态分析**。当日 Ascend 有 AscendECCPUConnector 和独立的 ECMemcacheConnector。固定配套未合入此次 CPU EC 事件，现有缓存实现只提供接入基础。
 
 - 依赖或阻塞。依赖上游 EC event stream #67030；异步保存失败不得先发布缓存命中。
 - 下一步。验证一次成功写入、失败写入和 FIFO 逐出，观察三组事件。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/70932>)、[Ascend EC connector](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/distributed/ec_transfer/ec_memcache_connector.py>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/70932/files>)、[Ascend CPU EC connector](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/distributed/ec_transfer/ec_connector/cpu/connector.py>)、[上游变更](<https://github.com/vllm-project/vllm/pull/70932>)、[Ascend EC connector](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/distributed/ec_transfer/ec_memcache_connector.py>)
 
 ### Reflection Beam LoRA · [vllm-project/vllm#65764](https://github.com/vllm-project/vllm/pull/65764)
 
 为 Reflection Beam 的 NVIDIA 和 ROCm 实现添加模型级 LoRA，调整绕过 adapter 的融合路径。
 
-**未发现支持 · 较大改造 · 静态分析**。Ascend 有 Punica LoRA 后端；目标 v0.30.0 的支持矩阵未见该模型的部署条目，需先解决 Beam 基座接入。
+**部分支持 · 小范围适配 · 静态分析**。当日配套 vLLM 已注册 BeamForCausalLM，Ascend 有 Punica LoRA 后端。目标支持矩阵缺少该模型的部署条目，仍需确认 Beam NPU 基座和 LoRA 权重映射。
 
 - 依赖或阻塞。核对 qkv/门控投影的权重映射、融合路径和模型在目标 NPU 上的可运行性。
 - 下一步。先跑 Beam 基准 BF16，再比较加载与卸载一个 adapter 前后的 logits。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/65764>)、[Ascend LoRA](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/lora>)、[目标模型矩阵](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/user_guide/support_matrix/supported_models.md>)、[目标配套模型注册表](<https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/model_executor/models/registry.py>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/65764/files>)、[配套 Beam 模型注册](<https://github.com/vllm-project/vllm/blob/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/vllm/model_executor/models/registry.py>)、[Ascend LoRA](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/lora>)、[上游变更](<https://github.com/vllm-project/vllm/pull/65764>)、[目标模型矩阵](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/docs/source/user_guide/support_matrix/supported_models.md>)
 
 ### Responses API 最小生成长度 · [vllm-project/vllm#71191](https://github.com/vllm-project/vllm/pull/71191)
 
 Python /v1/responses 将 min_tokens 传入采样参数。
 
-**未发现支持 · 随上游版本接入 · 静态分析**。改动集中在 Responses protocol 和参数转换。目标配套 vLLM v0.30.0 的协议未声明 min_tokens，可以随配套 vLLM 同步。
+**未发现支持 · 随上游版本接入 · 静态分析**。改动集中在 Responses protocol 和参数转换。目标配套 vLLM 固定提交的协议未声明 min_tokens，可以随配套 vLLM 同步。
 
 - 依赖或阻塞。需要同步协议字段和采样转换，核对 tokenizer 和 stop 行为。
 - 下一步。用易早停请求分别验证 min_tokens=0 与 min_tokens>0，覆盖 streaming。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/71191>)、[目标 Responses protocol](<https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/openai/responses/protocol.py>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/71191/files>)、[上游变更](<https://github.com/vllm-project/vllm/pull/71191>)、[目标 Responses protocol](<https://github.com/vllm-project/vllm/blob/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/vllm/entrypoints/openai/responses/protocol.py>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 ### Rust 前端兼容 Messages API · [vllm-project/vllm#64998](https://github.com/vllm-project/vllm/pull/64998)
 
 Rust 前端新增 /v1/messages 与 /v1/messages/count_tokens，支持流式和非流式。
 
-**无法确认 · 随上游版本接入 · 静态分析**。共享 lowering 和渲染由 Rust frontend 实现。可随新版前端接入，Ascend worker 组合要验证。
+**未发现支持 · 随上游版本接入 · 静态分析**。当日配套 Rust 原生入口将 /v1/messages 和 /v1/messages/count_tokens 路由接到 not_supported。本次 PR 的原生 lowering 与渲染需同步上游，再接入目标 NPU worker。
 
 - 依赖或阻塞。需确认 Rust 前端和目标 NPU Python worker 的协议兼容。
 - 下一步。用同一目标模型跑 count_tokens、普通消息和流式工具调用。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/64998>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/64998/files>)、[Rust 路由与占位处理](<https://github.com/vllm-project/vllm/blob/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/rust/src/server/src/routes.rs>)、[上游变更](<https://github.com/vllm-project/vllm/pull/64998>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 ### PaddleOCR-VL 语言及视觉 LoRA · [vllm-project/vllm#70955](https://github.com/vllm-project/vllm/pull/70955)
 
 增加 SupportsLoRA，并连接语言层、SigLIP 视觉塔和 mlp_AR projector 的 PEFT adapter。
 
-**未发现支持 · 目标基线不可用 · 静态分析**。vLLM-Ascend v0.30.0 模型文档已将 PaddleOCR-VL 标记为停止支持。上游新 LoRA 接口不足以恢复该模型及适配器的目标部署。
+**未发现支持 · 目标基线不可用 · 静态分析**。当日 Ascend main 的 PaddleOCR-VL 指南仍标明从 v0.30.0 开始停止支持。配套上游也尚未纳入此次的语言和视觉 LoRA 接口。
 
 - 依赖或阻塞。需要选择仍支持基座模型的 Ascend 版本或维护独立适配，并提供目标 LoRA 测试。
 - 下一步。在确有部署需求时，先选定维护中的基座路径，分别验证语言、视觉和 projector adapter。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/70955>)、[目标 PaddleOCR-VL 说明](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/PaddleOCR-VL.md>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/70955/files>)、[当日 PaddleOCR-VL 指南](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/docs/source/tutorials/models/PaddleOCR-VL.md>)、[上游变更](<https://github.com/vllm-project/vllm/pull/70955>)
 
 ### LLaVA-NeXT 设备端归一化 · [vllm-project/vllm#70615](https://github.com/vllm-project/vllm/pull/70615)
 
@@ -103,7 +104,7 @@ LLaVA-NeXT 与视频变体传入 uint8 像素，以模型端执行 mm_device_do_
 
 - 依赖或阻塞。依赖通用设备归一化 #50411 及所用 LLaVA 模型路径。
 - 下一步。在目标 NPU 比较开关两种像素张量、对数概率和视频输出。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/70615>)、[Ascend runner](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/worker/model_runner_v1.py>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/70615/files>)、[上游变更](<https://github.com/vllm-project/vllm/pull/70615>)、[Ascend Model Runner V2](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/worker/v2/model_runner.py>)
 
 ### AutoRound MXFP8 IPC 预处理权重 · [vllm-project/vllm#71237](https://github.com/vllm-project/vllm/pull/71237)
 
@@ -113,17 +114,17 @@ INC MXFP8 scheme 将选中 kernel 的预处理权重能力接通 vLLM preload。
 
 - 依赖或阻塞。需要对齐 IPC 安装、scale 布局、量化方案和进程间内存生命周期。
 - 下一步。在有 MXFP8 支持的 NPU 上比较冷启动与预处理缓存重载的权重和 logits。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/71237>)、[目标量化实现](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/quantization>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/71237/files>)、[上游变更](<https://github.com/vllm-project/vllm/pull/71237>)、[目标量化实现](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/quantization>)
 
 ### 混合模型 lazy CPU KV 细粒度命中 · [vllm-project/vllm#71032](https://github.com/vllm-project/vllm/pull/71032)
 
 Lazy SimpleCPUOffloadConnector 可复用 Mamba align 混合前缀末尾的细粒度 CPU cache block。
 
-**部分支持 · 小范围适配 · 静态分析**。Ascend 提供 Mamba 前缀缓存和 Simple CPU offload 基础。需要核对目标 offload manager 与 MRV1/MRV2 的部分 hash 命中契约。
+**部分支持 · 小范围适配 · 静态分析**。当日 Ascend 有混合模型前缀缓存及原生 CPU/NPU KV offload。此次新增的混合缓存细粒度命中尚未纳入配套 vLLM，需核对实际 manager、混合模型状态块及 MRV2 的部分 hash 命中契约。
 
 - 依赖或阻塞。核对 Qwen3.5 等混合模型的 attention block、recurrent state 与 prefix_match_unit。
 - 下一步。复现边界跨 576 到 640 tokens 的前缀复用，验证命中计数和输出一致。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/71032>)、[Ascend Simple CPU offload](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/simple>)、[目标发布说明](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/71032/files>)、[Ascend 原生 KV 连接器](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/native/offloading_connector.py>)、[上游变更](<https://github.com/vllm-project/vllm/pull/71032>)、[Ascend 原生 CPU/NPU KV 卸载](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/native>)
 
 ### Rust Harmony parser 约束 gpt-oss 输出 · [vllm-project/vllm#71095](https://github.com/vllm-project/vllm/pull/71095)
 
@@ -133,17 +134,17 @@ Rust gpt-oss 经统一 parser 支持必选或指定工具约束，并把结构�
 
 - 依赖或阻塞。依赖配套 native Harmony renderer #71094，并注意 #71194 的约束校验。
 - 下一步。使用带 reasoning 的 gpt-oss 请求验证 tool_choice required 与 JSON schema。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/71095>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/71095/files>)、[上游变更](<https://github.com/vllm-project/vllm/pull/71095>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 ### SigLIP 设备端归一化 · [vllm-project/vllm#70985](https://github.com/vllm-project/vllm/pull/70985)
 
 把 SigLIP 与固定分辨率 SigLIP2 的图片归一化接入模型端，使用 uint8 输入。
 
-**部分支持 · 小范围适配 · 静态分析**。目标正式版已经提供 SigLIP2 部署路线，该变化扩展的是预处理路径。要确认上游共享实现与 Ascend 支持的 SigLIP 变体吻合。
+**部分支持 · 小范围适配 · 静态分析**。当日 Ascend 有 SigLIP2 部署指南。此次 PR 的 SigLIP 设备端归一化仍需同步配套 vLLM，并确认模型变体和预处理路径在 NPU 上重合。
 
 - 依赖或阻塞。依赖 #50411，核对有无目标模型覆盖和 NPU 图编译兼容。
 - 下一步。用固定分辨率图像比较 CPU 与 NPU 归一化的 embedding 和相似度排序。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/70985>)、[目标发布说明](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/70985/files>)、[SigLIP2 部署指南](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/docs/source/tutorials/models/SigLIP2.md>)、[上游变更](<https://github.com/vllm-project/vllm/pull/70985>)
 
 ### 长前缀 prefill 压测 connector · [vllm-project/vllm#70109](https://github.com/vllm-project/vllm/pull/70109)
 
@@ -153,7 +154,7 @@ Rust gpt-oss 经统一 parser 支持必选或指定工具约束，并把结构�
 
 - 依赖或阻塞。合成 KV 的填充、prefix block 规格、模型 attention 形式及 MRV 版本需核对。
 - 下一步。用一个真实长前缀和一个模拟长前缀对比 prefill 的 token 计数和耗时区间。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/70109>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/70109/files>)、[上游变更](<https://github.com/vllm-project/vllm/pull/70109>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 ### CLIP 设备端归一化 · [vllm-project/vllm#70974](https://github.com/vllm-project/vllm/pull/70974)
 
@@ -163,17 +164,17 @@ Rust gpt-oss 经统一 parser 支持必选或指定工具约束，并把结构�
 
 - 依赖或阻塞。依赖通用预处理 #50411 及 CLIP 图像 encoder 支持。
 - 下一步。比较相同图像两种归一化配置的 embedding，以及 host 到设备传输量。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/70974>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/70974/files>)、[上游变更](<https://github.com/vllm-project/vllm/pull/70974>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 ### Intel XPU FP8 W8A8 batch invariance · [vllm-project/vllm#70488](https://github.com/vllm-project/vllm/pull/70488)
 
 Intel XPU 首次对 block-wise FP8 W8A8 启用 batch-invariant 推理。
 
-**部分支持 · 较大改造 · 静态分析**。Ascend v0.30.0 有 Qwen3.5 batch invariance 的对应说明。此 PR 使用 Intel/XPU 的 FP8 Triton 路径，目标 FP8 block 方案须独立验证。
+**部分支持 · 较大改造 · 静态分析**。当日 Ascend main 有 Qwen3.5 batch invariance 的对应说明。此 PR 使用 Intel/XPU 的 FP8 Triton 路径，目标 FP8 block 方案须独立验证。
 
 - 依赖或阻塞。依赖确定性 FP8 GEMM 与固定归约顺序，需按芯片和模型核对。
 - 下一步。用同一 prompt 组成不同大小和顺序的 batch，逐 token 比较 logits。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/70488>)、[目标发布说明](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/70488/files>)、[上游变更](<https://github.com/vllm-project/vllm/pull/70488>)、[Ascend batch invariance](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/docs/source/user_guide/feature_guide/batch_invariance.md>)
 
 ### 离线 pooling 多模态参数 · [vllm-project/vllm#69357](https://github.com/vllm-project/vllm/pull/69357)
 
@@ -183,7 +184,7 @@ Intel XPU 首次对 block-wise FP8 W8A8 启用 batch-invariant 推理。
 
 - 依赖或阻塞。依赖配套 vLLM 接口更新，需同时核对媒体处理与 prefix cache 键。
 - 下一步。验证含图片的离线 embedding/scoring，请求修改 processor 参数和 cache_salt 时确保输出或命中按预期变化。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/69357>)、[配套 vLLM 源码](<https://github.com/vllm-project/vllm/tree/v0.30.0/vllm/entrypoints>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/69357/files>)、[上游变更](<https://github.com/vllm-project/vllm/pull/69357>)、[配套 vLLM 源码](<https://github.com/vllm-project/vllm/tree/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/vllm/entrypoints>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 ### Mamba/KDA 公共块边界检查点 · [vllm-project/vllm#70838](https://github.com/vllm-project/vllm/pull/70838)
 
@@ -193,7 +194,7 @@ Intel XPU 首次对 block-wise FP8 W8A8 启用 batch-invariant 推理。
 
 - 依赖或阻塞。依赖 #67053 一类前序 sparse retention 逻辑；新增状态块预算需核对。
 - 下一步。从跨多个公共块的生成历史续写，验证重算量、state 数值与空间峰值。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/70838>)、[目标发布说明](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)、[Ascend worker](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/worker/model_runner_v1.py>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/70838/files>)、[上游变更](<https://github.com/vllm-project/vllm/pull/70838>)、[Ascend MRV2 模型执行和状态](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/worker/v2/model_runner.py>)
 
 ### Transformers 后端保留模型原生 causal 输出头 · [vllm-project/vllm#61276](https://github.com/vllm-project/vllm/pull/61276)
 
@@ -203,17 +204,17 @@ Intel XPU 首次对 block-wise FP8 W8A8 启用 batch-invariant 推理。
 
 - 依赖或阻塞。依赖 Transformers 版本、目标模型的 head 实现和 NPU 算子覆盖。
 - 下一步。选择一个自定义 head 与一个普通 head，将输出 logits 对比 Transformers reference。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/61276>)、[目标 Transformers 后端](<https://github.com/vllm-project/vllm/tree/v0.30.0/vllm/model_executor/models/transformers>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/61276/files>)、[上游变更](<https://github.com/vllm-project/vllm/pull/61276>)、[目标 Transformers 后端](<https://github.com/vllm-project/vllm/tree/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/vllm/model_executor/models/transformers>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 ### Rust 多模态 Generate 纯 KV 解码 · [vllm-project/vllm#71029](https://github.com/vllm-project/vllm/pull/71029)
 
 把 Python #70011 的纯 KV 解码能力接入 Rust /inference/v1/generate，接受 metadata-only 多模态请求。
 
-**部分支持 · 小范围适配 · 静态分析**。Ascend 具备 P/D 和 EC connector 基础。Rust 入口仍需组合新版 renderer、metadata-only 协议及目标 Mooncake 路径验证。
+**部分支持 · 小范围适配 · 静态分析**。当日 Ascend 具备 P/D 与 EC connector 基础；固定的 Rust 前端尚未纳入此次 KV-only Generate。需与新版 renderer、metadata-only 协议和 Ascend 的 Mooncake 路径联调。
 
 - 依赖或阻塞。依赖 #70011 和 #68274，关键是远端缓存完整性及缺块回退。
 - 下一步。在 Ascend P/D 生产同一图像的 KV，用 Rust D 端复测完整命中和故意缺块的两种情形。
-- 证据。[上游变更](<https://github.com/vllm-project/vllm/pull/71029>)、[Python 前置变更](<https://github.com/vllm-project/vllm/pull/70011>)、[Ascend EC connector](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/distributed/ec_transfer/ec_memcache_connector.py>)
+- 证据。[上游 PR diff](<https://github.com/vllm-project/vllm/pull/71029/files>)、[Ascend EC connector](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/distributed/ec_transfer/ec_memcache_connector.py>)、[Ascend Mooncake Hybrid](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_hybrid_connector.py>)、[上游变更](<https://github.com/vllm-project/vllm/pull/71029>)、[Python 前置变更](<https://github.com/vllm-project/vllm/pull/70011>)
 
 ### 混合缓存 prompt-only 检查点策略 · [sgl-project/sglang#46683](https://github.com/sgl-project/sglang/pull/46683)
 
@@ -223,17 +224,17 @@ Intel XPU 首次对 block-wise FP8 W8A8 启用 batch-invariant 推理。
 
 - 依赖或阻塞。SGLang 的 RadixCache/extra_buffer 和 vLLM 的 cache block 管理不同。
 - 下一步。对同一模型验证 prompt-only 模式与默认模式输出一致，再检查 fork、续写时的命中变化。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/46683>)、[目标混合缓存能力](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/46683/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/46683>)、[Ascend Model Runner V2](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/worker/v2/model_runner.py>)
 
 ### DFly grammar 与自定义 logit processor · [sgl-project/sglang#54409](https://github.com/sgl-project/sglang/pull/54409)
 
 DFly verify 接收 json_schema、regex、EBNF、structural tag 和需候选前缀的 logit processor。
 
-**无法确认 · 较大改造 · 静态分析**。改动绑定 SGLang HostVerifyTree 和 DFly worker。需要在目标推测解码器实现逐候选的约束和状态提交。
+**无法确认 · 较大改造 · 静态分析**。当日 Ascend 文档有 950DT 专用镜像的 HY4-Flash DFly。SGLang 的 HostVerifyTree、自定义 logit processor 和逐候选 grammar mask 行为，在通用配套源码与专用镜像指南中均无法确认等价。
 
-- 依赖或阻塞。先确认目标基线是否承载 DFly 及 grammar mask 的完整支持。
+- 依赖或阻塞。需在实际专用镜像核对 DFly 验证器与 grammar/logit processor 能否联合提交候选状态。
 - 下一步。对 grammar 导致提前截断的 case，对比普通解码和 DFly 的 token 序列。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/54409>)、[目标推测解码能力](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/54409/files>)、[HY4 专用镜像 DFly 配置](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/docs/source/tutorials/models/HY4-Flash.md>)、[配套推测解码配置](<https://github.com/vllm-project/vllm/blob/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/vllm/config/speculative.py>)、[上游变更](<https://github.com/sgl-project/sglang/pull/54409>)
 
 ### 扩散 rollout 顶层采样字段 · [sgl-project/sglang#54522](https://github.com/sgl-project/sglang/pull/54522)
 
@@ -243,7 +244,7 @@ DFly verify 接收 json_schema、regex、EBNF、structural tag 和需候选前�
 
 - 依赖或阻塞。需要承载对应扩散训练、采样与 rollout 接口的产品。
 - 下一步。对选定扩散框架分别验证 schema、未知字段和实际采样参数生效。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/54522>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/54522/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/54522>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 ### NVIDIA HND KV 写入与 HiCache · [sgl-project/sglang#53186](https://github.com/sgl-project/sglang/pull/53186)
 
@@ -253,17 +254,17 @@ DFly verify 接收 json_schema、regex、EBNF、structural tag 和需候选前�
 
 - 依赖或阻塞。当前 SGLang 实现依赖 CUDA 写入与 mover，目标不应直接共享底层页。
 - 下一步。选择相同 head_dim 的模型，验证目标 KV 写入/重载和 layout 转换的正确性。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/53186>)、[Ascend KV Pool](<https://github.com/vllm-project/vllm-ascend/tree/v0.30.0/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/53186/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/53186>)、[Ascend KV Pool](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store>)
 
 ### Ascend MoE 多 A2A 后端共享专家融合 · [sgl-project/sglang#49341](https://github.com/sgl-project/sglang/pull/49341)
 
 统一 routed-only top-k，再按全局或每 rank 的共享专家槽附加共享列，覆盖多个 A2A 后端。
 
-**部分支持 · 较大改造 · 静态分析**。v0.30.0 已有 AscendSharedExperts，并有 MC2、AllToAll、AllGather 等通信实现。SGLang 的共享槽路由契约与目标的共享专家执行方式需要单独对比。
+**部分支持 · 较大改造 · 静态分析**。当日 Ascend main 已有 AscendSharedExperts，并有 MC2、AllToAll、AllGather 等通信实现。SGLang 的共享槽路由契约与目标的共享专家执行方式需要单独对比。
 
 - 依赖或阻塞。SGLang 排除了 ascend_fuseep，并对 per-rank 共享槽假设 S=1；Ascend EPLB 和 dispatch 设计要验证。
 - 下一步。用含一个共享专家的同一模型验证 top-k、每 rank 槽和三类通信输出。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/49341>)、[目标共享专家实现](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/ops/fused_moe/shared_experts.py>)、[目标 MoE 通信实现](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/ops/fused_moe/moe_comm_method.py>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/49341/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/49341>)、[目标共享专家实现](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/ops/fused_moe/shared_experts.py>)、[目标 MoE 通信实现](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/ops/fused_moe/moe_comm_method.py>)
 
 ### DeepSeek-V4.1 Ascend 主存前缀卸载 · [sgl-project/sglang#53204](https://github.com/sgl-project/sglang/pull/53204)
 
@@ -273,7 +274,7 @@ DFly verify 接收 json_schema、regex、EBNF、structural tag 和需候选前�
 
 - 依赖或阻塞。AscendStore 的 bulk pool 要求 use_layerwise=false。SGLang HiCache 的页格式与 DSpark 组合需要按目标实现单独验证。
 - 下一步。按官方拓扑执行第一次冷请求和第二次共享前缀请求，确认 Memcache DRAM 命中与输出。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/53204>)、[950DT Memcache 官方部署](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1618>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/53204/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/53204>)、[950DT Memcache 官方部署](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md>)
 
 ### Intel XPU 图捕获上下文档位 · [sgl-project/sglang#47891](https://github.com/sgl-project/sglang/pull/47891)
 
@@ -283,7 +284,7 @@ XPU prefill/decode graph 按上下文长度限制分档并选择合适的 attent
 
 - 依赖或阻塞。需要针对 ACL Graph 的 page table、capture/replay、图池内存和回退接口。
 - 下一步。按短、中、长上下文对比 ACL Graph capture/replay 的命中、显存和延迟。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/47891>)、[目标图实现](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/worker/v2/utils.py>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/47891/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/47891>)、[目标图实现](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/worker/v2/utils.py>)
 
 ### Intel CPU Ministral/Devstral 模型组合 · [sgl-project/sglang#40822](https://github.com/sgl-project/sglang/pull/40822)
 
@@ -293,37 +294,37 @@ SGLang Intel CPU 路径加入 per-tensor FP8 重量化和 Pixtral vision padding
 
 - 依赖或阻塞。CPU 量化 backend 与 Ascend fused 视觉/量化后端有差异。
 - 下一步。比较 BF16 对照和 NPU 量化权重，验证图文输入和多卡 padding。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/40822>)、[目标模型矩阵](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/user_guide/support_matrix/supported_models.md>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/40822/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/40822>)、[目标模型矩阵](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/docs/source/user_guide/support_matrix/supported_models.md>)
 
 ### Intel XPU FP8 MoE · [sgl-project/sglang#43994](https://github.com/sgl-project/sglang/pull/43994)
 
 对 Xe2 FP8 W8A16 grouped GEMM 接入 scalar/block FP8、MXFP8 与对应的 MoE dispatch。
 
-**部分支持 · 较大改造 · 静态分析**。Ascend 正式版有 MXFP8 MoE 等能力，所需的 scale 布局、支持的量化组合和算子路径与 Xe2 不同。
+**部分支持 · 较大改造 · 静态分析**。当日 Ascend main有 MXFP8 MoE 等能力，所需的 scale 布局、支持的量化组合和算子路径与 Xe2 不同。
 
 - 依赖或阻塞。需先匹配芯片、checkpoint 格式和 NPU fused MoE 权重布局。
 - 下一步。选代表性 block FP8 与 MXFP8 模型，分别校验专家输出、路由和精度。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/43994>)、[目标发布说明](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/43994/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/43994>)、[Ascend 量化实现](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/quantization>)
 
 ### Intel XPU DiffusionGemma · [sgl-project/sglang#49782](https://github.com/sgl-project/sglang/pull/49782)
 
 扩展 DiffusionGemma Renoise 至 XPU，加入 gelu_tanh MoE 激活及 XPU attention 路由。
 
-**无法确认 · 较大改造 · 静态分析**。配套 vLLM v0.30.0 有 DiffusionGemma 模型注册，但目标 Ascend 运行能力仍需核对，SGLang 的 Renoise/XPU 实现只能作参考。
+**无法确认 · 较大改造 · 静态分析**。配套 vLLM 固定提交已有 DiffusionGemma 模型注册，但目标 Ascend 运行能力仍需核对，SGLang 的 Renoise/XPU 实现只能作参考。
 
 - 依赖或阻塞。需验证 NPU block diffusion runner、mask 和 MoE 激活及 encoder/decoder attention。
 - 下一步。在目标 NPU 对同一 seed 跑一组小序列，核对去噪步骤与生成结果。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/49782>)、[配套模型注册](<https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/model_executor/models/registry.py>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/49782/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/49782>)、[配套模型注册](<https://github.com/vllm-project/vllm/blob/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/vllm/model_executor/models/registry.py>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 ### Step-5 reasoning 与 tool-call parser · [sgl-project/sglang#54036](https://github.com/sgl-project/sglang/pull/54036)
 
 新增 Step-5-Preview 的 reasoning parser、工具 parser 映射和模板检测。
 
-**未发现支持 · 小范围适配 · 静态分析**。目标配套 vLLM v0.30.0 的模型注册和 parser 列表未见该组合。解析语义可以移植，部署还需要模型本身可用。
+**已支持 · 已有等价能力 · 静态分析**。当日配套 vLLM 已注册 step5 reasoning 与 tool parser；当日 Ascend main 已有 950DT 的 Step-5 部署示例，显式启用两种解析器。
 
-- 依赖或阻塞。目标 NPU 模型接入与 parser 接入分别验证，并覆盖工具标记的流式边界。
-- 下一步。先用参考 token 流校验文本、思考、工具调用分段，再测试 Step-5 实际推理。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/54036>)、[目标模型注册](<https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/model_executor/models/registry.py>)、[配套 reasoning parser](<https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/reasoning/__init__.py>)
+- 依赖或阻塞。逐项确认 checkpoint 的工具模板和流式分隔符；目标 CLI 参数和 SGLang 服务契约分别适用。
+- 下一步。经目标端点验证文本/思考/工具调用三段输出，覆盖跨 chunk 的工具标记。
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/54036/files>)、[step5 reasoning 注册](<https://github.com/vllm-project/vllm/blob/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/vllm/reasoning/__init__.py>)、[step5 工具解析注册](<https://github.com/vllm-project/vllm/blob/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/vllm/tool_parsers/__init__.py>)、[950DT Step-5 启动参数](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/docs/source/tutorials/models/Step-5-Preview.md>)、[上游变更](<https://github.com/sgl-project/sglang/pull/54036>)
 
 ### Hopper 上的 Inkling 2 MXFP8 KV · [sgl-project/sglang#53306](https://github.com/sgl-project/sglang/pull/53306)
 
@@ -333,7 +334,7 @@ SGLang Intel CPU 路径加入 per-tensor FP8 重量化和 Pixtral vision padding
 
 - 依赖或阻塞。需要目标支持 Inkling 2 attention、MXFP8 页、scale 和 prefill/decode。
 - 下一步。验证同一动态 batch 的 BF16 和 MXFP8 cache 序列，比较有效容量与精度。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/53306>)、[目标 MXFP8 KV 发布说明](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/53306/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/53306>)、[Ascend 当日源码树](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 ### MoE 路由结果按生成 token 返回 · [sgl-project/sglang#48255](https://github.com/sgl-project/sglang/pull/48255)
 
@@ -343,27 +344,27 @@ routed_experts_start_len=-1 自动跳过 prompt 路由，适用于多模态占�
 
 - 依赖或阻塞。跨 TP 和推测解码的返回时机，以及 tokenizer 与模型输入长度差异。
 - 下一步。送入带多张图片的请求，比较每个生成 token 对应的专家路径。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/48255>)、[目标 routed experts](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/ops/fused_moe/routed_experts.py>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/48255/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/48255>)、[目标 routed experts](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/ops/fused_moe/routed_experts.py>)
 
 ### Kimi K3/K3.1 纯文本启动 · [sgl-project/sglang#52502](https://github.com/sgl-project/sglang/pull/52502)
 
 SGLang 的 --language-model-only 跳过构建、加载和预编译 Kimi K3/K3.1 的视觉塔与 projector。
 
-**部分支持 · 已有等价能力 · 静态分析**。Ascend v0.30.0 已有 Kimi-K3 的纯文本部署指南和 --language-model-only。该证据只覆盖指南所列 K3 模型和部署范围。
+**部分支持 · 已有等价能力 · 静态分析**。当日 main 的 Kimi-K3 指南给出 --language-model-only，Kimi-K3.1-Pro 另有 A3 和 950DT 的 P/D 部署指南。K3.1 Pro 指南未列出与这项 SGLang PR 等价的纯文本启动组合。
 
-- 依赖或阻塞。目标 K3.1 以及不同芯片的启动行为须单独核对。
-- 下一步。在指南的 K3 A2 组合确认视觉塔不加载，并比较显存和文本输出。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/52502>)、[目标 Kimi K3 指南](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/Kimi-K3.md#L694>)
+- 依赖或阻塞。K3.1 Pro 的具体 checkpoint、容器与 P/D 两侧跳过视觉塔的行为仍需验证。
+- 下一步。在受支持的 K3 与 K3.1 Pro checkpoint 上验证文本启动后加载的权重、显存和文本输出。
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/52502/files>)、[Kimi K3 纯文本示例](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/docs/source/tutorials/models/Kimi-K3.md>)、[Kimi K3.1 Pro 部署说明](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/docs/source/tutorials/models/Kimi-K3.1-Pro.md>)、[Ascend Kimi K3 模型封装](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/models/kimi_k3/kimi_k3.py>)、[上游变更](<https://github.com/sgl-project/sglang/pull/52502>)
 
 ### Cohere Embed v2 API · [sgl-project/sglang#48033](https://github.com/sgl-project/sglang/pull/48033)
 
 SGLang 增加 POST /v2/embed，覆盖文本/图片、截断、输出维数和 embedding 格式。
 
-**已支持 · 已有等价能力 · 静态分析**。目标配套 vLLM v0.30.0 已注册 /v2/embed。适用范围由实际 Ascend embedding 模型、输入模态和其输出类型支持决定。
+**已支持 · 已有等价能力 · 静态分析**。目标配套 vLLM 固定提交的已注册 /v2/embed。适用范围由实际 Ascend embedding 模型、输入模态和其输出类型支持决定。
 
 - 依赖或阻塞。需要选择有对应文本或视觉 encoder 的目标模型。
 - 下一步。用目标 embedding 模型分别测试文本、支持时的图片请求和需要的输出格式。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/48033>)、[配套 vLLM 正式版 endpoint](<https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/pooling/embed/api_router.py#L47>)、[配套文档](<https://github.com/vllm-project/vllm/blob/v0.30.0/docs/models/pooling_models/embed.md>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/48033/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/48033>)、[配套 vLLM 当日快照 endpoint](<https://github.com/vllm-project/vllm/blob/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/vllm/entrypoints/pooling/embed/api_router.py>)、[配套文档](<https://github.com/vllm-project/vllm/blob/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15/docs/models/pooling_models/embed.md>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 ### 引擎进程启动时间字段 · [sgl-project/sglang#54235](https://github.com/sgl-project/sglang/pull/54235)
 
@@ -373,7 +374,7 @@ SGLang 增加 POST /v2/embed，覆盖文本/图片、截断、输出维数和 em
 
 - 依赖或阻塞。单服务多个 worker/分片的 epoch 语义要统一。
 - 下一步。重启一个路由节点后验证字段变化并使旧 prefix affinity 失效。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/54235>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/54235/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/54235>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 ### Rust Generate 扁平 logprobs 和候选权重 · [sgl-project/sglang#54278](https://github.com/sgl-project/sglang/pull/54278)
 
@@ -383,7 +384,7 @@ SGLang Rust /generate 支持扁平 prompt/output top logprobs、base64 和输入
 
 - 依赖或阻塞。需要目标前端与 NPU worker 对齐序列化规格及候选采样语义。
 - 下一步。使用同一 prompt 比较稀疏和扁平返回的 shape、值和 base64 反解。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/54278>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/54278/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/54278>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 ### Marlin FP8 MoE W8A16 内核接口 · [sgl-project/sglang#54510](https://github.com/sgl-project/sglang/pull/54510)
 
@@ -393,27 +394,27 @@ SGLang Rust /generate 支持扁平 prompt/output top logprobs、base64 和输入
 
 - 依赖或阻塞。上游这一提交提供 kernel/runner 组件，实际 checkpoint 的量化入口接入要另查。
 - 下一步。先确认目标 NPU W8A16 算子，再用可控专家负载验证反量化和输出。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/54510>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/54510/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/54510>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 ### GLM-5.3-Flash KPool 索引量化与 HiCache · [sgl-project/sglang#53662](https://github.com/sgl-project/sglang/pull/53662)
 
 Ascend 的 INT8/FP8 KPool 索引缓存支持 extend/decode/MTP，并与 HiCache 或 packed RoPE0 KV 组合。
 
-**部分支持 · 较大改造 · 静态分析**。v0.30.0 发布版已有 GLM-5.3-Flash KPool、RoPE0 C8 主 KV 和部分缓存池功能。FP8 Lightning Indexer 的 CANN KeyPool 增强另见 v0.32.0rc1，不能把主 KV C8 当成此 PR 的索引缓存规格。
+**部分支持 · 较大改造 · 静态分析**。当日 Ascend KPool 已有 INT8 与 FP8 索引缓存类型，FP8 和 INT8 的 scale 分别使用 FP32 与 FP16。目标源码明确限制 FP8 Lightning Indexer KV offload，SGLang 的量化索引加 HiCache 组合只能部分覆盖。
 
-- 依赖或阻塞。检查 INT8 FP16 descale、普通 FP8 FP32 descale、CANN binding 和 host/cache pool 传输契约。
-- 下一步。先比较 BF16 与量化索引在目标芯片的 top-k 和生成精度，再验证 host 恢复及 MTP。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/53662>)、[正式版 KPool 源码](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/attention/indexer_kpool.py>)、[正式版模型指南](<https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/docs/source/tutorials/models/GLM5.2.md>)、[后续 RC 的 KeyPool FP8 线索](<https://github.com/vllm-project/vllm-ascend/issues/19888>)
+- 依赖或阻塞。分别验证 INT8 和 FP8，保留索引 KV 与 RoPE0 主 KV 的独立配置。FP8 主存恢复需要补齐目标后端。
+- 下一步。先在目标芯片校验 INT8/FP8 的 top-k 和 scale，再用选择的缓存池分别验证 offload 与恢复。
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/53662/files>)、[GLM KPool 类型检查与 offload 限制](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/models/glm5next/attention.py>)、[索引缓存布局和 scale](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/models/glm5next/kv_cache.py>)、[上游变更](<https://github.com/sgl-project/sglang/pull/53662>)、[后续 RC 的 KeyPool FP8 线索](<https://github.com/vllm-project/vllm-ascend/issues/19888>)
 
 ### Mooncake 外链与 Prefill CP KV 分片组合 · [sgl-project/sglang#53588](https://github.com/sgl-project/sglang/pull/53588)
 
 Prefill CP 的 page-interleaved DSA KV 只卸载和恢复本 rank 的页，支持 Mooncake external linker。
 
-**部分支持 · 较大改造 · 静态分析**。Ascend 已有 PCP 和 Mooncake/KV Pool 基础。SGLang external linker 是独立组件，其 shard placement 与 linker 的协商需映射到目标。
+**部分支持 · 较大改造 · 静态分析**。当日 Ascend main 已有 HiSparse、AscendStore KV Pool 与 PCP 叠加路径，也有 Mooncake P/D 传输。SGLang external linker 的 shard placement 和协商接口需要单独映射。
 
 - 依赖或阻塞。需区分 P→D Mooncake 传输与外部池，在目标硬件配置下验证页面归属、同步和失败恢复。
 - 下一步。做 PCP=2 的两 rank 冷写/热读，核对只搬运所属页，并制造单 rank 缺页。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/53588>)、[目标发布说明](<https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0>)、[Ascend KV Pool](<https://github.com/vllm-project/vllm-ascend/tree/v0.30.0/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/53588/files>)、[AscendStore 实现](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store>)、[PCP 和 AscendStore KVPP 测试代码](<https://github.com/vllm-project/vllm-ascend/blob/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7/tests/ut/distributed/ascend_store/test_mooncake_pcp_kvpp.py>)、[上游变更](<https://github.com/sgl-project/sglang/pull/53588>)
 
 ### DP Prefill Coalescer 调度模式 · [sgl-project/sglang#51265](https://github.com/sgl-project/sglang/pull/51265)
 
@@ -423,7 +424,7 @@ Prefill CP 的 page-interleaved DSA KV 只卸载和恢复本 rank 的页，支�
 
 - 依赖或阻塞。需适配调度同步、KV 压力退让、TTFT 限制，验证稀疏 rank 无死锁。
 - 下一步。用不均匀请求轨迹对比默认与 coalesce 的 TTFT/TPOT，并覆盖空 rank。
-- 证据。[上游变更](<https://github.com/sgl-project/sglang/pull/51265>)
+- 证据。[上游 PR diff](<https://github.com/sgl-project/sglang/pull/51265/files>)、[上游变更](<https://github.com/sgl-project/sglang/pull/51265>)、[当日 Ascend main 快照](<https://github.com/vllm-project/vllm-ascend/tree/b55f6b05f3313d2c5c54ab01df2d7e11632ceee7>)
 
 
 ## 性能增强

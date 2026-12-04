@@ -2,7 +2,9 @@
 
 ## 评估基线
 
-优先使用用户提供的 SHA/tag、配套 vLLM 和芯片、CANN、PyTorch、torch_npu。缺少用户环境时，用正式版 release、对应该 tag 的兼容矩阵或安装文件、目标源码，记录已知版本和静态验证范围；不用 main/nightly 的能力代替正式版。若只掌握 main 的证据，把它记作后续适配线索。可用 [官方发布记录](https://github.com/vllm-project/vllm-ascend/releases) 和 [官方版本策略](https://docs.vllm.ai/projects/ascend/en/latest/community/versioning_policy.html) 定位基线。
+优先使用用户提供的 SHA/tag、配套 vLLM 和芯片、CANN、PyTorch、torch_npu。缺少用户环境时，按报告时区计算下一个自然日的零点，取 vLLM-Ascend 官方仓库 `main` 第一父链上严格早于该时刻的最后一个提交。查询 GitHub 或已获取足够深度的官方 Git 历史，复核提交时间和第一父链。多日补跑逐日定位。
+
+读取目标快照内的 `.github/vllm-main-verified.commit` 确定 CI 验证的配套 vLLM SHA，核对该快照的 requirements 和官方构建文件。缺少 CI 固定提交时，查找同一快照中有据可查的固定版本并注明来源。仍无法确定时记录为未知。报告区分默认构建镜像与用户实际环境，为源码、文档和测试使用固定 SHA 链接。参考 [官方版本策略](https://docs.vllm.ai/projects/ascend/en/latest/community/versioning_policy.html)。
 
 ## 两条分析路径
 

@@ -11,7 +11,7 @@
 筛选新增特性，并评估它们在 vLLM-Ascend 中的适用性。
 ```
 
-默认按北京时间统计昨天整日的合入记录，也可以指定日期区间和其他 GitHub 仓库。若要评估具体部署，请提供 vLLM-Ascend 与配套 vLLM 版本、Ascend 芯片型号及软件栈版本。环境未指定时，Skill 使用报告生成时 GitHub 标为 Latest 的 vLLM-Ascend 正式版和配套 vLLM 做静态评估。
+默认按北京时间统计昨天整日的合入记录，也可以指定日期区间和其他 GitHub 仓库。每份日报以对应日期结束前的最后一个 vLLM-Ascend `main` 提交为基线，并从该提交读取 CI 验证的配套 vLLM SHA。评估具体部署时，可以指定目标提交、配套 vLLM、芯片型号和软件栈。
 
 采集脚本需要 Python 3.9 或更新版本，并能访问 GitHub。[完整使用说明](docs/upstream-feature-radar.md)包含命令行采集、历史补跑和重新生成日报的方法。
 
