@@ -1,0 +1,139 @@
+diff --git a/python/sglang/kernels/ops/attention/decode_attention.py b/python/sglang/kernels/ops/attention/decode_attention.py
+index 208d8d7e1f8a..c11ce8688181 100644
+--- a/python/sglang/kernels/ops/attention/decode_attention.py
++++ b/python/sglang/kernels/ops/attention/decode_attention.py
+@@ -146,6 +146,17 @@ def _keep_scheduler_splits() -> bool:
+     return _KEEP_SCHEDULER_SPLITS
+ 
+ 
++def _v_tokens_last(batch: int, kv_dtype: torch.dtype, head_dim: int) -> bool:
++    # Measured on H200 (sm_90), B200 (sm_100) and B300 (sm_103): faster for one request,
++    # slower for batches; with fp8 K/V slower at head dim 64 and 128, faster at 256.
++    arch = current_arch()
++    return (
++        batch == 1
++        and (kv_dtype.itemsize > 1 or head_dim >= 256)
++        and (arch.is_sm(9, 0) or arch.is_sm(10, 0) or arch.is_sm(10, 3))
++    )
++
++
+ def _grouped_head_tiles(head_num: int, kv_group_num: int) -> int:
+     """Stage-1's grid extent along heads: a whole number of tiles per KV head."""
+     kv_head_num = triton.cdiv(head_num, kv_group_num)
+@@ -597,6 +608,7 @@ def _fwd_grouped_kernel_stage1(
+     uneven_batch=None,
+     ROTATE_BATCH: tl.constexpr = False,
+     SPLIT_STRIDE: tl.constexpr = 0,
++    V_TOKENS_LAST: tl.constexpr = False,
+ ):
+     cur_batch = tl.program_id(0)
+     cur_head_id = tl.program_id(1)
+@@ -666,7 +678,12 @@ def _fwd_grouped_kernel_stage1(
+     if BLOCK_DPE > 0:
+         base_offs_kpe = cur_kv_head * stride_buf_kh + offs_dpe[:, None]
+     if not HAS_MLA:
+-        base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[None, :]
++        # V_TOKENS_LAST addresses V as [BLOCK_DV, BLOCK_N] like K: kv_indices is then
++        # loaded once per tile and Q.K waits for K only, at the cost of more registers.
++        if V_TOKENS_LAST:
++            base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[:, None]
++        else:
++            base_offs_v = cur_kv_head * stride_buf_vh + offs_dv[None, :]
+ 
+     # With SPLIT_STRIDE > 0 the grid has SPLIT_STRIDE programs per (request, head
+     # tile) instead of one per split, and each takes the splits split_kv_id,
+@@ -781,6 +798,22 @@ def _fwd_grouped_kernel_stage1(
+                 )
+                 if HAS_MLA:
+                     v = tl.trans(k)
++                elif V_TOKENS_LAST:
++                    if PAGE_SIZE == 1:
++                        offs_buf_v = kv_loc[None, :] * stride_buf_vbs + base_offs_v
++                    else:
++                        offs_buf_v = (
++                            page_id[None, :] * stride_buf_vpage
++                            + tok_in_p[None, :] * stride_buf_vtok
++                            + base_offs_v
++                        )
++                    v = tl.trans(
++                        tl.load(
++                            V_Buffer + offs_buf_v,
++                            mask=(offs_n[None, :] < split_kv_end) & (mask_dv[:, None]),
++                            other=0.0,
++                        )
++                    )
+                 else:
+                     if PAGE_SIZE == 1:
+                         offs_buf_v = kv_loc[:, None] * stride_buf_vbs + base_offs_v
+@@ -986,6 +1019,9 @@ def _decode_grouped_att_m_fwd(
+         uneven_batch=uneven_batch,
+         ROTATE_BATCH=_rotate_batch(batch, uneven_batch),
+         SPLIT_STRIDE=split_stride,
++        # MLA ignores the flag; keep it False there so one kernel is compiled, not two.
++        V_TOKENS_LAST=not has_mla
++        and _v_tokens_last(batch=batch, kv_dtype=v_buffer.dtype, head_dim=Lv),
+         **extra_kargs,
+     )
+ 
+diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
+index cb06b5d5de09..2cc770eede23 100644
+--- a/test/registered/attention/test_triton_attention_kernels.py
++++ b/test/registered/attention/test_triton_attention_kernels.py
+@@ -953,6 +953,57 @@ def test_grouped_decode_attention(self):
+             for B, H_Q, H_KV, D, D_V in configs:
+                 self._test_grouped_decode_attention_once(B, S, H_Q, H_KV, D, D_V)
+ 
++    def test_grouped_decode_attention_v_tokens_last_bitwise(self):
++        """The V_TOKENS_LAST form of the grouped kernel matches the default form bitwise:
++        shuffled kv_indices and a partial last tile, with and without paged addressing."""
++        from unittest import mock
++
++        from sglang.kernels.ops.attention import decode_attention as da
++
++        if is_in_amd_ci():
++            self.skipTest("V_TOKENS_LAST is not enabled on AMD")
++        device = get_device()
++        dtype = torch.bfloat16
++        # 1000 tokens = 31 tiles of 32 and a partial one
++        H_Q, H_KV, D, seq_len, splits = 64, 8, 64, 1000, 4
++        torch.manual_seed(0)
++        q = torch.randn(1, H_Q, D, dtype=dtype, device=device)
++        k_buffer = torch.randn(2 * seq_len, H_KV, D, dtype=dtype, device=device)
++        v_buffer = torch.randn(2 * seq_len, H_KV, D, dtype=dtype, device=device)
++        kv_indices = torch.randperm(2 * seq_len, device=device)[:seq_len]
++        kv_indptr = torch.tensor([0, seq_len], dtype=torch.int32, device=device)
++        num_kv_splits = torch.full((1,), splits, dtype=torch.int32, device=device)
++
++        def run(v_tokens_last, page_size):
++            o = torch.zeros(1, H_Q, D, dtype=dtype, device=device)
++            mid_o = torch.empty(1, H_Q, splits, D, dtype=torch.float32, device=device)
++            mid_lse = torch.empty(1, H_Q, splits, dtype=torch.float32, device=device)
++            with mock.patch.object(da, "_v_tokens_last", return_value=v_tokens_last):
++                decode_attention_fwd_grouped(
++                    q,
++                    k_buffer,
++                    v_buffer,
++                    o,
++                    kv_indptr,
++                    kv_indices,
++                    mid_o,
++                    mid_lse,
++                    num_kv_splits,
++                    splits,
++                    D**-0.5,
++                    1.0,
++                    page_size=page_size,
++                )
++            return o, mid_lse
++
++        for page_size in (1, 16):
++            (o_new, lse_new), (o_ref, lse_ref) = (
++                run(True, page_size),
++                run(False, page_size),
++            )
++            self.assertTrue(torch.equal(o_new, o_ref), f"page_size={page_size}")
++            self.assertTrue(torch.equal(lse_new, lse_ref), f"page_size={page_size}")
++
+     def test_grouped_decode_attention_split_programs_bitwise(self):
+         """Above _MAX_SPLIT_PROGRAMS splits (deterministic mode sizes the split budget
+         by the context length) stage 1 can run fewer blocks that loop over the

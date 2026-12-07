@@ -1,0 +1,223 @@
+diff --git a/python/sglang/kernels/ops/diffusion/attention/flux2_vae.py b/python/sglang/kernels/ops/diffusion/attention/flux2_vae.py
+new file mode 100644
+index 000000000000..a6b631943102
+--- /dev/null
++++ b/python/sglang/kernels/ops/diffusion/attention/flux2_vae.py
+@@ -0,0 +1,48 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Full-context attention for the 512-wide FLUX.2 VAE bottleneck."""
++
++import math
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _scaled_softmax_bf16(
++    logits, probabilities, columns: tl.constexpr, scale: tl.constexpr
++):
++    row = tl.program_id(0)
++    offsets = tl.arange(0, columns)
++    values = tl.load(logits + row * columns + offsets) * scale
++    numerators = tl.exp(values - tl.max(values, axis=0))
++    tl.store(
++        probabilities + row * (2 * columns) + offsets,
++        numerators / tl.sum(numerators, axis=0),
++    )
++
++
++def try_flux2_vae_attention(query, key, value):
++    """Compute all 65536 keys per row for a single-image VAE decode."""
++    query, key, value = query[0], key[0], value[0]
++    rows = 768
++    tokens, width = query.shape
++    try:
++        output = torch.empty_like(query)
++        logits = torch.empty((rows, tokens), device=query.device, dtype=torch.float32)
++    except torch.OutOfMemoryError:
++        return None
++
++    # Each CTA consumes one complete FP32 row before writing its BF16
++    # probabilities to the first half of that row. Reuse 192 MiB for all tiles.
++    probabilities = logits.view(torch.bfloat16)[:, :tokens]
++    key_t = key.T
++    scale = 1.0 / math.sqrt(width)
++    for start in range(0, tokens, rows):
++        count = min(rows, tokens - start)
++        tile = slice(start, start + count)
++        scores, probs = logits[:count], probabilities[:count]
++        torch.mm(query[tile], key_t, out_dtype=torch.float32, out=scores)
++        _scaled_softmax_bf16[(count,)](scores, probs, tokens, scale, num_warps=8)
++        torch.mm(probs, value, out=output[tile])
++    return output.unsqueeze(0)
+diff --git a/python/sglang/multimodal_gen/runtime/models/vaes/flux2_vae_cuda_opt.py b/python/sglang/multimodal_gen/runtime/models/vaes/flux2_vae_cuda_opt.py
+index 918788847f57..176c91661b19 100644
+--- a/python/sglang/multimodal_gen/runtime/models/vaes/flux2_vae_cuda_opt.py
++++ b/python/sglang/multimodal_gen/runtime/models/vaes/flux2_vae_cuda_opt.py
+@@ -6,7 +6,7 @@
+ decoder module family (``ResnetBlock2D`` GroupNorm+SiLU chains,
+ ``Upsample2D``, single-head mid-block ``Attention``).
+ 
+-All rewrites are mathematically exact re-associations of the original
++The shared fast paths are mathematically exact re-associations of the original
+ operators. Wrappers are installed once at VAE load and dispatch on a
+ decode-scoped :class:`VaeFastPathGate`: ``quality="lossless"`` and
+ ``quality="high"`` run the fast paths, while the ``"exact"`` default runs
+@@ -19,6 +19,9 @@
+ - attention V/proj fold: softmax rows sum to 1, so
+   ``A @ (V W_v^T + b_v) W_o^T + b_o == A @ (V W_v'^T + b')``.
+ 
++The FLUX.2 SM103 decoder also tiles full-context attention at 65536 tokens in
++high mode. BF16 probabilities round differently from SDPA.
++
+ Install is all-or-nothing and fail-closed.
+ """
+ 
+@@ -324,10 +327,33 @@ def _attn_fast_forward(
+         self._sgl_folded_v = folded
+     value = F.linear(hs, folded[0], folded[1])
+ 
+-    out = F.scaled_dot_product_attention(
+-        query.unsqueeze(1), key.unsqueeze(1), value.unsqueeze(1)
+-    )
+-    out = out.squeeze(1).to(query.dtype)
++    out = None
++    if (
++        self._sgl_wide_attention
++        and self._sgl_gate.high
++        and not torch.is_grad_enabled()
++        and not torch.compiler.is_compiling()
++        and query.shape == (1, 65536, 512)
++        and query.is_cuda
++        and all(
++            t.shape == query.shape
++            and t.device == query.device
++            and t.dtype == torch.bfloat16
++            and t.is_contiguous()
++            for t in (query, key, value)
++        )
++        and not torch.cuda.is_current_stream_capturing()
++    ):
++        from sglang.kernels.ops.diffusion.attention.flux2_vae import (
++            try_flux2_vae_attention,
++        )
++
++        out = try_flux2_vae_attention(query, key, value)
++    if out is None:
++        out = F.scaled_dot_product_attention(
++            query.unsqueeze(1), key.unsqueeze(1), value.unsqueeze(1)
++        ).squeeze(1)
++    out = out.to(query.dtype)
+     out = self.to_out[1](out)  # dropout (identity in eval)
+ 
+     # The permuted view has channels_last strides, matching the residual.
+@@ -388,7 +414,7 @@ def _decoder_layout_forward(self, *args, **kwargs):
+ 
+ 
+ def _install_decoder_fast_paths(
+-    vae: nn.Module, label: str, *, vectorize_conv_bias: bool = False
++    vae: nn.Module, label: str, *, sm103_decoder: bool = False
+ ) -> nn.Module:
+     """Install the quality-gated fast paths on a diffusers ``Decoder`` VAE."""
+     from diffusers.models.attention_processor import Attention, AttnProcessor2_0
+@@ -439,10 +465,11 @@ def _install_decoder_fast_paths(
+     n_up = _install_fused_upsample(decoder, Upsample2D, gate)
+     for m in attn_modules:
+         m._sgl_gate = gate
++        m._sgl_wide_attention = sm103_decoder
+         m._sgl_folded_v = None
+         m.forward = MethodType(_attn_fast_forward, m)
+     n_norm = _install_norm_silu(
+-        decoder, ResnetBlock2D, gate, vectorize_conv_bias=vectorize_conv_bias
++        decoder, ResnetBlock2D, gate, vectorize_conv_bias=sm103_decoder
+     )
+     register_vae_fast_path_gate(vae, gate)
+     logger.info(
+@@ -475,7 +502,7 @@ def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
+             register_vae_fast_path_gate(vae.encoder, gate)
+             vae.supports_fast_encode = True
+     return _install_decoder_fast_paths(
+-        vae, "FLUX.2 VAE", vectorize_conv_bias=current_arch().is_sm(10, 3)
++        vae, "FLUX.2 VAE", sm103_decoder=current_arch().is_sm(10, 3)
+     )
+ 
+ 
+diff --git a/test/registered/kernels/ops/diffusion/test_model_fast_paths_sm103.py b/test/registered/kernels/ops/diffusion/test_model_fast_paths_sm103.py
+index fbb0c87cccb8..4cf9a3a79609 100644
+--- a/test/registered/kernels/ops/diffusion/test_model_fast_paths_sm103.py
++++ b/test/registered/kernels/ops/diffusion/test_model_fast_paths_sm103.py
+@@ -78,5 +78,72 @@ def test_qwen21_high_upsample_view_and_weight_lifetime():
+     assert wrapper.state_dict().keys() == {"1.weight", "1.bias"}
+ 
+ 
++@torch.inference_mode()
++def test_flux2_high_vae_softmax_workspace():
++    from sglang.kernels.ops.diffusion.attention.flux2_vae import _scaled_softmax_bf16
++
++    cols = 65536
++    scores = torch.randn(3, cols, device="cuda", dtype=torch.float32)
++    original = scores.clone()
++    probs = scores.view(torch.bfloat16)[:, :cols]
++    scale = 512**-0.5
++    _scaled_softmax_bf16[(len(scores),)](scores, probs, cols, scale, num_warps=8)
++    expected = (original * scale).softmax(-1).to(torch.bfloat16)
++    torch.testing.assert_close(probs, expected, rtol=0.008, atol=0)
++    # Each row retains the unused half, including the final row in a short tile.
++    assert torch.equal(scores[:, cols // 2 :], original[:, cols // 2 :])
++
++
++@torch.inference_mode()
++def test_flux2_high_vae_full_context_attention(monkeypatch):
++    from unittest.mock import Mock
++
++    from diffusers.models.attention_processor import Attention
++
++    from sglang.kernels.ops.diffusion.attention import flux2_vae
++    from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
++        register_vae_fast_path_gate,
++        use_vae_fast_path,
++    )
++    from sglang.multimodal_gen.runtime.models.vaes.flux2_vae_cuda_opt import (
++        _attn_fast_forward,
++    )
++
++    attention = Attention(query_dim=512, heads=1, dim_head=512, bias=True)
++    attention = attention.to(device="cuda", dtype=torch.bfloat16).eval()
++    gate = VaeFastPathGate()
++    attention._sgl_gate = gate
++    attention._sgl_folded_v = None
++    attention._sgl_wide_attention = True
++    register_vae_fast_path_gate(attention, gate)
++    kernel = Mock(wraps=flux2_vae.try_flux2_vae_attention)
++    monkeypatch.setattr(flux2_vae, "try_flux2_vae_attention", kernel)
++    x = torch.randn(1, 512, 256, 256, device="cuda", dtype=torch.bfloat16)
++    x = x.contiguous(memory_format=torch.channels_last)
++    with use_vae_fast_path(attention, True):
++        reference = _attn_fast_forward(attention, x)
++    with use_vae_fast_path(attention, True, high=True):
++        _attn_fast_forward(attention, x[:, :, :128, :128])
++        kernel.assert_not_called()
++        actual = _attn_fast_forward(attention, x)
++        kernel.assert_called_once()
++        error = (actual.float() - reference.float()).norm() / reference.float().norm()
++        assert error.item() < 0.01
++
++        # An unavailable workspace must preserve the original SDPA output.
++        empty = torch.empty
++
++        def limited_empty(shape, *args, **kwargs):
++            if shape == (768, 65536) and kwargs.get("dtype") == torch.float32:
++                raise torch.OutOfMemoryError("insufficient score workspace")
++            return empty(shape, *args, **kwargs)
++
++        with monkeypatch.context() as limited:
++            limited.setattr(torch, "empty", limited_empty)
++            assert torch.equal(_attn_fast_forward(attention, x), reference)
++        assert kernel.call_count == 2
++    assert not gate.high
++
++
+ if __name__ == "__main__":
+     sys.exit(pytest.main([__file__, "-v"]))

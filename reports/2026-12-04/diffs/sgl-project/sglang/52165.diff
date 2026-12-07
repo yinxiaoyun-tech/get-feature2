@@ -1,0 +1,3394 @@
+diff --git a/docs/docs/advanced_features/speculative_decoding.mdx b/docs/docs/advanced_features/speculative_decoding.mdx
+index f2075b9a4b00..08ca20139332 100644
+--- a/docs/docs/advanced_features/speculative_decoding.mdx
++++ b/docs/docs/advanced_features/speculative_decoding.mdx
+@@ -628,6 +628,32 @@ response = client.chat.completions.create(
+ print(response.choices[0].message.content)
+ ```
+ 
++### Domino transformer correctors
++
++For a checkpoint with `architectures: ["DFlash2DominoDraftModel"]` and
++`dflash_config.conditional_head: "transformer"`, use the same DFLASH launch
++flags shown above. The corrector uses the preceding picks and a window of
++target hidden states to adjust the draft logits. A greedy request takes the
++top pick of each position. A sampled request draws each pick from the adjusted
++scores at its temperature, and the target verifies the block against the
++probabilities the picks were drawn from, so
++`--speculative-use-block-verification` applies.
++
++This head requires CUDA with BF16 target embeddings and LM head weights. Its
++rollout is captured in the draft CUDA graph. Under tensor parallelism it scores
++one candidate pool shared by the block, sized by
++`--speculative-domino-candidate-pool-size`. Sampled picks are drawn from that
++pool; `0` scores the full vocabulary and proposes the top pick for every
++request.
++
++The context window holds only target states that a prefill computed. After a
++prefix-cache hit it starts with the first newly computed token. Under PD
++disaggregation the prefill server sends each request's window to the decode
++server; this needs the `mooncake` or `nixl` transfer backend and DFLASH with
++the same draft on both servers. Use
++`--disable-radix-cache` when comparing draft acceptance against a run that
++processes the whole prompt.
++
+ ### Sliding-window draft KV rings with FA3 and NIXL
+ 
+ On NVIDIA CUDA, a DFlash draft whose layers all use sliding-window attention
+@@ -654,8 +680,8 @@ On NVIDIA CUDA, you can use attention DP with plain DFlash drafts and DFlash2
+ candidate-selector checkpoints. Both use `--speculative-algorithm DFLASH`.
+ Set `--enable-dp-lm-head` so the target head has the same vocabulary shards as
+ its local draft replica. Pipeline parallelism and DP combined with context
+-parallelism are not supported. Domino and LiLiCorr heads are not supported
+-with CUDA DP attention.
++parallelism are not supported. Domino transformer correctors are supported;
++Domino GRU and LiLiCorr heads are not supported with CUDA DP attention.
+ 
+ For example, on four NVIDIA GPUs, use TP4 with attention DP2 / TP2:
+ 
+diff --git a/python/sglang/kernels/ops/speculative/__init__.py b/python/sglang/kernels/ops/speculative/__init__.py
+index 464741e3176f..121ae0323c9b 100644
+--- a/python/sglang/kernels/ops/speculative/__init__.py
++++ b/python/sglang/kernels/ops/speculative/__init__.py
+@@ -91,6 +91,21 @@
+     )
+ )
+ 
++for _fn in (
++    "corrector_history_attention",
++    "corrector_context_attention",
++    "corrector_draw",
++):
++    register_kernel(
++        KernelSpec(
++            op=f"speculative.{_fn}",
++            backend=KernelBackend.TRITON,
++            target=f"sglang.kernels.ops.speculative.domino_corrector:{_fn}",
++            capabilities=CUDA_ONLY,
++        )
++    )
++del _fn
++
+ # Exactly SM90: an int8 wgmma kernel launched as a cooperative grid, tuned on
+ # H100.
+ register_kernel(
+diff --git a/python/sglang/kernels/ops/speculative/domino_corrector.py b/python/sglang/kernels/ops/speculative/domino_corrector.py
+new file mode 100644
+index 000000000000..cea086441cfe
+--- /dev/null
++++ b/python/sglang/kernels/ops/speculative/domino_corrector.py
+@@ -0,0 +1,310 @@
++"""Steps of the Domino transformer corrector's rollout, one launch each.
++
++The corrector advances a draft block slot by slot with two streams per request
++(``sglang.srt.speculative.domino_corrector``). Each slot attends twice per block,
++to the slots before it and to a window of committed target context, and ends by
++drawing its token from a candidate pool. Each is a small problem per request,
++where the cost of the generic route is its launches.
++
++Coverage: CUDA. The attention steps take BF16 or FP32 activations and a
++power-of-two head dimension; products and the softmax accumulate in FP32 and the
++result is rounded once on store. The draw takes FP32 scores over at most
++``DRAW_MAX_POOL`` candidates.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++# Arbitrary: any finite value below every real score keeps the running maximum finite.
++_MASKED = tl.constexpr(-1e30)
++_NEG_INF = tl.constexpr(float("-inf"))
++# The smallest positive normal FP32: a zero draw would divide by zero.
++_TINY = tl.constexpr(1.1754943508222875e-38)
++# One program holds a request's whole pool in registers.
++DRAW_MAX_POOL = 8192
++
++
++@triton.jit
++def _history_attention_kernel(
++    QKV,
++    HISTORY,
++    OUT,
++    slot,
++    WIDTH: tl.constexpr,
++    HEADS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    SLOTS: tl.constexpr,
++    BLOCK_SLOTS: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    head = pid % HEADS
++    stream = (pid // HEADS) % 2
++    request = pid // (2 * HEADS)
++    dim = tl.arange(0, HEAD_DIM)
++    # [request, stream, 3 * WIDTH]: the query, then each head's key and value.
++    token_row = QKV + request * 6 * WIDTH
++    query = tl.load(token_row + stream * 3 * WIDTH + head * HEAD_DIM + dim)
++    # Only the token stream (0) contributes keys and values, to both streams.
++    current = token_row + WIDTH + head * 2 * HEAD_DIM
++    key = tl.load(current + dim)
++    value = tl.load(current + HEAD_DIM + dim)
++    # [request, head, slot, 2 * HEAD_DIM]. The other stream reads this slot from
++    # QKV above, never from HISTORY, so the store races with no load.
++    past = HISTORY + (request * HEADS + head) * SLOTS * 2 * HEAD_DIM
++    append = (dim < HEAD_DIM) & (stream == 0)
++    tl.store(past + slot * 2 * HEAD_DIM + dim, key, mask=append)
++    tl.store(past + slot * 2 * HEAD_DIM + HEAD_DIM + dim, value, mask=append)
++
++    query = query.to(tl.float32)
++    index = tl.arange(0, BLOCK_SLOTS)
++    seen = index < slot
++    rows = past + index[:, None] * 2 * HEAD_DIM + dim[None, :]
++    keys = tl.load(rows, mask=seen[:, None], other=0.0).to(tl.float32)
++    values = tl.load(rows + HEAD_DIM, mask=seen[:, None], other=0.0).to(tl.float32)
++    scores = tl.where(seen, tl.sum(keys * query[None, :], axis=1), _MASKED)
++    score = tl.sum(key.to(tl.float32) * query, axis=0)
++    top = tl.maximum(tl.max(scores, axis=0), score)
++    weights = tl.where(seen, tl.exp(scores - top), 0.0)
++    weight = tl.exp(score - top)
++    attended = tl.sum(weights[:, None] * values, axis=0) + weight * value.to(tl.float32)
++    attended = attended / (tl.sum(weights, axis=0) + weight)
++    tl.store(OUT + (request * 2 + stream) * WIDTH + head * HEAD_DIM + dim, attended)
++
++
++@triton.jit
++def _context_attention_kernel(
++    QUERY,
++    CONTEXT,
++    VALID,
++    COS,
++    SIN,
++    OUT,
++    WIDTH: tl.constexpr,
++    HEADS: tl.constexpr,
++    HALF: tl.constexpr,
++    WINDOW: tl.constexpr,
++    LAYERS: tl.constexpr,
++    LAYER: tl.constexpr,
++    TILE: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    head = pid % HEADS
++    row = pid // HEADS
++    request = row // 2
++    dim = tl.arange(0, HALF)
++    query = QUERY + row * WIDTH + head * 2 * HALF
++    query_left = tl.load(query + dim).to(tl.float32)
++    query_right = tl.load(query + HALF + dim).to(tl.float32)
++    # [request, window, layer, 2 * WIDTH]: each window row's key, then its value.
++    stride = LAYERS * 2 * WIDTH
++    keys = CONTEXT + request * WINDOW * stride + LAYER * 2 * WIDTH + head * 2 * HALF
++
++    top = tl.full([], _MASKED, tl.float32)
++    total = tl.zeros([], tl.float32)
++    left = tl.zeros([HALF], tl.float32)
++    right = tl.zeros([HALF], tl.float32)
++    for start in range(0, WINDOW, TILE):
++        index = start + tl.arange(0, TILE)
++        inside = index < WINDOW
++        valid = inside & (
++            tl.load(VALID + request * WINDOW + index, mask=inside, other=0) != 0
++        )
++        rows = keys + index[:, None] * stride + dim[None, :]
++        take = inside[:, None]
++        key_left = tl.load(rows, mask=take, other=0.0).to(tl.float32)
++        key_right = tl.load(rows + HALF, mask=take, other=0.0).to(tl.float32)
++        # The rotation of a window row, by its offset from the block.
++        table = index[:, None] * HALF + dim[None, :]
++        cos = tl.load(COS + table, mask=take, other=0.0)
++        sin = tl.load(SIN + table, mask=take, other=0.0)
++        scores = tl.sum(
++            query_left[None, :] * (key_left * cos - key_right * sin)
++            + query_right[None, :] * (key_right * cos + key_left * sin),
++            axis=1,
++        )
++        scores = tl.where(valid, scores, _MASKED)
++        new_top = tl.maximum(top, tl.max(scores, axis=0))
++        carry = tl.exp(top - new_top)
++        weights = tl.where(valid, tl.exp(scores - new_top), 0.0)[:, None]
++        value_left = tl.load(rows + WIDTH, mask=take, other=0.0).to(tl.float32)
++        value_right = tl.load(rows + WIDTH + HALF, mask=take, other=0.0).to(tl.float32)
++        left = left * carry + tl.sum(weights * value_left, axis=0)
++        right = right * carry + tl.sum(weights * value_right, axis=0)
++        total = total * carry + tl.sum(weights)
++        top = new_top
++    # A request with no valid window row attends to nothing.
++    scale = tl.where(total > 0.0, 1.0 / total, 0.0)
++    out = OUT + row * WIDTH + head * 2 * HALF
++    tl.store(out + dim, left * scale)
++    tl.store(out + HALF + dim, right * scale)
++
++
++@triton.jit
++def _draw_kernel(
++    SCORES,
++    NOISE,
++    TEMPERATURES,
++    GREEDY,
++    CANDIDATES,
++    TOKENS,
++    Q,
++    POOL: tl.constexpr,
++    BLOCK_POOL: tl.constexpr,
++):
++    request = tl.program_id(0)
++    index = tl.arange(0, BLOCK_POOL)
++    inside = index < POOL
++    row = request * POOL + index
++    scores = tl.load(SCORES + row, mask=inside, other=_NEG_INF)
++    greedy = tl.load(GREEDY + request) != 0
++    top = tl.argmax(scores, axis=0, tie_break_left=True)
++    scaled = scores / tl.load(TEMPERATURES + request)
++    weights = tl.exp(scaled - tl.max(scaled, axis=0))
++    q = weights / tl.sum(weights, axis=0)
++    # Exponential race: argmax(q / E), E ~ Exp(1), is an exact draw from q.
++    noise = tl.maximum(tl.load(NOISE + row, mask=inside, other=1.0), _TINY)
++    drawn = tl.argmax(q / noise, axis=0, tie_break_left=True)
++    choice = tl.where(greedy, top, drawn)
++    tl.store(TOKENS + request, tl.load(CANDIDATES + request * POOL + choice))
++    point_mass = tl.where(index == top, 1.0, 0.0)
++    tl.store(Q + row, tl.where(greedy, point_mass, q), mask=inside)
++
++
++def _check(x: torch.Tensor, *, width: int, heads: int) -> int:
++    assert x.is_cuda and x.is_contiguous()
++    assert x.dtype in (torch.bfloat16, torch.float32)
++    head_dim = width // heads
++    assert head_dim * heads == width, (width, heads)
++    assert head_dim >= 2 and head_dim & (head_dim - 1) == 0, head_dim
++    return head_dim
++
++
++def corrector_history_attention(
++    qkv: torch.Tensor, history: torch.Tensor, slot: int, *, heads: int
++) -> torch.Tensor:
++    """Attend a slot's two streams to the slots up to it, and record the slot.
++
++    ``qkv`` is [batch, 2 streams, 3 * width]: a stream's query, then each head's
++    key and value. ``history`` is [batch, heads, slots, 2 * head_dim], a slot's key
++    then its value: slot ``slot`` is written from the token stream (0) and the
++    slots before it are read. Returns softmax(query . key) @ value over slots
++    ``0 .. slot``, [batch, 2, width]. The query carries the attention scale.
++    """
++    bs, streams, triple = qkv.shape
++    width = triple // 3
++    head_dim = _check(qkv, width=width, heads=heads)
++    slots = history.shape[2]
++    assert streams == 2 and triple == 3 * width and 0 <= slot < slots
++    assert history.shape == (bs, heads, slots, 2 * head_dim)
++    assert history.dtype == qkv.dtype and history.is_contiguous()
++    out = qkv.new_empty((bs, 2, width))
++    if bs:
++        _history_attention_kernel[(bs * 2 * heads,)](
++            qkv,
++            history,
++            out,
++            slot,
++            WIDTH=width,
++            HEADS=heads,
++            HEAD_DIM=head_dim,
++            SLOTS=slots,
++            BLOCK_SLOTS=triton.next_power_of_2(slots),
++            num_warps=1,
++        )
++    return out
++
++
++def corrector_context_attention(
++    query: torch.Tensor,
++    context: torch.Tensor,
++    valid: torch.Tensor,
++    cos: torch.Tensor,
++    sin: torch.Tensor,
++    *,
++    layer: int,
++    heads: int,
++) -> torch.Tensor:
++    """Attend a slot's two streams to a window of projected target context.
++
++    ``query`` is [batch, 2 streams, width] and carries the attention scale.
++    ``context`` is [batch, window, layers, 2 * width], a window row's key then its
++    value for each layer; ``valid`` [batch, window] (uint8) marks the rows a request
++    has. ``cos`` / ``sin`` are [window, head_dim / 2] FP32: the rotation applied to
++    a row's key, pairing dimension ``d`` with ``d + head_dim / 2``. Returns
++    softmax(query . rotated key) @ value over the valid rows, [batch, 2, width],
++    and zeros for a request with none.
++    """
++    bs, streams, width = query.shape
++    head_dim = _check(query, width=width, heads=heads)
++    half = head_dim // 2
++    window, layers = context.shape[1], context.shape[2]
++    assert streams == 2 and context.shape == (bs, window, layers, 2 * width)
++    assert context.dtype == query.dtype and context.is_contiguous()
++    assert valid.shape == (bs, window) and valid.dtype == torch.uint8
++    assert cos.shape == sin.shape == (window, half)
++    assert cos.dtype == sin.dtype == torch.float32
++    assert cos.is_contiguous() and sin.is_contiguous() and valid.is_contiguous()
++    out = torch.empty_like(query)
++    if bs:
++        _context_attention_kernel[(bs * 2 * heads,)](
++            query,
++            context,
++            valid,
++            cos,
++            sin,
++            out,
++            WIDTH=width,
++            HEADS=heads,
++            HALF=half,
++            WINDOW=window,
++            LAYERS=layers,
++            LAYER=layer,
++            # Measured on B300 at window 256: one 256-row pass at 4 warps takes
++            # 3.9 us, 32-row tiles 10.3 us; re-tune when the kernel changes.
++            TILE=min(256, triton.next_power_of_2(window)),
++            num_warps=4,
++        )
++    return out
++
++
++def corrector_draw(
++    scores: torch.Tensor,
++    noise: torch.Tensor,
++    temperatures: torch.Tensor,
++    greedy_mask: torch.Tensor,
++    candidate_ids: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Draw each request's token from q = softmax(scores / T) over its candidates.
++
++    ``scores`` and ``noise`` are [batch, K] FP32, ``noise`` holding Exp(1) draws;
++    ``temperatures`` [batch] FP32 is positive; ``greedy_mask`` [batch] is uint8;
++    ``candidate_ids`` [batch, K] is int64. A sampled row takes
++    argmax(q / noise) and a greedy row argmax(scores), the first on a tie.
++    Returns the tokens, [batch] int64, and each row's q, [batch, K] FP32: the
++    point mass on its token for a greedy row.
++    """
++    bs, pool = scores.shape
++    assert scores.is_cuda and 0 < pool <= DRAW_MAX_POOL
++    assert scores.dtype == noise.dtype == temperatures.dtype == torch.float32
++    assert greedy_mask.dtype == torch.uint8 and candidate_ids.dtype == torch.int64
++    assert noise.shape == candidate_ids.shape == (bs, pool)
++    assert temperatures.shape == greedy_mask.shape == (bs,)
++    for tensor in (scores, noise, temperatures, greedy_mask, candidate_ids):
++        assert tensor.is_contiguous()
++    tokens = candidate_ids.new_empty((bs,))
++    q = torch.empty_like(scores)
++    if bs:
++        _draw_kernel[(bs,)](
++            scores,
++            noise,
++            temperatures,
++            greedy_mask,
++            candidate_ids,
++            tokens,
++            q,
++            POOL=pool,
++            BLOCK_POOL=triton.next_power_of_2(pool),
++            num_warps=8,
++        )
++    return tokens, q
+diff --git a/python/sglang/srt/disaggregation/base/conn.py b/python/sglang/srt/disaggregation/base/conn.py
+index e26d1c01ad3e..4718a91d907f 100644
+--- a/python/sglang/srt/disaggregation/base/conn.py
++++ b/python/sglang/srt/disaggregation/base/conn.py
+@@ -33,12 +33,14 @@ class StateType(str, enum.Enum):
+     # DFLASH draft KV ring: one item per ring row, the last window in position
+     # order; row 0 marks a position a rank does not own under DCP.
+     DRAFT_RING = "draft_ring"
++    CORRECTOR_RING = "corrector_ring"
+     # DeepSeek-V4 request-scoped compression state; preserve the legacy wire value.
+     DSV4_REQUEST_STATE = "c128_state"
+     # DeepSeek-V4 compressed KV pages on NPU.
+     DSV4_C128 = "dsv4_c128"
+     # One item per request row (req_pool_idx), sent row to row: the DeepSeek-V4
+-    # DSpark draft's SWA valid-from, and the DFLASH draft KV ring's floor.
++    # DSpark draft's SWA valid-from, and the DFLASH draft KV ring's and
++    # corrector window's floors.
+     REQUEST_ROW = "request_row"
+     # A block-scaled KV dtype keeps its per-block scales in buffers parallel to
+     # K/V, one component per sub-pool so each carries the index payload of the
+diff --git a/python/sglang/srt/disaggregation/checksum.py b/python/sglang/srt/disaggregation/checksum.py
+index 7dd9764ad29f..df47152aec02 100644
+--- a/python/sglang/srt/disaggregation/checksum.py
++++ b/python/sglang/srt/disaggregation/checksum.py
+@@ -160,14 +160,16 @@ def __init__(
+ 
+     @classmethod
+     def for_kv_args(cls, kv_args, device: torch.device) -> KvChecksumComputer:
+-        """Leaves out a DFLASH draft KV ring's two entries (rows and floor): they
+-        are addressed per position, not by the request's state slots."""
++        """Leaves out a DFLASH draft KV ring's and corrector window's two entries
++        (rows and floor): they are addressed per position, not by the request's
++        state slots."""
+         from sglang.srt.disaggregation.base.conn import StateType
+ 
+         keep = list(range(len(kv_args.state_types)))
+-        if StateType.DRAFT_RING in kv_args.state_types:
+-            ring = kv_args.state_types.index(StateType.DRAFT_RING)
+-            keep = [i for i in keep if i not in (ring, ring + 1)]
++        for ring_type in (StateType.CORRECTOR_RING, StateType.DRAFT_RING):
++            if ring_type in kv_args.state_types:
++                ring = kv_args.state_types.index(ring_type)
++                keep = [i for i in keep if i not in (ring, ring + 1)]
+         return cls(
+             device=device,
+             kv_data_ptrs=kv_args.kv_data_ptrs,
+diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
+index 5080eb4f5022..2e54add75971 100644
+--- a/python/sglang/srt/disaggregation/decode.py
++++ b/python/sglang/srt/disaggregation/decode.py
+@@ -188,6 +188,7 @@
+     from sglang.srt.managers.scheduler import Scheduler
+     from sglang.srt.mem_cache.kv.storage import KVStorage
+     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
++    from sglang.srt.speculative.domino_corrector import CorrectorContext
+ 
+ CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+ 
+@@ -490,6 +491,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+     Store the requests that are preallocating.
+     """
+ 
++    corrector_context: Optional[CorrectorContext] = None
++    corrector_on_wire: bool = False
++
+     _defer_publish: bool = False
+ 
+     def __init__(
+@@ -508,6 +512,8 @@ def __init__(
+         num_reserved_decode_tokens: int,
+         transfer_backend: TransferBackend,
+         draft_kv_ring: Optional[DFlashDraftKVRing],
++        corrector_context: Optional[CorrectorContext] = None,
++        corrector_on_wire: bool = False,
+     ):
+         parallel = get_parallel()
+         self.req_to_token_pool = req_to_token_pool
+@@ -515,6 +521,8 @@ def __init__(
+         self.token_to_kv_pool = token_to_kv_pool_allocator.get_kvcache()
+         self.draft_token_to_kv_pool = draft_token_to_kv_pool
+         self.draft_kv_ring = draft_kv_ring
++        self.corrector_context = corrector_context
++        self.corrector_on_wire = corrector_on_wire
+         self.is_mla_backend = is_mla_backend(self.token_to_kv_pool)
+         # Whether the last move_preallocated stopped on a full host staging pool.
+         self.host_pool_blocked = False
+@@ -941,6 +949,8 @@ def _init_kv_manager(self) -> CommonKVManager:
+             window_tails=storage.retained_window_lengths(),
+             draft_kv_ring=self.draft_kv_ring,
+             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
++            corrector_context=self.corrector_context,
++            empty_corrector_context=self.corrector_on_wire,
+         )
+         if get_disagg().disaggregation_decode_host_receive_threshold < 1:
+             pool = self.token_to_kv_pool
+@@ -1411,11 +1421,8 @@ def move_resumed(
+             resumed_reqs.append(req)
+             req.is_retracted = False
+             self._pre_alloc(req)
+-            if self.draft_kv_ring is not None:
+-                # Its ring rows were not backed up.
+-                self.draft_kv_ring.reset_floor(
+-                    int(req.kv.req_pool_idx), pre_alloc_fill_len(req)
+-                )
++            # Its ring and corrector window rows were not backed up.
++            self._reset_window_floors(req)
+             full_allocatable_tokens = self._allocatable_token_budgets(
+                 count_retracted=False,
+                 extra_reserved_reqs=len(resumed_reqs),
+@@ -1974,12 +1981,11 @@ def move_preallocated(
+                 prefix_len,
+                 total_prefix_len,
+             )
+-            if self.draft_kv_ring is not None and _is_fake_transfer(decode_req.req):
+-                # No prefill sends this request's floor.
+-                self.draft_kv_ring.reset_floor(
+-                    int(decode_req.req.kv.req_pool_idx),
+-                    pre_alloc_fill_len(decode_req.req),
+-                )
++            if (
++                self.draft_kv_ring is not None or self.corrector_context is not None
++            ) and _is_fake_transfer(decode_req.req):
++                # No prefill sends this request's floors.
++                self._reset_window_floors(decode_req.req)
+             decode_req.prefix_match = prefix_match
+             hisparse_req_budget -= 1
+             # Recompute from actual pool state for the next queue entry.
+@@ -2250,6 +2256,13 @@ def _draft_ring_payload():
+                 int(decode_req.req.kv.req_pool_idx), seq_len
+             )
+ 
++        def _corrector_ring_payload():
++            if self.corrector_context is None:
++                return None
++            return self.corrector_context.transfer_rows(
++                int(decode_req.req.kv.req_pool_idx), seq_len
++            )
++
+         def _request_row_payload():
+             return np.array([decode_req.req.kv.req_pool_idx], dtype=np.int32)
+ 
+@@ -2272,6 +2285,7 @@ def _request_row_payload():
+             StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
+             StateType.SWA_RING: _swa_ring_payload,
+             StateType.DRAFT_RING: _draft_ring_payload,
++            StateType.CORRECTOR_RING: _corrector_ring_payload,
+             StateType.DSV4_REQUEST_STATE: _request_state_payload,
+             StateType.REQUEST_ROW: _request_row_payload,
+             StateType.BLOCK_SCALE: _full_kv_pages_payload,
+@@ -2976,6 +2990,11 @@ def _transfer_page_indices(
+         # int32 for ZMQ serialization -- from_zmq reads np.int32.
+         return kv_to_page_indices(kv_indices, page_size).astype(np.int32)
+ 
++    def _reset_window_floors(self, req: Req) -> None:
++        for window in (self.draft_kv_ring, self.corrector_context):
++            if window is not None:
++                window.reset_floor(int(req.kv.req_pool_idx), pre_alloc_fill_len(req))
++
+     def _pre_alloc(
+         self,
+         req: Req,
+diff --git a/python/sglang/srt/disaggregation/mooncake/conn.py b/python/sglang/srt/disaggregation/mooncake/conn.py
+index 8aef47d7a692..19ccb2738256 100644
+--- a/python/sglang/srt/disaggregation/mooncake/conn.py
++++ b/python/sglang/srt/disaggregation/mooncake/conn.py
+@@ -113,6 +113,7 @@
+         StateType.QSA_PENDING,
+         StateType.QSA_COMPRESSED,
+         StateType.DRAFT_RING,
++        StateType.CORRECTOR_RING,
+         StateType.REQUEST_ROW,
+     }
+ )
+@@ -2689,6 +2690,7 @@ def _is_generic_kvcache_state_type(self, st: StateType) -> bool:
+             StateType.QSA_COMPRESSED,
+             StateType.SWA_RING,
+             StateType.DRAFT_RING,
++            StateType.CORRECTOR_RING,
+             StateType.DSV4_REQUEST_STATE,
+             StateType.REQUEST_ROW,
+             StateType.BLOCK_SCALE,
+@@ -2703,6 +2705,7 @@ def _requires_exact_state_index_match(self, st: StateType) -> bool:
+             StateType.QSA_COMPRESSED,
+             StateType.SWA_RING,
+             StateType.DRAFT_RING,
++            StateType.CORRECTOR_RING,
+             StateType.DSV4_REQUEST_STATE,
+             StateType.REQUEST_ROW,
+             StateType.DSV4_C128,
+@@ -2846,9 +2849,11 @@ def maybe_send_extra(
+                     or rc
+                 )
+             elif self._is_generic_kvcache_state_type(st):
+-                if st in (StateType.DRAFT_RING, StateType.REQUEST_ROW) and not (
+-                    src_keys and dst_keys
+-                ):
++                if st in (
++                    StateType.DRAFT_RING,
++                    StateType.CORRECTOR_RING,
++                    StateType.REQUEST_ROW,
++                ) and not (src_keys and dst_keys):
+                     # A side without the draft (a PP stage, or a peer whose
+                     # draft KV ring resolved off) registered empty slots.
+                     continue
+diff --git a/python/sglang/srt/disaggregation/nixl/conn.py b/python/sglang/srt/disaggregation/nixl/conn.py
+index 3356da6a3f9e..ab42d40c91bb 100644
+--- a/python/sglang/srt/disaggregation/nixl/conn.py
++++ b/python/sglang/srt/disaggregation/nixl/conn.py
+@@ -3507,7 +3507,11 @@ def maybe_send_extra(
+                     src_keys=src_keys,
+                     dst_keys=dst_keys,
+                 )
+-            elif st in (StateType.DRAFT_RING, StateType.REQUEST_ROW):
++            elif st in (
++                StateType.DRAFT_RING,
++                StateType.CORRECTOR_RING,
++                StateType.REQUEST_ROW,
++            ):
+                 # PP stages without the draft register empty components.
+                 if not src_ptrs or not dst_ptrs:
+                     continue
+@@ -3526,7 +3530,7 @@ def maybe_send_extra(
+                         f"prefill={len(src_indices)}, dst={len(dst_indices)}"
+                     )
+                 if len(src_ptrs) != len(dst_ptrs) or src_lens != dst_lens:
+-                    raise RuntimeError(f"{st} draft ring buffer layout mismatch")
++                    raise RuntimeError(f"{st} buffer layout mismatch")
+                 if st == StateType.DRAFT_RING:
+                     src_indices, dst_indices = draft_kv_ring_row_pairs(
+                         src_indices, dst_indices
+diff --git a/python/sglang/srt/disaggregation/prefill.py b/python/sglang/srt/disaggregation/prefill.py
+index 80023e923375..37a699e04108 100644
+--- a/python/sglang/srt/disaggregation/prefill.py
++++ b/python/sglang/srt/disaggregation/prefill.py
+@@ -133,6 +133,7 @@
+     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+     from sglang.srt.mem_cache.memory_pool import KVCache
+     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
++    from sglang.srt.speculative.domino_corrector import CorrectorContext
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -283,6 +284,9 @@ class PrefillBootstrapQueue:
+     Store the requests in bootstrapping
+     """
+ 
++    corrector_context: Optional[CorrectorContext] = None
++    corrector_on_wire: bool = False
++
+     def __init__(
+         self,
+         token_to_kv_pool: KVCache,
+@@ -296,11 +300,15 @@ def __init__(
+         scheduler_stage_metrics: SchedulerStageMetricsRecorder,
+         transfer_backend: TransferBackend,
+         draft_kv_ring: Optional[DFlashDraftKVRing],
++        corrector_context: Optional[CorrectorContext] = None,
++        corrector_on_wire: bool = False,
+     ):
+         parallel = get_parallel()
+         self.token_to_kv_pool = token_to_kv_pool
+         self.draft_token_to_kv_pool = draft_token_to_kv_pool
+         self.draft_kv_ring = draft_kv_ring
++        self.corrector_context = corrector_context
++        self.corrector_on_wire = corrector_on_wire
+         self.is_mla_backend = is_mla_backend(token_to_kv_pool)
+         self.metadata_buffers = metadata_buffers
+         self.req_to_metadata_buffer_idx_allocator = req_to_metadata_buffer_idx_allocator
+@@ -506,6 +514,8 @@ def _init_kv_manager(self) -> CommonKVManager:
+             window_tails=storage.retained_window_lengths(),
+             draft_kv_ring=self.draft_kv_ring,
+             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
++            corrector_context=self.corrector_context,
++            empty_corrector_context=self.corrector_on_wire,
+         )
+ 
+         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
+@@ -2193,6 +2203,12 @@ def _draft_ring_payload():
+                     return None
+                 return ring.transfer_rows(int(req.kv.req_pool_idx), seq_len)
+ 
++            def _corrector_ring_payload():
++                context = self.disagg_prefill_bootstrap_queue.corrector_context
++                if context is None:
++                    return None
++                return context.transfer_rows(int(req.kv.req_pool_idx), seq_len)
++
+             def _request_row_payload():
+                 return np.array([req.kv.req_pool_idx], dtype=np.int32)
+ 
+@@ -2210,6 +2226,7 @@ def _request_row_payload():
+                 StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
+                 StateType.SWA_RING: _swa_ring_payload,
+                 StateType.DRAFT_RING: _draft_ring_payload,
++                StateType.CORRECTOR_RING: _corrector_ring_payload,
+                 StateType.DSV4_REQUEST_STATE: _request_state_payload,
+                 StateType.REQUEST_ROW: _request_row_payload,
+                 StateType.BLOCK_SCALE: _full_kv_pages_payload,
+diff --git a/python/sglang/srt/disaggregation/utils.py b/python/sglang/srt/disaggregation/utils.py
+index 4185b039b480..d12216b09cc5 100644
+--- a/python/sglang/srt/disaggregation/utils.py
++++ b/python/sglang/srt/disaggregation/utils.py
+@@ -60,6 +60,7 @@
+     from sglang.srt.mem_cache.kv.storage import KVStorage
+     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
++    from sglang.srt.speculative.domino_corrector import CorrectorContext
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -2036,13 +2037,16 @@ def setup_state_kv_args(
+     window_tails: Optional[Dict[str, int]] = None,
+     draft_kv_ring: Optional[DFlashDraftKVRing] = None,
+     empty_draft_kv_ring: bool = False,
++    corrector_context: Optional[CorrectorContext] = None,
++    empty_corrector_context: bool = False,
+ ) -> None:
+     """Register the storage's state entries in its wire order, and the flags
+     peers read from its token KV layout. ``window_tails`` gives the tail each
+     window sub-pool carries (`KVStorage.retained_window_lengths`); peers agree on it.
+-    A DFLASH draft KV ring's rows and floor go after the storage's entries:
+-    readers that zip against the storage's wire entries skip them, and the wire
+-    check and the checksum filter find them there."""
++    A DFLASH corrector window's rows and floor, then a DFLASH draft KV ring's,
++    go after the storage's entries: readers that zip against the storage's wire
++    entries skip them, and the wire check and the checksum filter find them
++    there."""
+     from sglang.srt.disaggregation.base.conn import StateType
+     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+@@ -2096,6 +2100,16 @@ def setup_state_kv_args(
+             key_bytes,
+             owner_view.index_bytes_per_token - key_bytes,
+         )
++    if corrector_context is not None:
++        append_state_component(
++            kv_args, StateType.CORRECTOR_RING, *corrector_context.buf_infos()
++        )
++        append_state_component(
++            kv_args, StateType.REQUEST_ROW, *corrector_context.floor_buf_infos()
++        )
++    elif empty_corrector_context:
++        append_state_component(kv_args, StateType.CORRECTOR_RING, [], [], [])
++        append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
+     if draft_kv_ring is not None:
+         kv_args.draft_kv_ring_paged = draft_kv_ring.paged
+         append_state_component(
+diff --git a/python/sglang/srt/kernel_plugins/nvidia/kimi_k31_dflash_binding.py b/python/sglang/srt/kernel_plugins/nvidia/kimi_k31_dflash_binding.py
+index 995e556c4fad..204734d763a7 100644
+--- a/python/sglang/srt/kernel_plugins/nvidia/kimi_k31_dflash_binding.py
++++ b/python/sglang/srt/kernel_plugins/nvidia/kimi_k31_dflash_binding.py
+@@ -44,6 +44,10 @@ class by "module:attribute" (``spec.SupportsDFlashRuntime``). The DFLASH worker
+     get_schedule,
+     get_spec,
+ )
++from sglang.srt.speculative.domino_corrector import (
++    CorrectorContext,
++    TransformerCorrector,
++)
+ from sglang.srt.speculative.dspark_components.dspark_observability import (
+     resolve_enabled_components,
+ )
+@@ -111,6 +115,11 @@ class WorkerMember(msgspec.Struct, frozen=True):
+     "sim_acc_rng": WorkerMember(
+         "_simulated_acc_len_rng", (torch.Generator, type(None))
+     ),
++    # the corrector head, and its per-request window (set by alloc_memory_pool)
++    "corrector": WorkerMember("corrector", (TransformerCorrector, type(None))),
++    "corrector_context": WorkerMember(
++        "corrector_context", (CorrectorContext, type(None))
++    ),
+     # set by init_attention_backends
+     "need_mamba_verify_commit": WorkerMember("_need_mamba_verify_commit", bool),
+     # the stock round's helpers
+@@ -190,6 +199,7 @@ def pull(self, name: str) -> Any:
+     "selector_sampling": lambda w: w._selector_sampling_enabled,
+     "lilicorr": lambda w: w.lilicorr is not None,
+     "domino": lambda w: w._is_domino,
++    "corrector": lambda w: w.corrector is not None,
+     "block_verification": lambda w: w._block_verification,
+     "replicated_embed": lambda w: w._full_embed_gpu is not None,
+     "aux_graph": lambda w: w._use_aux_graph,
+@@ -258,7 +268,9 @@ def bind_dflash_runtime(
+ 
+     runtime_cls = pkgutil.resolve_name(path)
+     binding = DFlashBinding(worker, frozenset(runtime_cls.bindings))
+-    unmet = DFlashGuard(runtime_cls.guards).unmet(worker)
++    # A runtime's round proposes with its own head and never fills the corrector's
++    # window, so it serves a corrector draft only when it says so.
++    unmet = DFlashGuard({"corrector": False, **runtime_cls.guards}).unmet(worker)
+     if unmet:
+         if tp0:
+             logger.warning(
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index d29fd6bff0c8..d2d5016b7ddc 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -1773,11 +1773,15 @@ def init_disaggregation(self):
+         # A DFLASH draft KV ring is sent as its own state, not as draft KV pages.
+         draft_kv_ring = None
+         draft_token_to_kv_pool = None
++        corrector_context = None
++        corrector_on_wire = False
+         if self.draft_worker is not None:
+             if get_spec().speculative_dflash_draft_kv_ring:
+                 draft_kv_ring = self.draft_worker.draft_kv_ring
+             else:
+                 draft_token_to_kv_pool = self.draft_worker.primary_draft_kv_pool
++            corrector_context = getattr(self.draft_worker, "corrector_context", None)
++            corrector_on_wire = getattr(self.draft_worker, "has_corrector", False)
+ 
+         if self.spec_algorithm.carries_draft_hidden_states():
+             # Derive the rank-uniform PD wire schema from config because only the
+@@ -1848,6 +1852,8 @@ def init_disaggregation(self):
+                 num_reserved_decode_tokens=get_disagg().num_reserved_decode_tokens,
+                 transfer_backend=self.transfer_backend,
+                 draft_kv_ring=draft_kv_ring,
++                corrector_context=corrector_context,
++                corrector_on_wire=corrector_on_wire,
+             )
+ 
+         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+@@ -1879,6 +1885,8 @@ def init_disaggregation(self):
+                 scheduler_stage_metrics=self.scheduler_stage_metrics,
+                 transfer_backend=self.transfer_backend,
+                 draft_kv_ring=draft_kv_ring,
++                corrector_context=corrector_context,
++                corrector_on_wire=corrector_on_wire,
+             )
+             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+ 
+diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
+index 531e7f66f67e..b0db2c725462 100644
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -1309,21 +1309,31 @@ def grouped_conv():
+         # checkpoint weights are loaded.
+         self.projector_type = draft_config.projector_type
+         self.shift_label = draft_config.shift_label
++        self.corrector: Optional[nn.Module] = None
+         self.prefix_gru: Optional[nn.GRU] = None
+         self.embed_proj: Optional[nn.Sequential] = None
+         if draft_config.is_domino:
+-            assert draft_config.gru_hidden_dim is not None
+             assert draft_config.emb_dim is not None
+-            self.prefix_gru = nn.GRU(
+-                input_size=hidden_size,
+-                hidden_size=int(draft_config.gru_hidden_dim),
+-                num_layers=1,
+-                batch_first=True,
+-                bias=False,
+-            )
++            if draft_config.corrector is not None:
++                from sglang.srt.speculative.domino_corrector import TransformerCorrector
++
++                state_size = draft_config.corrector["d_model"]
++                self.corrector = TransformerCorrector(
++                    hidden_size, draft_config.corrector, rms_norm_eps
++                )
++            else:
++                state_size = draft_config.gru_hidden_dim
++                assert state_size is not None
++                self.prefix_gru = nn.GRU(
++                    input_size=hidden_size,
++                    hidden_size=state_size,
++                    num_layers=1,
++                    batch_first=True,
++                    bias=False,
++                )
+             self.embed_proj = nn.Sequential(
+                 nn.Linear(
+-                    hidden_size + int(draft_config.gru_hidden_dim),
++                    hidden_size + state_size,
+                     int(draft_config.emb_dim),
+                     bias=False,
+                 ),
+@@ -1523,10 +1533,11 @@ def resolve_param_name(name: str) -> Optional[str]:
+                 return aliased_name
+             return None
+ 
++        domino_weights = ("prefix_gru.", "corrector.", "embed_proj.")
+         for name, loaded_weight in weights:
+             unprefixed_name = name.removeprefix("model.")
+             if self.projector_type != "domino" and unprefixed_name.startswith(
+-                ("prefix_gru.", "embed_proj.")
++                domino_weights
+             ):
+                 raise ValueError(
+                     "DFLASH checkpoint contains Domino projector weights but "
+@@ -1587,7 +1598,7 @@ def resolve_param_name(name: str) -> Optional[str]:
+                             f"(num_context_features={self.num_context_features}, hidden_size={int(self.config.hidden_size)}), "
+                             f"but got {loaded_shape} for weight '{name}'."
+                         )
+-                if resolved_name.startswith(("prefix_gru.", "embed_proj.")) and tuple(
++                if resolved_name.startswith(domino_weights) and tuple(
+                     loaded_weight.shape
+                 ) != tuple(param.shape):
+                     raise ValueError(
+@@ -1600,12 +1611,7 @@ def resolve_param_name(name: str) -> Optional[str]:
+                 loaded_params.add(resolved_name)
+ 
+         if self.projector_type == "domino":
+-            required = {
+-                "prefix_gru.weight_ih_l0",
+-                "prefix_gru.weight_hh_l0",
+-                "embed_proj.0.weight",
+-                "embed_proj.2.weight",
+-            }
++            required = {name for name in params_dict if name.startswith(domino_weights)}
+             missing = required - loaded_params
+             if missing:
+                 raise ValueError(
+@@ -1976,6 +1982,10 @@ def compute_candidates(
+         return ids, self._transform_unary_logits(vals)
+ 
+ 
++class DFlash2DominoDraftModel(DFlashDraftModel):
++    """DFlash backbone with a Domino conditional projection head."""
++
++
+ class MiniMaxDFlash2DraftModel(DFlash2DraftModel):
+     """Compatibility alias for existing MiniMax DFlash2 checkpoint configs."""
+ 
+@@ -1993,6 +2003,7 @@ class DFlash2BeamDraftModel(DFlash2DraftModel):
+     DFlashLagunaForCausalLM,
+     MuseGlimmerAssistantModel,
+     DFlash2DraftModel,
++    DFlash2DominoDraftModel,
+     DFlash2BeamDraftModel,
+     MiniMaxDFlash2DraftModel,
+ ]
+diff --git a/python/sglang/srt/speculative/dflash_utils.py b/python/sglang/srt/speculative/dflash_utils.py
+index edc2cafc8288..31b8aeca1f0f 100644
+--- a/python/sglang/srt/speculative/dflash_utils.py
++++ b/python/sglang/srt/speculative/dflash_utils.py
+@@ -618,6 +618,7 @@ class DFlashDraftConfig:
+     attention_sink_bias: bool = False
+     attention_value_scale: Optional[float] = None
+     is_mla: bool = False
++    corrector: Optional[dict] = None
+ 
+     @property
+     def is_domino(self) -> bool:
+@@ -666,6 +667,36 @@ def resolve_target_layer_ids(
+         return resolved
+ 
+ 
++def _parse_domino_corrector(config: dict) -> dict:
++    corrector = config.get("corrector")
++    dimensions = ("d_model", "layers", "heads", "context_window")
++    if not isinstance(corrector, dict) or set(corrector) != {
++        *dimensions,
++        "context_attention",
++    }:
++        raise ValueError(
++            "DFLASH transformer corrector requires d_model, layers, heads, "
++            "context_window and context_attention."
++        )
++    for key in dimensions:
++        value = corrector[key]
++        if type(value) is not int or value < 1:
++            raise ValueError(f"DFLASH corrector.{key} must be a positive integer.")
++    if corrector["d_model"] % (2 * corrector["heads"]):
++        raise ValueError("DFLASH corrector requires an even rotary dimension per head.")
++    if corrector["context_attention"] is not True:
++        raise ValueError(
++            "DFLASH transformer corrector requires context_attention=true."
++        )
++    if (
++        config.get("layer_fusion") is not None
++        or config.get("layer_fusion_tap_norm") not in (None, "none")
++        or config.get("context_kv") not in (None, "shared")
++    ):
++        raise ValueError("DFLASH transformer corrector requires shared target context.")
++    return corrector
++
++
+ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
+     """Parse and validate DFLASH draft config fields from HF config/dict."""
+     dflash_cfg = _get_dflash_config(draft_hf_config)
+@@ -819,6 +850,8 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
+     pure_draft_prefix_len = None
+     gru_hidden_dim = None
+     emb_dim = None
++    corrector = None
++    conditional_head = dflash_cfg.get("conditional_head", "gru")
+     if projector_type == "domino":
+         shift_label = dflash_cfg.get(
+             "shift_label", _cfg_get(draft_hf_config, "shift_label", None)
+@@ -864,13 +897,33 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
+                 "DFLASH Domino requires dflash_config.shift_label to be a bool, "
+                 f"got {shift_label!r}."
+             )
+-        if pure_draft_prefix_len != 1:
++        if conditional_head == "transformer":
++            corrector = _parse_domino_corrector(dflash_cfg)
++            if shift_label or pure_draft_prefix_len is None:
++                raise ValueError(
++                    "DFLASH transformer corrector requires shift_label=false and "
++                    "a non-negative pure_draft_prefix_len."
++                )
++            if gru_hidden_dim is not None or selector_rank:
++                raise ValueError(
++                    "DFLASH transformer corrector replaces the GRU and selector."
++                )
++            if output_multiplier != 1.0 or final_logit_softcapping is not None:
++                raise ValueError(
++                    "DFLASH transformer corrector requires unscaled LM head logits."
++                )
++        elif conditional_head == "gru":
++            if pure_draft_prefix_len != 1:
++                raise ValueError(
++                    "DFLASH Domino GRU requires pure_draft_prefix_len=1, "
++                    f"got {pure_draft_prefix_len!r}."
++                )
++            if gru_hidden_dim is None:
++                raise ValueError("DFLASH Domino requires dflash_config.gru_hidden_dim.")
++        else:
+             raise ValueError(
+-                "DFLASH Domino currently requires pure_draft_prefix_len=1, "
+-                f"got {pure_draft_prefix_len!r}."
++                f"Unsupported DFLASH Domino conditional_head={conditional_head!r}."
+             )
+-        if gru_hidden_dim is None:
+-            raise ValueError("DFLASH Domino requires dflash_config.gru_hidden_dim.")
+         if emb_dim is None:
+             raise ValueError("DFLASH Domino requires dflash_config.emb_dim.")
+         if block_size is not None and block_size <= 1:
+@@ -878,6 +931,11 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
+                 f"DFLASH Domino requires block_size > 1, got {block_size}."
+             )
+ 
++    if corrector is None and (
++        "corrector" in dflash_cfg or conditional_head == "transformer"
++    ):
++        raise ValueError("DFLASH corrector requires a Domino transformer head.")
++
+     return DFlashDraftConfig(
+         num_hidden_layers=num_hidden_layers,
+         num_target_layers=num_target_layers,
+@@ -899,6 +957,7 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
+         attention_sink_bias=attention_sink_bias,
+         attention_value_scale=attention_value_scale,
+         is_mla=is_mla,
++        corrector=corrector,
+     )
+ 
+ 
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index 04020756c5c3..dfdc5cfc6c3f 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -1,3 +1,4 @@
++import functools
+ import logging
+ import math
+ import os
+@@ -62,6 +63,7 @@
+ from sglang.srt.models.dflash import DFlashMLAAttention
+ from sglang.srt.platforms import current_platform
+ from sglang.srt.runtime_context import (
++    get_disagg,
+     get_exec,
+     get_memory,
+     get_parallel,
+@@ -104,6 +106,11 @@
+     is_dflash_sampling_verify_available,
+     parse_dflash_draft_config,
+ )
++from sglang.srt.speculative.domino_corrector import (
++    CorrectorContext,
++    CorrectorDraftSampler,
++    check_corrector_pd_transfer,
++)
+ from sglang.srt.speculative.domino_utils import (
+     domino_greedy_rollout,
+     validate_domino_runtime,
+@@ -573,6 +580,19 @@ def __init__(
+         self.use_compact_draft_cache = self.draft_window_size is not None
+         self.device = target_worker.device
+         self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
++        self.corrector_context: Optional[CorrectorContext] = None
++        self.has_corrector = (
++            parse_dflash_draft_config(
++                draft_hf_config=target_worker.model_runner.spec_aux_config.draft_model_config.hf_config
++            ).corrector
++            is not None
++        )
++        if self.has_corrector:
++            disagg = get_disagg()
++            check_corrector_pd_transfer(
++                disaggregation_mode=disagg.disaggregation_mode,
++                transfer_backend=disagg.disaggregation_transfer_backend,
++            )
+ 
+         self._warned_sampling_fallback = False
+         self._warned_lilicorr_eager = False
+@@ -642,16 +662,29 @@ def __init__(
+         draft_config = parse_dflash_draft_config(
+             draft_hf_config=self.draft_model_runner.model_config.hf_config
+         )
++        self.corrector = getattr(self.draft_model, "corrector", None)
++        self._corrector_sampler: Optional[CorrectorDraftSampler] = None
+         self._is_domino = draft_config.is_domino
+         if get_parallel().attn_dp_enabled and not _is_npu:
+-            if self._is_domino or self.lilicorr is not None:
++            if (
++                self._is_domino and self.corrector is None
++            ) or self.lilicorr is not None:
+                 raise ValueError(
+-                    "DFLASH with dp attention supports plain DFlash and DFlash2 "
+-                    "drafts; Domino and LiLiCorr heads are not supported."
++                    "DFLASH with dp attention supports plain DFlash, DFlash2 and "
++                    "transformer-corrector drafts; Domino GRU and LiLiCorr heads "
++                    "are not supported."
+                 )
+         self.domino_candidate_pool_size = int(
+             get_spec().speculative_domino_candidate_pool_size
+         )
++        # A sampled proposal hands the accept its q over the candidate pool.
++        self._corrector_sampling_enabled = (
++            self.corrector is not None
++            and self._selector_sampling_enabled
++            and 0
++            < self.domino_candidate_pool_size
++            < int(self.model_runner.model_config.vocab_size)
++        )
+         if self._is_domino:
+             if self.domino_candidate_pool_size < 0:
+                 raise ValueError(
+@@ -663,25 +696,34 @@ def __init__(
+             lm_head = getattr(target_model, "lm_head", None)
+             prefix_gru = getattr(self.draft_model, "prefix_gru", None)
+             embed_proj = getattr(self.draft_model, "embed_proj", None)
+-            if lm_head is None or prefix_gru is None or embed_proj is None:
++            if (
++                lm_head is None
++                or embed_proj is None
++                or (self.corrector is None and prefix_gru is None)
++            ):
+                 raise ValueError(
+                     "DFLASH Domino requires target lm_head and loaded Domino projector modules."
+                 )
+-            validate_domino_runtime(
+-                device=torch.device(self.device),
+-                tp_size=int(get_parallel().tp_group.world_size),
+-                tp_rank=int(get_parallel().tp_rank),
+-                target_vocab_size=int(self.model_runner.model_config.vocab_size),
+-                draft_vocab_size=int(self.draft_model_runner.model_config.vocab_size),
+-                hidden_size=int(self.draft_model.config.hidden_size),
+-                target_embedding=target_embedding,
+-                lm_head=lm_head,
+-                prefix_gru=prefix_gru,
+-                embed_proj=embed_proj,
+-            )
++            # Under dp attention the head is sharded over the draft's attention TP.
++            with draft_tp_context(self.draft_parallel_layout):
++                validate_domino_runtime(
++                    device=torch.device(self.device),
++                    tp_size=int(get_parallel().tp_group.world_size),
++                    tp_rank=int(get_parallel().tp_rank),
++                    target_vocab_size=int(self.model_runner.model_config.vocab_size),
++                    draft_vocab_size=int(
++                        self.draft_model_runner.model_config.vocab_size
++                    ),
++                    hidden_size=int(self.draft_model.config.hidden_size),
++                    target_embedding=target_embedding,
++                    lm_head=lm_head,
++                    prefix_gru=prefix_gru,
++                    embed_proj=embed_proj,
++                )
+         self._block_verification = get_spec().speculative_use_block_verification
+         if (
+             self._block_verification
++            and not self._corrector_sampling_enabled
+             and (
+                 self._is_domino
+                 or (self.selector is None and not self._lilicorr_sampling_enabled)
+@@ -743,7 +785,7 @@ def __init__(
+                 self.draft_window_size,
+                 self.use_compact_draft_cache,
+             )
+-            if self._is_domino:
++            if self._is_domino and self.corrector is None:
+                 logger.info(
+                     "DFLASH Domino rollout enabled (BF16, TP=%s, block-shared candidate pool size=%s).",
+                     int(get_parallel().tp_group.world_size),
+@@ -1013,6 +1055,12 @@ def alloc_memory_pool(
+             )
+         if get_spec().speculative_dflash_draft_kv_ring:
+             self._init_draft_kv_ring()
++        if self.corrector is not None:
++            self.corrector_context = CorrectorContext(
++                self.corrector,
++                pool=self.draft_model_runner.token_to_kv_pool,
++                req_pool_rows=self.model_runner.req_to_token_pool.req_to_token.shape[0],
++            )
+ 
+     def _init_draft_kv_ring(self) -> None:
+         parallel = get_parallel()
+@@ -1119,7 +1167,9 @@ def init_cuda_graphs(self):
+                 self._draft_sampler = self._maybe_build_draft_sampler()
+                 if self._draft_sampler is not None:
+                     self.draft_model_runner.capture_tail_hooks.append(
+-                        make_draft_sampler_capture_hook(self._draft_sampler)
++                        self._draft_sampler.capture_hook
++                        if self.corrector is not None
++                        else make_draft_sampler_capture_hook(self._draft_sampler)
+                     )
+                 if is_cuda() and envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.get():
+                     self._install_draft_l2_prefetch()
+@@ -1345,6 +1395,18 @@ def _eager(reason):
+                 lm_head=lm_head,
+                 block_size=self.block_size,
+             )
++        if self.corrector is not None:
++            if self._target_tp_rank == 0:
++                logger.info(
++                    "DFLASH corrector rollout folded into the draft cuda graph "
++                    "(candidate pool size=%s, sampling_enabled=%s).",
++                    self.domino_candidate_pool_size,
++                    self._corrector_sampling_enabled,
++                )
++            self._corrector_sampler = self._build_corrector_sampler(
++                max_bs=max(get_exec().graph.cuda_graph_config.decode.bs)
++            )
++            return self._corrector_sampler
+         if not hasattr(lm_head, "weight"):
+             return _eager("quantized lm_head has no dense weight")
+         if not is_dense_head_weight(lm_head.weight):
+@@ -1409,6 +1471,33 @@ def _eager(reason):
+             tp_group=tp_group if tp_group.world_size > 1 else None,
+         )
+ 
++    def _build_corrector_sampler(self, *, max_bs: int) -> CorrectorDraftSampler:
++        """Call inside the draft TP scope: the sampler's collectives span that group."""
++        target_model = self._target_worker.model_runner.model
++        embedding = unwrap_lora_layer(
++            _resolve_dflash_embedding_module(self.draft_model, target_model)
++        )
++        if self._full_embed_gpu is not None:
++            # As the noise embedding: a borrowed one may use target-wide collectives.
++            embedding = functools.partial(
++                torch.nn.functional.embedding, weight=self._full_embed_gpu
++            )
++        return CorrectorDraftSampler(
++            corrector=self.corrector,
++            context=self.corrector_context,
++            embedding=embedding,
++            lm_head=unwrap_lora_layer(target_model.lm_head),
++            embed_proj=self.draft_model.embed_proj,
++            tp_group=get_parallel().tp_group,
++            vocab_size=int(self.model_runner.model_config.vocab_size),
++            block_size=self.block_size,
++            num_unary_slots=self.draft_model.draft_config.pure_draft_prefix_len,
++            candidate_pool_size=self.domino_candidate_pool_size,
++            sampling_enabled=self._corrector_sampling_enabled,
++            sampling_params_table=self.draft_model_runner.sampling_params_pool.table,
++            max_bs=max_bs,
++        )
++
+     def _init_fused_kv_helper(self) -> None:
+         """Initialize the fused KV materialization helper with pre-stacked weights."""
+         try:
+@@ -2298,6 +2387,7 @@ def _append_target_hidden_to_draft_kv_by_loc(
+         extend_lens: Optional[torch.Tensor] = None,
+         swa_cache_loc: Optional[torch.Tensor] = None,
+         projected: bool = False,
++        corrector_locs: Optional[torch.Tensor] = None,
+     ) -> None:
+         """Materialize target context features into the draft KV cache at explicit slots.
+ 
+@@ -2413,6 +2503,10 @@ def _append_target_hidden_to_draft_kv_by_loc(
+                 if projected
+                 else self.draft_model.project_target_hidden(target_hidden)
+             )
++            if corrector_locs is not None:
++                self.corrector_context.write(
++                    corrector_locs, self.corrector.project_context(ctx_hidden)
++                )
+             if self.lilicorr is not None:
+                 self._lilicorr_anchor = publish_anchor(
+                     draft_sampler=self._draft_sampler,
+@@ -2534,6 +2628,7 @@ def _append_target_hidden_decode(
+         cache_loc_2d: torch.Tensor,
+         commit_lens: torch.Tensor,
+         swa_cache_loc: Optional[torch.Tensor] = None,
++        corrector_locs: Optional[torch.Tensor] = None,
+     ) -> None:
+         # The aux graphs hold no sliding-window locations: such drafts append eagerly.
+         if not self._use_aux_graph or swa_cache_loc is not None:
+@@ -2544,6 +2639,7 @@ def _append_target_hidden_decode(
+                 cache_loc_2d=cache_loc_2d,
+                 commit_lens=commit_lens,
+                 swa_cache_loc=swa_cache_loc,
++                corrector_locs=corrector_locs,
+             )
+             return
+         # A TP-split fc all-reduces, so project on the main stream in program order;
+@@ -2556,11 +2652,13 @@ def _append_target_hidden_decode(
+         key = (tuple(target_hidden.shape), tuple(cache_loc_2d.shape))
+         entry = self._aux_graphs.get(key)
+         inputs = (target_hidden, cache_loc, positions, commit_lens)
++        if corrector_locs is not None:
++            inputs += (corrector_locs,)
+         if entry is None:
+             static = tuple(torch.empty_like(t) for t in inputs)
+             for dst, src in zip(static, inputs):
+                 dst.copy_(src)
+-            hidden_buf, loc_buf, pos_buf, commit_buf = static
++            hidden_buf, loc_buf, pos_buf, commit_buf, *corrector_bufs = static
+ 
+             def append():
+                 self._append_target_hidden_to_draft_kv_by_loc(
+@@ -2570,6 +2668,7 @@ def append():
+                     cache_loc_2d=loc_buf.view(cache_loc_2d.shape),
+                     commit_lens=commit_buf,
+                     projected=projected,
++                    corrector_locs=corrector_bufs[0] if corrector_bufs else None,
+                 )
+ 
+             stream = torch.cuda.Stream(device=target_hidden.device)
+@@ -3048,9 +3147,17 @@ def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
+             return
+ 
+         # The sampled head hands verify the q it drew from, so no fallback is needed.
+-        if self.lilicorr is not None and self._lilicorr_sampling_enabled:
++        if (
++            self.lilicorr is not None and self._lilicorr_sampling_enabled
++        ) or self._corrector_sampling_enabled:
+             return
+ 
++        if self.corrector is not None and not is_dflash_sampling_verify_available():
++            raise ValueError(
++                "Non-greedy decoding with a DFLASH transformer corrector requires "
++                "the target-only sampling verification kernel."
++            )
++
+         if (
+             not is_dflash_sampling_verify_available()
+             and not self._warned_sampling_fallback
+@@ -3194,6 +3301,16 @@ def forward_batch_generation(
+                 ),
+                 positions=positions,
+                 extend_lens=ctx_lens,
++                corrector_locs=(
++                    self.corrector_context.extend_locs(
++                        batch,
++                        positions,
++                        ctx_lens,
++                        self.model_runner.req_to_token_pool.req_generation,
++                    )
++                    if self.corrector is not None
++                    else None
++                ),
+             )
+ 
+             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
+@@ -3476,7 +3593,11 @@ def forward_batch_generation(
+             forward_batch.out_cache_loc = ring_block_locs
+             forward_batch.out_cache_loc_virtual = None
+ 
+-        if self.selector is not None or self.lilicorr is not None:
++        if (
++            self.selector is not None
++            or self.lilicorr is not None
++            or self._corrector_sampling_enabled
++        ):
+             self._selector_sample = None
+             self._draft_feature = self._draft_confidence = None
+         if self._draft_sampler is not None:
+@@ -3492,6 +3613,45 @@ def forward_batch_generation(
+         draft_logits_output = draft_out.logits_output
+ 
+         if (
++            self.corrector is not None
++            and self._draft_sampler is not None
++            and draft_out.can_run_graph
++        ):
++            draft_next = self._draft_sampler.out[: bs * (block_size - 1)].view(
++                bs, block_size - 1
++            )
++            if (
++                self._corrector_sampling_enabled
++                and not batch.sampling_info.facts.all_greedy
++            ):
++                self._selector_sample = (
++                    self._draft_sampler.candidate_out[:bs],
++                    self._draft_sampler.q_out[:bs],
++                )
++        elif self.corrector is not None:
++            with draft_tp_context(self.draft_parallel_layout):
++                if self._corrector_sampler is None:
++                    self._corrector_sampler = self._build_corrector_sampler(max_bs=0)
++                draft_next, corrector_candidate_ids, corrector_q_rows = (
++                    self._corrector_sampler.propose(
++                        hidden_states=draft_logits_output.hidden_states,
++                        input_ids=forward_batch.input_ids,
++                        req_pool_indices=batch.req_pool_indices,
++                        positions=positions,
++                        in_cuda_graph=False,
++                        sampling=self._corrector_sampler.eager_sampling(
++                            bs=bs,
++                            sampling_info=batch.sampling_info,
++                            req_pool_indices=batch.req_pool_indices,
++                        ),
++                    )
++                )
++            if (
++                corrector_q_rows is not None
++                and not batch.sampling_info.facts.all_greedy
++            ):
++                self._selector_sample = (corrector_candidate_ids, corrector_q_rows)
++        elif (
+             self._is_domino
+             and self._draft_sampler is not None
+             and draft_out.can_run_graph
+@@ -3848,6 +4008,15 @@ def forward_batch_generation(
+             cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
+             positions=positions,
+             commit_lens=accept.accept_lens,
++            corrector_locs=(
++                self.corrector_context.verify_locs(
++                    batch.req_pool_indices,
++                    positions.view(bs, block_size),
++                    accept.accept_lens,
++                )
++                if self.corrector is not None
++                else None
++            ),
+             swa_cache_loc=(
+                 None
+                 if ring_block_locs is not None
+diff --git a/python/sglang/srt/speculative/domino_corrector.py b/python/sglang/srt/speculative/domino_corrector.py
+new file mode 100644
+index 000000000000..d63169a5fdaf
+--- /dev/null
++++ b/python/sglang/srt/speculative/domino_corrector.py
+@@ -0,0 +1,710 @@
++from collections.abc import Callable
++from contextlib import nullcontext
++from typing import TYPE_CHECKING, Optional
++
++import msgspec
++import numpy as np
++import torch
++import torch.nn.functional as F
++from torch import nn
++
++from sglang.srt.layers.activation import SiluAndMul
++from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
++from sglang.srt.speculative.domino_utils import corrector_unary_scores
++from sglang.srt.speculative.dspark_components.dspark_draft import (
++    ForceGreedy,
++    resolve_greedy_rows_by_slot,
++)
++
++if TYPE_CHECKING:
++    from sglang.srt.managers.schedule_batch import ScheduleBatch
++    from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
++
++
++def _rope_tables(positions: torch.Tensor, head_dim: int, dtype: torch.dtype):
++    compute_dtype = torch.promote_types(dtype, torch.float32)
++    dims = torch.arange(0, head_dim, 2, device=positions.device, dtype=compute_dtype)
++    angles = positions[:, None] * (10000.0 ** (-dims / head_dim))
++    angles = torch.cat((angles, angles), dim=-1)
++    return angles.cos().to(dtype), angles.sin().to(dtype)
++
++
++def _rotate(x, cos, sin):
++    left, right = x.chunk(2, dim=-1)
++    return x * cos + torch.cat((-right, left), dim=-1) * sin
++
++
++def _on_kernels(x: torch.Tensor) -> bool:
++    """Whether the rollout's CUDA kernels take these activations: a CPU or a
++    wider tensor runs the reference path, on any machine."""
++    return x.is_cuda and x.dtype in (torch.bfloat16, torch.float32)
++
++
++def _rms_norm(x: torch.Tensor, norm: nn.RMSNorm) -> torch.Tensor:
++    """``weight * (x * rsqrt(mean(x^2) + eps))`` with FP32 statistics, rounded once."""
++    if _on_kernels(x):
++        from sglang.kernels.ops.layernorm.rmsnorm_fp32 import rmsnorm_fp32
++
++        return rmsnorm_fp32(x, norm.weight, norm.eps)
++    wide = x.to(torch.promote_types(x.dtype, torch.float32))
++    wide = wide * torch.rsqrt(wide.square().mean(-1, keepdim=True) + norm.eps)
++    return (wide * norm.weight).to(x.dtype)
++
++
++def _fused_attention(x: torch.Tensor, head_dim: int) -> bool:
++    """Whether the one-launch attention kernels serve these activations."""
++    return _on_kernels(x) and head_dim >= 2 and head_dim & (head_dim - 1) == 0
++
++
++def _history_attention(
++    qkv: torch.Tensor, history: torch.Tensor, slot: int, heads: int
++) -> torch.Tensor:
++    """Attend a slot's two streams to the slots up to it, and record the slot.
++
++    The contract is ``corrector_history_attention``'s; this is its reference.
++    """
++    bs, width = qkv.shape[0], qkv.shape[-1] // 3
++    head_dim = width // heads
++    if _fused_attention(qkv, head_dim):
++        from sglang.kernels.ops.speculative.domino_corrector import (
++            corrector_history_attention,
++        )
++
++        return corrector_history_attention(qkv, history, slot, heads=heads)
++    # Both streams query the same history. Only the token stream contributes keys
++    # and values, so a slot's draft hidden state never reaches later slots.
++    history[:, :, slot] = qkv[:, 0, width:].view(bs, heads, 2 * head_dim)
++    seen = history[:, :, : slot + 1]
++    query = qkv[..., :width].unflatten(-1, (heads, head_dim))
++    probs = torch.einsum("bshd,bhjd->bshj", query, seen[..., :head_dim]).softmax(-1)
++    return torch.einsum("bshj,bhjd->bshd", probs, seen[..., head_dim:]).flatten(2)
++
++
++def _context_attention(
++    query: torch.Tensor,
++    context_kv: torch.Tensor,
++    valid: torch.Tensor,
++    cos: torch.Tensor,
++    sin: torch.Tensor,
++    *,
++    layer: int,
++    heads: int,
++) -> torch.Tensor:
++    """Attend a slot's two streams to the window of projected target context.
++
++    The contract is ``corrector_context_attention``'s; this is its reference.
++    """
++    head_dim = query.shape[-1] // heads
++    if _fused_attention(query, head_dim):
++        from sglang.kernels.ops.speculative.domino_corrector import (
++            corrector_context_attention,
++        )
++
++        return corrector_context_attention(
++            query, context_kv, valid, cos, sin, layer=layer, heads=heads
++        )
++    key, value = (
++        context_kv[:, :, layer]
++        .to(cos.dtype)
++        .unflatten(-1, (2 * heads, head_dim))
++        .chunk(2, dim=2)
++    )
++    key = _rotate(key, cos.repeat(1, 2)[:, None, :], sin.repeat(1, 2)[:, None, :])
++    mask = valid.bool()[:, None, None, :]
++    scores = torch.einsum(
++        "bshd,bwhd->bshw", query.to(cos.dtype).unflatten(-1, (heads, head_dim)), key
++    )
++    scores = scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
++    # A request without a window row attends to nothing.
++    probs = scores.softmax(dim=-1) * mask.any(dim=-1, keepdim=True)
++    return torch.einsum("bshw,bwhd->bshd", probs, value).flatten(2).to(query.dtype)
++
++
++class CorrectorSampling(msgspec.Struct, frozen=True, kw_only=True):
++    """How each request of a block draws its proposals."""
++
++    # [batch], clamped above 0: a greedy row's temperature may be 0 and still divides.
++    temperatures: torch.Tensor
++    # [batch]; these rows take the argmax.
++    greedy_mask: torch.Tensor
++    # [batch, K] FP32 scratch, redrawn for every slot.
++    noise: torch.Tensor
++
++
++# ``corrector_draw`` holds a request's whole pool in one program.
++_FUSED_DRAW_MAX_POOL = 8192
++
++
++def _draw(
++    scores: torch.Tensor, candidate_ids: torch.Tensor, sampling: CorrectorSampling
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Draw [batch] tokens from q = softmax(scores / T) over the candidates, and
++    return them with q, [batch, K].
++
++    A greedy row takes its argmax and carries the point mass there, so one
++    captured graph serves greedy and sampled rows. The contract is
++    ``corrector_draw``'s; this is its reference.
++    """
++    noise = sampling.noise.exponential_()
++    if (
++        scores.is_cuda
++        and scores.dtype == torch.float32
++        and scores.shape[-1] <= _FUSED_DRAW_MAX_POOL
++    ):
++        from sglang.kernels.ops.speculative.domino_corrector import corrector_draw
++
++        return corrector_draw(
++            scores,
++            noise,
++            sampling.temperatures,
++            sampling.greedy_mask.view(torch.uint8),
++            candidate_ids,
++        )
++    q = (scores.float() / sampling.temperatures[:, None]).softmax(dim=-1)
++    # Exponential race: argmax(q / E), E ~ Exp(1), is an exact draw from q.
++    noise = noise.clamp_min(torch.finfo(torch.float32).tiny)
++    greedy = sampling.greedy_mask[:, None]
++    greedy_choice = scores.argmax(dim=-1, keepdim=True)
++    choice = torch.where(
++        greedy, greedy_choice, (q / noise).argmax(dim=-1, keepdim=True)
++    )
++    point_mass = torch.zeros_like(q).scatter_(1, greedy_choice, 1.0)
++    return candidate_ids.gather(1, choice).squeeze(1), torch.where(
++        greedy, point_mass, q
++    )
++
++
++class _CorrectorBlock(nn.Module):
++    """One block's parameters; ``_RolloutPlan`` lays them out for the rollout."""
++
++    def __init__(self, hidden_size: int, width: int, heads: int, eps: float):
++        super().__init__()
++        self.heads = heads
++        self.self_norm = nn.RMSNorm(width, eps)
++        self.self_qkv = nn.Linear(width, 3 * width, bias=False)
++        self.self_out = nn.Linear(width, width, bias=False)
++        self.cross_norm = nn.RMSNorm(width, eps)
++        self.cross_q = nn.Linear(width, width, bias=False)
++        self.cross_kv = nn.Linear(hidden_size, 2 * width, bias=False)
++        self.cross_out = nn.Linear(width, width, bias=False)
++        self.mlp_norm = nn.RMSNorm(width, eps)
++        self.mlp_gate_up = nn.Linear(width, 8 * width, bias=False)
++        self.mlp_down = nn.Linear(4 * width, width, bias=False)
++
++
++class TransformerCorrector(nn.Module):
++    """Two-stream Domino head conditioned on prior picks and committed context."""
++
++    def __init__(self, hidden_size: int, config: dict, eps: float):
++        super().__init__()
++        width, heads = config["d_model"], config["heads"]
++        self.head_dim = width // heads
++        self.context_window = config["context_window"]
++        self.input_hidden = nn.Linear(hidden_size, width, bias=False)
++        self.input_token = nn.Linear(hidden_size, width, bias=False)
++        self.blocks = nn.ModuleList(
++            _CorrectorBlock(hidden_size, width, heads, eps)
++            for _ in range(config["layers"])
++        )
++        self.output_norm = nn.RMSNorm(width, eps)
++        self.mlp_act = SiluAndMul()
++        self._rollout_plans: dict = {}
++
++    def project_context(self, hidden: torch.Tensor) -> torch.Tensor:
++        """Project committed target context to [..., layers, 2 * d_model]."""
++        return torch.stack([block.cross_kv(hidden) for block in self.blocks], dim=-2)
++
++    @torch.no_grad()
++    def token_table(self, embedding: Callable, vocab_size: int) -> torch.Tensor:
++        """[vocab, width]: what each token id adds to a slot's streams."""
++        ids = torch.arange(vocab_size, device=self.input_token.weight.device)
++        # Chunked: the embeddings of the whole vocabulary are tens of times the table.
++        return torch.cat(
++            [self.input_token(embedding(chunk)) for chunk in ids.split(8192)]
++        )
++
++    def _rollout_plan(self, num_slots: int) -> "_RolloutPlan":
++        weight = self.input_token.weight
++        key = (num_slots, weight.device, weight.dtype)
++        if key not in self._rollout_plans:
++            self._rollout_plans[key] = _RolloutPlan.build(self, num_slots)
++        return self._rollout_plans[key]
++
++    @torch.no_grad()
++    def propose(
++        self,
++        *,
++        hidden: torch.Tensor,
++        anchors: torch.Tensor,
++        context_kv: torch.Tensor,
++        context_mask: torch.Tensor,
++        token_inputs: torch.Tensor,
++        embed_proj: nn.Sequential,
++        unary_picks: torch.Tensor,
++        unary_scores: torch.Tensor,
++        candidate_ids: Optional[torch.Tensor] = None,
++        sampling: Optional[CorrectorSampling] = None,
++    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
++        """Propose [batch, slots] tokens. Slot 1 follows the anchor.
++
++        The first ``unary_picks.shape[1]`` slots keep those picks. The others add
++        the correction to ``unary_scores``, which span ``candidate_ids`` or the
++        vocabulary (see ``corrector_unary_scores``), and take the argmax. With
++        ``sampling``, which needs ``candidate_ids``, they draw from the corrected
++        scores instead and their q, [batch, corrected slots, K], is returned too.
++
++        ``token_inputs`` is ``token_table``'s [vocab, width] table.
++
++        A block is a few hundred small kernels, so the rollout is laid out for few
++        launches (see ``_RolloutPlan``). In the blocks, as in training, products
++        round in the activation dtype and norms accumulate in FP32. The output head
++        runs in FP32: its sums are the scores the picks are compared on.
++        """
++        bs, num_slots, hidden_size = hidden.shape
++        num_unary_slots = unary_picks.shape[1]
++        plan = self._rollout_plan(num_slots)
++        wide, width, head_dim = plan.wide, plan.width, self.head_dim
++        heads = width // head_dim
++
++        # The correction's first layer, split into its draft hidden and state inputs.
++        head_weight = embed_proj[0].weight.to(wide)
++        hidden_part = F.linear(hidden.to(wide), head_weight[:, :hidden_size])
++        state_t = head_weight[:, hidden_size:].T
++        if candidate_ids is not None:
++            # [batch, K, emb_dim]: the output rows of the pool, shared by the block.
++            candidate_weight = F.embedding(candidate_ids, embed_proj[2].weight).to(wide)
++            unary_scores = unary_scores.to(wide)
++
++        context_valid = context_mask.to(torch.uint8)
++        # [batch, slots, 2 streams, width]: what each stream adds to the token.
++        hidden_query = self.input_hidden(hidden)
++        slot_inputs = torch.stack((torch.zeros_like(hidden_query), hidden_query), dim=2)
++        # [batch, heads, slots, 2 * head_dim]: a slot's key, then its value.
++        history = [
++            hidden_query.new_empty((bs, heads, num_slots, 2 * head_dim))
++            for _ in plan.blocks
++        ]
++        previous = anchors
++        picks, q_rows = [], []
++        for i in range(num_slots):
++            streams = token_inputs[previous][:, None, :] + slot_inputs[:, i]
++            flat = streams.view(bs * 2, width)
++            for j, (block, norms) in enumerate(zip(plan.blocks, self.blocks)):
++                inputs = _rms_norm(streams, norms.self_norm)
++                attended = _history_attention(
++                    torch.matmul(inputs, block.query_key_value_t[i]),
++                    history[j],
++                    i,
++                    heads,
++                )
++                flat.addmm_(attended.reshape(bs * 2, width), block.self_out_t)
++
++                inputs = _rms_norm(streams, norms.cross_norm)
++                attended = _context_attention(
++                    torch.matmul(inputs, block.cross_query_t[i]),
++                    context_kv,
++                    context_valid,
++                    plan.context_cos,
++                    plan.context_sin,
++                    layer=j,
++                    heads=heads,
++                )
++                flat.addmm_(attended.reshape(bs * 2, width), block.cross_out_t)
++
++                inputs = _rms_norm(streams, norms.mlp_norm)
++                gate_up = torch.matmul(inputs, block.gate_up_t)
++                # The fused op picks its backend by machine, not by tensor.
++                hidden_mlp = (
++                    self.mlp_act(gate_up)
++                    if _on_kernels(gate_up)
++                    else self.mlp_act.forward_native(gate_up)
++                )
++                flat.addmm_(hidden_mlp.view(bs * 2, -1), block.down_t)
++            if i < num_unary_slots:
++                previous = unary_picks[:, i]
++            else:
++                state = _rms_norm(streams[:, 1].to(wide), self.output_norm)
++                correction = embed_proj[1](
++                    torch.addmm(hidden_part[:, i], state, state_t)
++                )
++                scores = unary_scores[:, i - num_unary_slots]
++                if candidate_ids is None:
++                    previous = (
++                        scores + embed_proj[2](correction.to(scores.dtype))
++                    ).argmax(dim=-1)
++                else:
++                    scores = torch.baddbmm(
++                        scores[:, :, None], candidate_weight, correction[:, :, None]
++                    )[:, :, 0]
++                    if sampling is None:
++                        choice = scores.argmax(dim=-1, keepdim=True)
++                        previous = candidate_ids.gather(1, choice).squeeze(1)
++                    else:
++                        previous, q = _draw(scores, candidate_ids, sampling)
++                        q_rows.append(q)
++            picks.append(previous)
++        return torch.stack(picks, dim=1), torch.stack(q_rows, dim=1) if q_rows else None
++
++
++class _BlockPlan(msgspec.Struct, frozen=True, kw_only=True):
++    """One block's weights as the rollout multiplies them, input-major.
++
++    A leading [slots] axis holds a slot's rotation.
++    """
++
++    # [slots, width, 3 * width]: the query columns, then each head's key columns
++    # and its value columns.
++    query_key_value_t: torch.Tensor
++    self_out_t: torch.Tensor  # [width, width]
++    cross_query_t: torch.Tensor  # [slots, width, width]
++    cross_out_t: torch.Tensor  # [width, width]
++    gate_up_t: torch.Tensor  # [width, 8 * width]
++    down_t: torch.Tensor  # [4 * width, width]
++
++
++class _RolloutPlan(msgspec.Struct, frozen=True, kw_only=True):
++    """A corrector's weights rearranged so a rollout step is few kernel launches.
++
++    A slot's rotation and the attention scale move into the query and key rows,
++    and every weight is stored input-major.
++    """
++
++    wide: torch.dtype  # what the output head runs in, and the plan is derived in
++    width: int
++    # [window, head_dim / 2], wide: the rotation of each window row, oldest first,
++    # pairing dimension d with d + head_dim / 2.
++    context_cos: torch.Tensor
++    context_sin: torch.Tensor
++    blocks: tuple[_BlockPlan, ...]
++
++    @classmethod
++    def build(cls, corrector: "TransformerCorrector", num_slots: int) -> "_RolloutPlan":
++        token_weight = corrector.input_token.weight
++        dtype = token_weight.dtype
++        wide = torch.promote_types(dtype, torch.float32)
++        width, head_dim = token_weight.shape[0], corrector.head_dim
++        heads = width // head_dim
++        positions = torch.arange(1, num_slots + 1, device=token_weight.device)
++        cos, sin = _rope_tables(positions, head_dim, wide)
++        offsets = torch.arange(-corrector.context_window, 0, device=token_weight.device)
++        context_cos, context_sin = _rope_tables(offsets, head_dim, wide)
++
++        def rotated(weight):
++            # [slots, width, in]: each head's block of output rows, rotated per slot.
++            rows = weight.unflatten(0, (heads, head_dim)).transpose(1, 2)
++            rows = _rotate(rows[None], cos[:, None, None, :], sin[:, None, None, :])
++            return rows.transpose(2, 3).flatten(1, 2)
++
++        def input_major(weight):
++            return weight.mT.to(dtype).contiguous()
++
++        blocks = []
++        for block in corrector.blocks:
++            query, key, value = block.self_qkv.weight.to(wide).chunk(3, dim=0)
++            scale = head_dim**-0.5
++            blocks.append(
++                _BlockPlan(
++                    query_key_value_t=input_major(
++                        torch.cat(
++                            (
++                                rotated(query) * scale,
++                                torch.stack(
++                                    (
++                                        rotated(key).unflatten(1, (heads, head_dim)),
++                                        value.unflatten(0, (heads, head_dim)).expand(
++                                            num_slots, -1, -1, -1
++                                        ),
++                                    ),
++                                    dim=2,
++                                ).flatten(1, 3),
++                            ),
++                            dim=1,
++                        )
++                    ),
++                    self_out_t=input_major(block.self_out.weight),
++                    cross_query_t=input_major(
++                        rotated(block.cross_q.weight.to(wide)) * scale
++                    ),
++                    cross_out_t=input_major(block.cross_out.weight),
++                    gate_up_t=input_major(block.mlp_gate_up.weight),
++                    down_t=input_major(block.mlp_down.weight),
++                )
++            )
++        return cls(
++            wide=wide,
++            width=width,
++            context_cos=context_cos[:, : head_dim // 2].contiguous(),
++            context_sin=context_sin[:, : head_dim // 2].contiguous(),
++            blocks=tuple(blocks),
++        )
++
++
++def check_corrector_pd_transfer(
++    *, disaggregation_mode: str, transfer_backend: str
++) -> None:
++    if disaggregation_mode != "null" and transfer_backend not in (
++        "mooncake",
++        "nixl",
++        "fake",
++    ):
++        raise ValueError(
++            "A DFLASH transformer corrector under PD disaggregation needs the "
++            f"mooncake or nixl transfer backend, got {transfer_backend!r}."
++        )
++
++
++class CorrectorContext:
++    """The last window of projected target keys and values for each request."""
++
++    def __init__(self, corrector: TransformerCorrector, *, pool, req_pool_rows: int):
++        window = corrector.context_window
++        kv_weight = corrector.blocks[0].cross_kv.weight
++        self.ring = DFlashDraftKVRing(
++            rows_per_req=window,
++            req_to_token_rows=req_pool_rows,
++            window_left=window - 1,
++            dcp_size=1,
++            dcp_rank=0,
++            pool=pool,
++            device=kv_weight.device,
++        )
++        self.offsets = torch.arange(-window, 0, device=kv_weight.device)
++        mem_pool = pool.maybe_get_custom_mem_pool()
++        with torch.cuda.use_mem_pool(mem_pool) if mem_pool else nullcontext():
++            self.kv = kv_weight.new_zeros(
++                (1 + req_pool_rows * window, len(corrector.blocks), kv_weight.shape[0])
++            )
++
++    def extend_locs(
++        self,
++        batch: "ScheduleBatch",
++        positions: torch.Tensor,
++        extend_lens: torch.Tensor,
++        req_generation: torch.Tensor,
++    ) -> torch.Tensor:
++        self.ring.record_floors(batch.reqs, batch.prefix_lens, req_generation)
++        return self.ring.extend_locs(
++            req_pool_indices=batch.req_pool_indices,
++            positions=positions,
++            extend_lens=extend_lens,
++            seq_ends=batch.seq_lens,
++        )
++
++    def transfer_rows(self, req_pool_idx: int, seq_len: int) -> np.ndarray:
++        return self.ring.transfer_rows(req_pool_idx, seq_len)
++
++    def reset_floor(self, req_pool_idx: int, seq_len: int) -> None:
++        self.ring.reset_floor(req_pool_idx, seq_len)
++
++    def buf_infos(self) -> tuple[list[int], list[int], list[int]]:
++        return (
++            [self.kv.data_ptr()],
++            [self.kv.nbytes],
++            [self.kv[0].nbytes],
++        )
++
++    def floor_buf_infos(self) -> tuple[list[int], list[int], list[int]]:
++        return self.ring.floor_buf_infos()
++
++    def verify_locs(
++        self,
++        req_pool_indices: torch.Tensor,
++        positions: torch.Tensor,
++        commit_lens: torch.Tensor,
++    ) -> torch.Tensor:
++        steps = torch.arange(positions.shape[1], device=positions.device)
++        # A block may be longer than the window. Only its last committed window
++        # has unique ring addresses and will be visible to the next proposal.
++        end = commit_lens[:, None]
++        keep = (steps < end) & (steps >= end - self.ring.span)
++        locs = self.ring.locs(req_pool_indices[:, None], positions)
++        return torch.where(keep, locs, 0).flatten()
++
++    def write(self, locs: torch.Tensor, context_kv: torch.Tensor) -> None:
++        self.kv[locs] = context_kv
++
++    def gather(
++        self,
++        req_pool_indices: torch.Tensor,
++        anchor_positions: torch.Tensor,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        positions = anchor_positions[:, None] + self.offsets
++        valid = positions >= self.ring.min_pos[req_pool_indices, None]
++        locs = self.ring.locs(req_pool_indices[:, None], positions)
++        context = self.kv[locs].masked_fill_(~valid[:, :, None, None], 0)
++        return context, valid
++
++
++class CorrectorDraftSampler:
++    """Corrector rollout over a draft block: eager, or captured in the draft graph."""
++
++    def __init__(
++        self,
++        *,
++        corrector: TransformerCorrector,
++        context: CorrectorContext,
++        embedding: Callable,
++        lm_head: nn.Module,
++        embed_proj: nn.Sequential,
++        tp_group,
++        vocab_size: int,
++        block_size: int,
++        num_unary_slots: int,
++        candidate_pool_size: int,
++        sampling_enabled: bool,
++        sampling_params_table: "SamplingParamsTable",
++        max_bs: int,
++    ):
++        self.corrector = corrector
++        self.context = context
++        self.token_inputs = corrector.token_table(embedding, vocab_size)
++        self.lm_head = lm_head
++        self.embed_proj = embed_proj
++        self.tp_group = tp_group
++        self.vocab_size = vocab_size
++        self.block_size = block_size
++        self.num_unary_slots = num_unary_slots
++        self.candidate_pool_size = candidate_pool_size
++        self.sampling_enabled = sampling_enabled
++        self.sampling_params_table = sampling_params_table
++        self.max_bs = max_bs
++        device, slots = lm_head.weight.device, block_size - 1
++        self._force_greedy = ForceGreedy(device)
++        # Read by the worker after a replay; the address is baked into the graph.
++        self.out = torch.empty((max_bs * slots,), dtype=torch.int64, device=device)
++        # The sampled draw's inputs, staged before a replay, and its outputs.
++        pool = candidate_pool_size if sampling_enabled else 0
++        self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
++        self.greedy_mask = torch.ones((max_bs,), dtype=torch.bool, device=device)
++        self.noise = torch.empty((max_bs, pool), dtype=torch.float32, device=device)
++        self.candidate_out = torch.empty(
++            (max_bs, slots, pool), dtype=torch.int64, device=device
++        )
++        self.q_out = torch.empty(
++            (max_bs, slots, pool), dtype=torch.float32, device=device
++        )
++
++    def prepare_step(self, *, bs: int, sampling_info) -> None:
++        self._force_greedy.set(sampling_info.facts.all_greedy)
++
++    def _resolve_rows(self, req_pool_indices, force_greedy, temperatures, greedy_mask):
++        resolve_greedy_rows_by_slot(
++            self.sampling_params_table,
++            req_pool_indices,
++            force_greedy=force_greedy,
++            temperatures=temperatures,
++            greedy_mask=greedy_mask,
++        )
++
++    def eager_sampling(
++        self, *, bs: int, sampling_info, req_pool_indices: torch.Tensor
++    ) -> Optional[CorrectorSampling]:
++        """The sampling state of a block that runs outside the draft graph."""
++        if not self.sampling_enabled:
++            return None
++        device = self.out.device
++        temperatures = torch.empty((bs,), dtype=torch.float32, device=device)
++        greedy_mask = torch.empty((bs,), dtype=torch.bool, device=device)
++        self._force_greedy.set(sampling_info.facts.all_greedy)
++        self._resolve_rows(
++            req_pool_indices[:bs], self._force_greedy.flag, temperatures, greedy_mask
++        )
++        return CorrectorSampling(
++            temperatures=temperatures,
++            greedy_mask=greedy_mask,
++            noise=torch.empty(
++                (bs, self.candidate_pool_size), dtype=torch.float32, device=device
++            ),
++        )
++
++    def propose(
++        self,
++        *,
++        hidden_states: torch.Tensor,
++        input_ids: torch.Tensor,
++        req_pool_indices: torch.Tensor,
++        positions: torch.Tensor,
++        in_cuda_graph: bool,
++        sampling: Optional[CorrectorSampling] = None,
++    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
++        """[batch, block_size - 1] proposals for a draft block given token-major.
++
++        With ``sampling``, also each slot's candidates and their q, both
++        [batch, block_size - 1, K], for the accept.
++        """
++        bs = hidden_states.shape[0] // self.block_size
++        hidden = hidden_states.view(bs, self.block_size, -1)[:, 1:]
++        # A block's first position is its anchor's.
++        context_kv, context_mask = self.context.gather(
++            req_pool_indices, positions.view(bs, self.block_size)[:, 0]
++        )
++        unary_picks, unary_scores, candidate_ids = corrector_unary_scores(
++            hidden,
++            self.lm_head,
++            tp_group=self.tp_group,
++            vocab_size=self.vocab_size,
++            num_unary_slots=self.num_unary_slots,
++            candidate_pool_size=self.candidate_pool_size,
++            in_cuda_graph=in_cuda_graph,
++        )
++        if candidate_ids is None:
++            sampling = None
++        tokens, q_rows = self.corrector.propose(
++            hidden=hidden,
++            anchors=input_ids.view(bs, self.block_size)[:, 0],
++            context_kv=context_kv,
++            context_mask=context_mask,
++            token_inputs=self.token_inputs,
++            embed_proj=self.embed_proj,
++            unary_picks=unary_picks,
++            unary_scores=unary_scores,
++            candidate_ids=candidate_ids,
++            sampling=sampling,
++        )
++        if q_rows is None:
++            return tokens, None, None
++        num_unary_slots, pool = unary_picks.shape[1], q_rows.shape[-1]
++        # An uncorrected slot is a point mass on a pick that may sit outside the
++        # pool: its row repeats the pick, with q = 1 on every copy.
++        candidates = torch.cat(
++            (
++                unary_picks[:, :, None].expand(-1, -1, pool),
++                candidate_ids[:, None, :].expand(-1, q_rows.shape[1], -1),
++            ),
++            dim=1,
++        )
++        q_rows = torch.cat(
++            (q_rows.new_ones((bs, num_unary_slots, pool)), q_rows), dim=1
++        )
++        return tokens, candidates, q_rows
++
++    def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
++        """Draft graph tail hook. The request slots and positions it reads are the
++        graph's own input buffers, so a replay stages only the sampling parameters."""
++        del runner, num_tokens
++        bs = out.hidden_states.shape[0] // self.block_size
++        sampling = None
++        if self.sampling_enabled:
++            self._resolve_rows(
++                forward_batch.req_pool_indices[:bs],
++                self._force_greedy.flag,
++                self.temperatures[:bs],
++                self.greedy_mask[:bs],
++            )
++            sampling = CorrectorSampling(
++                temperatures=self.temperatures[:bs],
++                greedy_mask=self.greedy_mask[:bs],
++                noise=self.noise[:bs],
++            )
++        tokens, candidates, q_rows = self.propose(
++            hidden_states=out.hidden_states,
++            input_ids=forward_batch.input_ids,
++            req_pool_indices=forward_batch.req_pool_indices,
++            positions=forward_batch.positions,
++            in_cuda_graph=True,
++            sampling=sampling,
++        )
++        self.out[: tokens.numel()].copy_(tokens.reshape(-1))
++        if q_rows is not None:
++            self.candidate_out[:bs].copy_(candidates)
++            self.q_out[:bs].copy_(q_rows)
+diff --git a/python/sglang/srt/speculative/domino_utils.py b/python/sglang/srt/speculative/domino_utils.py
+index d44beeb45d62..133818997a4b 100644
+--- a/python/sglang/srt/speculative/domino_utils.py
++++ b/python/sglang/srt/speculative/domino_utils.py
+@@ -130,6 +130,82 @@ def _domino_tp_candidate_state(
+     return candidate_ids, candidate_base.transpose(0, 1)
+ 
+ 
++def corrector_unary_scores(
++    hidden: torch.Tensor,
++    lm_head: nn.Module,
++    *,
++    tp_group,
++    vocab_size: int,
++    num_unary_slots: int,
++    candidate_pool_size: int,
++    in_cuda_graph: bool,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
++    """Score a block's draft slots, [batch, slots, hidden], on the vocab-sharded head.
++
++    The first ``num_unary_slots`` slots stay uncorrected and return their exact
++    argmax, [batch, num_unary_slots]. The others return their scores over one
++    block-shared candidate pool, [batch, corrected slots, K], with the pool's
++    token ids, [batch, K], or over the vocabulary with ids None.
++    """
++    weight = lm_head.weight
++    shard = getattr(lm_head, "shard_indices", None)
++    if shard is not None:
++        weight = weight[: shard.num_org_elements_padded]
++    batch_size, num_slots = hidden.shape[:2]
++    # As rows: matmul runs a strided 3-D input one request at a time, 1.3 ms
++    # against 0.07 ms at batch 32 on B300.
++    local = F.linear(hidden.reshape(batch_size * num_slots, -1), weight)
++    local = local.view(batch_size, num_slots, -1)
++    num_corrected = num_slots - num_unary_slots
++    pool_size = min(candidate_pool_size, vocab_size)
++    pooled = num_corrected > 0 and 0 < pool_size < vocab_size
++    if (
++        pooled
++        and tp_group.world_size > 1
++        and _domino_prefers_tp_candidate_pool(
++            batch_size=batch_size,
++            full_base_logits_bytes=num_slots
++            * batch_size
++            * vocab_size
++            * local.element_size(),
++            in_cuda_graph=in_cuda_graph,
++        )
++    ):
++        shard_range = dict(
++            org_vocab_start=shard.org_vocab_start_index,
++            num_org=shard.num_org_elements,
++            tp_group=tp_group,
++        )
++        unary_picks = [
++            _domino_tp_first_ids(local[:, slot], **shard_range)
++            for slot in range(num_unary_slots)
++        ]
++        candidate_ids, scores = _domino_tp_candidate_state(
++            local[:, num_unary_slots:].transpose(0, 1),
++            candidate_pool_size=pool_size,
++            **shard_range,
++        )
++        return (
++            local.new_zeros((batch_size, 0), dtype=torch.int64)
++            if not unary_picks
++            else torch.stack(unary_picks, dim=1),
++            scores.transpose(0, 1),
++            candidate_ids,
++        )
++    scores = tp_group.all_gather(local, dim=-1)[..., :vocab_size]
++    unary_picks = scores[:, :num_unary_slots].argmax(dim=-1)
++    scores = scores[:, num_unary_slots:]
++    if not pooled:
++        return unary_picks, scores, None
++    candidate_ids = torch.topk(
++        scores.amax(dim=1), k=pool_size, dim=-1, sorted=False
++    ).indices
++    scores = torch.gather(
++        scores, 2, candidate_ids[:, None, :].expand(-1, num_corrected, -1)
++    )
++    return unary_picks, scores, candidate_ids
++
++
+ def validate_domino_runtime(
+     *,
+     device: torch.device,
+@@ -140,7 +216,7 @@ def validate_domino_runtime(
+     hidden_size: int,
+     target_embedding: nn.Module,
+     lm_head: nn.Module,
+-    prefix_gru: nn.GRU,
++    prefix_gru: nn.GRU | None,
+     embed_proj: nn.Sequential,
+ ) -> None:
+     """Validate the deliberately narrow correctness-first Domino runtime."""
+@@ -281,23 +357,24 @@ def validate_domino_runtime(
+             "DFLASH Domino target embedding/lm_head hidden size does not match "
+             f"the draft hidden size {hidden_size}."
+         )
+-    if int(prefix_gru.input_size) != int(hidden_size):
+-        raise ValueError(
+-            "DFLASH Domino GRU input size does not match the draft hidden size."
+-        )
+-    if int(embed_proj[0].in_features) != int(hidden_size + prefix_gru.hidden_size):
+-        raise ValueError("DFLASH Domino projector input shape is inconsistent.")
++    if prefix_gru is not None:
++        if int(prefix_gru.input_size) != int(hidden_size):
++            raise ValueError(
++                "DFLASH Domino GRU input size does not match the draft hidden size."
++            )
++        if int(embed_proj[0].in_features) != int(hidden_size + prefix_gru.hidden_size):
++            raise ValueError("DFLASH Domino projector input shape is inconsistent.")
+     if int(embed_proj[2].out_features) != int(target_vocab_size):
+         raise ValueError("DFLASH Domino projector output vocab size is inconsistent.")
+ 
+     weights = (
+         embedding_weight,
+         lm_head_weight,
+-        prefix_gru.weight_ih_l0,
+-        prefix_gru.weight_hh_l0,
+         embed_proj[0].weight,
+         embed_proj[2].weight,
+     )
++    if prefix_gru is not None:
++        weights += (prefix_gru.weight_ih_l0, prefix_gru.weight_hh_l0)
+     non_bf16 = [
+         str(weight.dtype) for weight in weights if weight.dtype != torch.bfloat16
+     ]
+diff --git a/test/registered/kernels/ops/speculative/test_domino_corrector_attention.py b/test/registered/kernels/ops/speculative/test_domino_corrector_attention.py
+new file mode 100644
+index 000000000000..cea41aa3fa0c
+--- /dev/null
++++ b/test/registered/kernels/ops/speculative/test_domino_corrector_attention.py
+@@ -0,0 +1,149 @@
++import sys
++
++import pytest
++import torch
++
++from sglang.kernels.ops.speculative.domino_corrector import (
++    corrector_context_attention,
++    corrector_draw,
++    corrector_history_attention,
++)
++from sglang.srt.speculative.domino_corrector import (
++    CorrectorSampling,
++    _context_attention,
++    _draw,
++    _history_attention,
++    _rope_tables,
++)
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
++
++HEADS, HEAD_DIM = 4, 64
++WIDTH = HEADS * HEAD_DIM
++
++
++def _assert_matches(out, ref):
++    # The kernels accumulate in FP32 and round once; the reference gets the same
++    # values widened, so BF16 differs by the final rounding only.
++    rtol = 4e-3 if out.dtype == torch.bfloat16 else 1e-4
++    torch.testing.assert_close(out.float().cpu(), ref, rtol=rtol, atol=1e-5)
++
++
++def _randn(shape, dtype, gen):
++    return torch.randn(shape, device="cuda", dtype=dtype, generator=gen)
++
++
++@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
++@pytest.mark.parametrize("bs,slots", [(1, 7), (3, 7), (33, 4), (0, 7)])
++def test_history_attention_matches_reference(dtype, bs, slots):
++    gen = torch.Generator(device="cuda").manual_seed(bs * 10 + slots)
++    # Unwritten slots must never be read.
++    history = torch.full(
++        (bs, HEADS, slots, 2 * HEAD_DIM), float("nan"), device="cuda", dtype=dtype
++    )
++    ref_history = history.float().cpu()
++    for slot in range(slots):
++        qkv = _randn((bs, 2, 3 * WIDTH), dtype, gen)
++        qkv[..., :WIDTH] *= HEAD_DIM**-0.5
++        out = corrector_history_attention(qkv, history, slot, heads=HEADS)
++        ref = _history_attention(qkv.float().cpu(), ref_history, slot, HEADS)
++        _assert_matches(out, ref)
++        torch.testing.assert_close(
++            history[:, :, : slot + 1].float().cpu(),
++            ref_history[:, :, : slot + 1],
++            rtol=0,
++            atol=0,
++        )
++        assert history[:, :, slot + 1 :].isnan().all()
++
++
++@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
++@pytest.mark.parametrize(
++    "bs,window", [(1, 256), (4, 256), (4, 40), (2, 600), (33, 5), (0, 16)]
++)
++def test_context_attention_matches_reference(dtype, bs, window):
++    layers = 2
++    gen = torch.Generator(device="cuda").manual_seed(bs * 1000 + window)
++    context = _randn((bs, window, layers, 2 * WIDTH), dtype, gen)
++    offsets = torch.arange(-window, 0, device="cuda")
++    cos, sin = _rope_tables(offsets, HEAD_DIM, torch.float32)
++    cos = cos[:, : HEAD_DIM // 2].contiguous()
++    sin = sin[:, : HEAD_DIM // 2].contiguous()
++    # A request has the newest rows of its window: all, some, or none of them.
++    held = torch.arange(bs, device="cuda") * 7 % (window + 1)
++    if bs > 1:
++        held[0], held[1] = window, 0
++    valid = (torch.arange(window, device="cuda") >= window - held[:, None]).to(
++        torch.uint8
++    )
++    for layer in range(layers):
++        query = _randn((bs, 2, WIDTH), dtype, gen) * HEAD_DIM**-0.5
++        out = corrector_context_attention(
++            query, context, valid, cos, sin, layer=layer, heads=HEADS
++        )
++        ref = _context_attention(
++            query.float().cpu(),
++            context.float().cpu(),
++            valid.cpu(),
++            cos.cpu(),
++            sin.cpu(),
++            layer=layer,
++            heads=HEADS,
++        )
++        _assert_matches(out, ref)
++        if bs > 1:
++            assert out[1].count_nonzero() == 0
++
++
++@pytest.mark.parametrize("bs,pool", [(1, 2048), (5, 2048), (33, 100), (4, 1), (0, 64)])
++def test_draw_matches_reference(bs, pool):
++    gen = torch.Generator(device="cuda").manual_seed(bs * 10000 + pool)
++    scores = 3 * _randn((bs, pool), torch.float32, gen)
++    candidate_ids = torch.randint(0, 163840, (bs, pool), device="cuda", generator=gen)
++    temperatures = 0.3 + torch.rand(bs, device="cuda", generator=gen)
++    greedy_mask = torch.arange(bs, device="cuda") % 3 == 1
++    # A greedy row may carry a temperature of 0, clamped just above it.
++    temperatures[greedy_mask] = 1e-5
++    torch.manual_seed(bs + pool)
++    sampling = CorrectorSampling(
++        temperatures=temperatures.cpu(),
++        greedy_mask=greedy_mask.cpu(),
++        noise=torch.empty(bs, pool),
++    )
++    ref_tokens, ref_q = _draw(scores.cpu(), candidate_ids.cpu(), sampling)
++    # The reference drew the noise into its scratch; the kernel takes the same draws.
++    tokens, q = corrector_draw(
++        scores,
++        sampling.noise.cuda(),
++        temperatures,
++        greedy_mask.view(torch.uint8),
++        candidate_ids,
++    )
++    assert torch.equal(tokens.cpu(), ref_tokens)
++    torch.testing.assert_close(q.cpu(), ref_q, rtol=1e-4, atol=1e-7)
++    greedy_q = q[greedy_mask]
++    assert torch.equal(greedy_q.sum(dim=-1), torch.ones_like(greedy_q[:, 0]))
++    assert torch.equal(
++        candidate_ids[greedy_mask].gather(1, greedy_q.argmax(dim=-1, keepdim=True)),
++        tokens[greedy_mask, None],
++    )
++
++
++def test_draw_survives_a_zero_noise_draw():
++    scores = torch.zeros((1, 8), device="cuda")
++    noise = torch.ones((1, 8), device="cuda")
++    noise[0, 5] = 0.0
++    tokens, q = corrector_draw(
++        scores,
++        noise,
++        torch.ones(1, device="cuda"),
++        torch.zeros(1, dtype=torch.uint8, device="cuda"),
++        torch.arange(8, device="cuda")[None] + 100,
++    )
++    assert tokens.item() == 105
++    torch.testing.assert_close(q, torch.full_like(q, 1 / 8))
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__]))
+diff --git a/test/registered/unit/disaggregation/test_disaggregation_wire.py b/test/registered/unit/disaggregation/test_disaggregation_wire.py
+index 13211ed95085..e460395ed139 100644
+--- a/test/registered/unit/disaggregation/test_disaggregation_wire.py
++++ b/test/registered/unit/disaggregation/test_disaggregation_wire.py
+@@ -1559,29 +1559,34 @@ def test_qsa_compressed_layout_mismatch_rejected_before_transfer(self):
+         self.assertEqual(len(manager.sent), 1)
+         self.assertEqual(manager.sent[0]["item_lens"], [16])
+ 
+-    def test_draft_ring_sent_once_under_mixed_tp_on_non_mla(self):
++    def test_draft_ring_and_corrector_window_sent_once_under_mixed_tp(self):
++        state_types = [
++            StateType.CORRECTOR_RING,
++            StateType.REQUEST_ROW,
++            StateType.DRAFT_RING,
++            StateType.REQUEST_ROW,
++        ]
+         req = SimpleNamespace(
+-            room=42, mooncake_session_id="session", dst_state_indices=[[5, 6], [3]]
++            room=42,
++            mooncake_session_id="session",
++            dst_state_indices=[[8, 9], [4], [5, 6], [3]],
+         )
+         decode_info = SimpleNamespace(
+             dst_attn_tp_size=1,
+-            dst_state_data_ptrs=[[2000], [3000]],
+-            dst_state_item_lens=[[576], [4]],
+-            dst_state_dim_per_tensor=[[], []],
+-            dst_state_layer_ids=[[], []],
++            dst_state_data_ptrs=[[1500], [1600], [2000], [3000]],
++            dst_state_item_lens=[[512], [4], [576], [4]],
++            dst_state_dim_per_tensor=[[], [], [], []],
++            dst_state_layer_ids=[[], [], [], []],
+         )
+-        for engine_rank, expected in (
+-            (0, [StateType.DRAFT_RING, StateType.REQUEST_ROW]),
+-            (1, []),
+-        ):
++        for engine_rank, expected in ((0, state_types), (1, [])):
+             manager = self._qsa_compressed_manager(src_item_len=576)
+             manager.kv_args = SimpleNamespace(
+                 engine_rank=engine_rank,
+-                state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
+-                state_data_ptrs=[[1000], [1100]],
+-                state_item_lens=[[576], [4]],
+-                state_dim_per_tensor=[[], []],
+-                state_layer_ids=[[], []],
++                state_types=state_types,
++                state_data_ptrs=[[900], [950], [1000], [1100]],
++                state_item_lens=[[512], [4], [576], [4]],
++                state_dim_per_tensor=[[], [], [], []],
++                state_layer_ids=[[], [], [], []],
+             )
+             attach_mooncake_transport(
+                 manager,
+@@ -1592,7 +1597,7 @@ def test_draft_ring_sent_once_under_mixed_tp_on_non_mla(self):
+             rc = MooncakeKVManager.maybe_send_extra(
+                 manager,
+                 req,
+-                [[1, 2], [7]],
++                [[10, 11], [2], [1, 2], [7]],
+                 None,
+                 target_rank_registration_info=decode_info,
+             )
+diff --git a/test/registered/unit/disaggregation/test_hybrid_dsa_draft_disagg_state_kv_args.py b/test/registered/unit/disaggregation/test_hybrid_dsa_draft_disagg_state_kv_args.py
+index 7943b7a294b4..3a683838613d 100644
+--- a/test/registered/unit/disaggregation/test_hybrid_dsa_draft_disagg_state_kv_args.py
++++ b/test/registered/unit/disaggregation/test_hybrid_dsa_draft_disagg_state_kv_args.py
+@@ -88,6 +88,39 @@ def test_draft_entries_follow_the_targets_in_the_same_components(self):
+         )
+         self.assertEqual(kv_args.state_item_lens[2], [64] * 24)
+ 
++    def test_corrector_window_then_draft_ring_follow_the_storage(self):
++        allocator = SimpleNamespace(
++            storage=None, state=None, get_kvcache=lambda: self.target
++        )
++        storage = StaticKVStorage(None, allocator, num_hidden_layers=NUM_LAYERS)
++        ring = SimpleNamespace(
++            paged=False,
++            ring_buf_infos=lambda: (["ring"], [64], [8]),
++            floor_buf_infos=lambda: (["ring_floor"], [16], [4]),
++        )
++        corrector = SimpleNamespace(
++            buf_infos=lambda: (["window"], [128], [32]),
++            floor_buf_infos=lambda: (["window_floor"], [16], [4]),
++        )
++        tail = [
++            StateType.CORRECTOR_RING,
++            StateType.REQUEST_ROW,
++            StateType.DRAFT_RING,
++            StateType.REQUEST_ROW,
++        ]
++        for kwargs, ptrs in (
++            (
++                dict(draft_kv_ring=ring, corrector_context=corrector),
++                [["window"], ["window_floor"], ["ring"], ["ring_floor"]],
++            ),
++            (dict(empty_draft_kv_ring=True, empty_corrector_context=True), [[]] * 4),
++        ):
++            kv_args = KVArgs()
++            setup_state_kv_args(kv_args, storage, total_kv_layers=NUM_LAYERS, **kwargs)
++            self.assertEqual(kv_args.state_types[-4:], tail)
++            self.assertEqual(kv_args.state_data_ptrs[-4:], ptrs)
++            self.assertNotIn(StateType.CORRECTOR_RING, kv_args.state_types[:-4])
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/registered/unit/disaggregation/test_kv_checksum.py b/test/registered/unit/disaggregation/test_kv_checksum.py
+index bfdcc898d6a9..55ed40d27ac2 100644
+--- a/test/registered/unit/disaggregation/test_kv_checksum.py
++++ b/test/registered/unit/disaggregation/test_kv_checksum.py
+@@ -148,7 +148,7 @@ def test_flattens_nested_state_descriptor_components(self):
+         self.assertEqual(computer._state_data_ptrs, [55, 66, 77])
+         self.assertEqual(computer._state_item_lens, [88, 99, 111])
+ 
+-    def test_leaves_out_the_dflash_draft_kv_ring(self):
++    def test_leaves_out_the_dflash_draft_kv_ring_and_corrector_window(self):
+         kv_args = SimpleNamespace(
+             kv_data_ptrs=[11],
+             kv_item_lens=[33],
+@@ -167,6 +167,19 @@ def test_leaves_out_the_dflash_draft_kv_ring(self):
+         computer = KvChecksumComputer.for_kv_args(kv_args, torch.device("cpu"))
+         self.assertEqual(computer._state_data_ptrs, [55, 66, 79])
+ 
++        kv_args.state_types = [
++            StateType.MAMBA,
++            StateType.CORRECTOR_RING,
++            StateType.REQUEST_ROW,
++            StateType.DRAFT_RING,
++            StateType.REQUEST_ROW,
++        ]
++        kv_args.state_data_ptrs = [[55, 66], [70], [71], [77, 78], [79]]
++        kv_args.state_item_lens = [[88, 99], [512], [4], [111, 112], [4]]
++        computer = KvChecksumComputer.for_kv_args(kv_args, torch.device("cpu"))
++        self.assertEqual(computer._state_data_ptrs, [55, 66])
++        self.assertEqual(computer._state_entry_sizes, [2])
++
+ 
+ class TestKvChecksumStateIndices(unittest.TestCase):
+     def test_checksum_translates_only_the_transferred_kv_suffix(self):
+diff --git a/test/registered/unit/kernel_plugins/nvidia/test_megakernel_runtime.py b/test/registered/unit/kernel_plugins/nvidia/test_megakernel_runtime.py
+index 0fd41e0ee1f3..0a7557db1c2c 100644
+--- a/test/registered/unit/kernel_plugins/nvidia/test_megakernel_runtime.py
++++ b/test/registered/unit/kernel_plugins/nvidia/test_megakernel_runtime.py
+@@ -304,6 +304,7 @@ class _DFlashWorker:
+ 
+     block_size = 8
+     _selector_sampling_enabled = True
++    corrector = None
+ 
+     def __getattr__(self, name):
+         return f"target worker's {name}"
+@@ -379,6 +380,34 @@ def test_a_setup_the_runtime_does_not_serve_runs_stock(self):
+         ):
+             self.assertIsNone(self._bind(names, _selector_sampling_enabled=False))
+ 
++    def test_a_corrector_draft_binds_only_a_runtime_that_serves_one(self):
++        """The runtime's own round proposes without the corrector, so a runtime
++        that does not name the guard runs stock for such a draft."""
++        names = SimpleNamespace(dflash_runtime="_fakes:FakeDFlashRuntime")
++        with self.assertLogs(kimi_k31_dflash_binding.logger, "WARNING") as logs:
++            self.assertIsNone(self._bind(names, corrector=object()))
++        self.assertIn("corrector is True, expected False", "".join(logs.output))
++        serves = type(
++            "Runtime",
++            (FakeDFlashRuntime,),
++            {
++                "guards": {**FakeDFlashRuntime.guards, "corrector": True},
++                "bindings": frozenset({"corrector", "corrector_context"}),
++            },
++        )
++        self.assertIsNone(self._bind(names, runtime=serves))
++        corrector = kimi_k31_dflash_binding.TransformerCorrector(
++            4,
++            {"d_model": 4, "heads": 2, "layers": 1, "context_window": 2},
++            1e-5,
++        )
++        runtime = self._bind(
++            names, runtime=serves, corrector=corrector, corrector_context=None
++        )
++        self.assertIsInstance(runtime, serves)
++        self.assertIs(runtime.binding.pull("corrector"), corrector)
++        self.assertIsNone(runtime.binding.pull("corrector_context"))
++
+     def test_names_sglang_lacks_and_disagreeing_ranks_raise(self):
+         names = SimpleNamespace(dflash_runtime="_fakes:FakeDFlashRuntime")
+ 
+diff --git a/test/registered/unit/spec/test_dflash_domino.py b/test/registered/unit/spec/test_dflash_domino.py
+index f62a806fffbe..c447651320ab 100644
+--- a/test/registered/unit/spec/test_dflash_domino.py
++++ b/test/registered/unit/spec/test_dflash_domino.py
+@@ -1,10 +1,11 @@
+ import unittest
+ from types import SimpleNamespace
++from unittest.mock import patch
+ 
+ import torch
+ from torch import nn
+ 
+-from sglang.srt.models.dflash import DFlashDraftModel
++from sglang.srt.models.dflash import DFlash2DominoDraftModel, DFlashDraftModel
+ from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
+ from sglang.srt.speculative.domino_utils import validate_domino_runtime
+ from sglang.test.ci.ci_register import register_cpu_ci
+@@ -37,6 +38,25 @@ def _domino_config(**overrides):
+     return SimpleNamespace(**fields)
+ 
+ 
++def _transformer_config(**overrides):
++    return _domino_config(
++        dflash_config={
++            "conditional_head": "transformer",
++            "pure_draft_prefix_len": 0,
++            "shift_label": False,
++            "gru_hidden_dim": None,
++            "corrector": {
++                "d_model": 4,
++                "heads": 2,
++                "layers": 1,
++                "context_window": 3,
++                "context_attention": True,
++            },
++            **overrides,
++        }
++    )
++
++
+ def _projector_model(projector_type="domino"):
+     model = DFlashDraftModel.__new__(DFlashDraftModel)
+     nn.Module.__init__(model)
+@@ -112,6 +132,16 @@ def test_invalid_domino_config_fails_fast(self):
+         with self.assertRaisesRegex(ValueError, "block_size > 1"):
+             parse_dflash_draft_config(draft_hf_config=_domino_config(block_size=1))
+ 
++    def test_transformer_rejects_unimplemented_context(self):
++        for override in ({"layer_fusion": "dflare"}, {"context_kv": "separate"}):
++            with (
++                self.subTest(override=override),
++                self.assertRaisesRegex(ValueError, "shared target context"),
++            ):
++                parse_dflash_draft_config(
++                    draft_hf_config=_transformer_config(**override)
++                )
++
+ 
+ class TestDFlashDominoWeights(CustomTestCase):
+     def test_projector_weights_load_exactly(self):
+@@ -123,6 +153,35 @@ def test_projector_weights_load_exactly(self):
+                 dict(model.named_parameters())[name], expected, rtol=0, atol=0
+             )
+ 
++    def test_transformer_projector_weights_load_exactly(self):
++        # The corrector and loader are independent of the attention backend and TP.
++        with (
++            patch.object(DFlash2DominoDraftModel, "decoder_layer_cls") as layer_cls,
++            patch.object(
++                DFlash2DominoDraftModel, "_resolve_fc_tp_columns", return_value=None
++            ),
++        ):
++            layer_cls.return_value = nn.Module()
++            layer_cls.return_value.self_attn = nn.Identity()
++            model = DFlash2DominoDraftModel(_transformer_config())
++        self.assertIsNone(model.prefix_gru)
++        self.assertEqual(model.draft_config.pure_draft_prefix_len, 0)
++        weights = {
++            name: torch.randn_like(param)
++            for name, param in model.named_parameters()
++            if name.startswith(("corrector.", "embed_proj."))
++        }
++        missing = "corrector.input_token.weight"
++        expected = weights.pop(missing)
++        with self.assertRaisesRegex(ValueError, missing):
++            model.load_weights(weights.items())
++        weights[missing] = expected
++        model.load_weights((f"model.{k}", v) for k, v in weights.items())
++        for name, expected in weights.items():
++            torch.testing.assert_close(
++                model.get_parameter(name), expected, rtol=0, atol=0
++            )
++
+     def test_each_required_projector_weight_is_checked(self):
+         for missing_name in _projector_weights(_projector_model()):
+             with self.subTest(missing_name=missing_name):
+diff --git a/test/registered/unit/spec/test_dflash_logits.py b/test/registered/unit/spec/test_dflash_logits.py
+index c8743e3aaad2..9789f94e92a5 100644
+--- a/test/registered/unit/spec/test_dflash_logits.py
++++ b/test/registered/unit/spec/test_dflash_logits.py
+@@ -1,4 +1,5 @@
+ import sys
++import threading
+ from types import SimpleNamespace
+ from unittest.mock import patch
+ 
+@@ -21,6 +22,7 @@
+     block_accept_tokens,
+     parse_dflash_draft_config,
+ )
++from sglang.srt.speculative.domino_utils import corrector_unary_scores
+ from sglang.test.ci.ci_register import register_cpu_ci
+ 
+ register_cpu_ci(est_time=42, suite="base-a-test-cpu")
+@@ -340,6 +342,138 @@ def fake_all_gather(x, dim):
+     torch.testing.assert_close(unary_logits, expected_logits.float())
+ 
+ 
++def _sharded_head(weight, rank):
++    """Seven tokens over two ranks; the last rank holds one padded row."""
++    start = 4 * rank
++    rows = weight[start : start + 4]
++    padded = torch.cat([rows, torch.full((4 - len(rows) + 1, 2), 1000.0)])
++    return SimpleNamespace(
++        weight=padded,
++        shard_indices=SimpleNamespace(
++            num_org_elements_padded=4,
++            org_vocab_start_index=start,
++            num_org_elements=len(rows),
++        ),
++    )
++
++
++def test_corrector_unary_scores_span_only_the_original_vocabulary():
++    hidden = torch.arange(12, dtype=torch.float32).view(2, 3, 2)
++    weight = torch.arange(14, dtype=torch.float32).view(7, 2)
++    other = torch.nn.functional.pad(hidden @ weight[4:].T, (0, 1), value=1000.0)
++    group = SimpleNamespace(
++        world_size=2, all_gather=lambda x, dim: torch.cat([x, other], dim=dim)
++    )
++    full = hidden @ weight.T
++    for pool_size in (0, 7):
++        picks, scores, candidate_ids = corrector_unary_scores(
++            hidden,
++            _sharded_head(weight, rank=0),
++            tp_group=group,
++            vocab_size=7,
++            num_unary_slots=1,
++            candidate_pool_size=pool_size,
++            in_cuda_graph=False,
++        )
++        assert candidate_ids is None
++        torch.testing.assert_close(picks, full[:, :1].argmax(-1))
++        torch.testing.assert_close(scores, full[:, 1:])
++
++
++def _expected_pool(full, num_unary_slots, pool_size):
++    corrected = full[:, num_unary_slots:]
++    ids = corrected.amax(dim=1).topk(pool_size, dim=-1).indices.sort(dim=-1).values
++    return ids, corrected.gather(2, ids[:, None, :].expand(-1, corrected.shape[1], -1))
++
++
++def _sorted_pool(scores, candidate_ids):
++    order = candidate_ids.argsort(dim=-1)
++    return candidate_ids.gather(1, order), scores.gather(
++        2, order[:, None, :].expand(-1, scores.shape[1], -1)
++    )
++
++
++def test_corrector_unary_scores_share_one_candidate_pool():
++    torch.manual_seed(0)
++    hidden, weight = torch.randn(2, 3, 2), torch.randn(7, 2)
++    full = hidden @ weight.T
++    picks, scores, candidate_ids = corrector_unary_scores(
++        hidden,
++        SimpleNamespace(weight=weight),
++        tp_group=SimpleNamespace(world_size=1, all_gather=lambda x, dim: x),
++        vocab_size=7,
++        num_unary_slots=1,
++        candidate_pool_size=3,
++        in_cuda_graph=True,
++    )
++    expected_ids, expected_scores = _expected_pool(full, 1, 3)
++    candidate_ids, scores = _sorted_pool(scores, candidate_ids)
++    torch.testing.assert_close(picks, full[:, :1].argmax(-1))
++    torch.testing.assert_close(candidate_ids, expected_ids)
++    torch.testing.assert_close(scores, expected_scores)
++
++
++class _TwoRankGroup:
++    """One TP group whose two ranks run in two threads and meet at each collective."""
++
++    world_size = 2
++
++    def __init__(self):
++        self._barrier = threading.Barrier(2)
++        self._parts = {}
++        self._rank = threading.local()
++
++    def bind(self, rank):
++        self._rank.value = rank
++
++    def _exchange(self, tensor):
++        self._parts[self._rank.value] = tensor
++        self._barrier.wait(timeout=30)
++        parts = [self._parts[0], self._parts[1]]
++        # Both ranks read before either deposits for the next collective.
++        self._barrier.wait(timeout=30)
++        return parts
++
++    def all_gather_into_tensor(self, output, input_):
++        output.copy_(torch.cat(self._exchange(input_), dim=0))
++
++    def all_reduce(self, input_):
++        first, second = self._exchange(input_)
++        return first + second
++
++
++def test_corrector_candidate_pool_agrees_across_tp_ranks():
++    torch.manual_seed(0)
++    hidden, weight = torch.randn(2, 4, 2), torch.randn(7, 2)
++    full = hidden @ weight.T
++    group, results = _TwoRankGroup(), {}
++
++    def run(rank):
++        group.bind(rank)
++        results[rank] = corrector_unary_scores(
++            hidden,
++            _sharded_head(weight, rank),
++            tp_group=group,
++            vocab_size=7,
++            num_unary_slots=1,
++            candidate_pool_size=3,
++            in_cuda_graph=True,
++        )
++
++    threads = [threading.Thread(target=run, args=(rank,)) for rank in (0, 1)]
++    for thread in threads:
++        thread.start()
++    for thread in threads:
++        thread.join(timeout=60)
++    expected_ids, expected_scores = _expected_pool(full, 1, 3)
++    for rank in (0, 1):
++        picks, scores, candidate_ids = results[rank]
++        candidate_ids, scores = _sorted_pool(scores, candidate_ids)
++        torch.testing.assert_close(picks, full[:, :1].argmax(-1))
++        torch.testing.assert_close(candidate_ids, expected_ids)
++        torch.testing.assert_close(scores, expected_scores)
++
++
+ def test_a_head_sharded_over_another_group_is_rejected(monkeypatch):
+     lm_head = SimpleNamespace(
+         weight=torch.empty(6, 4, dtype=torch.bfloat16), quant_method=None, tp_size=4
+@@ -351,6 +485,42 @@ def test_a_head_sharded_over_another_group_is_rejected(monkeypatch):
+         candidate_topk(torch.randn(2, 4, dtype=torch.bfloat16), lm_head, 4)
+ 
+ 
++def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
++    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
++
++    monkeypatch.setattr(
++        worker_mod.envs.SGLANG_DFLASH_EAGER_DRAFT_SAMPLER, "get", lambda: False
++    )
++    decode = SimpleNamespace(bs=[1, 4])
++    monkeypatch.setattr(
++        worker_mod,
++        "get_exec",
++        lambda: SimpleNamespace(
++            graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
++        ),
++    )
++    worker = SimpleNamespace(
++        block_size=4,
++        _target_tp_rank=1,
++        selector=None,
++        lilicorr=None,
++        corrector=object(),
++        domino_candidate_pool_size=2048,
++        draft_model_runner=SimpleNamespace(
++            sampling_params_pool=SimpleNamespace(table=None)
++        ),
++        _build_corrector_sampler=lambda max_bs: ("corrector sampler", max_bs),
++        _target_worker=SimpleNamespace(
++            model_runner=SimpleNamespace(
++                model=SimpleNamespace(lm_head=torch.nn.Linear(4, 8, bias=False))
++            )
++        ),
++    )
++    sampler = worker_mod.DFlashWorkerV2._maybe_build_draft_sampler(worker)
++    assert sampler == ("corrector sampler", 4)
++    assert worker._corrector_sampler is sampler
++
++
+ def test_candidate_topk_on_a_tied_embedding_head_under_tp(monkeypatch):
+     """Gemma-4 ties lm_head to embed_tokens, a plain nn.Embedding that holds the
+     whole vocabulary on every TP rank. Treating it as a vocab shard crashed the
+diff --git a/test/registered/unit/spec/test_domino_corrector.py b/test/registered/unit/spec/test_domino_corrector.py
+new file mode 100644
+index 000000000000..e609ebae51f3
+--- /dev/null
++++ b/test/registered/unit/spec/test_domino_corrector.py
+@@ -0,0 +1,482 @@
++import unittest
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import torch
++from torch import nn
++
++from sglang.srt.sampling import sampling_params_pool as sp_pool
++from sglang.srt.sampling.sampling_batch_info import SamplingFacts
++from sglang.srt.speculative.domino_corrector import (
++    CorrectorContext,
++    CorrectorDraftSampler,
++    CorrectorSampling,
++    TransformerCorrector,
++    check_corrector_pd_transfer,
++)
++from sglang.test.ci.ci_register import register_cpu_ci
++
++register_cpu_ci(est_time=2, suite="base-a-test-cpu")
++
++
++def _rotate(x, positions):
++    # build complex pairs from the two halves used for NeoX rotary embeddings
++    left, right = x.chunk(2, dim=-1)
++    dims = torch.arange(left.shape[-1], dtype=x.dtype)
++    angles = positions[:, None] / 10000 ** (dims / left.shape[-1])
++    rotated = torch.complex(left, right) * torch.polar(torch.ones_like(angles), angles)
++    return torch.cat((rotated.real, rotated.imag), -1)
++
++
++def _attend(q, k, v, mask):
++    scores = (q @ k.transpose(-1, -2)) * q.shape[-1] ** -0.5
++    weights = scores.masked_fill(~mask, -torch.inf).softmax(-1).nan_to_num()
++    return (weights @ v).transpose(-3, -2).flatten(-2)
++
++
++def _teacher_forced_states(model, hidden, tokens, context, valid):
++    """Evaluate every slot together with a causal mask, as in training."""
++    slots = torch.arange(1, hidden.shape[1] + 1)
++    past = torch.arange(-context.shape[1], 0)
++    causal = slots[:, None] >= slots
++    token_stream = model.input_token(tokens)
++    streams = torch.stack((token_stream, token_stream + model.input_hidden(hidden)))
++
++    def heads(x):
++        return x.unflatten(-1, (model.blocks[0].heads, -1)).transpose(-3, -2)
++
++    for block in model.blocks:
++        query, key, value = block.self_qkv(block.self_norm(streams)).chunk(3, -1)
++        update = _attend(
++            _rotate(heads(query), slots),
++            _rotate(heads(key[0]), slots),
++            heads(value[0]),
++            causal,
++        )
++        streams = streams + block.self_out(update)
++        key, value = block.cross_kv(context).chunk(2, -1)
++        query = block.cross_q(block.cross_norm(streams))
++        update = _attend(
++            _rotate(heads(query), slots),
++            _rotate(heads(key), past),
++            heads(value),
++            valid[:, None, None, :],
++        )
++        streams = streams + block.cross_out(update)
++        gate, up = block.mlp_gate_up(block.mlp_norm(streams)).chunk(2, -1)
++        streams = streams + block.mlp_down(torch.nn.functional.silu(gate) * up)
++    return model.output_norm(streams[1])
++
++
++def _corrector_case():
++    torch.manual_seed(42)
++    config = {
++        "d_model": 8,
++        "heads": 2,
++        "layers": 2,
++        "context_window": 3,
++        "context_attention": True,
++    }
++    model = TransformerCorrector(6, config, eps=1e-5).double()
++    embed = nn.Embedding(13, 6).double()
++    head = nn.Sequential(
++        nn.Linear(14, 5, bias=False), nn.SiLU(), nn.Linear(5, 13, bias=False)
++    ).double()
++    hidden = torch.randn(3, 4, 6, dtype=torch.float64)
++    context = torch.randn(3, 3, 6, dtype=torch.float64)
++    valid = torch.tensor([[1, 1, 1], [0, 0, 1], [0, 0, 0]], dtype=torch.bool)
++    anchors = torch.tensor([1, 3, 5])
++    unary = torch.randn(3, 4, 13, dtype=torch.float64) * 0.1
++    return model, embed, head, hidden, context, valid, anchors, unary
++
++
++class TestDominoCorrector(unittest.TestCase):
++    def test_incremental_states_and_picks_match_teacher_forcing(self):
++        model, embed, head, hidden, context, valid, anchors, unary = _corrector_case()
++        corrected_inputs = []
++        head[1].register_forward_hook(
++            lambda module, args, output: corrected_inputs.append(args[0])
++        )
++
++        for prefix in (0, 1):
++            corrected_inputs.clear()
++            picks, _ = model.propose(
++                hidden=hidden,
++                anchors=anchors,
++                context_kv=model.project_context(context),
++                context_mask=valid,
++                token_inputs=model.token_table(embed, 13),
++                embed_proj=head,
++                unary_picks=unary[:, :prefix].argmax(-1),
++                unary_scores=unary[:, prefix:],
++            )
++            prior_picks = torch.cat((anchors[:, None], picks[:, :-1]), dim=1)
++            states = _teacher_forced_states(
++                model, hidden, embed(prior_picks), context, valid
++            )
++            expected = torch.cat((hidden[:, prefix:], states[:, prefix:]), dim=-1)
++            torch.testing.assert_close(
++                torch.stack(corrected_inputs, dim=1), head[0](expected)
++            )
++            torch.testing.assert_close(picks[:, :prefix], unary[:, :prefix].argmax(-1))
++            torch.testing.assert_close(
++                picks[:, prefix:], (unary[:, prefix:] + head(expected)).argmax(-1)
++            )
++
++    def test_candidate_pool_scores_only_its_tokens(self):
++        model, embed, head, hidden, context, valid, anchors, unary = _corrector_case()
++
++        def propose(candidate_ids):
++            scores = unary
++            if candidate_ids is not None:
++                scores = unary.gather(2, candidate_ids[:, None, :].expand(-1, 4, -1))
++            return model.propose(
++                hidden=hidden,
++                anchors=anchors,
++                context_kv=model.project_context(context),
++                context_mask=valid,
++                token_inputs=model.token_table(embed, 13),
++                embed_proj=head,
++                unary_picks=unary[:, :0].argmax(-1),
++                unary_scores=scores,
++                candidate_ids=candidate_ids,
++            )[0]
++
++        full = propose(None)
++        # A pool holding the whole vocabulary, in any order, changes nothing.
++        everything = torch.stack([torch.randperm(13) for _ in range(3)])
++        torch.testing.assert_close(propose(everything), full)
++
++        pool = everything[:, :5]
++        picks = propose(pool)
++        prior_picks = torch.cat((anchors[:, None], picks[:, :-1]), dim=1)
++        states = _teacher_forced_states(
++            model, hidden, embed(prior_picks), context, valid
++        )
++        logits = unary + head(torch.cat((hidden, states), dim=-1))
++        outside = torch.ones(3, 13, dtype=torch.bool).scatter_(1, pool, False)
++        expected = logits.masked_fill(outside[:, None, :], -torch.inf).argmax(-1)
++        torch.testing.assert_close(picks, expected)
++
++    def test_sampled_slots_return_the_q_they_were_drawn_from(self):
++        model, embed, head, hidden, context, valid, anchors, unary = _corrector_case()
++        pool = torch.stack([torch.randperm(13)[:5] for _ in range(3)])
++        slot_pool = pool[:, None, :].expand(-1, 3, -1)
++        temperatures = torch.tensor([0.7, 1.0, 1.3])
++        picks, q_rows = model.propose(
++            hidden=hidden,
++            anchors=anchors,
++            context_kv=model.project_context(context),
++            context_mask=valid,
++            token_inputs=model.token_table(embed, 13),
++            embed_proj=head,
++            unary_picks=unary[:, :1].argmax(-1),
++            unary_scores=unary[:, 1:].gather(2, slot_pool),
++            candidate_ids=pool,
++            sampling=CorrectorSampling(
++                temperatures=temperatures,
++                greedy_mask=torch.tensor([False, True, False]),
++                noise=torch.empty(3, 5),
++            ),
++        )
++        # q is conditioned on the tokens the walk drew, not on the greedy ones.
++        prior_picks = torch.cat((anchors[:, None], picks[:, :-1]), dim=1)
++        states = _teacher_forced_states(
++            model, hidden, embed(prior_picks), context, valid
++        )
++        logits = unary + head(torch.cat((hidden, states), dim=-1))
++        logits = logits[:, 1:].gather(2, slot_pool).float()
++        q = (logits / temperatures[:, None, None]).softmax(-1)
++        torch.testing.assert_close(q_rows[[0, 2]], q[[0, 2]])
++        choices = (slot_pool == picks[:, 1:, None]).float().argmax(-1, keepdim=True)
++        self.assertTrue((q_rows.gather(2, choices) > 0).all())
++        # A greedy row of a sampled batch keeps the argmax as a point mass.
++        self.assertEqual(choices[1, :, 0].tolist(), logits[1].argmax(-1).tolist())
++        self.assertEqual(q_rows[1].gather(1, choices[1]).flatten().tolist(), [1.0] * 3)
++        self.assertEqual(q_rows[1].sum(-1).tolist(), [1.0] * 3)
++
++    def test_sampled_slot_follows_its_q(self):
++        model, embed, head, hidden, context, valid, anchors, unary = _corrector_case()
++        rows = 20000
++        pool = torch.tensor([[2, 7, 11, 4]]).expand(rows, -1)
++        torch.manual_seed(0)
++        picks, q_rows = model.propose(
++            hidden=hidden[:1, :1].expand(rows, -1, -1),
++            anchors=anchors[:1].expand(rows),
++            context_kv=model.project_context(context[:1]).expand(rows, -1, -1, -1),
++            context_mask=valid[:1].expand(rows, -1),
++            token_inputs=model.token_table(embed, 13),
++            embed_proj=head,
++            unary_picks=torch.empty((rows, 0), dtype=torch.int64),
++            unary_scores=unary[:1, :1, [2, 7, 11, 4]].expand(rows, -1, -1) * 20,
++            candidate_ids=pool,
++            sampling=CorrectorSampling(
++                temperatures=torch.full((rows,), 2.0),
++                greedy_mask=torch.zeros(rows, dtype=torch.bool),
++                noise=torch.empty(rows, 4),
++            ),
++        )
++        drawn = (pool == picks).float().mean(0)
++        self.assertGreater(q_rows[0, 0].min().item(), 0.05)
++        torch.testing.assert_close(drawn, q_rows[0, 0], atol=0.015, rtol=0)
++
++
++class TestCorrectorContext(unittest.TestCase):
++    def test_window_across_extend_verify_slot_reuse_and_pd_transfer(self):
++        ctx = CorrectorContext(
++            TransformerCorrector(
++                hidden_size=2,
++                config={"context_window": 3, "layers": 1, "heads": 1, "d_model": 2},
++                eps=1e-5,
++            ),
++            pool=SimpleNamespace(maybe_get_custom_mem_pool=lambda: None),
++            req_pool_rows=2,
++        )
++        generations = torch.zeros(2, dtype=torch.long)
++
++        def write(locs, values):
++            features = torch.tensor(values, dtype=torch.float32)[:, None]
++            ctx.write(
++                locs,
++                torch.stack((features, -features, features, -features), dim=-1),
++            )
++
++        def extend(slots, starts, lengths, values):
++            positions = torch.cat(
++                [
++                    torch.arange(start, start + length)
++                    for start, length in zip(starts, lengths)
++                ]
++            )
++            batch = SimpleNamespace(
++                reqs=[
++                    SimpleNamespace(kv=SimpleNamespace(req_pool_idx=i)) for i in slots
++                ],
++                prefix_lens=starts,
++                req_pool_indices=torch.tensor(slots),
++                seq_lens=torch.tensor(starts) + torch.tensor(lengths),
++            )
++            locs = ctx.extend_locs(batch, positions, torch.tensor(lengths), generations)
++            write(locs, values)
++
++        def check(slots, ends, values, valid):
++            kv, mask = ctx.gather(torch.tensor(slots), torch.tensor(ends))
++            self.assertEqual(kv[:, :, 0, 0].tolist(), values)
++            self.assertEqual(
++                kv[:, :, 0, 1].tolist(), [[-v for v in row] for row in values]
++            )
++            self.assertEqual(mask.tolist(), valid)
++
++        # A long chunk wraps. A warm prefix starts with only its new rows.
++        extend([1, 0], [0, 9], [5, 1], [1, 2, 3, 4, 5, 10])
++        check([0, 1], [10, 5], [[0, 0, 10], [3, 4, 5]], [[0, 0, 1], [1, 1, 1]])
++        extend([0], [10], [1], [11])
++        check([0], [11], [[0, 10, 11]], [[0, 1, 1]])
++
++        locs = ctx.verify_locs(
++            torch.tensor([0, 1]),
++            torch.tensor([[11, 12, 13, 14], [5, 6, 7, 8]]),
++            torch.tensor([1, 4]),
++        )
++        write(locs, [12, 90, 91, 92, 6, 7, 8, 9])
++        check([1, 0], [9, 12], [[7, 8, 9], [10, 11, 12]], [[1, 1, 1], [1, 1, 1]])
++
++        generations[0] += 1
++        extend([0], [11], [1], [42])
++        check([0], [12], [[0, 0, 42]], [[0, 0, 1]])
++
++        # PD: decode receives each window's rows and floor into its own slots.
++        decode = CorrectorContext(
++            TransformerCorrector(
++                hidden_size=2,
++                config={"context_window": 3, "layers": 1, "heads": 1, "d_model": 2},
++                eps=1e-5,
++            ),
++            pool=SimpleNamespace(maybe_get_custom_mem_pool=lambda: None),
++            req_pool_rows=3,
++        )
++        decode.kv.fill_(99)
++        decode.ring.min_pos.fill_(1)
++        (ptr,), (nbytes,), (row_bytes,) = decode.buf_infos()
++        self.assertEqual((ptr, nbytes), (decode.kv.data_ptr(), decode.kv.nbytes))
++        self.assertEqual(row_bytes, decode.kv.nbytes // decode.kv.shape[0])
++        self.assertEqual(decode.floor_buf_infos(), decode.ring.floor_buf_infos())
++        for src, dst, seq_len in ((1, 2, 9), (0, 0, 12)):
++            src_rows = torch.from_numpy(ctx.transfer_rows(src, seq_len)).long()
++            dst_rows = torch.from_numpy(decode.transfer_rows(dst, seq_len)).long()
++            self.assertEqual(len(src_rows), 3)
++            decode.kv[dst_rows] = ctx.kv[src_rows]
++            decode.ring.min_pos[dst] = ctx.ring.min_pos[src]
++        for got, want in zip(
++            decode.gather(torch.tensor([2, 0]), torch.tensor([9, 12])),
++            ctx.gather(torch.tensor([1, 0]), torch.tensor([9, 12])),
++        ):
++            self.assertTrue(torch.equal(got, want))
++        decode.reset_floor(2, 9)
++        self.assertFalse(decode.gather(torch.tensor([2]), torch.tensor([9]))[1].any())
++
++    def test_pd_transfer_backends(self):
++        def check(mode, backend):
++            check_corrector_pd_transfer(
++                disaggregation_mode=mode, transfer_backend=backend
++            )
++
++        for mode, backend in (
++            ("null", "mori"),
++            ("prefill", "mooncake"),
++            ("decode", "nixl"),
++            ("decode", "fake"),
++        ):
++            check(mode, backend)
++        with self.assertRaisesRegex(ValueError, "mooncake or nixl"):
++            check("prefill", "mori")
++
++
++class TestCorrectorDraftSampler(unittest.TestCase):
++    def test_captured_rollout_reads_the_graph_inputs(self):
++        torch.manual_seed(7)
++        config = {
++            "d_model": 4,
++            "heads": 2,
++            "layers": 1,
++            "context_window": 3,
++            "context_attention": True,
++        }
++        corrector = TransformerCorrector(6, config, eps=1e-5)
++        context = CorrectorContext(
++            corrector,
++            pool=SimpleNamespace(maybe_get_custom_mem_pool=lambda: None),
++            req_pool_rows=3,
++        )
++        context.kv.normal_()
++        context.ring.min_pos[2] = 6
++        embed = nn.Embedding(11, 6)
++        lm_head = nn.Linear(6, 11, bias=False)
++        embed_proj = nn.Sequential(
++            nn.Linear(10, 5, bias=False), nn.SiLU(), nn.Linear(5, 11, bias=False)
++        )
++        block_size, slots = 4, torch.tensor([2, 0])
++        hidden_states = torch.randn(2 * block_size, 6)
++        input_ids = torch.randint(0, 11, (2 * block_size,))
++        positions = (torch.tensor([[8], [5]]) + torch.arange(block_size)).flatten()
++
++        with patch.object(sp_pool, "num_watermark_fields", return_value=0):
++            table = sp_pool.SamplingParamsTable(3, "cpu")
++        table.values[table.TEMPERATURE].view(torch.float32)[2] = 0.8
++        table.values[table.TOP_K, 2] = 50
++        table.values[table.TOP_K, 1] = 1
++
++        def sampler(num_unary_slots, candidate_pool_size, sampling_enabled=False):
++            return CorrectorDraftSampler(
++                corrector=corrector,
++                context=context,
++                embedding=embed,
++                lm_head=lm_head,
++                embed_proj=embed_proj,
++                tp_group=SimpleNamespace(world_size=1, all_gather=lambda x, dim: x),
++                vocab_size=11,
++                block_size=block_size,
++                num_unary_slots=num_unary_slots,
++                candidate_pool_size=candidate_pool_size,
++                sampling_enabled=sampling_enabled,
++                sampling_params_table=table,
++                max_bs=2,
++            )
++
++        def capture(head):
++            head.capture_hook(
++                None,
++                SimpleNamespace(hidden_states=hidden_states),
++                SimpleNamespace(
++                    input_ids=input_ids, req_pool_indices=slots, positions=positions
++                ),
++                hidden_states.shape[0],
++            )
++
++        hidden = hidden_states.view(2, block_size, -1)[:, 1:]
++        context_kv, context_mask = context.gather(slots, torch.tensor([8, 5]))
++        self.assertEqual(context_mask.tolist(), [[0, 1, 1], [1, 1, 1]])
++        unary = lm_head(hidden)
++        for prefix in (0, 1):
++            expected, _ = corrector.propose(
++                hidden=hidden,
++                anchors=input_ids.view(2, block_size)[:, 0],
++                context_kv=context_kv,
++                context_mask=context_mask,
++                token_inputs=corrector.token_table(embed, 11),
++                embed_proj=embed_proj,
++                unary_picks=unary[:, :prefix].argmax(-1),
++                unary_scores=unary[:, prefix:],
++            )
++            # A pool as large as the vocabulary scores the whole vocabulary.
++            for pool_size in (0, 11):
++                head = sampler(prefix, pool_size)
++                capture(head)
++                torch.testing.assert_close(head.out.view(2, -1), expected)
++                eager, _, _ = head.propose(
++                    hidden_states=hidden_states,
++                    input_ids=input_ids,
++                    req_pool_indices=slots,
++                    positions=positions,
++                    in_cuda_graph=False,
++                )
++                torch.testing.assert_close(eager, expected)
++
++        # Sampled: request 0 draws, request 1 is greedy, slot 1 is uncorrected.
++        sampling_info = SimpleNamespace(facts=SamplingFacts())
++        head = sampler(1, 5, sampling_enabled=True)
++        head.prepare_step(bs=2, sampling_info=sampling_info)
++        torch.manual_seed(3)
++        capture(head)
++        tokens = head.out.view(2, -1)
++        torch.manual_seed(3)
++        eager = head.propose(
++            hidden_states=hidden_states,
++            input_ids=input_ids,
++            req_pool_indices=slots,
++            positions=positions,
++            in_cuda_graph=False,
++            sampling=head.eager_sampling(
++                bs=2, sampling_info=sampling_info, req_pool_indices=slots
++            ),
++        )
++        for captured, ran in zip((tokens, head.candidate_out, head.q_out), eager):
++            torch.testing.assert_close(captured, ran)
++        # What the accept scatters is each slot's proposal distribution.
++        dense = torch.zeros(2, block_size - 1, 11).scatter_(
++            -1, head.candidate_out, head.q_out
++        )
++        torch.testing.assert_close(dense.sum(-1), torch.ones(2, block_size - 1))
++        self.assertTrue((dense.gather(-1, tokens[..., None]) > 0).all())
++        point_mass = torch.zeros(2, block_size - 1, 11).scatter_(
++            -1, tokens[..., None], 1.0
++        )
++        torch.testing.assert_close(dense[:, 0], point_mass[:, 0])
++        torch.testing.assert_close(dense[1], point_mass[1])
++        self.assertLess(dense[0, 1:].max().item(), 1.0)
++
++        mixed = head.eager_sampling(
++            bs=2, sampling_info=sampling_info, req_pool_indices=torch.tensor([2, 1])
++        )
++        self.assertEqual(mixed.greedy_mask.tolist(), [False, True])
++        torch.testing.assert_close(mixed.temperatures, torch.tensor([0.8, 1.0]))
++        all_greedy = SimpleNamespace(facts=SamplingFacts(all_greedy=True))
++        forced = head.eager_sampling(
++            bs=2, sampling_info=all_greedy, req_pool_indices=torch.tensor([2, 1])
++        )
++        self.assertTrue(forced.greedy_mask.all())
++        torch.testing.assert_close(forced.temperatures, torch.ones(2))
++        head.prepare_step(bs=2, sampling_info=all_greedy)
++        capture(head)
++        self.assertTrue(head.greedy_mask.all())
++        torch.testing.assert_close(head.temperatures, torch.ones(2))
++        greedy = torch.zeros(2, block_size - 1, 11).scatter_(
++            -1, head.candidate_out, head.q_out
++        )
++        torch.testing.assert_close(
++            greedy, torch.zeros_like(greedy).scatter_(-1, head.out.view(2, -1, 1), 1.0)
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()

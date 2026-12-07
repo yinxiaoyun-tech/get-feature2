@@ -1,0 +1,610 @@
+diff --git a/python/sglang/srt/hardware_backend/xpu/quantization/fp8_online_moe.py b/python/sglang/srt/hardware_backend/xpu/quantization/fp8_online_moe.py
+new file mode 100644
+index 000000000000..3d852eeead69
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/xpu/quantization/fp8_online_moe.py
+@@ -0,0 +1,182 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Online FP8 MoE on Intel XPU: quantize the experts while they load.
++
++``--quantization fp8`` on an unquantized (BF16) checkpoint allocates the experts
++in the checkpoint dtype and quantizes them after loading, so loading peaks at
++the full BF16 expert size. Here the experts start on the meta device and each
++layer's w13 / w2 is materialized, filled by the original FusedMoE loader and
++quantized as soon as this rank's copy is complete, the way the online MXFP4
++(Quark) and NVFP4 MoE methods load. The quantization is the per-expert
++``scaled_fp8_quant`` of ``Fp8MoEMethod.process_weights_after_loading_online_quant``,
++so the weights and scales are the same.
++
++``Fp8Config.get_quant_method`` selects ``XPUOnlineFp8MoEMethod`` on XPU when the
++checkpoint is not FP8. Load formats that do not load through the parameters'
++weight loaders (``--load-format dummy`` among them) keep ``Fp8MoEMethod``'s
++allocation and quantize after loading.
++"""
++
++from __future__ import annotations
++
++import threading
++from typing import Callable
++
++import torch
++
++from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, scaled_fp8_quant
++from sglang.srt.configs.load_config import LoadFormat
++from sglang.srt.layers.quantization.dequantization import copy_missing_attrs
++from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
++from sglang.srt.layers.quantization.online_quantization import CopyNumelCounter
++from sglang.srt.runtime_context import get_model
++
++_NAMES = ("w13", "w2")
++# Formats whose loader calls each parameter's weight_loader. Others write the
++# parameters directly (dummy fills them in place), so the experts must exist.
++_WEIGHT_LOADER_FORMATS = tuple(
++    f.value
++    for f in (
++        LoadFormat.AUTO,
++        LoadFormat.SAFETENSORS,
++        LoadFormat.PT,
++        LoadFormat.NPCACHE,
++        LoadFormat.MISTRAL,
++        LoadFormat.FASTSAFETENSORS,
++        LoadFormat.INSTANTTENSOR,
++        LoadFormat.RUNAI_STREAMER,
++    )
++)
++
++
++class XPUOnlineFp8MoEMethod(Fp8MoEMethod):
++    """``Fp8MoEMethod`` for an unquantized checkpoint on XPU: the experts are
++    quantized while they load instead of after loading."""
++
++    def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
++        super().create_weights(layer, *args, **kwargs)
++        _install_online_loader(self, layer)
++
++    def process_weights_after_loading_online_quant(
++        self, layer: torch.nn.Module
++    ) -> None:
++        if not getattr(layer, "xpu_online_fp8_moe", False):
++            # The loader was not installed (padded experts).
++            super().process_weights_after_loading_online_quant(layer)
++            return
++        # Quantize what was not quantized while loading (an incomplete weight).
++        for name in _NAMES:
++            if getattr(layer, f"{name}_weight").dtype != fp8_dtype:
++                _quantize(layer, name)
++
++
++def _install_online_loader(method: Fp8MoEMethod, layer: torch.nn.Module) -> None:
++    """Move w13 / w2 to the meta device and wrap their weight loaders.
++
++    Block-quantized, FP4 and padded expert weights, and load formats that do
++    not call the weight loaders, keep quantizing after loading. Sets
++    ``layer.xpu_online_fp8_moe`` when the loaders are installed.
++    """
++    if (
++        _load_format() not in _WEIGHT_LOADER_FORMATS
++        or method.block_quant
++        or method.is_fp4_expert
++        or getattr(layer.w13_weight, "weight_padded", False)
++    ):
++        return
++    load_device = layer.w13_weight.device
++    lock = threading.Lock()
++    for name in _NAMES:
++        weight = getattr(layer, f"{name}_weight")
++        meta = torch.nn.Parameter(
++            torch.empty_like(weight, device="meta"), requires_grad=False
++        )
++        copy_missing_attrs(weight, meta)
++        meta.weight_loader = _online_weight_loader(
++            layer, name, weight.weight_loader, weight.dtype, load_device, lock
++        )
++        setattr(layer, f"{name}_weight", meta)
++    layer.xpu_online_fp8_moe_load_device = load_device
++    layer.xpu_online_fp8_moe = True
++
++
++def _load_format() -> str:
++    load_format = get_model().load_format
++    return getattr(load_format, "value", load_format)
++
++
++def _online_weight_loader(
++    layer: torch.nn.Module,
++    name: str,
++    original_weight_loader: Callable,
++    source_dtype: torch.dtype,
++    load_device: torch.device,
++    lock: threading.Lock,
++) -> Callable:
++    loaded_numel = 0
++
++    def online_fp8_moe_weight_loader(
++        param, loaded_weight, weight_name, shard_id, expert_id=None
++    ):
++        nonlocal loaded_numel
++        with lock:
++            weight = getattr(layer, f"{name}_weight")
++            if expert_id is not None and not tuple(
++                layer._weight_loader_expert_ids(weight, expert_id)
++            ):
++                # Nonlocal experts must not allocate or start a reload: with EP
++                # their callbacks can arrive after this rank's weight is quantized.
++                return
++            if weight.is_meta or weight.dtype != source_dtype:
++                # First shard, or a reload after quantization.
++                source = torch.nn.Parameter(
++                    torch.empty_like(weight, dtype=source_dtype, device=load_device),
++                    requires_grad=False,
++                )
++                copy_missing_attrs(weight, source)
++                setattr(layer, f"{name}_weight", source)
++                weight, loaded_numel = source, 0
++
++            # The original loader narrows for TP and maps experts, so count what
++            # it copies rather than what arrives. FusedMoE.weight_loader_fused
++            # (use_weight_loader_fused) loads a whole w13 / w2 and takes no expert_id.
++            args = () if expert_id is None else (expert_id,)
++            counter = CopyNumelCounter()
++            with counter:
++                original_weight_loader(
++                    weight, loaded_weight, weight_name, shard_id, *args
++                )
++            loaded_numel += counter.copied_numel
++            if loaded_numel == weight.numel():
++                _quantize(layer, name)
++
++    return online_fp8_moe_weight_loader
++
++
++def _quantize(layer: torch.nn.Module, name: str) -> None:
++    """Quantize ``{name}_weight`` per expert, one per-tensor scale per expert
++    (for w13 over the merged gate and up projections)."""
++    weight = getattr(layer, f"{name}_weight")
++    source = weight
++    if weight.is_meta:
++        # Never loaded (the checkpoint lacks this layer's experts): small random
++        # values, as initialize_dummy_weights gives unquantized weights.
++        source = torch.empty_like(
++            weight, device=layer.xpu_online_fp8_moe_load_device
++        ).uniform_(-1e-3, 1e-3)
++    qweight = torch.empty_like(source.data, dtype=fp8_dtype)
++    scale = torch.ones(
++        layer.num_local_experts, dtype=torch.float32, device=qweight.device
++    )
++    for expert in range(layer.num_local_experts):
++        qweight[expert, :, :], scale[expert] = scaled_fp8_quant(
++            source.data[expert, :, :]
++        )
++    qparam = torch.nn.Parameter(qweight, requires_grad=False)
++    # Keep the wrapped loader so a weight reload quantizes again.
++    copy_missing_attrs(weight, qparam)
++    setattr(layer, f"{name}_weight", qparam)
++    setattr(
++        layer,
++        f"{name}_weight_scale",
++        torch.nn.Parameter(scale, requires_grad=False),
++    )
+diff --git a/python/sglang/srt/layers/quantization/fp8.py b/python/sglang/srt/layers/quantization/fp8.py
+index 64643b2b9309..387bfd9c918b 100644
+--- a/python/sglang/srt/layers/quantization/fp8.py
++++ b/python/sglang/srt/layers/quantization/fp8.py
+@@ -422,6 +422,18 @@ def get_quant_method(
+ 
+                 return NPUBlockFp8MoEMethod(self)
+ 
++            if (
++                _is_xpu
++                and not self.is_checkpoint_fp8_serialized
++                and not self.use_mxfp8
++                and not self.is_fp4_experts
++            ):
++                from sglang.srt.hardware_backend.xpu.quantization.fp8_online_moe import (
++                    XPUOnlineFp8MoEMethod,
++                )
++
++                return XPUOnlineFp8MoEMethod(self)
++
+             fp8_method = Fp8MoEMethod(self)
+ 
+             if self.is_fp4_experts and self.dequant_fp4_to_fp8:
+@@ -2889,6 +2901,34 @@ def _copy_or_rebind(param: Parameter, new_value: torch.Tensor) -> None:
+             layer.w13_weight.is_shuffled = True
+             layer.w2_weight.is_shuffled = True
+ 
++    def process_weights_after_loading_online_quant(self, layer: Module) -> None:
++        # If ROCm, fp8_dtype will be float8_e4m3fnuz (MI300x HW)
++        w13_weight = torch.empty_like(layer.w13_weight.data, dtype=fp8_dtype)
++        w2_weight = torch.empty_like(layer.w2_weight.data, dtype=fp8_dtype)
++
++        # Re-initialize w13_scale because we directly quantize
++        # merged w13 weights and generate a single scaling factor.
++        layer.w13_weight_scale = torch.nn.Parameter(
++            torch.ones(
++                layer.num_local_experts,
++                dtype=torch.float32,
++                device=w13_weight.device,
++            ),
++            requires_grad=False,
++        )
++        for expert in range(layer.num_local_experts):
++            w13_weight[expert, :, :], layer.w13_weight_scale[expert] = scaled_fp8_quant(
++                layer.w13_weight.data[expert, :, :]
++            )
++            w2_weight[expert, :, :], layer.w2_weight_scale[expert] = scaled_fp8_quant(
++                layer.w2_weight.data[expert, :, :]
++            )
++        layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
++        layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
++
++        if _is_hip:
++            self.process_weights_hip_scale_padding(layer)
++
+     def process_weights_after_loading(self, layer: Module) -> None:
+         if _is_hip and _use_hip_int4:
+             self.process_weights_hip_int4(layer)
+@@ -2899,32 +2939,7 @@ def process_weights_after_loading(self, layer: Module) -> None:
+ 
+         # If checkpoint is fp16 or bfloat16, quantize in place.
+         elif not self.quant_config.is_checkpoint_fp8_serialized:
+-            # If ROCm, fp8_dtype will be float8_e4m3fnuz (MI300x HW)
+-            w13_weight = torch.empty_like(layer.w13_weight.data, dtype=fp8_dtype)
+-            w2_weight = torch.empty_like(layer.w2_weight.data, dtype=fp8_dtype)
+-
+-            # Re-initialize w13_scale because we directly quantize
+-            # merged w13 weights and generate a single scaling factor.
+-            layer.w13_weight_scale = torch.nn.Parameter(
+-                torch.ones(
+-                    layer.num_local_experts,
+-                    dtype=torch.float32,
+-                    device=w13_weight.device,
+-                ),
+-                requires_grad=False,
+-            )
+-            for expert in range(layer.num_local_experts):
+-                w13_weight[expert, :, :], layer.w13_weight_scale[expert] = (
+-                    scaled_fp8_quant(layer.w13_weight.data[expert, :, :])
+-                )
+-                w2_weight[expert, :, :], layer.w2_weight_scale[expert] = (
+-                    scaled_fp8_quant(layer.w2_weight.data[expert, :, :])
+-                )
+-            layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
+-            layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
+-
+-            if _is_hip:
+-                self.process_weights_hip_scale_padding(layer)
++            self.process_weights_after_loading_online_quant(layer)
+ 
+         # If checkpoint is fp8, we need to handle that the
+         # MoE kernels require single activation scale and single weight
+diff --git a/test/registered/xpu/test_xpu_fp8_online_moe.py b/test/registered/xpu/test_xpu_fp8_online_moe.py
+new file mode 100644
+index 000000000000..fd1287d7e7d0
+--- /dev/null
++++ b/test/registered/xpu/test_xpu_fp8_online_moe.py
+@@ -0,0 +1,324 @@
++"""Online FP8 MoE on XPU (``--quantization fp8`` on an unquantized checkpoint) quantizes each
++of w13 / w2 while it loads, one layer at a time
++(``XPUOnlineFp8MoEMethod`` in ``hardware_backend/xpu/quantization/fp8_online_moe.py``).
++The result must be bitwise identical to the path every other platform takes
++(``Fp8MoEMethod``): load the experts in the checkpoint dtype and quantize them after
++loading."""
++
++import unittest
++from types import SimpleNamespace
++from unittest import mock
++
++import torch
++
++from sglang.srt.hardware_backend.xpu.quantization.fp8_online_moe import (
++    XPUOnlineFp8MoEMethod,
++)
++from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
++from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
++from sglang.srt.model_loader.weight_utils import initialize_dummy_weights
++from sglang.srt.utils import is_xpu
++from sglang.test.ci.ci_register import register_xpu_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_xpu_ci(est_time=15, suite="extra-test-1-gpu-xpu")
++
++DEV = "xpu"
++HIDDEN = 256
++INTERMEDIATE = 384
++NUM_EXPERTS = 4
++SHARD_DIM = {"w1": 0, "w3": 0, "w2": 1}
++FP8_MODULE = "sglang.srt.layers.quantization.fp8"
++ONLINE_MODULE = "sglang.srt.hardware_backend.xpu.quantization.fp8_online_moe"
++
++
++class _StubFusedMoE(torch.nn.Module):
++    """Only the surface create_weights and the loader's narrowing helpers touch. The
++    narrowing helpers are the real ones."""
++
++    _load_model_weight_or_group_weight_scale = (
++        FusedMoE._load_model_weight_or_group_weight_scale
++    )
++    _load_w13 = FusedMoE._load_w13
++    _load_w2 = FusedMoE._load_w2
++    _weight_loader_expert_ids = FusedMoE._weight_loader_expert_ids
++    _map_global_expert_id_to_local_expert_id = (
++        FusedMoE._map_global_expert_id_to_local_expert_id
++    )
++    # use_weight_loader_fused=True (GptOss, Inkling): a whole w13 / w2, no expert_id.
++    weight_loader_fused = FusedMoE.weight_loader_fused
++
++    quant_config = None
++    scheme = None
++    use_flashinfer_trtllm_moe = False
++    use_padded_loading = False
++    use_presharded_weights = False
++    uses_expert_location = False
++    _has_fused_shared = False
++
++    def __init__(self, tp_size: int, tp_rank: int, ep_size: int = 1, ep_rank: int = 0):
++        super().__init__()
++        self.moe_tp_size = tp_size
++        self.moe_tp_rank = tp_rank
++        self.num_local_experts = NUM_EXPERTS
++        self._num_local_routed = NUM_EXPERTS
++        self._num_global_routed = NUM_EXPERTS * ep_size
++        self._expert_storage_rank = ep_rank
++        self.moe_runner_config = SimpleNamespace(is_gated=True)
++
++    def weight_loader(self, param, loaded_weight, weight_name, shard_id, expert_id):
++        """FusedMoE.weight_loader: global -> local expert (EP), then TP narrowing."""
++        for local_expert_id in self._weight_loader_expert_ids(param, expert_id):
++            self._load_model_weight_or_group_weight_scale(
++                shard_dim=SHARD_DIM[shard_id],
++                expert_data=param.data[local_expert_id],
++                shard_id=shard_id,
++                loaded_weight=loaded_weight,
++            )
++
++
++def _checkpoint(num_experts=NUM_EXPERTS):
++    """Per-expert gate / up / down in BF16, with a different magnitude per expert so a
++    scale stored into the wrong expert is visible."""
++    gen = torch.Generator().manual_seed(0)
++    experts = []
++    for e in range(num_experts):
++        mag = 0.01 * (e + 1)
++
++        def rand(*shape):
++            return (torch.randn(*shape, generator=gen) * mag).to(torch.bfloat16)
++
++        experts.append(
++            {
++                "w1": rand(INTERMEDIATE, HIDDEN),
++                "w3": rand(INTERMEDIATE, HIDDEN),
++                "w2": rand(HIDDEN, INTERMEDIATE),
++            }
++        )
++    return experts
++
++
++def _make(tp_size, tp_rank, xpu=True, ep_size=1, ep_rank=0, fused=False):
++    """A layer as create_weights leaves it: ``XPUOnlineFp8MoEMethod``, or with
++    ``xpu=False`` the ``Fp8MoEMethod`` every other platform uses. ``fused`` binds
++    ``FusedMoE.weight_loader_fused`` as FusedMoE does for use_weight_loader_fused."""
++    cls = XPUOnlineFp8MoEMethod if xpu else Fp8MoEMethod
++    method = cls(Fp8Config(is_checkpoint_fp8_serialized=False))
++    layer = _StubFusedMoE(tp_size, tp_rank, ep_size, ep_rank)
++    layer.quant_method = method
++    with torch.device(DEV):
++        method.create_weights(
++            layer,
++            num_experts=NUM_EXPERTS,
++            hidden_size=HIDDEN,
++            intermediate_size_per_partition=INTERMEDIATE // tp_size,
++            params_dtype=torch.bfloat16,
++            weight_loader=layer.weight_loader_fused if fused else layer.weight_loader,
++        )
++    return method, layer
++
++
++def _load(layer, order, ckpt):
++    """What a model's load_weights does: look the parameters up once, then call each
++    one's weight_loader."""
++    params = dict(layer.named_parameters())
++    for e, shard_id in order:
++        name = "w2_weight" if shard_id == "w2" else "w13_weight"
++        param = params[name]
++        param.weight_loader(param, ckpt[e][shard_id], name, shard_id, e)
++
++
++def _load_fused(layer, ckpt):
++    """GptOss-style load_weights: one [E, 2I, H] gate_up and one [E, H, I] down
++    tensor, through each parameter's weight_loader without an expert_id."""
++    w13 = torch.stack([torch.cat([e["w1"], e["w3"]]) for e in ckpt])
++    w2 = torch.stack([e["w2"] for e in ckpt])
++    params = dict(layer.named_parameters())
++    for name, shard_id, tensor in (("w13_weight", "w13", w13), ("w2_weight", "w2", w2)):
++        params[name].weight_loader(params[name], tensor, name, shard_id)
++
++
++def _process(method, layer):
++    method.process_weights_after_loading(layer)
++
++
++# Qwen3.5 / Qwen3.6 fused checkpoints: every expert's gate, then every expert's up,
++# then every down. Per-expert checkpoints: gate, up, down of one expert at a time.
++ORDERS = {
++    "fused": [(e, s) for s in ("w1", "w3", "w2") for e in range(NUM_EXPERTS)],
++    "per_expert": [(e, s) for e in range(NUM_EXPERTS) for s in ("w3", "w2", "w1")],
++}
++
++
++class _BackendMocked(CustomTestCase):
++    def setUp(self):
++        backend = mock.patch(
++            f"{FP8_MODULE}.get_moe_runner_backend",
++            return_value=SimpleNamespace(
++                is_cutlass=lambda: False,
++                is_flashinfer_trtllm=lambda: False,
++                is_flashinfer_trtllm_routed=lambda: False,
++                is_hpc_ops=lambda: False,
++            ),
++        )
++        backend.start()
++        self.addCleanup(backend.stop)
++        load_format = mock.patch(f"{ONLINE_MODULE}._load_format", return_value="auto")
++        self.load_format = load_format.start()
++        self.addCleanup(load_format.stop)
++
++
++@unittest.skipUnless(is_xpu(), "needs an XPU device")
++class TestXpuOnlineFp8MoE(_BackendMocked):
++    def assertSameWeights(self, layer, ref):
++        for attr in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
++            got, want = getattr(layer, attr), getattr(ref, attr)
++            self.assertEqual(got.shape, want.shape, attr)
++            self.assertEqual(got.dtype, want.dtype, attr)
++            if got.dtype == torch.float32:
++                self.assertTrue(torch.equal(got, want), attr)
++            else:
++                self.assertTrue(
++                    torch.equal(got.view(torch.uint8), want.view(torch.uint8)), attr
++                )
++
++    def test_bitwise_identical_to_quantizing_after_loading(self):
++        ckpt = _checkpoint()
++        for tp_size, tp_rank in ((1, 0), (2, 0), (2, 1)):
++            for order_name, order in ORDERS.items():
++                with self.subTest(tp_size=tp_size, tp_rank=tp_rank, order=order_name):
++                    ref_method, ref = _make(tp_size, tp_rank, xpu=False)
++                    _load(ref, order, ckpt)
++                    self.assertEqual(ref.w13_weight.dtype, torch.bfloat16)
++                    _process(ref_method, ref)
++
++                    method, layer = _make(tp_size, tp_rank)
++                    self.assertTrue(layer.w13_weight.is_meta)
++                    _load(layer, order, ckpt)
++                    # Quantized by the loader, before process_weights_after_loading.
++                    self.assertEqual(layer.w13_weight.dtype, ref.w13_weight.dtype)
++                    self.assertEqual(layer.w2_weight.dtype, ref.w2_weight.dtype)
++                    _process(method, layer)
++
++                    self.assertSameWeights(layer, ref)
++                    # Distinct per-expert scales, so a swapped expert would fail above.
++                    self.assertEqual(
++                        layer.w2_weight_scale.unique().numel(), NUM_EXPERTS
++                    )
++
++    def test_reload_quantizes_again(self):
++        ckpt = _checkpoint()
++        method, layer = _make(1, 0)
++        _load(layer, ORDERS["per_expert"], ckpt)
++        _process(method, layer)
++        first = layer.w13_weight.clone()
++        # A weight update looks the (now FP8) parameters up again and reloads them.
++        _load(layer, ORDERS["fused"], ckpt)
++        _process(method, layer)
++        self.assertTrue(
++            torch.equal(layer.w13_weight.view(torch.uint8), first.view(torch.uint8))
++        )
++
++    def test_incomplete_weight_is_quantized_after_loading(self):
++        ckpt = _checkpoint()
++        order = [o for o in ORDERS["per_expert"] if o != (2, "w3")]
++        method, layer = _make(1, 0)
++        _load(layer, order, ckpt)
++        self.assertEqual(layer.w13_weight.dtype, torch.bfloat16)
++        _process(method, layer)
++        self.assertNotEqual(layer.w13_weight.dtype, torch.bfloat16)
++        self.assertEqual(tuple(layer.w13_weight_scale.shape), (NUM_EXPERTS,))
++
++    def test_ep_nonlocal_experts_after_local_loading(self):
++        # EP=2: this rank holds global experts [ep_rank * 4, ep_rank * 4 + 4). The
++        # checkpoint also delivers the other rank's experts, here after every local
++        # weight is complete and quantized; they must not start a reload.
++        ckpt = _checkpoint(2 * NUM_EXPERTS)
++        for ep_rank in (0, 1):
++            local = range(ep_rank * NUM_EXPERTS, (ep_rank + 1) * NUM_EXPERTS)
++            nonlocal_ = [e for e in range(2 * NUM_EXPERTS) if e not in local]
++            order = [(e, s) for e in local for s in ("w1", "w3", "w2")]
++            order += [(e, s) for e in nonlocal_ for s in ("w1", "w3", "w2")]
++            with self.subTest(ep_rank=ep_rank):
++                ref_method, ref = _make(1, 0, xpu=False, ep_size=2, ep_rank=ep_rank)
++                _load(ref, order, ckpt)
++                _process(ref_method, ref)
++
++                method, layer = _make(1, 0, ep_size=2, ep_rank=ep_rank)
++                _load(layer, order[: 3 * NUM_EXPERTS], ckpt)
++                quantized = {n: getattr(layer, n) for n in ("w13_weight", "w2_weight")}
++                self.assertEqual(layer.w13_weight.dtype, ref.w13_weight.dtype)
++                _load(layer, order[3 * NUM_EXPERTS :], ckpt)
++                for n, param in quantized.items():
++                    self.assertIs(getattr(layer, n), param, n)
++                _process(method, layer)
++                self.assertSameWeights(layer, ref)
++
++    def test_fused_weight_loader(self):
++        # use_weight_loader_fused=True: FusedMoE.weight_loader_fused takes no expert_id.
++        ckpt = _checkpoint()
++        for tp_size, tp_rank in ((1, 0), (2, 0), (2, 1)):
++            with self.subTest(tp_size=tp_size, tp_rank=tp_rank):
++                ref_method, ref = _make(tp_size, tp_rank, xpu=False, fused=True)
++                _load_fused(ref, ckpt)
++                _process(ref_method, ref)
++
++                method, layer = _make(tp_size, tp_rank, fused=True)
++                self.assertTrue(layer.w13_weight.is_meta)
++                _load_fused(layer, ckpt)
++                self.assertEqual(layer.w13_weight.dtype, ref.w13_weight.dtype)
++                self.assertEqual(layer.w2_weight.dtype, ref.w2_weight.dtype)
++                _process(method, layer)
++                self.assertSameWeights(layer, ref)
++
++    def test_dummy_load_format(self):
++        # DummyModelLoader: initialize_dummy_weights(model), then
++        # process_weights_after_loading; the experts must be allocated for the first.
++        self.load_format.return_value = "dummy"
++        ref_method, ref = _make(1, 0, xpu=False)
++        method, layer = _make(1, 0)
++        self.assertFalse(getattr(layer, "xpu_online_fp8_moe", False))
++        self.assertFalse(layer.w13_weight.is_meta)
++        for m, l in ((ref_method, ref), (method, layer)):
++            initialize_dummy_weights(l)
++            _process(m, l)
++        self.assertSameWeights(layer, ref)
++
++    def test_never_loaded_weight_is_materialized(self):
++        # The checkpoint never delivers this layer's experts.
++        method, layer = _make(1, 0)
++        _process(method, layer)
++        for name in ("w13_weight", "w2_weight"):
++            self.assertFalse(getattr(layer, name).is_meta, name)
++        self.assertTrue(torch.isfinite(layer.w13_weight_scale).all())
++
++
++def _quant_method(config, xpu):
++    layer = FusedMoE.__new__(FusedMoE)
++    torch.nn.Module.__init__(layer)
++    with mock.patch(f"{FP8_MODULE}._is_xpu", xpu):
++        return config.get_quant_method(layer, prefix="model.layers.0.mlp.experts")
++
++
++@unittest.skipUnless(is_xpu(), "needs an XPU device")
++class TestQuantMethodSelection(_BackendMocked):
++    def test_xpu_online_checkpoint(self):
++        method = _quant_method(Fp8Config(is_checkpoint_fp8_serialized=False), True)
++        self.assertIs(type(method), XPUOnlineFp8MoEMethod)
++
++    def test_fp8_checkpoint_and_other_platforms_unchanged(self):
++        for serialized, xpu in ((True, True), (False, False), (True, False)):
++            with self.subTest(serialized=serialized, xpu=xpu):
++                config = Fp8Config(is_checkpoint_fp8_serialized=serialized)
++                self.assertIs(type(_quant_method(config, xpu)), Fp8MoEMethod)
++
++    def test_fp8_moe_method_loads_in_checkpoint_dtype(self):
++        _, layer = _make(1, 0, xpu=False)
++        self.assertFalse(getattr(layer, "xpu_online_fp8_moe", False))
++        self.assertFalse(layer.w13_weight.is_meta)
++        self.assertEqual(layer.w13_weight.dtype, torch.bfloat16)
++        self.assertEqual(layer.w13_weight.weight_loader, layer.weight_loader)
++
++
++if __name__ == "__main__":
++    unittest.main()
