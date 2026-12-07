@@ -4,6 +4,7 @@
 import argparse
 import json
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 from collect_prs import write_atomic
@@ -23,6 +24,18 @@ FEATURE_FIELDS = ("name", "value", "assessment", "blocker", "next_step")
 ADAPTATION_GRADES = (
     "无需适配", "低难度", "中难度", "高难度", "无法适配（原实现）", "待复核",
 )
+PERFORMANCE_GRADES = (
+    "高收益", "中收益", "低收益", "收益混合", "负收益", "待验证", "无直接收益",
+)
+PLATFORM_VALUES = (
+    "通用", "NVIDIA-GPU", "AMD-GPU", "Huawei-NPU", "Google-TPU", "Intel-GPU", "CPU",
+    "T-HEAD-PPU", "Cambricon-MLU", "MooreThreads-GPU", "待确认",
+)
+LEGACY_PR_STATUSES = ("暂不追踪", "无法适配", "追踪中")
+PR_STATUSES = (
+    "待评估", "待适配", "适配中", "验证中", "待合入", "已合入", "已覆盖", "暂不追踪", "不适配",
+)
+TRACKED_MODEL_FAMILIES = ("DeepSeek", "Qwen", "GLM", "Kimi", "MiniMax")
 
 
 def require_text(row, field):
@@ -37,6 +50,8 @@ def evidence_links(links):
         raise ValueError("at least one evidence link is required")
     rendered = []
     for link in links:
+        if not isinstance(link, dict):
+            raise ValueError("evidence links must be objects")
         label = require_text(link, "label").replace("[", r"\[").replace("]", r"\]")
         url = require_text(link, "url")
         if not url.startswith("https://") or any(c in url for c in "<>\r\n"):
@@ -45,7 +60,202 @@ def evidence_links(links):
     return "、".join(rendered)
 
 
+def text_list(value, field):
+    if not isinstance(value, list) or not value or any(
+        not isinstance(item, str) or not item.strip() for item in value
+    ):
+        raise ValueError(f"expected a nonempty text list: {field}")
+    if len(value) != len(set(value)):
+        raise ValueError(f"duplicated values: {field}")
+    return value
+
+
+def validate_feature_types(row, key, strict):
+    types = text_list(row.get("feature_types"), f"feature_types for {key}")
+    if any(not value.startswith(("框架侧：", "模型侧：", "算子侧："))
+           or not value.split("：", 1)[1].strip() for value in types):
+        raise ValueError(f"invalid feature_types for {key}")
+    if not strict:
+        return
+    if len(types) > 2:
+        raise ValueError(f"expected one main and at most one secondary type for {key}")
+    for value in types:
+        side, path = value.split("：", 1)
+        parts = path.split(" / ")
+        if len(parts) != 2 or not all(part.strip() for part in parts):
+            raise ValueError(f"expected category / subcategory for {key}")
+        main_type, subcategory = parts
+        if (side, main_type) in (("模型侧", "Attention"), ("算子侧", "Attention计算")):
+            forbidden = {"Prefill", "Decode", "Verify", "FlashInfer", "CAKE",
+                         "Attention", "稀疏Attention", "线性Attention", "混合Attention"}
+            if any(name.strip() in forbidden for name in subcategory.split("、")):
+                raise ValueError(f"use concrete attention types for {key}")
+    is_operator = any(value.startswith("算子侧：") for value in types)
+    implementations = row.get("operator_implementations", [])
+    if not isinstance(implementations, list) or bool(implementations) != is_operator:
+        raise ValueError(f"operator implementations must match operator classification for {key}")
+    for implementation in implementations:
+        if not isinstance(implementation, dict):
+            raise ValueError(f"invalid operator implementation for {key}")
+        for field in ("language", "target", "scope"):
+            require_text(implementation, field)
+        evidence_links(implementation.get("evidence"))
+
+
+def default_pr_status(row, model_families=TRACKED_MODEL_FAMILIES, status_version=2):
+    adaptation = row.get("adaptation", {})
+    if status_version == 1 and isinstance(adaptation, dict) and str(
+        adaptation.get("grade", "")
+    ).startswith("无法适配"):
+        return "无法适配"
+    if row["category"] not in ("feature", "performance"):
+        return "暂不追踪"
+    types, models = row["feature_types"], row["applicable_models"]
+    pure_model = bool(types) and all(value.startswith("模型侧：") for value in types)
+    prefixes = tuple(value.casefold() for value in model_families)
+    outside_models = bool(models) and all(
+        value not in ("通用", "待确认") and not value.casefold().startswith(prefixes)
+        for value in models
+    )
+    return "暂不追踪" if pure_model and outside_models else (
+        "追踪中" if status_version == 1 else "待评估"
+    )
+
+
+def status_timestamp(value, field):
+    if not isinstance(value, str) or "T" not in value:
+        raise ValueError(f"expected ISO 8601 timestamp: {field}")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"invalid timestamp: {field}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"timestamp must include timezone: {field}")
+    return parsed
+
+
+def validate_owner(row):
+    if "owner" not in row or (
+        row["owner"] is not None and (not isinstance(row["owner"], str) or not row["owner"].strip())
+    ):
+        raise ValueError("owner must be a nonempty string or null")
+
+
+def validate_status_workflow(row, key):
+    reason = require_text(row, "status_reason")
+    updated_at = status_timestamp(row.get("status_updated_at"), "status_updated_at")
+    validate_owner(row)
+    for field in ("adaptation_prs", "blockers", "status_history"):
+        if not isinstance(row.get(field), list):
+            raise ValueError(f"expected {field} list for {key}")
+    for pr in row["adaptation_prs"]:
+        evidence_links([pr])
+        if pr.get("state") not in ("open", "closed", "merged"):
+            raise ValueError(f"invalid adaptation PR state for {key}")
+        if pr["state"] == "merged":
+            require_text(pr, "merge_commit")
+    for blocker in row["blockers"]:
+        if not isinstance(blocker, dict):
+            raise ValueError(f"invalid blocker for {key}")
+        require_text(blocker, "description")
+        require_text(blocker, "resolution_condition")
+        validate_owner(blocker)
+    history = row["status_history"]
+    if not history:
+        raise ValueError(f"status_history must include initialization for {key}")
+    previous = None
+    previous_at = None
+    for index, entry in enumerate(history):
+        if not isinstance(entry, dict) or "from" not in entry:
+            raise ValueError(f"invalid status history entry for {key}")
+        if entry.get("to") not in PR_STATUSES:
+            raise ValueError(f"invalid history status for {key}")
+        if index == 0:
+            if entry["from"] is not None and entry["from"] not in LEGACY_PR_STATUSES:
+                raise ValueError(f"history must start with initialization or legacy migration for {key}")
+        elif entry["from"] != previous:
+            raise ValueError(f"discontinuous status history for {key}")
+        at = status_timestamp(entry.get("at"), "status_history.at")
+        if previous_at is not None and at < previous_at:
+            raise ValueError(f"status history must be chronological for {key}")
+        require_text(entry, "reason")
+        if not isinstance(entry.get("evidence"), list):
+            raise ValueError(f"expected history evidence list for {key}")
+        if entry["evidence"]:
+            evidence_links(entry["evidence"])
+        previous, previous_at = entry["to"], at
+    if (previous != row["status"] or previous_at != updated_at
+            or history[-1]["reason"] != reason):
+        raise ValueError(f"current status differs from latest history for {key}")
+    if row["status"] in ("已合入", "已覆盖") and not history[-1]["evidence"]:
+        raise ValueError(f"completed status requires evidence for {key}")
+    if row["status"] == "已合入" and not any(
+        pr["state"] == "merged" for pr in row["adaptation_prs"]
+    ):
+        raise ValueError(f"merged status requires a merged adaptation PR for {key}")
+    if row["status"] == "待合入" and not any(
+        pr["state"] == "open" for pr in row["adaptation_prs"]
+    ):
+        raise ValueError(f"pending merge requires an open adaptation PR for {key}")
+
+
+def metadata_contract(analysis):
+    schemas = ("pr_applicability_schema", "pr_status_schema")
+    fields = ("applicable_platforms", "applicable_models", "applicability_notes",
+              "applicability_evidence", "status", "status_reason", "status_updated_at", "owner",
+              "adaptation_prs", "blockers", "status_history")
+    enabled = any(name in analysis for name in schemas) or any(
+        any(field in row for field in fields) for row in analysis["prs"]
+    )
+    if not enabled:
+        return None
+    for name, versions in ((schemas[0], (1,)), (schemas[1], (1, 2))):
+        schema = analysis.get(name)
+        if not isinstance(schema, dict) or schema.get("version") not in versions:
+            raise ValueError(f"unsupported or missing {name}.version; expected {versions}")
+    platforms = text_list(analysis[schemas[0]].get("platform_values"), "platform_values")
+    if any(value not in PLATFORM_VALUES for value in platforms):
+        raise ValueError("use canonical vendor-hardware platform values")
+    status_schema = analysis[schemas[1]]
+    status_version = status_schema["version"]
+    statuses = LEGACY_PR_STATUSES if status_version == 1 else PR_STATUSES
+    if set(text_list(status_schema.get("values"), "status values")) != set(statuses):
+        raise ValueError("invalid status values")
+    families = text_list(status_schema.get("model_families"), "model_families")
+    if len({value.casefold() for value in families}) != len(families):
+        raise ValueError("duplicated model families")
+    return platforms, families, status_version
+
+
+def validate_pr_metadata(row, key, contract):
+    platforms, families, status_version = contract
+    validate_feature_types(row, key, strict=True)
+    values = text_list(row.get("applicable_platforms"), f"applicable_platforms for {key}")
+    if any(value not in platforms for value in values):
+        raise ValueError(f"invalid applicable_platforms for {key}")
+    text_list(row.get("applicable_models"), f"applicable_models for {key}")
+    notes = row.get("applicability_notes")
+    if not isinstance(notes, dict):
+        raise ValueError(f"missing applicability_notes for {key}")
+    for field in ("platforms", "models"):
+        require_text(notes, field)
+    evidence_links(row.get("applicability_evidence"))
+    status = require_text(row, "status")
+    if status_version == 1:
+        expected = default_pr_status(row, families, status_version=1)
+        if status not in LEGACY_PR_STATUSES or status != expected:
+            raise ValueError(f"invalid status for {key}: expected {expected!r}, got {status!r}")
+    else:
+        if status not in PR_STATUSES:
+            raise ValueError(f"invalid workflow status for {key}: {status!r}")
+        validate_status_workflow(row, key)
+
+
 def validate(capture, analysis):
+    taxonomy_v2 = analysis.get("classification_version") == 2
+    if "classification_version" in analysis and not taxonomy_v2:
+        raise ValueError("unsupported classification_version")
+    contract = metadata_contract(analysis)
     captured = {}
     for repo in capture["repositories"]:
         for pr in repo["prs"]:
@@ -62,16 +272,38 @@ def validate(capture, analysis):
         if category not in CATEGORIES:
             raise ValueError(f"unexpected category {category!r} for {key}")
         require_text(row, "reason")
+        if contract is not None:
+            validate_pr_metadata(row, key, contract)
         features = row.get("features", [])
         if not isinstance(features, list) or bool(features) != (category == "feature"):
             raise ValueError(f"feature assessments must match the category for {key}")
-        if category == "feature":
+        enriched_performance = category == "performance" and (
+            taxonomy_v2 or any(
+                field in row for field in ("feature_types", "adaptation", "performance", "operator_implementations")
+            )
+        )
+        if category == "feature" or enriched_performance:
             adaptation = row.get("adaptation")
             if not isinstance(adaptation, dict):
                 raise ValueError(f"missing PR adaptation grade for {key}")
             if adaptation.get("grade") not in ADAPTATION_GRADES:
                 raise ValueError(f"invalid adaptation grade for {key}")
             require_text(adaptation, "reason")
+            if taxonomy_v2 or enriched_performance or "feature_types" in row or "performance" in row:
+                if contract is None:
+                    validate_feature_types(row, key, strict=taxonomy_v2)
+                perf = row.get("performance")
+                if not isinstance(perf, dict):
+                    raise ValueError(f"missing performance assessment for {key}")
+                require_text(perf, "assessment")
+                require_text(perf, "ascend_assessment")
+                evidence_links(perf.get("evidence"))
+                if "grade" in perf or "summary" in perf:
+                    if perf.get("grade") not in PERFORMANCE_GRADES:
+                        raise ValueError(f"invalid performance grade for {key}")
+                    require_text(perf, "summary")
+                    if "qualifier" in perf:
+                        require_text(perf, "qualifier")
         for feature in features:
             for field in FEATURE_FIELDS:
                 require_text(feature, field)
@@ -82,6 +314,21 @@ def validate(capture, analysis):
         reviewed[key] = row
     if captured.keys() != reviewed.keys():
         raise ValueError(f"missing PR assessments: {sorted(captured.keys() - reviewed.keys())}")
+    feature_rows = [row for row in reviewed.values() if row["category"] == "feature"]
+    if any("feature_types" in row for row in feature_rows) and any(
+        "feature_types" not in row for row in feature_rows
+    ):
+        raise ValueError("feature types and performance must cover all feature PRs")
+    if any("grade" in row.get("performance", {}) for row in feature_rows) and any(
+        "grade" not in row.get("performance", {}) for row in feature_rows
+    ):
+        raise ValueError("performance grades must cover all feature PRs")
+    performance_rows = [row for row in reviewed.values() if row["category"] == "performance"]
+    if any("feature_types" in row for row in performance_rows) and any(
+        not all(field in row for field in ("feature_types", "adaptation", "performance"))
+        or "grade" not in row.get("performance", {}) for row in performance_rows
+    ):
+        raise ValueError("enriched assessments must cover all performance PRs")
     if "report_title" in analysis:
         require_text(analysis, "report_title")
     if "baseline_comparison" in analysis:
@@ -108,10 +355,38 @@ def cell(value):
     return " ".join(str(value).splitlines()).replace("|", "&#124;")
 
 
-def adaptation_summary(features):
+def render_feature_types(row, taxonomy_v2):
+    types = []
+    for feature_type in row["feature_types"]:
+        if taxonomy_v2 and feature_type.startswith("算子侧："):
+            implementations = row["operator_implementations"]
+            languages = "；".join(
+                f"{item['language']} · {item['target']}" for item in implementations
+            )
+            sources = [dict(link, label=f"{item['language']}实现")
+                       for item in implementations for link in item["evidence"]]
+            feature_type += f"（{languages}） " + evidence_links(sources)
+        types.append(feature_type)
+    return "；".join(types)
+
+
+def render_performance(perf):
+    if "grade" in perf:
+        grade = perf["grade"]
+        if perf.get("qualifier"):
+            grade += f"（{perf['qualifier']}）"
+        return f"**{grade}**：{perf['summary']} " + evidence_links(perf["evidence"])
+    return (f"{perf['assessment']} Ascend：{perf['ascend_assessment']} "
+            + evidence_links(perf["evidence"]))
+
+
+def adaptation_summary(features, classification_version=None):
     lines = ["", "### 特性 PR 适配分级汇总", ""]
     if not features:
         return lines + ["本次没有特性 PR 需要分级。"]
+    enriched = any("feature_types" in row for _, row in features)
+    taxonomy_v2 = classification_version == 2
+    graded_performance = any("grade" in row.get("performance", {}) for _, row in features)
     lines += [
         "以下按本报告指定的 Ascend 基线评估，每个特性 PR 一行。分级来自本节证据的静态分析，"
         "不代表目标环境实测；混合 PR 按接通完整能力所需的最高难度归级，单独可复用的部分在表中说明。", "",
@@ -122,9 +397,49 @@ def adaptation_summary(features):
         "“无法适配（原实现）”限于绑定其他设备后端的原实现，同类能力可另行设计 NPU 方案；"
         "缺少模型或管线不能单独作为无法适配的依据。“待复核”表示现有证据不足以判断难度。"
         "低难度项仍需升级或回移，不能视为报告日基线已支持。", "",
-        "| 特性 PR | 特性 | 适配等级 | 主要依据与边界 |",
-        "| --- | --- | --- | --- |",
     ]
+    if enriched:
+        if taxonomy_v2:
+            lines += [
+                "分类采用“侧别：一级分类 / 二级分类”，第一项为主分类，最多补一个次分类。"
+                "框架侧描述服务与执行组织，模型侧描述模型能力接入，算子侧描述实际计算实现。"
+                "模型侧 Attention、算子侧 Attention计算的二级分类直接写 MHA/GQA/MLA/DSA/GDN/KDA 等具体类别；"
+                "模型名、后端与 Prefill/Decode 阶段在特性名称或说明中补充。", "",
+                "算子语言/DSL 与目标平台在算子侧分类后用括号注明，依据本 PR 修改的 kernel 或 PyTorch 组合计算；"
+                "仅接通已有后端的 PR 归框架侧或模型侧。FlashInfer/AITER/CANN 为库，"
+                "CUDA Graph/AclGraph 为执行机制，均不作为语言。完整范围见技能的 "
+                "[三侧特性分类](../../.agents/skills/upstream-feature-radar/references/feature-taxonomy.md)。", "",
+            ]
+        else:
+            lines += [
+                "特性类型按实际改动标注为“框架侧：类别”或“模型侧：模型/算子”，允许多标签。"
+                "长序列类细分 CP/PCP/DCP/CPP，投机推理类细分 MTP/Eagle3/D-Flash；"
+                "模型侧注明具体 attention 后端或 MoE/FFN 路径。量化、LoRA、模型接入、扩散图执行"
+                "等另列实际类别；CUDA graph 归为图执行，NPU AclGraph 收益需另行验证。", "",
+            ]
+        if graded_performance:
+            lines += [
+                "性能评估先分级，再简述依据。正向收益按所述场景主要指标的相对改善幅度分为："
+                "**高收益 ≥20%**、**中收益 5%～<20%**、**低收益 >0%～<5%**；"
+                "吞吐、降时、内存/容量分别注明，档位不能跨指标直接比较。另列**收益混合**"
+                "（同一主要指标随场景有升有降）、**负收益**（所测主要指标退化）、**待验证**"
+                "（缺有效对照、仅历史或模拟数据）和**无直接收益**（主要是接入、兼容或观测能力）。"
+                "场景受限项在说明中保留退化与代价。分级依据归档上游证据，不代表本报告vLLM-Ascend"
+                "基线实测；完整数据保留在 analysis.json，来源见各项链接。", "",
+            ]
+        else:
+            lines += [
+                "性能评估以归档 capture.json 的 PR 正文和 diff 为证据，标明上游报告实测、历史结果、"
+                "机制推断或无直接收益。数值保留硬件、负载、比较对象及退化边界；无对照的数据不计算提升率。"
+                "上游 NPU 测试也仅代表其 SGLang 环境，不能视为本报告 vLLM-Ascend 基线实测。", "",
+            ]
+        columns = ["特性 PR", "特性", "特性类型"]
+        columns += ["适配等级", "主要依据与边界", "性能提升评估"]
+        lines += ["| " + " | ".join(columns) + " |",
+                  "| " + " | ".join("---" for _ in columns) + " |"]
+    else:
+        lines += ["| 特性 PR | 特性 | 适配等级 | 主要依据与边界 |",
+                  "| --- | --- | --- | --- |"]
     counts = Counter()
     for pr, row in sorted(
         features, key=lambda item: ADAPTATION_GRADES.index(item[1]["adaptation"]["grade"])
@@ -132,8 +447,12 @@ def adaptation_summary(features):
         adaptation = row["adaptation"]
         counts[adaptation["grade"]] += 1
         ident = f"[{pr['repo']}#{pr['number']}]({pr['url']})"
-        cols = [ident, "；".join(f["name"] for f in row["features"]),
-                adaptation["grade"], adaptation["reason"]]
+        cols = [ident, "；".join(f["name"] for f in row["features"])]
+        if enriched:
+            cols.append(render_feature_types(row, taxonomy_v2))
+        cols += [adaptation["grade"], adaptation["reason"]]
+        if enriched:
+            cols.append(render_performance(row["performance"]))
         lines.append("| " + " | ".join(map(cell, cols)) + " |")
     totals = "、".join(f"{grade} **{counts[grade]}** 个" for grade in ADAPTATION_GRADES)
     lines += ["", f"共 **{len(features)} 个特性 PR**：{totals}。"]
@@ -210,11 +529,33 @@ def render(capture, analysis):
                 f"- 下一步。{feature['next_step']}",
                 f"- 证据。{evidence_links(feature['evidence'])}", "",
             ]
-    lines += adaptation_summary(features)
+    lines += adaptation_summary(features, analysis.get("classification_version"))
     for title, group in (("性能增强", performance), ("排除与待复核", other)):
         lines += ["", f"## {title}", ""]
         if not group:
             lines.append("无。")
+            continue
+        if title == "性能增强" and any("feature_types" in row for _, row in group):
+            lines += [
+                "以下仍计为性能增强 PR，特性类型、算子语言与收益分级沿用上表口径。"
+                "适配难度为相对本报告历史 Ascend 基线的静态改造成本估算；"
+                "尚未逐项核对配套提交包含性及等价 NPU 路径，不表示报告日已支持或目标环境实测。"
+                "表中保留算子/阶段与端到端收益的区别；同场景优化不可直接相加。", "",
+                "| 性能增强 PR | 变更摘要 | 特性类型 | 适配等级 | 主要依据与边界 | 性能提升评估 |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ]
+            for pr, row in group:
+                ident = f"[{pr['repo']}#{pr['number']}]({pr['url']})"
+                cols = [ident, row["reason"], render_feature_types(row, analysis.get("classification_version") == 2),
+                        row["adaptation"]["grade"], row["adaptation"]["reason"],
+                        render_performance(row["performance"])]
+                lines.append("| " + " | ".join(map(cell, cols)) + " |")
+            adaptation_counts = Counter(row["adaptation"]["grade"] for _, row in group)
+            benefit_counts = Counter(row["performance"]["grade"] for _, row in group)
+            lines += ["", f"共 **{len(group)} 个性能增强 PR**。适配等级："
+                      + "、".join(f"{grade} **{adaptation_counts[grade]}** 个" for grade in ADAPTATION_GRADES) + "。",
+                      "", "性能收益分级："
+                      + "、".join(f"{grade} **{benefit_counts[grade]}** 个" for grade in PERFORMANCE_GRADES) + "。"]
             continue
         lines.extend(["| PR | 分类 | 理由 |", "| --- | --- | --- |"])
         for pr, row in group:
