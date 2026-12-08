@@ -21,7 +21,7 @@ Skill 由 `SKILL.md` 中的执行步骤、`references/` 中的判断规则和 `s
 
 1. **确定范围**：根据提示词确定统计日期、来源仓库和 Ascend 评估基线，未指定时使用默认配置。
 2. **采集数据**：`collect_prs.py` 查询 GitHub 已合入的 PR，保存元数据到 `capture.json`，并缓存代码 diff。
-3. **识别特性**：Codex 按分类规则阅读实现和测试，区分新增特性、性能增强、修复、维护及待复核项。
+3. **识别特性**：Codex 按分类规则阅读实现和测试，区分新增特性、特性优化、修复、维护及待复核项。
 4. **评估适配**：对照当日 Ascend 和配套 vLLM 的源码，检查是否已有支持、需要哪些适配，以及证据和验证程度。
 5. **生成日报**：Codex 将判断及证据写入 `analysis.json`，再由 `build_report.py` 校验数据并生成 `report.md`。
 
@@ -29,7 +29,7 @@ Skill 由 `SKILL.md` 中的执行步骤、`references/` 中的判断规则和 `s
 
 ## 日报内容
 
-日报根据代码差异区分新增特性、性能改进、修复及维护。每项特性评估包含目标基线、支持状态、接入判断、关键证据和建议验证动作。静态分析、已有测试证据和目标环境实测分别标注。
+日报根据代码差异区分新增特性、性能改进、修复及维护。正文默认按 PR 汇总特性及适配分级，逐条评估、证据和建议验证动作保存在 `analysis.json`。
 
 | 日期 | 日报 | 结构化分析 |
 | --- | --- | --- |
@@ -37,9 +37,6 @@ Skill 由 `SKILL.md` 中的执行步骤、`references/` 中的判断规则和 `s
 | 2026-12-03 | [合入与 Ascend 适用性日报](reports/2026-12-03/report.md) | [analysis.json](reports/2026-12-03/analysis.json) |
 | 2026-12-02 | [合入与 Ascend 适用性日报](reports/2026-12-02/report.md) | [analysis.json](reports/2026-12-02/analysis.json) |
 | 2026-12-01 | [合入与 Ascend 适用性日报](reports/2026-12-01/report.md) | [analysis.json](reports/2026-12-01/analysis.json) |
-| 2026-11-30 | [合入与 Ascend 适用性日报](reports/2026-11-30/report.md) | [analysis.json](reports/2026-11-30/analysis.json) |
-| 2026-11-03（最新基线重评） | [以 2026-12-04 Ascend main 4a2aebd7 重评](reports/2026-11-03-latest-2026-12-04/report.md) | [analysis.json](reports/2026-11-03-latest-2026-12-04/analysis.json) |
-| 2026-11-03 | [合入与 Ascend 适用性日报](reports/2026-11-03/report.md) | [analysis.json](reports/2026-11-03/analysis.json) |
 
 ## 仓库结构
 

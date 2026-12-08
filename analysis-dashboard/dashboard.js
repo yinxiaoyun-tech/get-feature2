@@ -1,0 +1,683 @@
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const number = new Intl.NumberFormat("zh-CN");
+const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
+const nameOrder = new Intl.Collator("zh-CN", { numeric: true });
+const PAGE_SIZE = 15;
+const UNRECORDED = "__unrecorded__";
+const categories = new Map([
+  ["feature", "新增特性"], ["performance", "特性优化"], ["bugfix", "修复"],
+  ["maintenance", "维护"], ["refactor", "重构"], ["removal", "移除"], ["uncertain", "待复核"],
+]);
+const gradeOrder = ["无需适配", "低难度", "中难度", "高难度", "无法适配（原实现）", "待复核"];
+const filterLabels = {
+  archive: "全部报告",
+  repo: "全部仓库",
+  category: "全部分类",
+  "feature-type": "全部特性类型",
+  platform: "全部平台",
+  model: "全部模型",
+  status: "全部状态",
+  grade: "全部难度",
+  "performance-grade": "全部收益等级",
+};
+const defaultFilterMatches = {
+  category: (value) => ["feature", "performance"].includes(value),
+  "feature-type": (value) => /^(框架侧|模型侧)[：:]/.test(value),
+  model: (value) => ["deepseek", "glm", "kimi", "minimax", "step"]
+    .includes(value.split(" / ", 1)[0].toLowerCase()),
+  status: (value) => ["待评估", "暂不追踪"].includes(value),
+  grade: (value) => value !== "无需适配" && !value.startsWith("无法适配"),
+  "performance-grade": (value) => ["低收益", "中收益", "高收益", "收益混合"].includes(value),
+};
+const fields = Object.keys(filterLabels);
+const filters = fields.filter((field) => field !== "archive");
+const selections = new Map(fields.map((field) => [field, new Set()]));
+const menus = new Map();
+const featureSides = ["框架侧", "模型侧", "算子侧"];
+let reports = [];
+let allRecords = [];
+let records = [];
+let page = 1;
+let importRequest = 0;
+
+function element(tag, content = "", className = "") {
+  const node = document.createElement(tag);
+  node.textContent = content;
+  node.className = className;
+  return node;
+}
+
+function fieldLabel(field, value) {
+  if (value === UNRECORDED) return "未记录";
+  return field === "category" ? categories.get(value) ?? value : value;
+}
+
+function countBy(items, field) {
+  const counts = new Map();
+  for (const item of items) {
+    const value = item[field];
+    counts.set(value, (counts.get(value) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function array(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function recorded(value) {
+  return typeof value === "string" && value ? value : UNRECORDED;
+}
+
+function textValues(values) {
+  return array(values).filter((value) => typeof value === "string" && value);
+}
+
+function normalize(report, record) {
+  const analysis = record.analysis;
+  const repo = analysis.repo;
+  const summary = typeof analysis.reason === "string" ? analysis.reason.trim() : "";
+  const category = recorded(analysis.category);
+  const grade = recorded(analysis.adaptation?.grade);
+  const performanceGrade = recorded(analysis.performance?.grade);
+  const status = recorded(analysis.status);
+  const featureTypes = textValues(analysis.feature_types);
+  const platform = textValues(analysis.applicable_platforms);
+  const model = textValues(analysis.applicable_models);
+  const searchTerms = [
+    record.title, repo, `#${analysis.number}`, summary, analysis.owner,
+    fieldLabel("category", category), fieldLabel("grade", grade), fieldLabel("status", status),
+    fieldLabel("performance-grade", performanceGrade),
+    featureTypes, platform, model,
+    array(analysis.features).map((feature) => feature?.name),
+  ].flat().filter(Boolean).join(" ").toLocaleLowerCase();
+  return { ...record, archive: report.id, repo, summary, category, grade, status,
+    "performance-grade": performanceGrade, "feature-type": featureTypes, platform, model, searchTerms };
+}
+
+function showNotice(message, error = false) {
+  $("notice").textContent = message;
+  $("notice").hidden = !message;
+  $("notice").classList.toggle("error", error);
+}
+
+function setMetric(id, value, note) {
+  $(`${id}-count`).textContent = value === null ? "—" : number.format(value);
+  $(`${id}-note`).textContent = note;
+}
+
+function renderMetrics(matches) {
+  const total = matches.length;
+  const unique = new Set(matches.map((record) => `${record.repo}#${record.analysis.number}`)).size;
+  const repos = countBy(matches, "repo").size;
+  const categoryCounts = countBy(matches, "category");
+  const statusCounts = countBy(matches, "status");
+  const tracked = total - (statusCounts.get(UNRECORDED) ?? 0);
+  const share = (value) => total ? `占结果的 ${percent.format(value / total)}` : "暂无匹配记录";
+  const featureCount = categoryCounts.get("feature") ?? 0;
+  const performanceCount = categoryCounts.get("performance") ?? 0;
+  const source = `来自 ${number.format(repos)} 个仓库`;
+  setMetric("total", total, unique === total ? source : `${number.format(unique)} 个不同 PR · ${source}`);
+  setMetric("feature", featureCount, share(featureCount));
+  setMetric("performance", performanceCount, share(performanceCount));
+  setMetric("pending", tracked ? statusCounts.get("待评估") ?? 0 : null,
+    tracked ? `${number.format(tracked)} 条 PR 有追踪状态` : "当前范围暂无追踪状态");
+}
+
+function renderBars(field, entries, emptyText) {
+  const chart = $(`${field}-chart`);
+  if (!entries.length) {
+    chart.replaceChildren(element("p", emptyText, "empty-chart"));
+    return;
+  }
+  const maximum = Math.max(...entries.map(([, count]) => count));
+  const bars = entries.map(([value, count]) => {
+    const label = fieldLabel(field, value);
+    const button = element("button", "", "bar-row");
+    button.type = "button";
+    button.dataset.value = value;
+    button.setAttribute("aria-label", `${label}，${number.format(count)} 条 PR，筛选明细`);
+    const track = element("span", "", "bar-track");
+    const fill = element("span", "", "bar-fill");
+    fill.style.width = `${100 * count / maximum}%`;
+    track.append(fill);
+    button.append(element("span", label, "bar-label"), track, element("span", number.format(count), "bar-count"));
+    button.addEventListener("click", () => {
+      setFilterSelection(field, [value], !selections.get(field).has(value));
+    });
+    return button;
+  });
+  chart.replaceChildren(...bars);
+}
+
+function renderOverview() {
+  const categoryCounts = countBy(records, "category");
+  const gradeCounts = countBy(records, "grade");
+  gradeCounts.delete(UNRECORDED);
+  const gradeEntries = [
+    ...gradeOrder.filter((grade) => gradeCounts.has(grade)),
+    ...Array.from(gradeCounts.keys()).filter((grade) => !gradeOrder.includes(grade)).sort(nameOrder.compare),
+  ].map((grade) => [grade, gradeCounts.get(grade)]);
+  const graded = gradeEntries.reduce((sum, [, count]) => sum + count, 0);
+  $("category-note").textContent = `范围共 ${number.format(records.length)} 条`;
+  $("grade-note").textContent = `${number.format(graded)} 条已分级`;
+  const categoryEntries = Array.from(categoryCounts).sort((a, b) => b[1] - a[1]);
+  renderBars("category", categoryEntries, "当前范围暂无 PR。");
+  renderBars("grade", gradeEntries, "当前范围暂无适配分级。");
+}
+
+function filterValues(record, field) {
+  const value = record[field];
+  if (!Array.isArray(value)) return [value];
+  return value.length ? value : [UNRECORDED];
+}
+
+function filterOption(label, value) {
+  return { label, values: [value] };
+}
+
+function filterGroup(label, children, expanded = false) {
+  return { label, children, values: children.flatMap((child) => child.values), expanded };
+}
+
+function featureTypeOptions(values) {
+  const sides = new Map();
+  const other = [];
+  for (const value of values) {
+    // A spaced slash separates levels. Slashes in MoE/FFN and Router/门控 belong to the names.
+    const parts = value.match(/^([^：:]+)[：:]\s*(.+?)\s+\/\s+(.+)$/);
+    if (!parts) {
+      other.push(filterOption(fieldLabel("feature-type", value), value));
+      continue;
+    }
+    const [side, primary, secondary] = parts.slice(1).map((part) => part.trim());
+    if (!sides.has(side)) sides.set(side, new Map());
+    const groups = sides.get(side);
+    if (!groups.has(primary)) groups.set(primary, []);
+    groups.get(primary).push(filterOption(secondary, value));
+  }
+
+  const orderedSides = [...featureSides.filter((side) => sides.has(side)),
+    ...Array.from(sides.keys()).filter((side) => !featureSides.includes(side)).sort(nameOrder.compare)];
+  return [
+    ...orderedSides.map((side) => filterGroup(side,
+      Array.from(sides.get(side), ([primary, options]) => filterGroup(primary, options)))),
+    ...other,
+  ];
+}
+
+function modelOptions(values) {
+  const families = new Map();
+  const standalone = new Set();
+  for (const value of values) {
+    const parts = value.split(" / ");
+    if (parts.length === 2 && parts.every(Boolean)) {
+      const [family, model] = parts;
+      if (!families.has(family)) families.set(family, []);
+      families.get(family).push(filterOption(model, value));
+    } else {
+      standalone.add(value);
+    }
+  }
+
+  const options = Array.from(standalone).filter((value) => !families.has(value))
+    .map((value) => filterOption(fieldLabel("model", value), value));
+  for (const [family, models] of families) {
+    const group = filterGroup(family, models);
+    if (standalone.has(family)) {
+      group.values.unshift(family);
+      group.ownValue = family;
+    }
+    options.push(group);
+  }
+  return options.sort((a, b) => nameOrder.compare(a.label, b.label));
+}
+
+function selectedLabels(options, selected) {
+  return options.flatMap((option) => {
+    if (option.values.every((value) => selected.has(value))) return [option.label];
+    const children = option.children ? selectedLabels(option.children, selected) : [];
+    if (option.ownValue && selected.has(option.ownValue)) children.unshift(`${option.label}（系列级）`);
+    return children;
+  });
+}
+
+function syncFilterMenu(field) {
+  const { display, options, checkboxes } = menus.get(field);
+  const selected = selections.get(field);
+  for (const { checkbox, values } of checkboxes) {
+    const selectedCount = values.filter((value) => selected.has(value)).length;
+    checkbox.checked = selectedCount === values.length;
+    checkbox.indeterminate = selectedCount > 0 && !checkbox.checked;
+  }
+  const labels = selectedLabels(options, selected);
+  display.textContent = labels.length < 2 ? labels[0] || filterLabels[field] : `已选 ${number.format(labels.length)} 项`;
+  display.title = labels.length ? labels.join("、") : filterLabels[field];
+}
+
+function updateFilter(field) {
+  syncFilterMenu(field);
+  if (field === "archive") renderArchive();
+  else applyFilters();
+}
+
+function setFilterSelection(field, values, checked) {
+  const selected = selections.get(field);
+  for (const value of values) {
+    if (checked) selected.add(value);
+    else selected.delete(value);
+  }
+  updateFilter(field);
+}
+
+function renderFilterOption(field, option, checkboxes) {
+  const node = element("li", "", "filter-option");
+  const row = element("div", "", "filter-option-row");
+  const label = element("label", "", "filter-checkbox");
+  const checkbox = element("input");
+  checkbox.type = "checkbox";
+  label.append(checkbox, element("span", option.label));
+  checkboxes.push({ checkbox, values: option.values });
+  checkbox.addEventListener("change", () => setFilterSelection(field, option.values, checkbox.checked));
+  row.append(label);
+  node.append(row);
+
+  if (option.children) {
+    const children = element("ul", "", "filter-children");
+    children.append(...option.children.map((child) => renderFilterOption(field, child, checkboxes)));
+    const toggle = element("button", "", "tree-toggle");
+    toggle.type = "button";
+    function setExpanded(expanded) {
+      children.hidden = !expanded;
+      toggle.setAttribute("aria-expanded", String(expanded));
+      toggle.setAttribute("aria-label", `${expanded ? "收起" : "展开"}${option.label}`);
+    }
+    setExpanded(option.expanded);
+    toggle.addEventListener("click", () => setExpanded(children.hidden));
+    row.append(toggle);
+    node.append(children);
+  }
+  return node;
+}
+
+function fillFilterMenu(field, options) {
+  const state = menus.get(field);
+  state.options = options;
+  state.checkboxes = [];
+  state.list.replaceChildren(...options.map((option) => renderFilterOption(field, option, state.checkboxes)));
+  state.list.hidden = !options.length;
+  state.empty.hidden = !!options.length;
+  state.menu.open = false;
+  syncFilterMenu(field);
+}
+
+function initializeFilterMenu(field) {
+  const menu = $(field);
+  const display = element("span", filterLabels[field], "filter-value");
+  display.id = `${field}-value`;
+  const summary = element("summary");
+  summary.setAttribute("aria-labelledby", `${field}-label ${display.id}`);
+  summary.append(display);
+  const clear = element("button", "清空本项", "filter-clear");
+  clear.type = "button";
+  clear.addEventListener("click", () => {
+    selections.get(field).clear();
+    updateFilter(field);
+  });
+  const panel = element("div", "", "filter-panel");
+  const actions = element("div", "", "filter-menu-actions");
+  actions.append(clear);
+  const list = element("ul", "", "filter-options");
+  const empty = element("p", "暂无选项", "filter-empty");
+  panel.append(actions, list, empty);
+  menu.append(summary, panel);
+  menus.set(field, { menu, summary, display, list, empty, options: [], checkboxes: [] });
+}
+
+function fillFilters() {
+  const groupers = { "feature-type": featureTypeOptions, model: modelOptions };
+  for (const field of filters) {
+    const values = Array.from(new Set(allRecords.flatMap((record) => filterValues(record, field)))).sort(nameOrder.compare);
+    const matchesDefault = defaultFilterMatches[field];
+    if (matchesDefault) {
+      const selected = selections.get(field);
+      for (const value of values.filter(matchesDefault)) selected.add(value);
+    }
+    const options = groupers[field]?.(values) ?? values.map((value) => filterOption(fieldLabel(field, value), value));
+    fillFilterMenu(field, options);
+  }
+}
+
+function renderRows(visible) {
+  const tableBody = $("rows");
+  const badgeFields = ["category", "grade", "performance-grade", "status"];
+  if (!visible.length) {
+    const row = element("tr");
+    const cell = element("td", records.length ? "没有匹配的 PR，试试调整筛选条件。" : "当前范围暂无 PR。", "empty-table");
+    cell.colSpan = 2 + badgeFields.length;
+    row.append(cell);
+    tableBody.replaceChildren(row);
+    return;
+  }
+  tableBody.replaceChildren(...visible.map((record) => {
+    const row = element("tr");
+    const primary = element("td");
+    const button = element("button", record.title, "pr-title");
+    button.type = "button";
+    button.addEventListener("click", () => showDetail(record));
+    primary.append(button, element("div", `${record.repo} #${record.analysis.number} · ${record.archive}`, "pr-meta"));
+    row.append(primary, element("td", record.summary || "—", "pr-summary"));
+    for (const field of badgeFields) {
+      const value = record[field];
+      const cell = element("td");
+      const badge = element("span", fieldLabel(field, value), "tag");
+      if (value === UNRECORDED) badge.classList.add("unrecorded");
+      if (value === "feature" || value === "已覆盖") badge.classList.add("tag-green");
+      if (value === "performance") badge.classList.add("tag-blue");
+      if (value === "待评估") badge.classList.add("tag-amber");
+      cell.append(badge);
+      row.append(cell);
+    }
+    return row;
+  }));
+}
+
+function filteredRecords() {
+  const query = $("search").value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const active = filters.map((field) => [field, selections.get(field)]).filter(([, selected]) => selected.size);
+  $("clear").disabled = !selections.get("archive").size && !active.length && !$("search").value;
+  return records.filter((item) => (
+    active.every(([field, selected]) => filterValues(item, field).some((value) => selected.has(value)))
+    && query.every((term) => item.searchTerms.includes(term))
+  ));
+}
+
+function renderTable(matches) {
+  const start = (page - 1) * PAGE_SIZE;
+  const end = Math.min(start + PAGE_SIZE, matches.length);
+  renderRows(matches.slice(start, end));
+  $("result-count").textContent = `${number.format(matches.length)} 条结果 · 共 ${number.format(records.length)} 条`;
+  $("page-range").textContent = matches.length ? `第 ${number.format(start + 1)}–${number.format(end)} 条` : "";
+  $("previous").disabled = page === 1;
+  $("next").disabled = end >= matches.length;
+}
+
+function applyFilters() {
+  page = 1;
+  const matches = filteredRecords();
+  renderMetrics(matches);
+  renderTable(matches);
+  for (const field of ["category", "grade"]) {
+    for (const bar of $(`${field}-chart`).querySelectorAll("button")) {
+      bar.setAttribute("aria-pressed", String(selections.get(field).has(bar.dataset.value)));
+    }
+  }
+}
+
+function externalLink(label, url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  const link = element("a", label || parsed.hostname);
+  link.href = parsed.href;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  return link;
+}
+
+function appendEvidence(container, evidence) {
+  const list = element("ul", "", "evidence");
+  for (const source of array(evidence)) {
+    const link = externalLink(source?.label, source?.url);
+    if (link) {
+      const item = element("li");
+      item.append(link);
+      list.append(item);
+    }
+  }
+  if (list.childElementCount) container.append(list);
+}
+
+function appendSection(container, title, paragraphs, evidence) {
+  const content = paragraphs.filter(Boolean);
+  if (!content.length && !array(evidence).length) return;
+  const section = element("section");
+  section.append(element("h3", title));
+  section.append(...content.map((text) => element("p", text)));
+  appendEvidence(section, evidence);
+  container.append(section);
+}
+
+function displayTags(values, prefix) {
+  const tags = textValues(values);
+  return tags.length ? `${prefix} · ${tags.join("、")}` : "";
+}
+
+function showDetail(record) {
+  const row = record.analysis;
+  $("detail-meta").textContent = `${record.repo} #${row.number} · ${record.archive}`;
+  $("detail-title").textContent = record.title;
+  const body = $("detail-body");
+  body.replaceChildren();
+  const link = externalLink("在 GitHub 查看 PR", record.url);
+  if (link) body.append(link);
+  appendSection(body, fieldLabel("category", record.category), [record.summary, displayTags(row.feature_types, "特性类型")], row.evidence);
+  appendSection(body, "Ascend 适配", [row.adaptation?.grade, row.adaptation?.reason]);
+  appendSection(body, "追踪状态", [row.status, row.status_reason,
+    displayTags(array(row.blockers).map((item) => item?.description), "阻塞项"),
+  ]);
+  appendSection(body, "适用范围", [
+    displayTags(row.applicable_platforms, "平台"), row.applicability_notes?.platforms,
+    displayTags(row.applicable_models, "模型"), row.applicability_notes?.models,
+  ], row.applicability_evidence);
+  appendSection(body, "性能评估", [
+    row.performance?.grade, row.performance?.summary, row.performance?.assessment, row.performance?.ascend_assessment,
+  ], row.performance?.evidence);
+  for (const feature of array(row.features).filter((item) => item?.name)) {
+    appendSection(body, feature.name, [
+      feature.value, feature.assessment, feature.blocker, feature.next_step,
+      [feature.support, feature.integration, feature.verification].filter(Boolean).join(" · "),
+    ], feature.evidence);
+  }
+  $("detail").showModal();
+}
+
+function renderBaseline(reports) {
+  const info = $("baseline-info");
+  info.replaceChildren();
+  $("baseline").open = false;
+  for (const report of reports) {
+    const baseline = report.baseline;
+    if (baseline?.description) {
+      appendSection(info, report.title || report.id, [baseline.description], baseline.evidence);
+    }
+  }
+  $("baseline").hidden = !info.childElementCount;
+}
+
+function renderArchive() {
+  const scope = selections.get("archive");
+  const selected = scope.size ? reports.filter((report) => scope.has(report.id)) : reports;
+  records = scope.size ? allRecords.filter((record) => scope.has(record.archive)) : allRecords;
+  const description = selected.every((report) => report.daily) ? "日报" : "分析归档";
+  $("archive-description").textContent = selected.length === 1
+    ? selected[0].title || `${selected[0].id} · 上游合入与 Ascend 评估`
+    : `汇总 ${number.format(selected.length)} 份${description}`;
+  renderOverview();
+  renderBaseline(selected);
+  applyFilters();
+  $("dashboard").hidden = false;
+}
+
+function showReports(imported) {
+  reports = imported.sort((a, b) => nameOrder.compare(b.id, a.id));
+  allRecords = reports.flatMap((report) => report.prs.map((row) => normalize(report, row)));
+  const daily = reports.filter((report) => report.daily).map(({ id }) => filterOption(id, id));
+  const other = reports.filter((report) => !report.daily).map(({ id, title }) => filterOption(title || id, id));
+  const options = [];
+  if (daily.length) options.push(filterGroup("全部日报", daily, true));
+  options.push(...other);
+  $("search").value = "";
+  for (const selected of selections.values()) selected.clear();
+  fillFilterMenu("archive", options);
+  fillFilters();
+  $("archive").hidden = false;
+  renderArchive();
+}
+
+async function readJSON(file) {
+  return JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
+}
+
+async function readCaptureTitles(file) {
+  const titles = {};
+  if (!file) return titles;
+  try {
+    const capture = await readJSON(file);
+    for (const repository of array(capture?.repositories)) {
+      for (const row of array(repository?.prs)) {
+        if (typeof row?.title === "string") titles[`${row.repo}#${row.number}`] = row.title;
+      }
+    }
+  } catch {
+    // Titles from capture.json are optional.
+  }
+  return titles;
+}
+
+async function readReport(id, analysisFile, captureFile) {
+  const analysis = await readJSON(analysisFile);
+  const titles = await readCaptureTitles(captureFile);
+  return prepareReport({ id, analysis, titles });
+}
+
+function prepareReport({ id, analysis, titles = {} }) {
+  if (!Array.isArray(analysis?.prs) || analysis.prs.some((row) => (
+    typeof row?.repo !== "string" || !row.repo || !Number.isSafeInteger(row.number) || row.number < 1
+  ))) {
+    throw new Error("Invalid PR records");
+  }
+  return {
+    id,
+    daily: /(?:^|\/)\d{4}-\d{2}-\d{2}$/.test(id),
+    title: typeof analysis.report_title === "string" ? analysis.report_title : "",
+    baseline: analysis.baseline,
+    prs: analysis.prs.map((row) => {
+      const key = `${row.repo}#${row.number}`;
+      const fallback = typeof row.title === "string" && row.title ? row.title : `${row.repo} #${row.number}`;
+      const validRepo = /^[\w.-]+\/[\w.-]+$/.test(row.repo);
+      return {
+        analysis: row,
+        title: titles[key] || fallback,
+        url: validRepo ? `https://github.com/${row.repo}/pull/${row.number}` : "",
+      };
+    }),
+  };
+}
+
+function selectedAnalyses(files, fromDirectory) {
+  if (!fromDirectory) return files.map((file) => ({ id: file.name, file }));
+  const candidates = files.filter((file) => ["analysis.json", "capture.json"].includes(file.name));
+  const captures = new Map(candidates.filter((file) => file.name === "capture.json").map((file) => [
+    file.webkitRelativePath, file,
+  ]));
+  return candidates.filter((file) => file.name === "analysis.json").map((file) => {
+    const relativePath = file.webkitRelativePath;
+    const parts = relativePath.split("/");
+    return {
+      id: parts.slice(1, -1).join("/") || parts[0],
+      file,
+      capture: captures.get(relativePath.replace(/analysis\.json$/, "capture.json")),
+    };
+  });
+}
+
+async function importReports(files, fromDirectory) {
+  const currentImport = ++importRequest;
+  showNotice("正在读取本地分析数据…");
+  const sources = selectedAnalyses(files, fromDirectory);
+  const results = await Promise.allSettled(sources.map(({ id, file, capture }) => readReport(id, file, capture)));
+  if (currentImport !== importRequest) return;
+
+  const imported = results.filter((result) => result.status === "fulfilled").map((result) => result.value);
+  const failed = sources.filter((_, index) => results[index].status === "rejected").map(({ id }) => id);
+  if (!sources.length) {
+    showNotice("所选文件夹内未找到 analysis.json，请选择项目中的 reports 文件夹。", true);
+    return;
+  }
+  if (!imported.length) {
+    showNotice(`无法读取 ${failed.join("、")}。请选择包含有效 PR 记录的 analysis.json。`, true);
+    return;
+  }
+
+  showReports(imported);
+  showNotice(failed.length ? `已读取 ${number.format(imported.length)} 份报告。${failed.join("、")} 读取失败。` : "", !!failed.length);
+}
+
+for (const [button, field, fromDirectory] of [
+  ["open-file", "report-file", false],
+  ["open-directory", "report-directory", true],
+]) {
+  const input = $(field);
+  $(button).addEventListener("click", () => input.click());
+  input.addEventListener("change", () => {
+    const files = Array.from(input.files);
+    input.value = "";
+    if (files.length) importReports(files, fromDirectory);
+  });
+}
+for (const field of fields) initializeFilterMenu(field);
+document.addEventListener("click", (event) => {
+  for (const { menu } of menus.values()) {
+    if (menu.open && !menu.contains(event.target)) menu.open = false;
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  for (const { menu, summary } of menus.values()) {
+    if (menu.open && menu.contains(event.target)) {
+      menu.open = false;
+      summary.focus();
+    }
+  }
+});
+$("search").addEventListener("input", applyFilters);
+$("clear").addEventListener("click", () => {
+  $("search").value = "";
+  for (const field of fields) {
+    selections.get(field).clear();
+    syncFilterMenu(field);
+  }
+  renderArchive();
+});
+$("previous").addEventListener("click", () => {
+  page -= 1;
+  renderTable(filteredRecords());
+});
+$("next").addEventListener("click", () => {
+  page += 1;
+  renderTable(filteredRecords());
+});
+
+const bundledReports = array(globalThis.analysisDashboardReports);
+const validReports = [];
+const failedReports = [];
+for (const report of bundledReports) {
+  try {
+    validReports.push(prepareReport(report));
+  } catch {
+    failedReports.push(report?.id || "未知报告");
+  }
+}
+if (validReports.length) {
+  showReports(validReports);
+  showNotice(failedReports.length ? `以下随附报告读取失败，${failedReports.join("、")}。` : "", !!failedReports.length);
+} else {
+  showNotice("请选择项目中的 reports 文件夹以读取全部 analysis.json。");
+}

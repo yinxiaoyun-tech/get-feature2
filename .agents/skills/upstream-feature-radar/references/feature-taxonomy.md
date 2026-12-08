@@ -18,12 +18,15 @@
 | 权重与适配器 | 权重加载、分片/重排、在线量化、量化执行路径、权重缓存、热更新、LoRA、GGUF加载 |
 | 图执行与编译 | AclGraph、CUDA Graph、图捕获/重放、动态图与分桶、编译优化 |
 | CPU优化 | 绑核/NUMA、线程池、预处理、IPC、序列化、Host调度开销 |
-| 多模态与池化 | 图像/视频/音频处理、Encoder缓存、纯文本服务、Embedding、Rerank、Pooling、扩散管线、hidden-state提取 |
+| 多模态 | 图像/视频/音频处理、Encoder缓存、纯文本服务、扩散管线、hidden-state提取 |
+| 池化 | Pooling、Embedding、Rerank |
 | RL | Rollout、路由回放、训练推理权重同步、辅助输出 |
 | 可靠性与观测 | RAS、故障恢复、协议兼容、超时/取消、指标、Tracing、Profiling |
 | 工程与构建 | CI/测试、部署配方、依赖/构建、静态检查、代码维护、版本维护、文档维护 |
 
 CPU KV offload 归缓存与内存；增加观测指标归可靠性与观测。CUDA Graph 和 AclGraph 按实际设备区分。SGLang 路由能力不标成 vLLM Router。工程 PR 优先按明确的功能主题归类；仅涉及通用工程流程时使用工程与构建。
+
+池化覆盖服务入口、池化策略和模型接入中的池化输出，按实际路径填写 Pooling、Embedding 或 Rerank。具体模型放在 `applicable_models`。同一 PR 若还涉及模型接入或多模态组件，可保留对应的另一个标签。多模态 Encoder 缓存、扩散管线以及提取原始 hidden states 归多模态。
 
 ## 模型侧
 
@@ -37,7 +40,7 @@ CPU KV offload 归缓存与内存；增加观测指标归可靠性与观测。CU
 | 模型量化 | FP8、FP4、INT8、INT4、混合精度、量化checkpoint兼容 |
 | 草稿模型与输出头 | MTP head、Eagle3/D-Flash drafter、LM head、模型级采样接口 |
 | 多模态组件 | 视觉Encoder、音频Encoder、Projector、VAE、DiT、跨模态融合 |
-| 池化与适配器 | Pooling、Embedding/Rerank输出、LoRA模块映射 |
+| 适配器 | LoRA模块映射 |
 
 ## 算子侧
 

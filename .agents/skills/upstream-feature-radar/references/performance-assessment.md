@@ -1,6 +1,6 @@
 # 性能收益分级
 
-特性及性能增强 PR 汇总表的性能评估统一写为「**分级（可选场景限定）**：简短分析。来源链接」。通常用一句话保留主要指标、硬件/负载及最重要的退化或代价，完整分析留在 `analysis.json`。
+特性及特性优化 PR 汇总表的性能评估统一写为「**分级（可选场景限定）**：简短分析。来源链接」。通常用一句话保留主要指标、硬件/负载及最重要的退化或代价，完整分析留在 `analysis.json`。
 
 ## 分级范围
 
@@ -26,6 +26,6 @@
 
 ## 数据与展示
 
-按 [输出契约](output-schema.md) 为全部特性及性能增强 PR 保存 `performance.grade`、`summary`、可选 `qualifier`；详细 `assessment`、`ascend_assessment` 和 `evidence` 继续保留。两类 PR 使用同一套分级口径，性能增强表尾统计适配等级及收益分级数量。
+按 [输出契约](output-schema.md) 为全部特性及特性优化 PR 保存 `performance.grade`、`summary`、可选 `qualifier`；详细 `assessment`、`ascend_assessment` 和 `evidence` 继续保留。两类 PR 使用同一套分级口径，特性优化表尾统计适配等级及收益分级数量。
 
 示例：「**低收益**：B200上Stage 1视频E2E P50降2.74%，代价是峰值显存增约2.54 GiB。」

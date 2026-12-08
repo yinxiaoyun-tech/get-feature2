@@ -1,6 +1,6 @@
 # 上游特性雷达使用说明
 
-`$upstream-feature-radar` 跟踪 vLLM、SGLang 等推理社区已合入的 PR，找出新增能力，并判断这些能力在指定的 vLLM-Ascend 环境中是否可用、可以随上游版本接入，或需要单独适配。日报为每项特性保留来源、判断依据、阻塞点和建议验证动作。
+`$upstream-feature-radar` 跟踪 vLLM、SGLang 等推理社区已合入的 PR，找出新增能力，并判断这些能力在指定的 vLLM-Ascend 环境中是否可用、可以随上游版本接入，或需要单独适配。日报正文默认按 PR 汇总特性与适配分级，逐条评估的来源、判断依据、阻塞点和建议验证动作保存在 `analysis.json`。
 
 ## 调用方式
 
@@ -19,7 +19,7 @@
 
 采集脚本把本地自然日转换为 UTC 时间窗口，分页查询已合入 PR，并补充目标分支、合入 SHA 和代码 diff。条目按仓库和 PR 编号去重。当搜索结果超限或 GitHub 标记结果不完整时，脚本拆分时间区间重新查询。
 
-Codex 阅读实现和测试，依据实际能力变化进行分类。标题和标签用于定位改动。例如，新增推理路径、首次支持某设备或新增运行指标属于特性。修复原有行为归为修复，纯文档、测试、CI、依赖和配置默认值调整归为维护。只改进吞吐、时延或内存消耗的 PR 在日报中单列为性能增强。混合 PR 按它实际新增的能力纳入，证据不足的条目标为待复核。日报按 PR 统计，一个特性 PR 可包含多项能力。[完整分类规则](../.agents/skills/upstream-feature-radar/references/classification.md)
+Codex 阅读实现和测试，依据实际能力变化进行分类。标题和标签用于定位改动。例如，新增推理路径、首次支持某设备或新增运行指标属于特性。修复原有行为归为修复，纯文档、测试、CI、依赖和配置默认值调整归为维护。只改进吞吐、时延或内存消耗的 PR 在日报中单列为特性优化。混合 PR 按它实际新增的能力纳入，证据不足的条目标为待复核。日报按 PR 统计，一个特性 PR 可包含多项能力。[完整分类规则](../.agents/skills/upstream-feature-radar/references/classification.md)
 
 ## Ascend 评估
 
@@ -31,7 +31,7 @@ Codex 阅读实现和测试，依据实际能力变化进行分类。标题和�
 | 接入判断 | 判断是使用已有能力、随上游版本接入、进行小范围适配或较大改造，还是受基线或证据限制。 |
 | 验证程度 | 区分静态分析、已有测试证据和目标环境实测。上游 GPU CI 或 SGLang NPU 结果可作为移植线索。 |
 
-以 2026 年 11 月 30 日的日报为例，报告从当天的 Ascend `main` 快照核对 GLM-5.3-Flash RoPE0 C8 KV cache，并列出需要按芯片和 checkpoint 验证的条件。代码证据链接固定到该日快照，便于复查。[日报示例](../reports/2026-11-30/report.md) · [Ascend 评估规则](../.agents/skills/upstream-feature-radar/references/ascend-assessment.md)
+以 2026 年 12 月 4 日的日报为例，报告从当天的 Ascend `main` 快照确认 HiSparse 已有独立实现，并记录对应的后端、主机内存池和算子。代码证据链接固定到该日快照，便于复查。[日报示例](../reports/2026-12-04/report.md) · [Ascend 评估规则](../.agents/skills/upstream-feature-radar/references/ascend-assessment.md)
 
 ## 本地文件与复查
 
@@ -51,7 +51,7 @@ Codex 阅读实现和测试，依据实际能力变化进行分类。标题和�
 以下命令在 PowerShell 的项目根目录运行。采集脚本需要 Python 3.9+ 和 GitHub 访问权限，支持通过环境变量 `GH_TOKEN` 或 `GITHUB_TOKEN` 使用 GitHub API。
 
 ```powershell
-python .\.agents\skills\upstream-feature-radar\scripts\collect_prs.py --date 2026-11-30 --out .\reports\2026-11-30
+python .\.agents\skills\upstream-feature-radar\scripts\collect_prs.py --date 2026-12-04 --out .\reports\2026-12-04
 ```
 
 `--through` 指定包含在内的结束日期，`--timezone` 指定统计时区。提供 `--repo OWNER/REPO` 会使用指定的仓库列表，可重复传入多个仓库。
@@ -59,7 +59,7 @@ python .\.agents\skills\upstream-feature-radar\scripts\collect_prs.py --date 202
 采集完成后，由 Codex 按规则分析并写入 `analysis.json`。已有分析结果时，可以单独重新生成日报。生成脚本会校验采集清单与分析条目是否逐条对应，以及特性的评估字段是否齐全。
 
 ```powershell
-python .\.agents\skills\upstream-feature-radar\scripts\build_report.py .\reports\2026-11-30\capture.json .\reports\2026-11-30\analysis.json
+python .\.agents\skills\upstream-feature-radar\scripts\build_report.py .\reports\2026-12-04\capture.json .\reports\2026-12-04\analysis.json
 ```
 
 本地工作流的入口和结构化格式见 [SKILL.md](../.agents/skills/upstream-feature-radar/SKILL.md) 与[输出字段说明](../.agents/skills/upstream-feature-radar/references/output-schema.md)。每日自动运行由独立的调度配置触发。

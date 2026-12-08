@@ -8,7 +8,7 @@
 {
   "classification_version": 2,
   "pr_applicability_schema": {
-    "version": 1,
+    "version": 2,
     "platform_values": ["通用", "NVIDIA-GPU", "AMD-GPU", "Huawei-NPU", "Google-TPU", "Intel-GPU", "CPU", "T-HEAD-PPU", "Cambricon-MLU", "MooreThreads-GPU", "待确认"]
   },
   "pr_status_schema": {
@@ -44,7 +44,7 @@
       "adaptation": {"grade": "中难度", "reason": "已有 NPU 路径，需对接元数据与量化 scale；具体模型组合待验证"},
       "feature_types": ["模型侧：模型接入 / 新模型/新变体"],
       "applicable_platforms": ["通用"],
-      "applicable_models": ["Qwen3"],
+      "applicable_models": ["Qwen / Qwen3"],
       "applicability_notes": {
         "platforms": "共享模型注册逻辑未绑定设备厂商，完整执行仍依赖已有后端。",
         "models": "仅表示本次模型接入范围，不表示同族全部checkpoint和配置已验证。"
@@ -73,7 +73,7 @@
 }
 ```
 
-`category` 可用值见 [分类规则](classification.md)，三个评估字段可用值见 [评估规则](ascend-assessment.md)。`features` 仅用于 `feature` 类别。可选字段 `scope_notes` 为字符串列表，记录已知覆盖限制或需要跟踪的分支。输出由脚本校验覆盖和分类，默认写入同目录 `report.md`，显示基线、统计、特性评估、性能增强、排除项和待复核项。需从缺失数据中补齐的结论须记录实际来源。
+`category` 可用值见 [分类规则](classification.md)，三个评估字段可用值见 [评估规则](ascend-assessment.md)。`prs[].reason` 为必填的 PR 简述，用简短中文说明实际变更及关键范围，供特性表、特性优化表和看板「PR 明细」共用。`features` 仅用于 `feature` 类别。可选字段 `scope_notes` 为字符串列表，记录已知覆盖限制或需要跟踪的分支。输出由脚本校验覆盖和分类，默认写入同目录 `report.md`，显示基线、统计、特性评估、特性优化、排除项和待复核项。需从缺失数据中补齐的结论须记录实际来源。
 
 日报可以额外记录 `baseline.report_timezone`、`cutoff_utc_exclusive`、`ascend_main_sha`、`ascend_main_commit_time`、`paired_vllm_sha` 和 `paired_vllm_commit_time`。企业或用户指定环境也可在基线说明中写明实际依赖。完成 Git 祖先关系核对后，可在相应的 vLLM 特性 PR 上记录布尔字段 `paired_vllm_contains_merge_commit`。等价实现的支持结论继续在特性评估中记录。
 
@@ -85,7 +85,7 @@
 | --- | --- |
 | `feature_types` | 1～2 项非空、去重的分类标签，格式及算子字段见 [三侧特性分类](feature-taxonomy.md)。工程维护使用相应功能主题或「框架侧：工程与构建 / CI/测试」等标签。 |
 | `applicable_platforms` | 非空、去重字符串列表，可多选。按原 PR 实际修改的代码路径、设备门控和库依赖填写，不把 Ascend 移植建议当作原生适用平台。 |
-| `applicable_models` | 非空、去重字符串列表，填「通用」、具体模型族或一个/多个具体型号；证据不足用「待确认」，说明待核查对象。保留 DeepSeek、Qwen、GLM、Kimi、MiniMax 等品牌规范大小写。 |
+| `applicable_models` | 非空、去重字符串列表。采用「系列 / 具体模型」两级路径，例如 `Qwen / Qwen3`、`Qwen / Qwen3-30B-A3B`。只确认系列时填 `Qwen` 等系列名。`通用`、`待确认` 为独立取值。 |
 | `applicability_notes` | 对象，`platforms` 与 `models` 均为非空文本，记录架构、后端、dtype、shape、checkpoint、模式和排除条件。 |
 | `applicability_evidence` | 非空证据列表，每项含 `label` 和 HTTPS `url`。优先引用合入 SHA 固定的 diff/源码；必要时补充 PR Files、测试及官方资料，原始证据保留在采集记录和 diff 缓存。 |
 | `status` | 新状态契约 v2 取待评估、待适配、适配中、验证中、待合入、已合入、已覆盖、暂不追踪、不适配，按 [适配工作流](adaptation-workflow.md) 初始化并持续管理。 |
@@ -108,21 +108,23 @@
 
 新增厂商或硬件类型时先确认官方名称，再同时扩展 `pr_applicability_schema.platform_values` 与脚本平台枚举；不把 CUDA、ROCm、SAIL、MUSA 直接当作厂商。算子 `operator_implementations.target` 仍可写实际工具链/后端与设备，不强制替换源码标识、URL 或库名称。
 
-「通用」模型表示共享实现没有限定具体模型，不把测试或 benchmark 示例当作适用模型穷举。模型专用代码写具体模型族/型号；共享算子按其实际通用性判断，不能因只用某个模型验证就限缩适用范围。CI、文档、构建等也按其针对的设备和模型记录；这些标签不改变维护类 `category`。
+「通用」模型表示共享实现没有限定具体模型，不把测试或 benchmark 示例当作适用模型穷举。模型专用代码按上游命名记录系列及可确认的具体模型，统一系列大小写和同一模型的写法。系列级条目及版本范围在 `applicability_notes.models` 保留已知边界。共享算子按其实际通用性判断，不能因只用某个模型验证就限缩适用范围。CI、文档、构建等也按其针对的设备和模型记录；这些标签不改变维护类 `category`。
 
 状态表示适配决策、进度及结果。新条目按类别和模型范围默认暂不追踪或待评估；“无法适配（原实现）”只保留在技术难度中，不自动决定工作流状态。完整状态定义、初始化规则、管理字段及迁移要求统一见 [适配工作流](adaptation-workflow.md)。v2 为每个 PR 另填 `status_reason`、`status_updated_at`、`owner`、`adaptation_prs`、`blockers`、`status_history`，示例时间仅示意，实际填写真实管理动作时间。复跑保留已有管理进度，不能重新套用默认规则覆盖。
 
-顶层同时写入 `pr_applicability_schema.version: 1` 和 `pr_status_schema.version: 2`，记录平台枚举、模型范围定义及状态初始化规则。可沿用现有归档中的 `scope`、`general_platform`、`general_models`、`platform_naming`、`pure_model_side`、`model_scope` 等说明字段。
+顶层同时写入 `pr_applicability_schema.version: 2` 和 `pr_status_schema.version: 2`，记录平台枚举、模型范围定义及状态初始化规则。适用范围 v1 的旧归档继续接受原有平面模型标签。可沿用现有归档中的 `scope`、`general_platform`、`general_models`、`platform_naming`、`pure_model_side`、`model_scope` 等说明字段。
 
 生成脚本在出现任一适用范围/状态字段或上述任一契约时，要求两份版本契约及全部 PR 元数据完整，校验平台枚举、分类、范围证据及对应版本状态。v2 校验状态和管理字段、历史一致性及完成状态证据，不强制状态等于默认初始值。v1 继续按旧三状态及其优先规则兼容归档，未要求迁移时保持原数据。更早完全没有这些扩展的旧归档也继续兼容，`classification_version: 2` 本身不强制迁移历史归档。新报告必须主动填写全部字段，不能省略版本契约来规避要求。`status` 不筛掉记录，不改变现有 Markdown 表格及统计；本扩展默认仅保存于 `analysis.json`。
 
 ## 特性 PR 分级汇总
 
-每个 `feature` 类 PR 必须包含 PR 级 `adaptation` 对象，字段为 `grade` 和非空 `reason`。`grade` 可用「无需适配」「低难度」「中难度」「高难度」「无法适配（原实现）」「待复核」。分级口径见 [Ascend 评估规则](ascend-assessment.md)。`reason` 简述完整能力的主要改造点、已有等价能力范围、镜像/芯片限制或证据缺口。非特性 PR 不参与此表；同一 PR 有多个特性时合并为一行并说明混合能力范围。生成脚本在「特性与 Ascend 评估」末尾输出按等级排列的汇总表及 PR 数量，重新生成日报会保留这一部分。
+每个 `feature` 类 PR 必须包含 PR 级 `adaptation` 对象，字段为 `grade` 和非空 `reason`。`grade` 可用「无需适配」「低难度」「中难度」「高难度」「无法适配（原实现）」「待复核」。分级口径见 [Ascend 评估规则](ascend-assessment.md)。`reason` 简述完整能力的主要改造点、已有等价能力范围、镜像/芯片限制或证据缺口。非特性 PR 不参与此表；同一 PR 有多个特性时合并为一行并说明混合能力范围。
+
+Markdown 默认以独立的「特性 PR 适配分级汇总」章节输出按等级排列的表格及 PR 数量。「PR 简述」列同时显示 PR 链接和 `prs[].reason`，「特性」列显示具体特性名称。`analysis.json` 保留 `prs[].features` 的完整字段与证据。可选布尔字段 `show_feature_details` 默认 `false`，设为 `true` 时在 Markdown 展开「特性与 Ascend 评估」，并将汇总表置于其末尾。
 
 ### 特性类型与性能评估扩展
 
-新报告在顶层填写 `classification_version: 2`，全部 PR 填写 `feature_types` 及上述适用范围/状态元数据；其中每个特性及性能增强 PR 还须同时填写 `adaptation` 和 `performance`。算子侧条目均另填 `operator_implementations`。两张汇总表均展示「特性类型」「适配等级」「主要依据与边界」「性能提升评估」，算子语言/DSL及平台在对应算子侧分类后用括号注明，不单独成列。旧归档没有版本字段时，继续按已有字段生成表格，不自动迁移历史结论。
+新报告在顶层填写 `classification_version: 2`，全部 PR 填写 `feature_types` 及上述适用范围/状态元数据；其中每个特性及特性优化 PR 还须同时填写 `adaptation` 和 `performance`。算子侧条目均另填 `operator_implementations`。两张汇总表均展示「特性类型」「适配等级」「主要依据与边界」「性能提升评估」，算子语言/DSL及平台在对应算子侧分类后用括号注明，不单独成列。旧归档没有版本字段时，继续按已有字段生成表格，不自动迁移历史结论。
 
 ```json
 {
@@ -143,7 +145,7 @@
 - `feature_types` 为 1～2 项字符串列表，第一项为主分类，第二项为次分类。每项使用「框架侧：一级分类 / 二级分类」「模型侧：一级分类 / 二级分类」或「算子侧：一级分类 / 二级分类」，完整范围与判断边界见 [三侧特性分类](feature-taxonomy.md)。模型侧 Attention、算子侧 Attention计算的二级直接写具体 Attention 类别，例如 `DSA、KDA`；后端、阶段和数据格式另行说明。
 - 具体模型名保留在特性名称/说明。只有本 PR 实际新增/修改计算实现才归算子侧；仅转发已有 argmax、增加 LoRA 映射、接通 FlashInfer/AITER 等路径按框架侧或模型侧归类。
 - `operator_implementations` 仅用于算子侧 PR，必须为非空列表，每项含非空 `language`、`target`、`scope` 和非空 `evidence` 链接列表。分别表示实际修改的实现语言/DSL、目标平台、对应计算逻辑及代码依据。生成器将语言/平台附在对应算子侧分类后并保留代码链接，`scope` 留在结构化数据中；非算子侧不填写或填空列表，也不显示语言注释。不能从 Python 包装层推断底层语言；未改动的既有 kernel 不作为本 PR 新增语言证据。
-- 新报告为全部特性及性能增强 PR 填写 `performance.grade` 和非空 `performance.summary`。`grade` 可用「高收益」「中收益」「低收益」「收益混合」「负收益」「待验证」「无直接收益」，阈值和证据要求见 [性能收益分级](performance-assessment.md)。可选非空 `qualifier` 表示「场景受限」「缓存命中」「内存/容量」等限定，生成器在分级后加括号。
+- 新报告为全部特性及特性优化 PR 填写 `performance.grade` 和非空 `performance.summary`。`grade` 可用「高收益」「中收益」「低收益」「收益混合」「负收益」「待验证」「无直接收益」，阈值和证据要求见 [性能收益分级](performance-assessment.md)。可选非空 `qualifier` 表示「场景受限」「缓存命中」「内存/容量」等限定，生成器在分级后加括号。
 - 汇总表只显示「**分级（可选限定）**：简短分析。来源链接」，通常用一句话保留关键指标、硬件/负载和主要限制，避免重复详细 Ascend 分析。`assessment`、`ascend_assessment` 和完整证据继续保留在 JSON。旧归档未填分级字段时兼容原长文本；同份报告不能部分分级、部分未分级。
 - `performance.assessment` 为非空文本，说明性能影响机制、吞吐/TTFT/TPOT/E2E/内存等受益指标及证据等级。数值保留模型、硬件、并发、输入范围、对照路径及旧版本/单次/模拟权重等限制。缺少对照时不计算提升率；准确率或功能测试通过不作为性能收益。退化与内存、启动、通信代价一并记录；跨 PR 的接入收益单独限定归属。
 - `performance.ascend_assessment` 为非空文本，说明收益能否沿用及目标环境的最小验证，不替代原有适配结论。上游 SGLang NPU 实测也不能标成目标 vLLM-Ascend 环境实测。
@@ -166,13 +168,13 @@
 }
 ```
 
-## 性能增强 PR 评估
+## 特性优化 PR 评估
 
-新报告默认对 `category: performance` 的全部条目填写 `feature_types`、`adaptation`、`performance` 字段，算子侧另填 `operator_implementations`；字段与分级口径同上。`features` 仍仅属于 `feature` 类别，性能增强 PR 不因此变成新增特性。
+新报告默认对 `category: performance` 的全部条目填写 `feature_types`、`adaptation`、`performance` 字段，算子侧另填 `operator_implementations`；字段与分级口径同上。`features` 仍仅属于 `feature` 类别，特性优化 PR 不因此变成新增特性。
 
-扩展后的性能表每个 PR 一行，展示「性能增强 PR、变更摘要、特性类型、适配等级、主要依据与边界、性能提升评估」。变更摘要使用原 `reason`；语言/DSL附在算子侧分类后，性能评估使用「分级＋简短分析」，表尾统计适配等级与收益分级的数量。适配难度按本报告基线估算改造成本；尚未核对目标路径或配套提交包含性时注明范围，不据此宣称已支持或已实测。
+扩展后的性能表每个 PR 一行，展示「特性优化 PR、PR 简述、特性类型、适配等级、主要依据与边界、性能提升评估」。「PR 简述」使用 `prs[].reason`。语言/DSL 附在算子侧分类后，性能评估使用「分级＋简短分析」，表尾统计适配等级与收益分级的数量。适配难度按本报告基线估算改造成本；尚未核对目标路径或配套提交包含性时注明范围，不据此宣称已支持或已实测。
 
-同一报告的性能增强条目应全部评估，避免部分行缺少分类、适配或收益分级。未启用 `classification_version: 2` 的旧归档未填扩展字段时，保持原「PR、分类、理由」表格。新报告不能省略性能增强条目的评估。
+同一报告的特性优化条目应全部评估，避免部分行缺少分类、适配或收益分级。未启用 `classification_version: 2` 的旧归档未填扩展字段时，使用「PR、分类、PR 简述」表格。新报告不能省略特性优化条目的评估。
 
 ## 更换基线的独立重评
 
