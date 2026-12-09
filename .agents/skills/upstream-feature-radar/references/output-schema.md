@@ -7,6 +7,7 @@
 ```json
 {
   "classification_version": 2,
+  "performance_metrics_version": 1,
   "pr_applicability_schema": {
     "version": 2,
     "platform_values": ["通用", "NVIDIA-GPU", "AMD-GPU", "Huawei-NPU", "Google-TPU", "Intel-GPU", "CPU", "T-HEAD-PPU", "Cambricon-MLU", "MooreThreads-GPU", "待确认"]
@@ -53,6 +54,12 @@
       "performance": {
         "grade": "无直接收益",
         "summary": "新增模型支持，尚无速度对照。",
+        "metrics": {
+          "ttft": "未报告首 Token 延迟。",
+          "tpot": "未报告每 Token 延迟。",
+          "tps_per_device": "未报告每卡输出吞吐。",
+          "memory": "未报告显存或宿主机内存对照。"
+        },
         "assessment": "模型接入，尚无吞吐或延迟对照。",
         "ascend_assessment": "先接通目标模型，再测试 TTFT、TPOT 与吞吐。",
         "evidence": [{"label": "上游说明", "url": "https://github.com/vllm-project/vllm/pull/1"}]
@@ -116,6 +123,12 @@
 
 生成脚本在出现任一适用范围/状态字段或上述任一契约时，要求两份版本契约及全部 PR 元数据完整，校验平台枚举、分类、范围证据及对应版本状态。v2 校验状态和管理字段、历史一致性及完成状态证据，不强制状态等于默认初始值。v1 继续按旧三状态及其优先规则兼容归档，未要求迁移时保持原数据。更早完全没有这些扩展的旧归档也继续兼容，`classification_version: 2` 本身不强制迁移历史归档。新报告必须主动填写全部字段，不能省略版本契约来规避要求。`status` 不筛掉记录，不改变现有 Markdown 表格及统计；本扩展默认仅保存于 `analysis.json`。
 
+## 适配优先级
+
+新报告在 `analysis.json` 保存 `adaptation_priority_schema` 和每条 PR 的 `adaptation_priority`，字段、评分证据与运行方式见 [适配优先级评分](adaptation-priority.md)。旧归档可省略此扩展。
+
+评估完成后运行评分脚本，同时生成 `performance_score_schema.version: 1` 及 `grade_scores` 映射。两个数值分别写入 `prs[].performance.score` 和 `prs[].adaptation_priority.score`，供看板排序。性能评分覆盖新增特性和特性优化 PR，待验证时写 `null`。适配优先级评分仅为 `eligible` 的候选填写。 [性能提升评分](performance-assessment.md#性能提升评分)
+
 ## 特性 PR 分级汇总
 
 每个 `feature` 类 PR 必须包含 PR 级 `adaptation` 对象，字段为 `grade` 和非空 `reason`。`grade` 可用「无需适配」「低难度」「中难度」「高难度」「无法适配（原实现）」「待复核」。分级口径见 [Ascend 评估规则](ascend-assessment.md)。`reason` 简述完整能力的主要改造点、已有等价能力范围、镜像/芯片限制或证据缺口。非特性 PR 不参与此表；同一 PR 有多个特性时合并为一行并说明混合能力范围。
@@ -124,7 +137,7 @@ Markdown 默认以独立的「特性 PR 适配分级汇总」章节输出按等�
 
 ### 特性类型与性能评估扩展
 
-新报告在顶层填写 `classification_version: 2`，全部 PR 填写 `feature_types` 及上述适用范围/状态元数据；其中每个特性及特性优化 PR 还须同时填写 `adaptation` 和 `performance`。算子侧条目均另填 `operator_implementations`。两张汇总表均展示「特性类型」「适配等级」「主要依据与边界」「性能提升评估」，算子语言/DSL及平台在对应算子侧分类后用括号注明，不单独成列。旧归档没有版本字段时，继续按已有字段生成表格，不自动迁移历史结论。
+新报告在顶层填写 `classification_version: 2` 和 `performance_metrics_version: 1`，全部 PR 填写 `feature_types` 及上述适用范围/状态元数据。每个新增特性及特性优化 PR 还须填写 `adaptation` 和 `performance`。算子侧条目均另填 `operator_implementations`。两张汇总表均展示「特性类型」「适配等级」「主要依据与边界」「性能提升评估」，算子语言/DSL 及平台附在对应算子侧分类后。历史归档无 `performance_metrics_version` 时沿用原有性能格式。
 
 ```json
 {
@@ -133,11 +146,32 @@ Markdown 默认以独立的「特性 PR 适配分级汇总」章节输出按等�
     "框架侧：投机推理 / MTP"
   ],
   "performance": {
-    "grade": "待验证",
-    "summary": "本地argmax可能减少草稿logits汇聚；只有正确性验证，尚无速度结果。",
-    "assessment": "机制推断：本地 argmax 可减少完整词表 logits 汇聚；上游只有正确性证据，没有速度对照。",
-    "ascend_assessment": "需验证 TP 全局 winner 归并并测量 draft/head 耗时、接受率和 TPOT。",
-    "evidence": [{"label": "性能依据", "url": "https://github.com/vllm-project/vllm/pull/67704"}]
+    "grade": "中收益",
+    "qualifier": "首 Token 延迟",
+    "summary": "同条件 TTFT p50 下降 12%。每卡 TPS 持平，其余指标待测。",
+    "metrics": {
+      "ttft": [{
+        "baseline": 100, "current": 88, "unit": "ms",
+        "source": "上游实测",
+        "scenario": "p50，Qwen3-8B，单卡 B200，并发 32，4K 输入/512 输出，同版本开关对照",
+        "evidence": [{"label": "TTFT 对照", "url": "https://example.com/benchmark#ttft"}]
+      }],
+      "tpot": "未测量 TPOT。",
+      "tps_per_device": [{
+        "improvement_pct": 0,
+        "source": "上游实测",
+        "scenario": "每卡输出 tok/s，Qwen3-8B，单卡 B200，并发 32，4K 输入/512 输出，同版本开关对照",
+        "evidence": [{"label": "吞吐对照", "url": "https://example.com/benchmark#throughput"}]
+      }],
+      "memory": "测量了单卡峰值，但只有改动后的值。"
+    },
+    "fallback": [{
+      "result": "上游 B200 同负载下改动后单卡峰值显存为 24 GiB，基线值未提供。",
+      "evidence": [{"label": "显存记录", "url": "https://example.com/benchmark#memory"}]
+    }],
+    "assessment": "上游同配置开关对照，收益主要体现在首 Token 延迟。",
+    "ascend_assessment": "在目标环境复测四项指标，核对同一前置路径是否生效。",
+    "evidence": [{"label": "上游基准测试", "url": "https://example.com/benchmark"}]
   }
 }
 ```
@@ -145,8 +179,11 @@ Markdown 默认以独立的「特性 PR 适配分级汇总」章节输出按等�
 - `feature_types` 为 1～2 项字符串列表，第一项为主分类，第二项为次分类。每项使用「框架侧：一级分类 / 二级分类」「模型侧：一级分类 / 二级分类」或「算子侧：一级分类 / 二级分类」，完整范围与判断边界见 [三侧特性分类](feature-taxonomy.md)。模型侧 Attention、算子侧 Attention计算的二级直接写具体 Attention 类别，例如 `DSA、KDA`；后端、阶段和数据格式另行说明。
 - 具体模型名保留在特性名称/说明。只有本 PR 实际新增/修改计算实现才归算子侧；仅转发已有 argmax、增加 LoRA 映射、接通 FlashInfer/AITER 等路径按框架侧或模型侧归类。
 - `operator_implementations` 仅用于算子侧 PR，必须为非空列表，每项含非空 `language`、`target`、`scope` 和非空 `evidence` 链接列表。分别表示实际修改的实现语言/DSL、目标平台、对应计算逻辑及代码依据。生成器将语言/平台附在对应算子侧分类后并保留代码链接，`scope` 留在结构化数据中；非算子侧不填写或填空列表，也不显示语言注释。不能从 Python 包装层推断底层语言；未改动的既有 kernel 不作为本 PR 新增语言证据。
-- 新报告为全部特性及特性优化 PR 填写 `performance.grade` 和非空 `performance.summary`。`grade` 可用「高收益」「中收益」「低收益」「收益混合」「负收益」「待验证」「无直接收益」，阈值和证据要求见 [性能收益分级](performance-assessment.md)。可选非空 `qualifier` 表示「场景受限」「缓存命中」「内存/容量」等限定，生成器在分级后加括号。
-- 汇总表只显示「**分级（可选限定）**：简短分析。来源链接」，通常用一句话保留关键指标、硬件/负载和主要限制，避免重复详细 Ascend 分析。`assessment`、`ascend_assessment` 和完整证据继续保留在 JSON。旧归档未填分级字段时兼容原长文本；同份报告不能部分分级、部分未分级。
+- `performance.metrics` 包含且仅包含 `ttft`、`tpot`、`tps_per_device`、`memory` 四项。每项填写一组有证据的对照，或用非空文本写明未测、缺少可比对照或不适用的原因。
+- 对照项保留 `source`（`上游实测` 或 `目标环境实测`）、非空 `scenario` 和非空 `evidence`。填 `baseline`、`current` 和 `unit` 时，生成器按指标计算改善率。TPS 对照填每卡每秒 Token 数，单位 `tok/s/卡`。只有来源直接给出百分比时填 `improvement_pct`，用数值 `12` 表示 +12% 改善，用 `-12` 表示 12% 退化。旧值须大于零，源数据须可比。
+- `performance.fallback` 为可选列表。四项缺少可比百分比时，按可得证据填写带原始单位的绝对量、差值或计数。每项包含 `result` 和非空 `evidence`。也可用此字段保留已知的单侧测量或其他主要指标。
+- 综合四项指标与补充量化后填写 `performance.grade` 和非空 `performance.summary`。`grade` 可用「高收益」「中收益」「低收益」「收益混合」「负收益」「待验证」「无直接收益」，阈值和证据要求见 [性能收益分级](performance-assessment.md)。`summary` 概括定档依据及主要代价，可选 `qualifier` 限定受益范围。
+- 汇总表按四项指标、补充量化、分级结论的顺序展示及附上来源。`assessment`、`ascend_assessment` 和完整证据保留在 JSON。旧归档未填分级字段时兼容原长文本，同份启用四项评估的报告须为所有相关 PR 填写四项。
 - `performance.assessment` 为非空文本，说明性能影响机制、吞吐/TTFT/TPOT/E2E/内存等受益指标及证据等级。数值保留模型、硬件、并发、输入范围、对照路径及旧版本/单次/模拟权重等限制。缺少对照时不计算提升率；准确率或功能测试通过不作为性能收益。退化与内存、启动、通信代价一并记录；跨 PR 的接入收益单独限定归属。
 - `performance.ascend_assessment` 为非空文本，说明收益能否沿用及目标环境的最小验证，不替代原有适配结论。上游 SGLang NPU 实测也不能标成目标 vLLM-Ascend 环境实测。
 - `performance.evidence` 为非空来源链接列表，格式与特性证据相同。优先使用归档 PR 正文中的 benchmark 及固定实现，未提供性能数据时引用实现并注明机制推断或无直接收益。指标采集、兼容性与新模型接入允许明确写「无直接加速」或「性能待测」。
@@ -172,7 +209,7 @@ Markdown 默认以独立的「特性 PR 适配分级汇总」章节输出按等�
 
 新报告默认对 `category: performance` 的全部条目填写 `feature_types`、`adaptation`、`performance` 字段，算子侧另填 `operator_implementations`；字段与分级口径同上。`features` 仍仅属于 `feature` 类别，特性优化 PR 不因此变成新增特性。
 
-扩展后的性能表每个 PR 一行，展示「特性优化 PR、PR 简述、特性类型、适配等级、主要依据与边界、性能提升评估」。「PR 简述」使用 `prs[].reason`。语言/DSL 附在算子侧分类后，性能评估使用「分级＋简短分析」，表尾统计适配等级与收益分级的数量。适配难度按本报告基线估算改造成本；尚未核对目标路径或配套提交包含性时注明范围，不据此宣称已支持或已实测。
+扩展后的性能表每个 PR 一行，展示「特性优化 PR、PR 简述、特性类型、适配等级、主要依据与边界、性能提升评估」。「PR 简述」使用 `prs[].reason`。语言/DSL 附在算子侧分类后。性能评估与新增特性使用同一套四项量化、补充证据和综合分级口径，表尾汇总适配等级与收益等级。适配难度按本报告基线估算改造成本，尚未核对目标路径或配套提交包含性时注明范围。
 
 同一报告的特性优化条目应全部评估，避免部分行缺少分类、适配或收益分级。未启用 `classification_version: 2` 的旧归档未填扩展字段时，使用「PR、分类、PR 简述」表格。新报告不能省略特性优化条目的评估。
 

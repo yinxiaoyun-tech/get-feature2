@@ -30,7 +30,7 @@
 
 以下按本报告指定的 Ascend 基线评估，每个特性 PR 一行。分级依据归档中的静态分析，不代表目标环境实测；混合 PR 按接通完整能力所需的最高难度归级，单独可复用的部分在表中说明。
 
-“无需适配”表示已有同类能力可复用，仍须核对模型、芯片、镜像和配置；“低难度”主要涉及上游版本同步、配置及设备无关接口；“中难度”涉及局部接口、元数据、权重格式或已有 NPU 路径的对接；“高难度”涉及算子、执行器、分布式通信、内存生命周期或缺失模型/管线的较大改造。“无法适配（原实现）”限于绑定其他设备后端的原实现，同类能力可另行设计 NPU 方案；缺少模型或管线不能单独作为无法适配的依据。“待复核”表示现有证据不足以判断难度。低难度项仍需升级或回移，不能视为报告日基线已支持。
+“无需适配”要求原修改可在 NPU 路径执行或可跨设备运行，已具备等价能力或仅升配套 vLLM 即可获得；“低难度”主要涉及小范围源码、补丁、配置接线或独立依赖变更；“中难度”涉及局部接口、元数据、权重格式或已有 NPU 路径的对接；“高难度”涉及算子、执行器、分布式通信、内存生命周期或缺失模型/管线的较大改造。“无法适配（原实现）”表示上游原修改无法在目标 NPU 执行，Ascend 的独立等价能力另记；缺少模型或管线不能单独作为无法适配的依据。“待复核”表示现有证据不足以判断难度。需升版的条目按报告日实际基线记录覆盖状态。
 
 分类采用“侧别：一级分类 / 二级分类”，第一项为主分类，最多补一个次分类。框架侧描述服务与执行组织，模型侧描述模型能力接入，算子侧描述实际计算实现。模型侧 Attention、算子侧 Attention计算的二级分类直接写 MHA/GQA/MLA/DSA/GDN/KDA 等具体类别；模型名、后端与 Prefill/Decode 阶段在特性名称或说明中补充。
 
@@ -40,11 +40,11 @@
 
 | PR 简述 | 特性 | 特性类型 | 适配等级 | 主要依据与边界 | 性能提升评估 |
 | --- | --- | --- | --- | --- | --- |
+| [vllm-project/vllm#68577](https://github.com/vllm-project/vllm/pull/68577)<br>为 NomicBertModel 添加 Transformers 原生 adapter 名称及 packed QKV/gate-up 映射。 | Nomic BERT embedding 模型 LoRA | 模型侧：适配器 / LoRA模块映射 | 无需适配 | 目标已具备 Nomic BERT 模型注册和 NPU LoRA。升级含本 PR 的配套 vLLM 即可获得上游模型级 adapter 标记与 packed 映射，验证 pooling 与 adapter 权重。 | **无直接收益**：接通Nomic BERT LoRA映射，主要是能力扩面，未证明吞吐提升。 [性能依据](<https://github.com/vllm-project/vllm/pull/68577>) |
+| [vllm-project/vllm#71279](https://github.com/vllm-project/vllm/pull/71279)<br>Rust /v1/messages 可向生成引擎转发 kv_transfer_params 和 ec_transfer_params。 | Rust Messages 接入分离式推理传输参数 | 框架侧：PD分离 / KV传输；框架侧：服务与路由 / API协议 | 无需适配 | 升级到包含 #64998 及本 PR 的配套 vLLM，使用同版本 Rust 前端即可向现有 P/D 和 EC connector 传递字段。验证目标 connector 的 payload 协议。 | **无直接收益**：接通Messages的P/D参数转发，未测真实连接器下的加速效果。 [性能依据](<https://github.com/vllm-project/vllm/pull/71279>) |
+| [vllm-project/vllm#71596](https://github.com/vllm-project/vllm/pull/71596)<br>将 KVCR secondary tier 的统计通过 Rust Prometheus 路径导出。 | Rust 前端导出 KVCR 存储层指标 | 框架侧：可靠性与观测 / 指标 | 无需适配 | 在已启用兼容 KVCR tier 的部署中，升级配套 vLLM 和同版本 Rust 前端即可导出上游指标。验证 labels 与采样时序，AscendStore 自有指标单独核查。 | **无直接收益**：新增Rust KVCR指标导出，用于观测，未直接优化缓存执行。 [性能依据](<https://github.com/vllm-project/vllm/pull/71596>) |
 | [sgl-project/sglang#44851](https://github.com/sgl-project/sglang/pull/44851)<br>Gemma4 支持 language-model-only，以纯文本启动时不分配媒体塔及其权重。 | Gemma4 无视觉和音频塔的文本服务 | 模型侧：多模态组件 / 视觉Encoder、音频Encoder；框架侧：多模态 / 纯文本服务 | 无需适配 | 已有 Gemma4 塔标记及 language-model-only/StageMissingLayer；按模型变体核对 tokenizer 并拒绝媒体请求。 | **中收益（内存/容量）**：XPU文本模式权重占用降约9.1%，KV容量增8.1%；未测推理速度。 [性能依据](<https://github.com/sgl-project/sglang/pull/44851>) |
 | [sgl-project/sglang#41567](https://github.com/sgl-project/sglang/pull/41567)<br>让 SGLang Mooncake 全局 embedding cache 通过 NPU streams/events 执行搬运和同步。 | Ascend 多模态 embedding 跨实例缓存 | 框架侧：多模态 / Encoder缓存 | 无需适配 | 已有 ECMooncakeConnector 和 ECMemcacheConnector，可跨实例复用 encoder 输出；核对模型键、地址及设备同步。 | **中收益（场景受限）**：A3/A5全命中时串行TTFT降19.5%/3.4%，并发请求吞吐反降1.7%/6.6%。 [性能依据](<https://github.com/sgl-project/sglang/pull/41567>) |
-| [vllm-project/vllm#68577](https://github.com/vllm-project/vllm/pull/68577)<br>为 NomicBertModel 添加 Transformers 原生 adapter 名称及 packed QKV/gate-up 映射。 | Nomic BERT embedding 模型 LoRA | 模型侧：适配器 / LoRA模块映射 | 低难度 | 同步 Nomic BERT 模型级 LoRA 标记与 packed 映射，复用现有注册和 NPU LoRA，验证 pooling 输出。 | **无直接收益**：接通Nomic BERT LoRA映射，主要是能力扩面，未证明吞吐提升。 [性能依据](<https://github.com/vllm-project/vllm/pull/68577>) |
-| [vllm-project/vllm#71279](https://github.com/vllm-project/vllm/pull/71279)<br>Rust /v1/messages 可向生成引擎转发 kv_transfer_params 和 ec_transfer_params。 | Rust Messages 接入分离式推理传输参数 | 框架侧：PD分离 / KV传输；框架侧：服务与路由 / API协议 | 低难度 | 同步 Rust Messages #64998 及传输字段，验证与目标 P/D/EC connector 的协议兼容。 | **无直接收益**：接通Messages的P/D参数转发，未测真实连接器下的加速效果。 [性能依据](<https://github.com/vllm-project/vllm/pull/71279>) |
-| [vllm-project/vllm#71596](https://github.com/vllm-project/vllm/pull/71596)<br>将 KVCR secondary tier 的统计通过 Rust Prometheus 路径导出。 | Rust 前端导出 KVCR 存储层指标 | 框架侧：可靠性与观测 / 指标 | 低难度 | 同步 Rust KVCR telemetry 注册、labels 和采样时序；仅在实际启用兼容 KVCR tier 时生效。 | **无直接收益**：新增Rust KVCR指标导出，用于观测，未直接优化缓存执行。 [性能依据](<https://github.com/vllm-project/vllm/pull/71596>) |
 | [vllm-project/vllm#67704](https://github.com/vllm-project/vllm/pull/67704)<br>在 AMD 的 GLM-5.2/DeepSeek-V3.2 drafter 实现 get_top_tokens，可启用 local argmax reduction。 | ROCm MTP draft 本地 argmax | 模型侧：草稿模型与输出头 / MTP head；框架侧：投机推理 / MTP | 中难度 | 复用 NPU GLM/DeepSeek drafter，对齐 TP 本地 argmax、tie-break 和全局 winner 归并。 | **待验证**：本地argmax可能减少草稿logits汇聚；只有正确性验证，尚无速度结果。 [性能依据](<https://github.com/vllm-project/vllm/pull/67704>) |
 | [vllm-project/vllm#70941](https://github.com/vllm-project/vllm/pull/70941)<br>Mooncake P/D 在适用模式可让 D 在本地补算检查点尾段，使后续 D-local 请求复用对应前缀。 | Mooncake 混合缓存的 Mamba 检查点回退 | 框架侧：缓存与内存 / Prefix Cache；框架侧：PD分离 / 连接器 | 中难度 | 同时适配检查点回退与默认关闭的 #71513，核对 Mamba 对齐块、strict/conditional P/D 路由。 | **待验证**：多轮请求可能复用Mamba前缀，但首轮需补算尾段，尚无服务性能对照。 [性能依据](<https://github.com/vllm-project/vllm/pull/70941>) |
 | [vllm-project/vllm#71179](https://github.com/vllm-project/vllm/pull/71179)<br>在 CPU KV 层新增驻留块与保留租约覆盖块的当前值。 | CPU KV resident 与 retained gauges | 框架侧：可靠性与观测 / 指标 | 中难度 | 在实际 CPU/NPU offload manager 同步 gauges 和 eviction 触发，区分 lease、active pin 与 resident，依赖 #70151。 | **无直接收益**：新增CPU KV容量指标，缓存保留策略不变，可辅助后续调优。 [性能依据](<https://github.com/vllm-project/vllm/pull/71179>) |
@@ -81,7 +81,7 @@
 | [vllm-project/vllm#71389](https://github.com/vllm-project/vllm/pull/71389)<br>启用 EmbeddingGemma2 的 uint8 像素传输选项和设备侧归一化。 | EmbeddingGemma2 设备端归一化 | 模型侧：多模态组件 / 视觉Encoder | 待复核 | 模型已注册，但 NPU 完整 EmbeddingGemma2 执行及归一化路径缺直接依据，需先确认可部署性与 tensor/dtype 契约。 | **待验证**：uint8像素传输可能减少搬运与CPU负担，设备归一化的净收益尚未测量。 [性能依据](<https://github.com/vllm-project/vllm/pull/71389>) |
 | [vllm-project/vllm#71333](https://github.com/vllm-project/vllm/pull/71333)<br>文本和视觉 wrapper 提供 compute_logits_local，从而支持按 TP rank 分片采样。 | Nemotron Shortcut 批次分片采样 | 模型侧：草稿模型与输出头 / 模型级采样接口；框架侧：并行与通信 / TP | 待复核 | 模型和 MTP 注册不能证明 NPU 可部署；先核实 Nemotron Shortcut 主/草稿执行路径，再评估分片 logits 与归并。 | **待验证**：批次分片可减少重复logits/采样，实际收益受batch和归并开销影响，尚未测速度。 [性能依据](<https://github.com/vllm-project/vllm/pull/71333>) |
 
-共 **40 个特性 PR**：无需适配 **2** 个、低难度 **3** 个、中难度 **7** 个、高难度 **19** 个、无法适配（原实现） **7** 个、待复核 **2** 个。
+共 **40 个特性 PR**：无需适配 **5** 个、低难度 **0** 个、中难度 **7** 个、高难度 **19** 个、无法适配（原实现） **7** 个、待复核 **2** 个。
 
 ## 特性优化
 

@@ -11,6 +11,9 @@ const categories = new Map([
   ["maintenance", "维护"], ["refactor", "重构"], ["removal", "移除"], ["uncertain", "待复核"],
 ]);
 const gradeOrder = ["无需适配", "低难度", "中难度", "高难度", "无法适配（原实现）", "待复核"];
+const legacyPerformanceScores = new Map([
+  ["高收益", 100], ["中收益", 75], ["低收益", 50], ["收益混合", 25], ["无直接收益", 10], ["负收益", 0],
+]);
 const filterLabels = {
   archive: "全部报告",
   repo: "全部仓库",
@@ -71,6 +74,15 @@ function recorded(value) {
   return typeof value === "string" && value ? value : UNRECORDED;
 }
 
+function recordedScore(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 100 ? value : null;
+}
+
+function timestamp(value) {
+  const parsed = typeof value === "string" ? Date.parse(value) : NaN;
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function textValues(values) {
   return array(values).filter((value) => typeof value === "string" && value);
 }
@@ -94,7 +106,9 @@ function normalize(report, record) {
     array(analysis.features).map((feature) => feature?.name),
   ].flat().filter(Boolean).join(" ").toLocaleLowerCase();
   return { ...record, archive: report.id, repo, summary, category, grade, status,
-    "performance-grade": performanceGrade, "feature-type": featureTypes, platform, model, searchTerms };
+    "performance-grade": performanceGrade, "feature-type": featureTypes, platform, model, searchTerms,
+    performanceScore: recordedScore(analysis.performance?.score) ?? legacyPerformanceScores.get(performanceGrade) ?? null,
+    adaptationScore: recordedScore(analysis.adaptation_priority?.score) };
 }
 
 function showNotice(message, error = false) {
@@ -394,10 +408,24 @@ function filteredRecords() {
   ));
 }
 
+function compareNumbers(a, b, ascending = false) {
+  if (a === null || b === null) return Number(a === null) - Number(b === null);
+  return ascending ? a - b : b - a;
+}
+
+function orderRecords(matches, order) {
+  const scoreKey = { performance: "performanceScore", adaptation: "adaptationScore" }[order];
+  return [...matches].sort((left, right) => {
+    const byScore = scoreKey ? compareNumbers(left[scoreKey], right[scoreKey]) : 0;
+    return byScore || compareNumbers(left.mergedAt, right.mergedAt, order === "oldest");
+  });
+}
+
 function renderTable(matches) {
   const start = (page - 1) * PAGE_SIZE;
   const end = Math.min(start + PAGE_SIZE, matches.length);
-  renderRows(matches.slice(start, end));
+  const ordered = orderRecords(matches, $("sort-order").value);
+  renderRows(ordered.slice(start, end));
   $("result-count").textContent = `${number.format(matches.length)} 条结果 · 共 ${number.format(records.length)} 条`;
   $("page-range").textContent = matches.length ? `第 ${number.format(start + 1)}–${number.format(end)} 条` : "";
   $("previous").disabled = page === 1;
@@ -535,38 +563,45 @@ async function readJSON(file) {
   return JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
 }
 
-async function readCaptureTitles(file) {
+async function readCaptureMetadata(file) {
   const titles = {};
-  if (!file) return titles;
+  const mergeTimes = {};
+  if (!file) return { titles, mergeTimes };
   try {
     const capture = await readJSON(file);
     for (const repository of array(capture?.repositories)) {
       for (const row of array(repository?.prs)) {
-        if (typeof row?.title === "string") titles[`${row.repo}#${row.number}`] = row.title;
+        const key = `${row?.repo}#${row?.number}`;
+        if (typeof row?.title === "string") titles[key] = row.title;
+        if (typeof row?.merged_at === "string") mergeTimes[key] = row.merged_at;
       }
     }
   } catch {
-    // Titles from capture.json are optional.
+    // Capture metadata is optional.
   }
-  return titles;
+  return { titles, mergeTimes };
 }
 
 async function readReport(id, analysisFile, captureFile) {
   const analysis = await readJSON(analysisFile);
-  const titles = await readCaptureTitles(captureFile);
-  return prepareReport({ id, analysis, titles });
+  const metadata = await readCaptureMetadata(captureFile);
+  return prepareReport({ id, analysis, ...metadata });
 }
 
-function prepareReport({ id, analysis, titles = {} }) {
+function prepareReport({ id, analysis, titles = {}, mergeTimes = {} }) {
   if (!Array.isArray(analysis?.prs) || analysis.prs.some((row) => (
     typeof row?.repo !== "string" || !row.repo || !Number.isSafeInteger(row.number) || row.number < 1
   ))) {
     throw new Error("Invalid PR records");
   }
+  const dateFromPath = /(?:^|\/)(\d{4}-\d{2}-\d{2})$/.exec(id)?.[1];
+  const title = typeof analysis.report_title === "string" ? analysis.report_title : "";
+  const archiveDate = dateFromPath ?? /(?:^|\s)(\d{4}-\d{2}-\d{2})$/.exec(title)?.[1];
+  const archiveTime = archiveDate ? timestamp(`${archiveDate}T00:00:00+08:00`) : null;
   return {
     id,
-    daily: /(?:^|\/)\d{4}-\d{2}-\d{2}$/.test(id),
-    title: typeof analysis.report_title === "string" ? analysis.report_title : "",
+    daily: Boolean(dateFromPath),
+    title,
     baseline: analysis.baseline,
     prs: analysis.prs.map((row) => {
       const key = `${row.repo}#${row.number}`;
@@ -575,6 +610,7 @@ function prepareReport({ id, analysis, titles = {} }) {
       return {
         analysis: row,
         title: titles[key] || fallback,
+        mergedAt: timestamp(mergeTimes[key]) ?? timestamp(row.merged_at) ?? archiveTime,
         url: validRepo ? `https://github.com/${row.repo}/pull/${row.number}` : "",
       };
     }),
@@ -648,6 +684,10 @@ document.addEventListener("keydown", (event) => {
   }
 });
 $("search").addEventListener("input", applyFilters);
+$("sort-order").addEventListener("change", () => {
+  page = 1;
+  renderTable(filteredRecords());
+});
 $("clear").addEventListener("click", () => {
   $("search").value = "";
   for (const field of fields) {

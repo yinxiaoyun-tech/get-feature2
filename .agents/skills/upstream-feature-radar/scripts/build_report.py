@@ -5,6 +5,7 @@ import argparse
 import json
 from collections import Counter
 from datetime import datetime
+from math import inf
 from pathlib import Path
 
 from collect_prs import write_atomic
@@ -24,9 +25,19 @@ FEATURE_FIELDS = ("name", "value", "assessment", "blocker", "next_step")
 ADAPTATION_GRADES = (
     "无需适配", "低难度", "中难度", "高难度", "无法适配（原实现）", "待复核",
 )
-PERFORMANCE_GRADES = (
-    "高收益", "中收益", "低收益", "收益混合", "负收益", "待验证", "无直接收益",
-)
+PERFORMANCE_SCORES = {
+    "高收益": 100, "中收益": 75, "低收益": 50, "收益混合": 25,
+    "负收益": 0, "待验证": None, "无直接收益": 10,
+}
+PERFORMANCE_GRADES = tuple(PERFORMANCE_SCORES)
+PERFORMANCE_SCORE_SCHEMA = {"version": 1, "grade_scores": PERFORMANCE_SCORES}
+PERFORMANCE_METRICS = {
+    "ttft": "TTFT",
+    "tpot": "TPOT",
+    "tps_per_device": "TPS（每卡每秒 Token 数）",
+    "memory": "显存/内存占用",
+}
+PERFORMANCE_SOURCES = ("上游实测", "目标环境实测")
 PLATFORM_VALUES = (
     "通用", "NVIDIA-GPU", "AMD-GPU", "Huawei-NPU", "Google-TPU", "Intel-GPU", "CPU",
     "T-HEAD-PPU", "Cambricon-MLU", "MooreThreads-GPU", "待确认",
@@ -270,10 +281,68 @@ def validate_pr_metadata(row, key, contract):
         validate_status_workflow(row, key)
 
 
+def improvement_percentage(metric, comparison):
+    throughput = metric == "tps_per_device"
+    if "improvement_pct" in comparison:
+        if {"baseline", "current", "unit"} & comparison.keys():
+            raise ValueError(f"{metric} needs either raw values or a reported percentage")
+        change = comparison["improvement_pct"]
+    else:
+        baseline = comparison.get("baseline")
+        current = comparison.get("current")
+        if (type(baseline) not in (int, float) or not 0 < baseline < inf
+                or type(current) not in (int, float) or not 0 <= current < inf):
+            raise ValueError(f"{metric} needs a positive baseline and a nonnegative current value")
+        unit = require_text(comparison, "unit")
+        if throughput and unit != "tok/s/卡":
+            raise ValueError("TPS values must use tok/s/卡")
+        change = (current / baseline - 1) * 100
+        if not throughput:
+            change = -change
+    if (type(change) not in (int, float) or not -inf < change < inf
+            or (throughput and change < -100) or (not throughput and change > 100)):
+        raise ValueError(f"invalid improvement percentage for {metric}")
+    return change
+
+
+def validate_quantified_performance(performance):
+    metrics = performance.get("metrics")
+    if not isinstance(metrics, dict) or metrics.keys() != PERFORMANCE_METRICS.keys():
+        raise ValueError("performance metrics must include ttft, tpot, tps_per_device and memory")
+    for metric, comparisons in metrics.items():
+        if isinstance(comparisons, str) and comparisons.strip():
+            continue
+        if not isinstance(comparisons, list) or not comparisons:
+            raise ValueError(f"{metric} needs at least one comparison or a reason it cannot be quantified")
+        for comparison in comparisons:
+            require_text(comparison, "scenario")
+            if comparison.get("source") not in PERFORMANCE_SOURCES:
+                raise ValueError(f"invalid measurement source for {metric}")
+            evidence_links(comparison.get("evidence"))
+            improvement_percentage(metric, comparison)
+
+    fallback = performance.get("fallback", [])
+    if not isinstance(fallback, list):
+        raise ValueError("performance fallback must be a list")
+    for result in fallback:
+        require_text(result, "result")
+        evidence_links(result.get("evidence"))
+    if (not fallback and all(isinstance(value, str) for value in metrics.values())
+            and performance["grade"] not in ("待验证", "无直接收益")):
+        raise ValueError("performance grade requires quantified evidence")
+
+
 def validate(capture, analysis):
     taxonomy_v2 = analysis.get("classification_version") == 2
     if "classification_version" in analysis and not taxonomy_v2:
         raise ValueError("unsupported classification_version")
+    metrics_version = analysis.get("performance_metrics_version")
+    quantified = type(metrics_version) is int and metrics_version == 1
+    if "performance_metrics_version" in analysis and not quantified:
+        raise ValueError("unsupported performance_metrics_version")
+    scored = "performance_score_schema" in analysis
+    if scored and analysis["performance_score_schema"] != PERFORMANCE_SCORE_SCHEMA:
+        raise ValueError("unsupported performance_score_schema")
     contract = metadata_contract(analysis)
     captured = {}
     for repo in capture["repositories"]:
@@ -297,7 +366,7 @@ def validate(capture, analysis):
         if not isinstance(features, list) or bool(features) != (category == "feature"):
             raise ValueError(f"feature assessments must match the category for {key}")
         enriched_performance = category == "performance" and (
-            taxonomy_v2 or any(
+            taxonomy_v2 or quantified or scored or any(
                 field in row for field in ("feature_types", "adaptation", "performance", "operator_implementations")
             )
         )
@@ -308,7 +377,7 @@ def validate(capture, analysis):
             if adaptation.get("grade") not in ADAPTATION_GRADES:
                 raise ValueError(f"invalid adaptation grade for {key}")
             require_text(adaptation, "reason")
-            if taxonomy_v2 or enriched_performance or "feature_types" in row or "performance" in row:
+            if taxonomy_v2 or quantified or scored or enriched_performance or "feature_types" in row or "performance" in row:
                 if contract is None:
                     validate_feature_types(row, key, strict=taxonomy_v2)
                 perf = row.get("performance")
@@ -317,12 +386,34 @@ def validate(capture, analysis):
                 require_text(perf, "assessment")
                 require_text(perf, "ascend_assessment")
                 evidence_links(perf.get("evidence"))
-                if "grade" in perf or "summary" in perf:
+                if quantified or "grade" in perf or "summary" in perf:
                     if perf.get("grade") not in PERFORMANCE_GRADES:
                         raise ValueError(f"invalid performance grade for {key}")
                     require_text(perf, "summary")
                     if "qualifier" in perf:
                         require_text(perf, "qualifier")
+                if quantified:
+                    try:
+                        validate_quantified_performance(perf)
+                    except (AttributeError, TypeError, ValueError) as exc:
+                        raise ValueError(f"performance metrics for {key}: {exc}") from exc
+                elif {"metrics", "fallback"} & perf.keys():
+                    raise ValueError(f"performance metrics for {key} require performance_metrics_version: 1")
+                if scored:
+                    score = perf.get("score")
+                    if (perf.get("grade") not in PERFORMANCE_SCORES or "score" not in perf
+                            or (score is not None and type(score) is not int)
+                            or score != PERFORMANCE_SCORES[perf["grade"]]):
+                        raise ValueError(f"performance score must match the assessed grade for {key}")
+                    priority = row.get("adaptation_priority")
+                    if not isinstance(priority, dict) or priority.get("state") not in ("eligible", "pending", "excluded"):
+                        raise ValueError(f"missing adaptation priority decision for {key}")
+                    priority_score = priority.get("score")
+                    if priority["state"] == "eligible":
+                        if type(priority_score) is not int or not 0 <= priority_score <= 100:
+                            raise ValueError(f"missing or invalid adaptation priority score for {key}")
+                    elif priority_score is not None:
+                        raise ValueError(f"adaptation score requires eligibility for {key}")
         for feature in features:
             for field in FEATURE_FIELDS:
                 require_text(feature, field)
@@ -396,7 +487,30 @@ def render_performance(perf):
         grade = perf["grade"]
         if perf.get("qualifier"):
             grade += f"（{perf['qualifier']}）"
-        return f"**{grade}**：{perf['summary']} " + evidence_links(perf["evidence"])
+        conclusion = f"**{grade}**：{perf['summary']} " + evidence_links(perf["evidence"])
+        if "metrics" not in perf:
+            return conclusion
+
+        lines = []
+        for metric, label in PERFORMANCE_METRICS.items():
+            comparisons = perf["metrics"][metric]
+            if isinstance(comparisons, str):
+                lines.append(f"**{label}** {comparisons}")
+                continue
+            results = []
+            for comparison in comparisons:
+                change = improvement_percentage(metric, comparison)
+                values = ""
+                if "baseline" in comparison:
+                    values = f"（{comparison['baseline']:g} → {comparison['current']:g} {comparison['unit']}）"
+                percentage = f"{change:+.4g}%" if change else "0%"
+                results.append(f"{percentage}{values}，{comparison['source']} · {comparison['scenario']} "
+                               + evidence_links(comparison["evidence"]))
+            lines.append(f"**{label}** " + "；".join(results))
+        for result in perf.get("fallback", []):
+            lines.append(f"**补充量化** {result['result']} " + evidence_links(result["evidence"]))
+        lines.append(f"**{grade}** {perf['summary']} " + evidence_links(perf["evidence"]))
+        return "<br>".join(lines)
     return (f"{perf['assessment']} Ascend：{perf['ascend_assessment']} "
             + evidence_links(perf["evidence"]))
 
@@ -413,13 +527,13 @@ def adaptation_summary(features, classification_version=None, *, show_feature_de
     lines += [
         f"以下按本报告指定的 Ascend 基线评估，每个特性 PR 一行。{grading_basis}，"
         "不代表目标环境实测；混合 PR 按接通完整能力所需的最高难度归级，单独可复用的部分在表中说明。", "",
-        "“无需适配”表示已有同类能力可复用，仍须核对模型、芯片、镜像和配置；"
-        "“低难度”主要涉及上游版本同步、配置及设备无关接口；"
+        "“无需适配”要求原修改可在 NPU 路径执行或可跨设备运行，已具备等价能力或仅升配套 vLLM 即可获得；"
+        "“低难度”主要涉及小范围源码、补丁、配置接线或独立依赖变更；"
         "“中难度”涉及局部接口、元数据、权重格式或已有 NPU 路径的对接；"
         "“高难度”涉及算子、执行器、分布式通信、内存生命周期或缺失模型/管线的较大改造。"
-        "“无法适配（原实现）”限于绑定其他设备后端的原实现，同类能力可另行设计 NPU 方案；"
+        "“无法适配（原实现）”表示上游原修改无法在目标 NPU 执行，Ascend 的独立等价能力另记；"
         "缺少模型或管线不能单独作为无法适配的依据。“待复核”表示现有证据不足以判断难度。"
-        "低难度项仍需升级或回移，不能视为报告日基线已支持。", "",
+        "需升版的条目按报告日实际基线记录覆盖状态。", "",
     ]
     if enriched:
         if taxonomy_v2:
@@ -440,7 +554,13 @@ def adaptation_summary(features, classification_version=None, *, show_feature_de
                 "模型侧注明具体 attention 后端或 MoE/FFN 路径。量化、LoRA、模型接入、扩散图执行"
                 "等另列实际类别；CUDA graph 归为图执行，NPU AclGraph 收益需另行验证。", "",
             ]
-        if graded_performance:
+        if any("metrics" in row.get("performance", {}) for _, row in features):
+            lines += [
+                "性能评估依次列出 TTFT、TPOT、每卡 TPS、显存/内存占用及综合分级。"
+                "百分比统一以正值表示改善，并逐项注明测试场景和来源。"
+                "四项缺少可比数据时，补充已知的绝对量或原始指标。", "",
+            ]
+        elif graded_performance:
             lines += [
                 "性能评估先分级，再简述依据。正向收益按所述场景主要指标的相对改善幅度分为："
                 "**高收益 ≥20%**、**中收益 5%～<20%**、**低收益 >0%～<5%**；"

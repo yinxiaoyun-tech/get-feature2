@@ -14,19 +14,20 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def capture_titles(path):
-    if not path.is_file():
-        return {}
+def capture_metadata(path):
+    titles, merge_times = {}, {}
     try:
         capture = read_json(path)
-        return {
-            f"{row['repo']}#{row['number']}": row["title"]
-            for repo in capture["repositories"]
-            for row in repo["prs"]
-            if isinstance(row.get("title"), str)
-        }
+        for repo in capture["repositories"]:
+            for row in repo["prs"]:
+                key = f"{row['repo']}#{row['number']}"
+                if isinstance(row.get("title"), str):
+                    titles[key] = row["title"]
+                if isinstance(row.get("merged_at"), str):
+                    merge_times[key] = row["merged_at"]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return {}
+        pass
+    return {"titles": titles, "mergeTimes": merge_times}
 
 
 def load_archive(path):
@@ -46,7 +47,7 @@ def load_archive(path):
     return {
         "id": REPORTS.name if relative == "." else relative,
         "analysis": analysis,
-        "titles": capture_titles(path.with_name("capture.json")),
+        **capture_metadata(path.with_name("capture.json")),
     }
 
 
