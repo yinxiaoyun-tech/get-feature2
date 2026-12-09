@@ -470,27 +470,34 @@ function externalLink(label, url) {
   return link;
 }
 
-function appendEvidence(container, evidence) {
+function appendEvidence(container, evidence, label) {
   const list = element("ul", "", "evidence");
+  const urls = new Set();
   for (const source of array(evidence)) {
-    const link = externalLink(source?.label, source?.url);
-    if (link) {
-      const item = element("li");
-      item.append(link);
-      list.append(item);
-    }
+    const link = externalLink(label || source?.label, source?.url);
+    if (!link || urls.has(link.href)) continue;
+    urls.add(link.href);
+    if (label && source?.label !== label) link.title = source?.label || "";
+    const item = element("li");
+    item.append(link);
+    list.append(item);
   }
   if (!list.childElementCount) return false;
+  if (label && list.childElementCount > 1) {
+    Array.from(list.children).forEach((item, index) => {
+      item.firstElementChild.textContent = `${label} ${index + 1}`;
+    });
+  }
   container.append(list);
   return true;
 }
 
-function appendSection(container, title, paragraphs, evidence) {
+function appendSection(container, title, paragraphs, evidence, evidenceLabel) {
   const content = paragraphs.filter(Boolean);
   const section = element("section");
   section.append(element("h3", title));
   section.append(...content.map((text) => element("p", text)));
-  const hasEvidence = appendEvidence(section, evidence);
+  const hasEvidence = appendEvidence(section, evidence, evidenceLabel);
   if (content.length || hasEvidence) container.append(section);
 }
 
@@ -542,7 +549,7 @@ function appendPerformance(container, performance, compact) {
     appendSection(container, "性能评估", [
       `${performance.grade || "未记录"} · ${data || "原 PR 未提供可比的提升数据。"}`,
       [conclusion, ascend && `Ascend 侧 · ${ascend}`].filter(Boolean).join(" "),
-    ], performance.evidence);
+    ], performance.evidence, "性能依据");
     return;
   }
 
@@ -583,27 +590,28 @@ function appendPerformance(container, performance, compact) {
     ...upstream.map((item) => element("p", item)),
     element("p", `Ascend 侧预估 · ${performance.ascend_assessment || "归档未提供预估。"}`),
     element("h4", "证据链接"));
-  const evidenceByUrl = new Map();
-  for (const item of evidence) {
-    if (item?.url && !evidenceByUrl.has(item.url)) evidenceByUrl.set(item.url, item);
-  }
-  if (!appendEvidence(section, [...evidenceByUrl.values()])) {
+  if (!appendEvidence(section, evidence, "性能依据")) {
     section.append(element("p", "归档未提供可用的性能证据链接。"));
   }
   container.append(section);
 }
 
 function appendPrAnalysis(container, row) {
-  const section = element("section");
-  section.append(element("h3", "PR 分析"));
+  const features = array(row.features).filter((item) => item?.name);
+  const paragraphs = [];
   const evidence = [...array(row.evidence)];
-  for (const feature of array(row.features).filter((item) => item?.name)) {
-    const summary = [feature.name, feature.assessment || feature.value].filter(Boolean).join(" · ");
-    section.append(element("p", summary));
+  for (const feature of features) {
+    paragraphs.push([feature.name, feature.assessment || feature.value].filter(Boolean).join(" · "));
     evidence.push(...array(feature.evidence));
   }
-  appendEvidence(section, evidence);
-  if (section.childElementCount > 1) container.append(section);
+  if (!features.length) {
+    paragraphs.push(row.performance?.assessment || (row.category === "performance" && row.reason));
+    for (const implementation of array(row.operator_implementations)) {
+      evidence.push(...array(implementation?.evidence));
+    }
+    evidence.push(...array(row.applicability_evidence));
+  }
+  appendSection(container, "PR 分析", paragraphs, evidence);
 }
 
 function showDetail(record) {

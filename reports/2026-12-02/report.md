@@ -13,6 +13,7 @@
 - 本次通过 dsh-everything-mcp 分页获取 GitHub 合入清单，逐条匹配归档 PR 编号与合入时间；复用归档差异和 PR 正文。沿官方 Ascend main 第一父链复核日终快照，并对照该提交的 vLLM CI 固定 SHA、requirements 和 910B 默认 Dockerfile。
 - 性能证据和目标环境分开记录。上游同条件对照、诊断测试、历史数据或模拟负载按各自限制分级；本次未在用户的 vLLM-Ascend 环境执行基准。
 - 按 TTFT、TPOT、每卡 TPS 和显存/内存占用整理有据对照。适配优先级使用当日基线、算子改动、模型验证总参数和可迁移收益；目标环境未提供实测。
+- 2026-12-09 通过 dsh-everything-mcp 核对 GitHub 合入清单、Ascend 日终快照和配套 vLLM SHA，复用对应的采集与 diff 归档。
 
 | 仓库 | 查询状态 | 合入 | 差异可读 | 元数据缺失 | 特性 | 特性优化 | 修复 | 维护 | 重构 | 移除 | 待复核 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -26,7 +27,7 @@
 - DeepSeek-V4.1-Flash 可参考 950DT Memcache DRAM KV Pool 路径。AscendStore 与 PCP 已可组合，SGLang Mooncake 外链的分片契约仍需单独适配。 [SGLang #53204](https://github.com/sgl-project/sglang/pull/53204) · [SGLang #53588](https://github.com/sgl-project/sglang/pull/53588)
 - Responses min_tokens、CPU KV 保留租约和混合模型的细粒度命中尚未进入当日配套。Rust 原生 Messages 路由仍处于占位状态。 [vLLM #71191](https://github.com/vllm-project/vllm/pull/71191) · [vLLM #70151](https://github.com/vllm-project/vllm/pull/70151) · [vLLM #71032](https://github.com/vllm-project/vllm/pull/71032) · [vLLM #64998](https://github.com/vllm-project/vllm/pull/64998)
 - SGLang Qwen3.8-Flash-Next 的 QSA 预填充按 TP 分摊。8×Ascend A3、TP8、16K 冷输入的 TTFT 降 21%，未重叠通信时间增加约 249 ms。vLLM-Ascend 目标路径仍待适配和复测。 [SGLang #52834](https://github.com/sgl-project/sglang/pull/52834)
-- vLLM #64998 的 Rust Messages 接口为 92 分，可随配套升级验证 Anthropic SDK、流式工具调用和计数。SGLang #52834 的 QSA 分片在 A3 上有实测，目标 Qwen3.8 执行路径与通信开销仍需验证。
+- SGLang #48033 和 vLLM #64998 并列适配优先级首位（7.5/10）。Cohere /v2/embed 在配套代码已有对应接口。Rust Messages 可随配套升级验证 Anthropic SDK、流式工具调用和计数。 [SGLang #48033](https://github.com/sgl-project/sglang/pull/48033) · [vLLM #64998](https://github.com/vllm-project/vllm/pull/64998)
 
 ## 特性 PR 适配分级汇总
 

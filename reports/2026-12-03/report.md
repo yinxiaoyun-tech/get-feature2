@@ -13,6 +13,7 @@
 - 本次通过 dsh-everything-mcp 分页获取 GitHub 合入清单，逐条匹配归档 PR 编号与合入时间；复用归档差异和 PR 正文。沿官方 Ascend main 第一父链复核日终快照，并对照该提交的 vLLM CI 固定 SHA、requirements 和 910B 默认 Dockerfile。
 - 性能证据和目标环境分开记录。上游同条件对照、诊断测试、历史数据或模拟负载按各自限制分级；本次未在用户的 vLLM-Ascend 环境执行基准。
 - 按 TTFT、TPOT、每卡 TPS 和显存/内存占用整理有据对照。适配优先级使用当日基线、算子改动、模型验证总参数和可迁移收益；目标环境未提供实测。
+- 2026-12-09 通过 dsh-everything-mcp 核对 GitHub 合入清单、Ascend 日终快照和配套 vLLM SHA，复用对应的采集与 diff 归档。
 
 | 仓库 | 查询状态 | 合入 | 差异可读 | 元数据缺失 | 特性 | 特性优化 | 修复 | 维护 | 重构 | 移除 | 待复核 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -26,7 +27,7 @@
 - 预量化 MXFP4 MoE 已有 Ascend 路径，在线 W4A4 一次转换、分片完成和重载仍需适配。 [SGLang #32602](https://github.com/sgl-project/sglang/pull/32602)
 - Mooncake Mamba 检查点回退、其 opt-in 补丁，以及 KV tiering 和 CPU gauges 均尚未进入当日配套提交。 [vLLM #70941](https://github.com/vllm-project/vllm/pull/70941) · [vLLM #71513](https://github.com/vllm-project/vllm/pull/71513) · [vLLM #67535](https://github.com/vllm-project/vllm/pull/67535) · [vLLM #71179](https://github.com/vllm-project/vllm/pull/71179)
 - SGLang Ascend prefill CP MoE AllGather 和 fused clipped SwiGLU 修复单列。 [SGLang #54650](https://github.com/sgl-project/sglang/pull/54650) · [SGLang #54942](https://github.com/sgl-project/sglang/pull/54942)
-- SGLang #41567 的跨实例 encoder 缓存已覆盖。待评估项中，vLLM #68845 为低难度（69 分），可先在共享 tiering scheduler 的高命中负载验证。
+- SGLang #41567 的跨实例 encoder 缓存已覆盖。待评估项中，vLLM #68845 为低难度（6.45/10），可先在共享 tiering scheduler 的高命中负载验证。 [SGLang #41567](https://github.com/sgl-project/sglang/pull/41567) · [vLLM #68845](https://github.com/vllm-project/vllm/pull/68845)
 
 ## 特性 PR 适配分级汇总
 

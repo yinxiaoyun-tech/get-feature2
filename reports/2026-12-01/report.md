@@ -13,6 +13,7 @@
 - 本次通过 dsh-everything-mcp 分页获取 GitHub 合入清单，逐条匹配归档 PR 编号与合入时间；复用归档差异和 PR 正文。沿官方 Ascend main 第一父链复核日终快照，并对照该提交的 vLLM CI 固定 SHA、requirements 和 910B 默认 Dockerfile。
 - 性能证据和目标环境分开记录。上游同条件对照、诊断测试、历史数据或模拟负载按各自限制分级；本次未在用户的 vLLM-Ascend 环境执行基准。
 - 按 TTFT、TPOT、每卡 TPS 和显存/内存占用整理有据对照。适配优先级使用当日基线、算子改动、模型验证总参数和可迁移收益；目标环境未提供实测。
+- 2026-12-09 通过 dsh-everything-mcp 核对 GitHub 合入清单、Ascend 日终快照和配套 vLLM SHA，复用对应的采集与 diff 归档。
 
 | 仓库 | 查询状态 | 合入 | 差异可读 | 元数据缺失 | 特性 | 特性优化 | 修复 | 维护 | 重构 | 移除 | 待复核 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -26,7 +27,7 @@
 - Ascend 已有 Qwen4Exp PLE DP 共享主存。此次新增的 preload daemon 跨热启保留仍需适配。MoE 独立 LoRA rank 可在同步上游后验证 NPU 专家槽和 TP/EP。 [vLLM #70786](https://github.com/vllm-project/vllm/pull/70786) · [vLLM #70286](https://github.com/vllm-project/vllm/pull/70286)
 - Rust metadata-only 仍需新版前端与 Ascend EC 联调。SGLang 的 P/D 延迟分配和 KVCR 补齐同伴缓存还涉及各自的控制面和数据布局。 [vLLM #68274](https://github.com/vllm-project/vllm/pull/68274) · [SGLang #53880](https://github.com/sgl-project/sglang/pull/53880) · [SGLang #51381](https://github.com/sgl-project/sglang/pull/51381)
 - 异步 P/D 的 worker 提前轮询在上游 GB200 上减少排队。合入默认轮询间隔和 Ascend connector 仍待验证。 [vLLM #69701](https://github.com/vllm-project/vllm/pull/69701)
-- 适配优先级首位是 vLLM #70674（92 分）。同版本 Rust 前端和 worker 完成配套升级后，按 gRPC 权重版本区间验证动态更新流。
+- 适配优先级首位是 vLLM #70674（7.5/10）。同版本 Rust 前端和 worker 完成配套升级后，按 gRPC 权重版本区间验证动态更新流。 [vLLM #70674](https://github.com/vllm-project/vllm/pull/70674)
 
 ## 特性 PR 适配分级汇总
 
