@@ -43,9 +43,11 @@ PLATFORM_VALUES = (
     "T-HEAD-PPU", "Cambricon-MLU", "MooreThreads-GPU", "待确认",
 )
 LEGACY_PR_STATUSES = ("暂不追踪", "无法适配", "追踪中")
-PR_STATUSES = (
+WORKFLOW_PR_STATUSES_V2 = (
     "待评估", "待适配", "适配中", "验证中", "待合入", "已合入", "已覆盖", "暂不追踪", "不适配",
 )
+PR_STATUSES = (*WORKFLOW_PR_STATUSES_V2, "暂缓追踪")
+STATUS_VALUES_BY_VERSION = {1: LEGACY_PR_STATUSES, 2: WORKFLOW_PR_STATUSES_V2, 3: PR_STATUSES}
 TRACKED_MODEL_FAMILIES = ("DeepSeek", "Qwen", "GLM", "Kimi", "MiniMax")
 MODEL_SCOPE_VALUES = ("通用", "待确认")
 
@@ -114,12 +116,16 @@ def validate_feature_types(row, key, strict):
         evidence_links(implementation.get("evidence"))
 
 
-def default_pr_status(row, model_families=TRACKED_MODEL_FAMILIES, status_version=2, *, applicability_version=1):
+def default_pr_status(row, model_families=TRACKED_MODEL_FAMILIES, status_version=3, *, applicability_version=2):
     adaptation = row.get("adaptation", {})
     if status_version == 1 and isinstance(adaptation, dict) and str(
         adaptation.get("grade", "")
     ).startswith("无法适配"):
         return "无法适配"
+    if status_version == 3:
+        review = row.get("adaptation_priority", {}).get("review", {})
+        if row.get("operator_implementations") or review.get("operator_change"):
+            return "暂缓追踪"
     if row["category"] not in ("feature", "performance"):
         return "暂不追踪"
     types, models = row["feature_types"], row["applicable_models"]
@@ -159,7 +165,7 @@ def validate_owner(row):
         raise ValueError("owner must be a nonempty string or null")
 
 
-def validate_status_workflow(row, key):
+def validate_status_workflow(row, key, statuses):
     reason = require_text(row, "status_reason")
     updated_at = status_timestamp(row.get("status_updated_at"), "status_updated_at")
     validate_owner(row)
@@ -186,7 +192,7 @@ def validate_status_workflow(row, key):
     for index, entry in enumerate(history):
         if not isinstance(entry, dict) or "from" not in entry:
             raise ValueError(f"invalid status history entry for {key}")
-        if entry.get("to") not in PR_STATUSES:
+        if entry.get("to") not in statuses:
             raise ValueError(f"invalid history status for {key}")
         if index == 0:
             if entry["from"] is not None and entry["from"] not in LEGACY_PR_STATUSES:
@@ -227,17 +233,17 @@ def metadata_contract(analysis):
     )
     if not enabled:
         return None
-    for name in schemas:
+    for name, versions in zip(schemas, ((1, 2), STATUS_VALUES_BY_VERSION)):
         schema = analysis.get(name)
-        if not isinstance(schema, dict) or schema.get("version") not in (1, 2):
-            raise ValueError(f"unsupported or missing {name}.version; expected 1 or 2")
+        if not isinstance(schema, dict) or schema.get("version") not in versions:
+            raise ValueError(f"unsupported or missing {name}.version; expected one of {tuple(versions)}")
     applicability_schema = analysis[schemas[0]]
     platforms = text_list(applicability_schema.get("platform_values"), "platform_values")
     if any(value not in PLATFORM_VALUES for value in platforms):
         raise ValueError("use canonical vendor-hardware platform values")
     status_schema = analysis[schemas[1]]
     status_version = status_schema["version"]
-    statuses = LEGACY_PR_STATUSES if status_version == 1 else PR_STATUSES
+    statuses = STATUS_VALUES_BY_VERSION[status_version]
     if set(text_list(status_schema.get("values"), "status values")) != set(statuses):
         raise ValueError("invalid status values")
     families = text_list(status_schema.get("model_families"), "model_families")
@@ -276,9 +282,10 @@ def validate_pr_metadata(row, key, contract):
         if status not in LEGACY_PR_STATUSES or status != expected:
             raise ValueError(f"invalid status for {key}: expected {expected!r}, got {status!r}")
     else:
-        if status not in PR_STATUSES:
+        statuses = STATUS_VALUES_BY_VERSION[status_version]
+        if status not in statuses:
             raise ValueError(f"invalid workflow status for {key}: {status!r}")
-        validate_status_workflow(row, key)
+        validate_status_workflow(row, key, statuses)
 
 
 def improvement_percentage(metric, comparison):
