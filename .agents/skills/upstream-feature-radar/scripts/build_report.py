@@ -369,6 +369,11 @@ def validate(capture, analysis):
         if category not in CATEGORIES:
             raise ValueError(f"unexpected category {category!r} for {key}")
         require_text(row, "reason")
+        steps = row.get("adaptation_record", [])
+        if not isinstance(steps, list):
+            raise ValueError(f"adaptation_record must be a list for {key}")
+        if steps:
+            text_list(steps, f"adaptation_record for {key}")
         if contract is not None:
             validate_pr_metadata(row, key, contract)
         features = row.get("features", [])

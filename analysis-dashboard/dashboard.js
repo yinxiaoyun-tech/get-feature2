@@ -658,6 +658,15 @@ function showDetail(record) {
   ]);
   appendPerformance(body, row.performance, record.compactPerformance);
   appendPrAnalysis(body, row);
+  const adaptationRecord = element("details", "", "adaptation-record");
+  adaptationRecord.append(element("summary", "适配记录"));
+  const steps = textValues(row.adaptation_record);
+  if (steps.length) {
+    const list = element("ol");
+    list.append(...steps.map((step) => element("li", step)));
+    adaptationRecord.append(element("p", "[计划]"), list);
+  }
+  body.append(adaptationRecord);
   $("detail").showModal();
 }
 
