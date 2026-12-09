@@ -1,5 +1,7 @@
 # 分析看板
 
+[打开在线看板](https://yinxiaoyun-tech.github.io/get-feature2/analysis-dashboard/)
+
 双击 [index.html](index.html) 即可在浏览器本地打开，页面会一次加载随附的全部分析归档。HTML、CSS 和 JavaScript 文件放在同一个目录。
 
 - 「全部报告」包含日报和基线重评，同一个 PR 在不同归档中可有多条分析记录。可在「统计范围」勾选多个归档，也可勾选「全部日报」。概览显示匹配的记录数和其中不同 PR 的数量。
