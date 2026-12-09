@@ -127,6 +127,8 @@
 
 新报告在 `analysis.json` 保存 `adaptation_priority_schema` 和每条 PR 的 `adaptation_priority`，字段、评分证据与运行方式见 [适配优先级评分](adaptation-priority.md)。旧归档可省略此扩展。
 
+版本 4 的 `points` 保留三项 10 分制原始分值，`score` 保存对应权重的加权总分，允许小数。`adaptation_priority_schema` 保存 `max_score` 和 `weights` 以供排序及核对。
+
 评估完成后运行评分脚本，同时生成 `performance_score_schema.version: 1` 及 `grade_scores` 映射。两个数值分别写入 `prs[].performance.score` 和 `prs[].adaptation_priority.score`，供看板排序。性能评分覆盖新增特性和特性优化 PR，待验证时写 `null`。适配优先级评分仅为 `eligible` 的候选填写。 [性能提升评分](performance-assessment.md#性能提升评分)
 
 ## 特性 PR 分级汇总

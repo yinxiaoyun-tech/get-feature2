@@ -14,9 +14,10 @@ from collect_prs import write_json
 
 MODEL_FAMILIES = ("DeepSeek", "Qwen", "GLM", "Kimi", "MiniMax", "Step")
 CATEGORIES = ("feature", "performance")
-DIFFICULTY_POINTS = {"无需适配": 80, "低难度": 55, "中难度": 30, "高难度": 5}
-PERFORMANCE_POINTS = {"高收益": 8, "中收益": 5, "低收益": 2}
-SMALL_MODEL_TIERS = ((150, 12), (600, 8), (1000, 4))
+DIFFICULTY_POINTS = {"无需适配": 10, "低难度": 7, "中难度": 4, "高难度": 1}
+PERFORMANCE_POINTS = {"高收益": 10, "中收益": 6, "低收益": 3}
+SMALL_MODEL_TIERS = ((150, 10), (750, 7), (1000, 3))
+WEIGHT_PERCENTAGES = {"difficulty": 60, "performance": 25, "small_model_validation": 15}
 
 
 def eligibility(row, review, difficulty):
@@ -88,7 +89,8 @@ def score_pr(row):
         "small_model_validation": validation_points,
         "performance": PERFORMANCE_POINTS.get(grade, 0),
     }
-    priority.update(difficulty_grade=difficulty, performance_grade=grade, points=points, score=sum(points.values()))
+    score = sum(points[item] * weight for item, weight in WEIGHT_PERCENTAGES.items()) / 100
+    priority.update(difficulty_grade=difficulty, performance_grade=grade, points=points, score=score)
     return priority
 
 
@@ -118,7 +120,9 @@ def score_analysis(analysis):
 
     counts = Counter(p["state"] for p in priorities)
     analysis["adaptation_priority_schema"] = {
-        "version": 3,
+        "version": 4,
+        "max_score": 10,
+        "weights": {item: weight / 100 for item, weight in WEIGHT_PERCENTAGES.items()},
         "categories": list(CATEGORIES),
         "model_families": list(MODEL_FAMILIES),
         "include_general_models": True,

@@ -14,6 +14,15 @@ const gradeOrder = ["无需适配", "低难度", "中难度", "高难度", "无�
 const legacyPerformanceScores = new Map([
   ["高收益", 100], ["中收益", 75], ["低收益", 50], ["收益混合", 25], ["无直接收益", 10], ["负收益", 0],
 ]);
+const performanceMetrics = {
+  ttft: "TTFT",
+  tpot: "TPOT",
+  tps_per_device: "TPS（每卡每秒 Token 数）",
+  memory: "显存/内存占用",
+};
+const improvementPercent = new Intl.NumberFormat("zh-CN", {
+  style: "percent", signDisplay: "exceptZero", maximumSignificantDigits: 4,
+});
 const filterLabels = {
   archive: "全部报告",
   repo: "全部仓库",
@@ -74,8 +83,8 @@ function recorded(value) {
   return typeof value === "string" && value ? value : UNRECORDED;
 }
 
-function recordedScore(value) {
-  return Number.isInteger(value) && value >= 0 && value <= 100 ? value : null;
+function recordedScore(value, maxScore = 100) {
+  return Number.isFinite(value) && value >= 0 && value <= maxScore ? value : null;
 }
 
 function timestamp(value) {
@@ -94,6 +103,7 @@ function normalize(report, record) {
   const category = recorded(analysis.category);
   const grade = recorded(analysis.adaptation?.grade);
   const performanceGrade = recorded(analysis.performance?.grade);
+  const priorityScore = recordedScore(analysis.adaptation_priority?.score, report.priorityMax);
   const status = recorded(analysis.status);
   const featureTypes = textValues(analysis.feature_types);
   const platform = textValues(analysis.applicable_platforms);
@@ -107,8 +117,9 @@ function normalize(report, record) {
   ].flat().filter(Boolean).join(" ").toLocaleLowerCase();
   return { ...record, archive: report.id, repo, summary, category, grade, status,
     "performance-grade": performanceGrade, "feature-type": featureTypes, platform, model, searchTerms,
+    compactPerformance: report.compactPerformance,
     performanceScore: recordedScore(analysis.performance?.score) ?? legacyPerformanceScores.get(performanceGrade) ?? null,
-    adaptationScore: recordedScore(analysis.adaptation_priority?.score) };
+    adaptationScore: priorityScore === null ? null : priorityScore / (report.priorityMax / 10) };
 }
 
 function showNotice(message, error = false) {
@@ -469,22 +480,130 @@ function appendEvidence(container, evidence) {
       list.append(item);
     }
   }
-  if (list.childElementCount) container.append(list);
+  if (!list.childElementCount) return false;
+  container.append(list);
+  return true;
 }
 
 function appendSection(container, title, paragraphs, evidence) {
   const content = paragraphs.filter(Boolean);
-  if (!content.length && !array(evidence).length) return;
   const section = element("section");
   section.append(element("h3", title));
   section.append(...content.map((text) => element("p", text)));
-  appendEvidence(section, evidence);
-  container.append(section);
+  const hasEvidence = appendEvidence(section, evidence);
+  if (content.length || hasEvidence) container.append(section);
 }
 
 function displayTags(values, prefix) {
   const tags = textValues(values);
   return tags.length ? `${prefix} · ${tags.join("、")}` : "";
+}
+
+function applicableModels(row) {
+  const models = textValues(row.applicable_models).join("、") || "未记录";
+  const pairs = array(row.speculative_model_pairs)
+    .filter((pair) => typeof pair?.target === "string" && pair.target && typeof pair.draft === "string" && pair.draft);
+  if (pairs.length) {
+    const combinations = pairs.map(({ target, draft }) => `原模型 ${target} / 草稿模型 ${draft}`).join(" ｜ ");
+    const examples = models === "通用" && pairs.every(({ target }) => target !== "通用");
+    return examples ? `通用（示例 · ${combinations}）` : combinations;
+  }
+
+  const speculative = textValues(row.feature_types).some((type) =>
+    /^框架侧[：:]投机推理|^模型侧[：:]草稿模型与输出头\s*\/\s*(?:.*drafter|MTP head)/i.test(type));
+  if (speculative) return `原模型 ${models} / 草稿模型 ${models === "通用" ? "随策略和配置而定" : "未记录"}`;
+  return models;
+}
+
+function formatMetricComparison(metric, comparison) {
+  const { baseline, current, unit, improvement_pct, source, scenario } = comparison;
+  let improvement;
+  let values = "";
+  if (Number.isFinite(improvement_pct)) {
+    improvement = improvement_pct / 100;
+  } else {
+    if (!Number.isFinite(baseline) || baseline <= 0 || !Number.isFinite(current) || current < 0 || !unit) return "";
+    const direction = metric === "tps_per_device" ? 1 : -1;
+    improvement = direction * (current - baseline) / baseline;
+    values = `（${baseline} → ${current} ${unit}）`;
+  }
+  if (!Number.isFinite(improvement)) return "";
+  return [`${improvementPercent.format(improvement)}${values}`, source, scenario].filter(Boolean).join(" · ");
+}
+
+function appendPerformance(container, performance, compact) {
+  if (compact) {
+    if (!performance) return;
+    const {
+      data = performance.summary,
+      conclusion = performance.assessment,
+      ascend = performance.ascend_assessment,
+    } = performance.compact ?? {};
+    appendSection(container, "性能评估", [
+      `${performance.grade || "未记录"} · ${data || "原 PR 未提供可比的提升数据。"}`,
+      [conclusion, ascend && `Ascend 侧 · ${ascend}`].filter(Boolean).join(" "),
+    ], performance.evidence);
+    return;
+  }
+
+  performance ??= {};
+  const section = element("section");
+  const grade = performance.grade || "未记录";
+  section.append(element("h3", "性能评估"), element("h4", "性能收益等级"),
+    element("p", performance.grade && performance.qualifier ? `${grade}（${performance.qualifier}）` : grade),
+    element("h4", "具体提升数据"));
+
+  const data = [];
+  const evidence = [...array(performance.evidence)];
+  for (const [metric, label] of Object.entries(performanceMetrics)) {
+    const comparisons = performance.metrics?.[metric];
+    if (typeof comparisons === "string" && comparisons.trim()) {
+      data.push(`${label} · ${comparisons}`);
+    }
+    for (const comparison of array(comparisons).filter(Boolean)) {
+      const result = formatMetricComparison(metric, comparison);
+      if (result) data.push(`${label} · ${result}`);
+      evidence.push(...array(comparison.evidence));
+    }
+  }
+  for (const entry of array(performance.fallback).filter(Boolean)) {
+    if (entry.result) data.push(`补充量化 · ${entry.result}`);
+    evidence.push(...array(entry.evidence));
+  }
+  const summaryUsedAsData = !data.length && Boolean(performance.summary);
+  if (!data.length) {
+    data.push(performance.summary || (performance.assessment
+      ? "归档未单独记录具体提升数据，原 PR 的分析见下方评估结论。"
+      : "归档未提供具体提升数据。"));
+  }
+  section.append(...data.map((item) => element("p", item)), element("h4", "评估结论"));
+
+  const upstream = [summaryUsedAsData ? "" : performance.summary, performance.assessment].filter(Boolean);
+  section.append(element("p", `原 PR 提升 · ${upstream.shift() || (summaryUsedAsData ? "见具体提升数据。" : "归档未提供评估。")}`),
+    ...upstream.map((item) => element("p", item)),
+    element("p", `Ascend 侧预估 · ${performance.ascend_assessment || "归档未提供预估。"}`),
+    element("h4", "证据链接"));
+  const evidenceByUrl = new Map();
+  for (const item of evidence) {
+    if (item?.url && !evidenceByUrl.has(item.url)) evidenceByUrl.set(item.url, item);
+  }
+  if (!appendEvidence(section, [...evidenceByUrl.values()])) {
+    section.append(element("p", "归档未提供可用的性能证据链接。"));
+  }
+  container.append(section);
+}
+
+function appendPrAnalysis(container, row) {
+  const section = element("section");
+  section.append(element("h3", "PR 分析"));
+  const evidence = [...array(row.evidence)];
+  for (const feature of array(row.features).filter((item) => item?.name)) {
+    const summary = [feature.name, feature.assessment || feature.value].filter(Boolean).join(" · ");
+    section.append(element("p", summary));
+    evidence.push(...array(feature.evidence));
+  }
+  appendEvidence(section, evidence);
+  if (section.childElementCount > 1) container.append(section);
 }
 
 function showDetail(record) {
@@ -495,24 +614,16 @@ function showDetail(record) {
   body.replaceChildren();
   const link = externalLink("在 GitHub 查看 PR", record.url);
   if (link) body.append(link);
-  appendSection(body, fieldLabel("category", record.category), [record.summary, displayTags(row.feature_types, "特性类型")], row.evidence);
+  appendSection(body, fieldLabel("category", record.category), [record.summary || "未记录"]);
   appendSection(body, "Ascend 适配", [row.adaptation?.grade, row.adaptation?.reason]);
-  appendSection(body, "追踪状态", [row.status, row.status_reason,
-    displayTags(array(row.blockers).map((item) => item?.description), "阻塞项"),
-  ]);
+  appendSection(body, "追踪状态", [row.status]);
   appendSection(body, "适用范围", [
-    displayTags(row.applicable_platforms, "平台"), row.applicability_notes?.platforms,
-    displayTags(row.applicable_models, "模型"), row.applicability_notes?.models,
-  ], row.applicability_evidence);
-  appendSection(body, "性能评估", [
-    row.performance?.grade, row.performance?.summary, row.performance?.assessment, row.performance?.ascend_assessment,
-  ], row.performance?.evidence);
-  for (const feature of array(row.features).filter((item) => item?.name)) {
-    appendSection(body, feature.name, [
-      feature.value, feature.assessment, feature.blocker, feature.next_step,
-      [feature.support, feature.integration, feature.verification].filter(Boolean).join(" · "),
-    ], feature.evidence);
-  }
+    displayTags(row.applicable_platforms, "适用的平台") || "适用的平台 · 未记录",
+    `适用的模型 · ${applicableModels(row)}`,
+    displayTags(row.feature_types, "特性分类") || "特性分类 · 未记录",
+  ]);
+  appendPerformance(body, row.performance, record.compactPerformance);
+  appendPrAnalysis(body, row);
   $("detail").showModal();
 }
 
@@ -603,6 +714,8 @@ function prepareReport({ id, analysis, titles = {}, mergeTimes = {} }) {
     daily: Boolean(dateFromPath),
     title,
     baseline: analysis.baseline,
+    compactPerformance: analysis.compact_performance === true,
+    priorityMax: analysis.adaptation_priority_schema?.max_score === 10 ? 10 : 100,
     prs: analysis.prs.map((row) => {
       const key = `${row.repo}#${row.number}`;
       const fallback = typeof row.title === "string" && row.title ? row.title : `${row.repo} #${row.number}`;

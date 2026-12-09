@@ -14,3 +14,16 @@ description: Summarize merged GitHub PRs from vLLM, SGLang, and configurable inf
 7. 按 [适配工作流](references/adaptation-workflow.md) 管理 `status`：待评估、待适配、适配中、验证中、待合入、已合入、已覆盖、暂不追踪、不适配。新条目中，非特性/性能 PR、纯模型侧且全部适用模型在 DeepSeek、Qwen、GLM、Kimi、MiniMax 系列之外的 PR 默认暂不追踪，其他默认待评估；通用模型及含框架侧/算子侧的混合 PR 不因模型范围排除。`adaptation.grade` 为“无法适配（原实现）”不自动决定工作流状态。记录状态原因、更新时间、负责人、适配 PR、阻塞项与变更历史；复跑时保留已有进度，依据决策和证据推进或重新开启，阻塞单独记录。旧状态契约 v1 继续兼容，仅在要求迁移时升级历史数据。
 8. 按 [适配优先级评分](references/adaptation-priority.md) 核对类别、算子改动、适用模型、验证尺度和目标基线性能证据。完成性能分级并填写 `adaptation_priority.review` 后运行 `python <skill>/scripts/score_priorities.py reports/YYYY-MM-DD/analysis.json`，分别写入 `performance.score`（性能提升评分）和 `adaptation_priority.score`（适配优先级评分），同时记录适配排名、筛选原因和两项评分契约。复跑前保留原有评分证据，更新受基线或证据变化影响的字段。
 9. 将分析、分级、适用范围、状态、优先级及证据写入 `analysis.json` 后运行 `python <skill>/scripts/build_report.py reports/YYYY-MM-DD/capture.json reports/YYYY-MM-DD/analysis.json`。在每条 `prs[].reason` 用简短中文描述 PR 的实际变更。「特性 PR 适配分级汇总」与「特性优化」两张评估表及看板的「PR 明细」均使用此字段显示「PR 简述」。特性表第一列同时保留 PR 链接，具体特性名称仍在「特性」列。两张评估表还包含特性类型、适配等级、主要依据与边界及性能提升评估。评分字段供看板排序，表格和日报正文以各项评估及等级为主。Markdown 默认每个特性 PR 一行，`analysis.json` 保留逐条评估、证据、阻塞和验证动作；用户要求在正文展开时设置 `show_feature_details: true`。特性优化表尾分别统计适配等级与收益分级数量，特性优化 PR 保持独立分类和计数。`status` 不删除采集记录、不改变分类及表格统计。向用户交付中文摘要、日报链接及主要适配机会。保留 `capture.json`、diff 缓存和 `analysis.json` 供补跑与复核。定时触发由单独的调度配置负责。
+
+## 看板 PR 详情
+
+弹窗顶部显示 PR 标题、来源仓库、PR 编号、所属归档和 GitHub PR 链接。正文按以下顺序展示，数据取自当前打开的归档记录。
+
+1. **PR 类型**。以 `category` 对应的中文类型作为区块标题，例如「新增特性」或「特性优化」。正文只显示 `reason` 中的 PR 简述。
+2. **Ascend 适配**。显示 `adaptation.grade` 和 `adaptation.reason`。
+3. **追踪状态**。只显示当前 `status`。
+4. **适用范围**。固定显示「适用的平台」「适用的模型」「特性分类」，分别取 `applicable_platforms`、`applicable_models` 和 `feature_types`。投机推理按组合显示原模型和草稿模型，已核实的组合写入 `speculative_model_pairs`，每项含 `target` 和 `draft`。内置草稿注明所属模型和策略。通用路径保留「通用」范围，测试配对标为示例，草稿随策略配置变化时直接注明。
+5. **性能评估**。保留收益等级、具体提升数据、评估结论和证据链接。具体提升数据和证据链接为必需项，证据集中在本区块。只列原 PR 有依据的指标和场景，例如只报告 TTFT 或端到端时延时，只展示这些指标。无可比提升数据时，简短注明并保留评估。结论分别概括原 PR 的提升和 Ascend 侧预估，交代预估适用条件。启用简洁展示的归档设置 `compact_performance: true`，用 `performance.compact` 的 `data`、`conclusion`、`ascend` 提供精简内容，合并成两段正文，无小标题，证据取 `performance.evidence`。
+6. **PR 分析**。作为弹窗最后一个区块。有特性分析或证据时展示。每项特性用一段简短文字呈现名称和核心结论，缺少结论时用特性价值补充。集中显示 `features[].evidence` 和 PR 级 `evidence`。
+
+更新看板内置归档时，在仓库根目录运行 `python analysis-dashboard/build_archive.py`。

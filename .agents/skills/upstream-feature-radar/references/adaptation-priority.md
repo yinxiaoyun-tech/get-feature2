@@ -11,21 +11,21 @@
 
 ## 分数与排名
 
-总分为三项之和，满分 100。更高难度档的满分低于上一档的基础分。同一难度档按模型验证和性能收益的合计分排序。≤150B 的实测加分高于单独的性能加分上限。同分并列，后续名次跳过并列占用的名次。
+三项均为 10 分制，总分也为 10 分制。总分按 `适配难度 × 0.60 + 性能收益 × 0.25 + 模型验证规模 × 0.15` 计算，最多保留两位小数。按加权总分降序排列，同分并列，后续名次跳过并列占用的名次。
 
-| 评分项 | 分值 | 证据要求 |
-| --- | --- | --- |
-| 适配难度 | 无需适配 80，低 55，中 30，高 5 | 有难度复核时使用 `review.difficulty.grade`。`adaptation.grade` 为「无法适配（原实现）」时直接按该结论排除。 |
-| 模型验证规模 | 0～12 | 按下表为受影响路径的真实模型验证加分。 |
-| 性能收益 | 高 8，中 5，低 2，混合、负收益、无直接收益及待验证 0 | 阈值沿用 [性能收益分级](performance-assessment.md)。按 Ascend 基线核对收益机制和对照。目标实测优先，能够映射到目标相同瓶颈的有效上游对照可作为预估，注明指标、平台及适用条件。目标基线已覆盖对应优化时无新增收益，设备专属数字和未证实的同类机制计 0。 |
+| 评分项 | 权重 | 分值 | 证据要求 |
+| --- | ---: | --- | --- |
+| 适配难度 | 0.60 | 无需适配 10，低 7，中 4，高 1 | 有难度复核时使用 `review.difficulty.grade`。`adaptation.grade` 为「无法适配（原实现）」时直接按该结论排除。 |
+| 性能收益 | 0.25 | 高 10，中 6，低 3，混合、负收益、无直接收益及待验证 0 | 阈值沿用 [性能收益分级](performance-assessment.md)。按 Ascend 基线核对收益机制和对照。目标实测优先，能够映射到目标相同瓶颈的有效上游对照可作为预估，注明指标、平台及适用条件。目标基线已覆盖对应优化时无新增收益，设备专属数字和未证实的同类机制计 0。 |
+| 模型验证规模 | 0.15 | 0～10 | 按下表为受影响路径的真实模型验证计分。 |
 
 ### 模型验证规模
 
-| 验证模型的总参数量 | 加分 |
+| 验证模型的总参数量 | 分值 |
 | --- | ---: |
-| ≤150B | 12 |
-| >150B 且 ≤600B | 8 |
-| >600B 且 ≤1T | 4 |
+| ≤150B | 10 |
+| >150B 且 ≤750B | 7 |
+| >750B 且 ≤1T | 3 |
 | >1T 或无可核实的验证 | 0 |
 
 - 以通过功能或性能验证、且覆盖适用模型的受影响路径的最小模型配置计一次。模型专用 PR 须验证实际受影响的变体或等价路径。组合验证需要主模型和独立草稿模型时，计入两者总参数量，同一权重在多卡上的副本只计一次。
@@ -44,11 +44,11 @@
 | Kimi | K3.1 Pro 和 K3 均为约 2.8T。 [K3.1 Pro 模型卡](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) · [K3 模型卡](https://huggingface.co/moonshotai/Kimi-K3) |
 | MiniMax | M4 为 2.74T。上一代 M3 及其 M3.1-Flash 均约 428B。 [M4 发布说明](https://www.minimax.io/blog/m4) · [M3 模型卡](https://huggingface.co/MiniMaxAI/MiniMax-M3) · [M3.1-Flash 模型卡](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash) |
 
-按完整权重计，Qwen4-35B-A3B 约 57B，落在 150B 以内。MiniMax-M3.1-Flash 约 428B，落在 150B～600B。DeepSeek-V4.1-Flash 约 748B，落在 600B～1T。Kimi K3.1 Pro 和 MiniMax M4 超过 1T，其实测仍可用作功能与性能证据。
+按完整权重计，Qwen4-35B-A3B 约 57B，落在 150B 以内。MiniMax-M3.1-Flash 约 428B，落在 150B～750B。DeepSeek-V4.1-Flash 的主干与 Engram 合计约 748B，模型仓库另标有约 763B 的权重规模。临近 750B 时，按该次测试所需组件核对，无法确定所属档位时计 0 分。Kimi K3.1 Pro 和 MiniMax M4 超过 1T，其实测仍可用作功能与性能证据。 [DeepSeek-V4.1-Flash 模型卡](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)
 
 ## 数据与执行
 
-- `adaptation_priority_schema` 由脚本写入，版本为 3，包含范围、`small_model_validation_tiers`、其他分值与状态计数。
-- 每条 `adaptation_priority` 含 `state` 和 `reason`。`eligible` 有 `difficulty_grade`、`performance_grade`、三项 `points`、`score` 和 `rank`。`pending` 和 `excluded` 无分数或排名。
-- 在 `adaptation_priority.review` 写入评分证据。`small_model_validation` 字段含 `model`、`total_parameters_b`、`result` 和 `evidence`，版本 1 和 2 的既有记录可直接重算。已有上游正收益的候选必须填 `performance`，其中 `grade`、`reason` 和 `evidence` 说明该收益对 Ascend 的可用性。其他候选如有额外性能证据也可填写。`evidence` 使用输出契约的 `label` 和 HTTPS `url` 格式。
+- `adaptation_priority_schema` 由脚本写入，版本为 4，包含范围、`max_score`、`weights`、`small_model_validation_tiers`、其他分值与状态计数。
+- 每条 `adaptation_priority` 含 `state` 和 `reason`。`eligible` 有 `difficulty_grade`、`performance_grade`、三项 10 分制原始 `points`、加权 `score` 和 `rank`。`pending` 和 `excluded` 无分数或排名。
+- 在 `adaptation_priority.review` 写入评分证据。`small_model_validation` 字段含 `model`、`total_parameters_b`、`result` 和 `evidence`，旧版既有记录可直接重算。已有上游正收益的候选必须填 `performance`，其中 `grade`、`reason` 和 `evidence` 说明该收益对 Ascend 的可用性。其他候选如有额外性能证据也可填写。`evidence` 使用输出契约的 `label` 和 HTTPS `url` 格式。
 - 填完证据后运行 `python <skill>/scripts/score_priorities.py reports/YYYY-MM-DD/analysis.json`。脚本同时写入 [性能提升评分](performance-assessment.md#性能提升评分)，并按整日报告重算适配资格、适配优先级评分和适配排名。两项评分分别排序，适配优先级的性能加分仍按目标 Ascend 基线可取得的增量登记。复跑保留已有 `review` 和性能证据。

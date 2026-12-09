@@ -343,6 +343,8 @@ def validate(capture, analysis):
     scored = "performance_score_schema" in analysis
     if scored and analysis["performance_score_schema"] != PERFORMANCE_SCORE_SCHEMA:
         raise ValueError("unsupported performance_score_schema")
+    priority_max = analysis.get("adaptation_priority_schema", {}).get("max_score", 100)
+    priority_score_types = (int, float) if priority_max == 10 else (int,)
     contract = metadata_contract(analysis)
     captured = {}
     for repo in capture["repositories"]:
@@ -410,7 +412,7 @@ def validate(capture, analysis):
                         raise ValueError(f"missing adaptation priority decision for {key}")
                     priority_score = priority.get("score")
                     if priority["state"] == "eligible":
-                        if type(priority_score) is not int or not 0 <= priority_score <= 100:
+                        if type(priority_score) not in priority_score_types or not 0 <= priority_score <= priority_max:
                             raise ValueError(f"missing or invalid adaptation priority score for {key}")
                     elif priority_score is not None:
                         raise ValueError(f"adaptation score requires eligibility for {key}")
