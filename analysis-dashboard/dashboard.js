@@ -14,6 +14,14 @@ const gradeOrder = ["无需适配", "低难度", "中难度", "高难度", "无�
 const legacyPerformanceScores = new Map([
   ["高收益", 100], ["中收益", 75], ["低收益", 50], ["收益混合", 25], ["无直接收益", 10], ["负收益", 0],
 ]);
+const sortOptions = {
+  newest: { key: "mergedAt", label: "合入时间（最新优先）" },
+  oldest: { key: "mergedAt", label: "合入时间（最早优先）", ascending: true },
+  performance: { key: "performanceScore", label: "性能提升程度" },
+  adaptation: { key: "adaptationScore", label: "适配优先级" },
+};
+const defaultSortOrder = ["adaptation", "performance", "newest"];
+const sortControls = ["sort-order", "sort-secondary", "sort-tertiary"].map($);
 const performanceMetrics = {
   ttft: "TTFT",
   tpot: "TPOT",
@@ -25,6 +33,7 @@ const improvementPercent = new Intl.NumberFormat("zh-CN", {
 });
 const filterLabels = {
   archive: "全部报告",
+  "adaptation-priority": "全部评分状态",
   repo: "全部仓库",
   category: "全部分类",
   "feature-type": "全部特性类型",
@@ -35,13 +44,8 @@ const filterLabels = {
   "performance-grade": "全部收益等级",
 };
 const defaultFilterMatches = {
+  "adaptation-priority": (value) => value === "已评分",
   category: (value) => ["feature", "performance"].includes(value),
-  "feature-type": (value) => /^(框架侧|模型侧)[：:]/.test(value),
-  model: (value) => ["deepseek", "glm", "kimi", "minimax", "step"]
-    .includes(value.split(" / ", 1)[0].toLowerCase()),
-  status: (value) => ["待评估", "暂不追踪"].includes(value),
-  grade: (value) => value !== "无需适配" && !value.startsWith("无法适配"),
-  "performance-grade": (value) => ["低收益", "中收益", "高收益", "收益混合"].includes(value),
 };
 const fields = Object.keys(filterLabels);
 const filters = fields.filter((field) => field !== "archive");
@@ -117,6 +121,7 @@ function normalize(report, record) {
   ].flat().filter(Boolean).join(" ").toLocaleLowerCase();
   return { ...record, archive: report.id, repo, summary, category, grade, status,
     "performance-grade": performanceGrade, "feature-type": featureTypes, platform, model, searchTerms,
+    "adaptation-priority": priorityScore === null ? "未评分" : "已评分",
     compactPerformance: report.compactPerformance,
     performanceScore: recordedScore(analysis.performance?.score) ?? legacyPerformanceScores.get(performanceGrade) ?? null,
     adaptationScore: priorityScore === null ? null : priorityScore / (report.priorityMax / 10) };
@@ -424,18 +429,39 @@ function compareNumbers(a, b, ascending = false) {
   return ascending ? a - b : b - a;
 }
 
-function orderRecords(matches, order) {
-  const scoreKey = { performance: "performanceScore", adaptation: "adaptationScore" }[order];
+function syncSortControls() {
+  const ordersByKey = new Map();
+  for (const { value } of sortControls) {
+    const option = sortOptions[value];
+    if (option && !ordersByKey.has(option.key)) ordersByKey.set(option.key, value);
+  }
+  const orders = [...ordersByKey.values()];
+  const usedKeys = new Set();
+  sortControls.forEach((control, index) => {
+    control.disabled = index > orders.length;
+    for (const option of control.options) {
+      option.disabled = usedKeys.has(sortOptions[option.value]?.key);
+    }
+    control.value = orders[index] ?? "";
+    if (control.value) usedKeys.add(sortOptions[control.value].key);
+  });
+}
+
+function orderRecords(matches, orders) {
+  const criteria = orders.filter(Boolean).map((order) => sortOptions[order]);
   return [...matches].sort((left, right) => {
-    const byScore = scoreKey ? compareNumbers(left[scoreKey], right[scoreKey]) : 0;
-    return byScore || compareNumbers(left.mergedAt, right.mergedAt, order === "oldest");
+    for (const { key, ascending } of criteria) {
+      const comparison = compareNumbers(left[key], right[key], ascending);
+      if (comparison) return comparison;
+    }
+    return compareNumbers(left.mergedAt, right.mergedAt);
   });
 }
 
 function renderTable(matches) {
   const start = (page - 1) * PAGE_SIZE;
   const end = Math.min(start + PAGE_SIZE, matches.length);
-  const ordered = orderRecords(matches, $("sort-order").value);
+  const ordered = orderRecords(matches, sortControls.map((control) => control.value));
   renderRows(ordered.slice(start, end));
   $("result-count").textContent = `${number.format(matches.length)} 条结果 · 共 ${number.format(records.length)} 条`;
   $("page-range").textContent = matches.length ? `第 ${number.format(start + 1)}–${number.format(end)} 条` : "";
@@ -805,10 +831,18 @@ document.addEventListener("keydown", (event) => {
   }
 });
 $("search").addEventListener("input", applyFilters);
-$("sort-order").addEventListener("change", () => {
-  page = 1;
-  renderTable(filteredRecords());
+sortControls.forEach((control, index) => {
+  for (const [value, { label }] of Object.entries(sortOptions)) {
+    control.add(new Option(label, value));
+  }
+  control.value = defaultSortOrder[index];
+  control.addEventListener("change", () => {
+    syncSortControls();
+    page = 1;
+    renderTable(filteredRecords());
+  });
 });
+syncSortControls();
 $("clear").addEventListener("click", () => {
   $("search").value = "";
   for (const field of fields) {
