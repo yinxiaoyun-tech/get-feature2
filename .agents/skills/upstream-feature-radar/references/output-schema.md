@@ -13,8 +13,8 @@
     "platform_values": ["通用", "NVIDIA-GPU", "AMD-GPU", "Huawei-NPU", "Google-TPU", "Intel-GPU", "CPU", "T-HEAD-PPU", "Cambricon-MLU", "MooreThreads-GPU", "待确认"]
   },
   "pr_status_schema": {
-    "version": 3,
-    "values": ["待评估", "待适配", "适配中", "验证中", "待合入", "已合入", "已覆盖", "暂不追踪", "不适配", "暂缓追踪"],
+    "version": 4,
+    "values": ["待评估", "评估中", "待适配", "适配中", "验证中", "待合入", "已合入", "已覆盖", "暂不追踪", "不适配", "暂缓追踪"],
     "model_families": ["DeepSeek", "Qwen", "GLM", "Kimi", "MiniMax"],
     "initial_rules": ["涉及新增或修改算子、kernel 调优，或 Ascend 落地必须新增或修改算子时默认暂缓追踪", "非特性/性能默认暂不追踪", "纯模型侧且适用模型全部在关注系列之外时默认暂不追踪", "其他默认待评估，已有管理进度优先"]
   },
@@ -105,7 +105,7 @@
 | `applicable_models` | 非空、去重字符串列表。采用「系列 / 具体模型」两级路径，例如 `Qwen / Qwen3`、`Qwen / Qwen3-30B-A3B`。只确认系列时填 `Qwen` 等系列名。`通用`、`待确认` 为独立取值。 |
 | `applicability_notes` | 对象，`platforms` 与 `models` 均为非空文本，记录架构、后端、dtype、shape、checkpoint、模式和排除条件。 |
 | `applicability_evidence` | 非空证据列表，每项含 `label` 和 HTTPS `url`。优先引用合入 SHA 固定的 diff/源码；必要时补充 PR Files、测试及官方资料，原始证据保留在采集记录和 diff 缓存。 |
-| `status` | 新状态契约 v3 取待评估、待适配、适配中、验证中、待合入、已合入、已覆盖、暂缓追踪、暂不追踪、不适配，按 [适配工作流](adaptation-workflow.md) 初始化并持续管理。 |
+| `status` | 新状态契约 v4 取待评估、评估中、待适配、适配中、验证中、待合入、已合入、已覆盖、暂缓追踪、暂不追踪、不适配，按 [适配工作流](adaptation-workflow.md) 初始化并持续管理。 |
 
 平台标签统一为**无空格的「厂商-硬件类型」**，保留品牌规范大小写，GPU、NPU、TPU、CPU、PPU、MLU 等硬件缩写全部大写：
 
@@ -127,9 +127,9 @@
 
 「通用」模型表示共享实现没有限定具体模型，不把测试或 benchmark 示例当作适用模型穷举。模型专用代码按上游命名记录系列及可确认的具体模型，统一系列大小写和同一模型的写法。系列级条目及版本范围在 `applicability_notes.models` 保留已知边界。共享算子按其实际通用性判断，不能因只用某个模型验证就限缩适用范围。CI、文档、构建等也按其针对的设备和模型记录；这些标签不改变维护类 `category`。
 
-状态表示适配决策、进度及结果。新条目先根据算子改动、kernel 调优及 Ascend 落地所需算子改动判断是否暂缓追踪，其余按类别和模型范围初始化。完整状态定义、初始化规则、管理字段及迁移要求见 [适配工作流](adaptation-workflow.md)。v2 和 v3 每个 PR 另填 `status_reason`、`status_updated_at`、`owner`、`adaptation_prs`、`blockers`、`status_history`，实际填写真实管理动作时间。复跑保留已有管理进度。
+状态表示适配决策、进度及结果。新条目先根据算子改动、kernel 调优及 Ascend 落地所需算子改动判断是否暂缓追踪，其余按类别和模型范围初始化。完整状态定义、初始化规则、管理字段及迁移要求见 [适配工作流](adaptation-workflow.md)。v2 至 v4 每个 PR 另填 `status_reason`、`status_updated_at`、`owner`、`adaptation_prs`、`blockers`、`status_history`，实际填写真实管理动作时间。复跑保留已有管理进度。
 
-顶层同时写入 `pr_applicability_schema.version: 2` 和 `pr_status_schema.version: 3`，记录平台枚举、模型范围定义及状态初始化规则。适用范围 v1 的旧归档继续接受原有平面模型标签。可沿用现有归档中的 `scope`、`general_platform`、`general_models`、`platform_naming`、`pure_model_side`、`model_scope` 等说明字段。
+顶层同时写入 `pr_applicability_schema.version: 2` 和 `pr_status_schema.version: 4`，记录平台枚举、模型范围定义及状态初始化规则。适用范围 v1 的旧归档继续接受原有平面模型标签。可沿用现有归档中的 `scope`、`general_platform`、`general_models`、`platform_naming`、`pure_model_side`、`model_scope` 等说明字段。
 
 生成脚本在出现任一适用范围/状态字段或上述任一契约时，要求两份版本契约及全部 PR 元数据完整，校验平台枚举、分类、范围证据及对应版本状态。v2 和 v3 校验状态、管理字段、历史一致性及完成状态证据。v1 继续按旧三状态及其优先规则兼容归档。更早完全没有这些扩展的旧归档也继续兼容。新报告完整填写这些字段。`status` 默认保存于 `analysis.json`，现有 Markdown 表格及统计继续按 PR 分类生成。
 

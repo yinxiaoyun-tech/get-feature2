@@ -46,8 +46,14 @@ LEGACY_PR_STATUSES = ("暂不追踪", "无法适配", "追踪中")
 WORKFLOW_PR_STATUSES_V2 = (
     "待评估", "待适配", "适配中", "验证中", "待合入", "已合入", "已覆盖", "暂不追踪", "不适配",
 )
-PR_STATUSES = (*WORKFLOW_PR_STATUSES_V2, "暂缓追踪")
-STATUS_VALUES_BY_VERSION = {1: LEGACY_PR_STATUSES, 2: WORKFLOW_PR_STATUSES_V2, 3: PR_STATUSES}
+WORKFLOW_PR_STATUSES_V3 = (*WORKFLOW_PR_STATUSES_V2, "暂缓追踪")
+PR_STATUSES = ("待评估", "评估中", *WORKFLOW_PR_STATUSES_V3[1:])
+STATUS_VALUES_BY_VERSION = {
+    1: LEGACY_PR_STATUSES,
+    2: WORKFLOW_PR_STATUSES_V2,
+    3: WORKFLOW_PR_STATUSES_V3,
+    4: PR_STATUSES,
+}
 TRACKED_MODEL_FAMILIES = ("DeepSeek", "Qwen", "GLM", "Kimi", "MiniMax")
 MODEL_SCOPE_VALUES = ("通用", "待确认")
 
@@ -116,13 +122,13 @@ def validate_feature_types(row, key, strict):
         evidence_links(implementation.get("evidence"))
 
 
-def default_pr_status(row, model_families=TRACKED_MODEL_FAMILIES, status_version=3, *, applicability_version=2):
+def default_pr_status(row, model_families=TRACKED_MODEL_FAMILIES, status_version=4, *, applicability_version=2):
     adaptation = row.get("adaptation", {})
     if status_version == 1 and isinstance(adaptation, dict) and str(
         adaptation.get("grade", "")
     ).startswith("无法适配"):
         return "无法适配"
-    if status_version == 3:
+    if status_version >= 3:
         review = row.get("adaptation_priority", {}).get("review", {})
         if row.get("operator_implementations") or review.get("operator_change"):
             return "暂缓追踪"
