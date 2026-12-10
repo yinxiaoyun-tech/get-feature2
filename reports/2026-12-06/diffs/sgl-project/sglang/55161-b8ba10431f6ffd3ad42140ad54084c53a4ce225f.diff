@@ -1,0 +1,1108 @@
+diff --git a/docs/docs/sglang-diffusion/parallelism.mdx b/docs/docs/sglang-diffusion/parallelism.mdx
+index 5bafa86fe847..b1150424bc27 100644
+--- a/docs/docs/sglang-diffusion/parallelism.mdx
++++ b/docs/docs/sglang-diffusion/parallelism.mdx
+@@ -160,6 +160,20 @@ identical to the BF16 exchange. On two RTX PRO 6000 GPUs over PCIe, one Wan2.1
+ dense Ulysses path (no replicated tokens, masks or ring). A backend offers its
+ format through `AttentionImpl.ulysses_qkv_format`.
+ 
++A request can also carry both all-to-alls of dense 16-bit attention in FP8
++with `ulysses_comm_quantization="fp8"`. Each (token, head) row of Q, K, V and
++the attention output travels as E4M3 with one FP32 scale (its maximum / 448),
++52% of the BF16 bytes for head_dim 128, and attention runs on the dequantized
++operands. This changes the output, so it is an explicit opt-in that
++`quality="exact"` rejects; it pays off where the exchange is slow, on PCIe
++groups and across nodes, and costs time on NVLink, where it also gives up the
++pipelined exchange. It applies to the dense Ulysses path; a backend that takes
++the exchange in its own format keeps that format.
++
++On two RTX PRO 6000 GPUs over PCIe, one Wan2.1 14B 480p attention layer on
++cuDNN SDPA took 40 ms instead of 52 ms; with NCCL sent over TCP loopback as a
++stand-in for an Ethernet link between nodes, 137 ms instead of 238 ms.
++
+ Independently of the transport, the default path already packs the three
+ Q/K/V input exchanges into one destination-major collective. A handful of
+ models (e.g. LTX-2) instead opt into `enable_packed_qkv_input_a2a`, which
+diff --git a/docs/docs/sglang-diffusion/performance-optimization.mdx b/docs/docs/sglang-diffusion/performance-optimization.mdx
+index 3801eab50107..40dd8bc1f8a8 100644
+--- a/docs/docs/sglang-diffusion/performance-optimization.mdx
++++ b/docs/docs/sglang-diffusion/performance-optimization.mdx
+@@ -312,6 +312,11 @@ These techniques can change the denoising path, numerical representation, or gen
+       <td style={{padding: "9px 12px"}}>A <code>quality="high"</code> request keeps chosen steps on 16-bit attention or GEMMs and runs the rest quantized.</td>
+       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/attention_backends#per-step-precision">Per-step precision</a></td>
+     </tr>
++    <tr>
++      <td style={{padding: "9px 12px", fontWeight: 500}}>FP8 Ulysses exchange</td>
++      <td style={{padding: "9px 12px"}}>Carries the Ulysses all-to-alls of 16-bit attention in E4M3 (<code>ulysses_comm_quantization="fp8"</code>); pays off on PCIe and between nodes.</td>
++      <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/parallelism#the-ulysses-transport">The Ulysses transport</a></td>
++    </tr>
+   </tbody>
+ </table>
+ 
+diff --git a/python/sglang/kernels/ops/quantization/__init__.py b/python/sglang/kernels/ops/quantization/__init__.py
+index eaaf05b45a3b..b7cf0b5193c7 100644
+--- a/python/sglang/kernels/ops/quantization/__init__.py
++++ b/python/sglang/kernels/ops/quantization/__init__.py
+@@ -240,3 +240,15 @@ def sgl_per_token_group_quant_8bit(
+         ),
+     )
+ )
++# E4M3 rows with one FP32 scale per (token, head), grouped by rank for a Ulysses
++# all-to-all (multimodal_gen's FP8 exchange).
++for _fn in ("quantize_records", "dequantize_records"):
++    register_kernel(
++        KernelSpec(
++            op=f"quantization.ulysses_fp8_{_fn}",
++            backend=KernelBackend.TRITON,
++            target=f"sglang.kernels.ops.quantization.ulysses_fp8:{_fn}",
++            capabilities=CUDA_ONLY,
++        )
++    )
++del _fn
+diff --git a/python/sglang/kernels/ops/quantization/ulysses_fp8.py b/python/sglang/kernels/ops/quantization/ulysses_fp8.py
+new file mode 100644
+index 000000000000..f0514b17aee2
+--- /dev/null
++++ b/python/sglang/kernels/ops/quantization/ulysses_fp8.py
+@@ -0,0 +1,277 @@
++# SPDX-License-Identifier: Apache-2.0
++"""FP8 records for a Ulysses all-to-all: E4M3 rows with one FP32 scale each.
++
++Each (token, head) row of up to three [B, S, H, D] tensors is quantized with
++scale = amax / 448 (1 for an all-zero row) into a record of N * D E4M3 bytes
++followed by N FP32 scales. quantize_records() writes the records grouped by the
++rank they go to, split by head (the input exchange, records
++[world, B, S, H / world]) or by token (the output exchange, records
++[world, B, S / world, H]). dequantize_records() reads records back into BF16 or
++FP16 tensors, gathering the heads or tokens the same split scattered.
++
++Coverage: CUDA (E4M3FN) via Triton; D a multiple of 4 up to 256; the feature
++dimension contiguous. Ulysses exchange layouts only, not a general quantizer.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++SPLIT_NONE = 0
++SPLIT_HEADS = 1
++SPLIT_TOKENS = 2
++FP8_MAX = tl.constexpr(448.0)
++
++
++@triton.jit
++def _record_index(b, t, h, batch, tokens, heads, world, SPLIT: tl.constexpr):
++    """Record of (b, t, h) on the tensor side [batch, tokens, heads]."""
++    if SPLIT == 1:
++        local_heads = heads // world
++        rank = h // local_heads
++        return ((rank * batch + b) * tokens + t) * local_heads + h % local_heads
++    elif SPLIT == 2:
++        local_tokens = tokens // world
++        rank = t // local_tokens
++        return ((rank * batch + b) * local_tokens + t % local_tokens) * heads + h
++    else:
++        return (b * tokens + t) * heads + h
++
++
++@triton.jit
++def _quantize_one(
++    x,
++    payload,
++    scales,
++    source,
++    record,
++    columns,
++    rows,
++    mask,
++    operand: tl.constexpr,
++    N: tl.constexpr,
++    D: tl.constexpr,
++):
++    tile = tl.load(x + source[:, None] + columns[None, :], mask=mask, other=0.0)
++    tile = tile.to(tl.float32)
++    amax = tl.max(tl.abs(tile), axis=1)
++    scale = tl.where(amax > 0.0, amax / FP8_MAX, 1.0)
++    quantized = tl.clamp(tile / scale[:, None], -FP8_MAX, FP8_MAX)
++    record_bytes: tl.constexpr = N * (D + 4)
++    tl.store(
++        payload + record[:, None] * record_bytes + operand * D + columns[None, :],
++        quantized.to(tl.float8e4nv),
++        mask=mask,
++    )
++    tl.store(
++        scales + record * (record_bytes // 4) + (N * D) // 4 + operand,
++        scale,
++        mask=rows,
++    )
++
++
++@triton.jit
++def _quantize_records(
++    x0,
++    x1,
++    x2,
++    payload,
++    scales,
++    batch,
++    tokens,
++    heads,
++    world,
++    stride_b,
++    stride_t,
++    stride_h,
++    N: tl.constexpr,
++    D: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++    BLOCK: tl.constexpr,
++    SPLIT: tl.constexpr,
++):
++    t = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    h = tl.program_id(1)
++    b = tl.program_id(2)
++    columns = tl.arange(0, BLOCK_D)
++    rows = t < tokens
++    mask = rows[:, None] & (columns < D)[None, :]
++    t64 = t.to(tl.int64)
++    record = _record_index(b, t64, h, batch, tokens, heads, world, SPLIT)
++    source = b.to(tl.int64) * stride_b + t64 * stride_t + h * stride_h
++    _quantize_one(x0, payload, scales, source, record, columns, rows, mask, 0, N, D)
++    if N > 1:
++        _quantize_one(x1, payload, scales, source, record, columns, rows, mask, 1, N, D)
++    if N > 2:
++        _quantize_one(x2, payload, scales, source, record, columns, rows, mask, 2, N, D)
++
++
++@triton.jit
++def _dequantize_one(
++    y,
++    payload,
++    scales,
++    target,
++    record,
++    columns,
++    rows,
++    mask,
++    operand: tl.constexpr,
++    N: tl.constexpr,
++    D: tl.constexpr,
++):
++    record_bytes: tl.constexpr = N * (D + 4)
++    quantized = tl.load(
++        payload + record[:, None] * record_bytes + operand * D + columns[None, :],
++        mask=mask,
++        other=0.0,
++    )
++    scale = tl.load(
++        scales + record * (record_bytes // 4) + (N * D) // 4 + operand,
++        mask=rows,
++        other=1.0,
++    )
++    value = quantized.to(tl.float32) * scale[:, None]
++    tl.store(
++        y + target[:, None] + columns[None, :],
++        value.to(y.dtype.element_ty),
++        mask=mask,
++    )
++
++
++@triton.jit
++def _dequantize_records(
++    y0,
++    y1,
++    y2,
++    payload,
++    scales,
++    batch,
++    tokens,
++    heads,
++    world,
++    N: tl.constexpr,
++    D: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++    BLOCK: tl.constexpr,
++    SPLIT: tl.constexpr,
++):
++    t = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    h = tl.program_id(1)
++    b = tl.program_id(2)
++    columns = tl.arange(0, BLOCK_D)
++    rows = t < tokens
++    mask = rows[:, None] & (columns < D)[None, :]
++    t64 = t.to(tl.int64)
++    record = _record_index(b, t64, h, batch, tokens, heads, world, SPLIT)
++    target = ((b.to(tl.int64) * tokens + t64) * heads + h) * D
++    _dequantize_one(y0, payload, scales, target, record, columns, rows, mask, 0, N, D)
++    if N > 1:
++        _dequantize_one(
++            y1, payload, scales, target, record, columns, rows, mask, 1, N, D
++        )
++    if N > 2:
++        _dequantize_one(
++            y2, payload, scales, target, record, columns, rows, mask, 2, N, D
++        )
++
++
++_BLOCK = 32
++
++
++def record_bytes(operands: int, head_dim: int) -> int:
++    """Bytes of one (token, head) record holding ``operands`` rows."""
++    return operands * (head_dim + 4)
++
++
++def _check_records(records: torch.Tensor, count: int, operands: int, head_dim: int):
++    if (
++        records.dtype != torch.uint8
++        or not records.is_contiguous()
++        or records.numel() != count * record_bytes(operands, head_dim)
++    ):
++        raise ValueError(
++            f"records must be contiguous uint8 holding {count} records of "
++            f"{record_bytes(operands, head_dim)} bytes"
++        )
++
++
++def quantize_records(
++    tensors: tuple[torch.Tensor, ...],
++    records: torch.Tensor,
++    world: int = 1,
++    split: int = SPLIT_NONE,
++) -> None:
++    """Write 1-3 [B, S, H, D] tensors with one stride set into ``records``.
++
++    SPLIT_HEADS orders the records [world, B, S, H / world], SPLIT_TOKENS
++    [world, B, S / world, H] and SPLIT_NONE [B, S, H].
++    """
++    first = tensors[0]
++    batch, tokens, heads, head_dim = first.shape
++    if not 1 <= len(tensors) <= 3 or any(
++        x.shape != first.shape or x.stride() != first.stride() for x in tensors
++    ):
++        raise ValueError("1-3 tensors of one shape and stride set")
++    if first.stride(-1) != 1 or head_dim % 4 or head_dim > 256:
++        raise ValueError("head_dim must be a contiguous multiple of 4 up to 256")
++    if (split == SPLIT_HEADS and heads % world) or (
++        split == SPLIT_TOKENS and tokens % world
++    ):
++        raise ValueError(f"the split dimension must divide by world={world}")
++    _check_records(records, batch * tokens * heads, len(tensors), head_dim)
++    padded = list(tensors) + [first] * (3 - len(tensors))
++    with torch.get_device_module(first.device).device(first.device):
++        _quantize_records[(triton.cdiv(tokens, _BLOCK), heads, batch)](
++            *padded,
++            records.view(torch.float8_e4m3fn),
++            records.view(torch.float32),
++            batch,
++            tokens,
++            heads,
++            world,
++            first.stride(0),
++            first.stride(1),
++            first.stride(2),
++            N=len(tensors),
++            D=head_dim,
++            BLOCK_D=triton.next_power_of_2(head_dim),
++            BLOCK=_BLOCK,
++            SPLIT=split,
++        )
++
++
++def dequantize_records(
++    records: torch.Tensor,
++    tensors: tuple[torch.Tensor, ...],
++    world: int = 1,
++    split: int = SPLIT_NONE,
++) -> None:
++    """Fill 1-3 contiguous [B, S, H, D] tensors from ``records``.
++
++    ``split`` names how the records are grouped by rank, as in
++    quantize_records(); (b, t, h) of the tensors reads its record from there.
++    """
++    first = tensors[0]
++    batch, tokens, heads, head_dim = first.shape
++    if not 1 <= len(tensors) <= 3 or any(
++        x.shape != first.shape or not x.is_contiguous() for x in tensors
++    ):
++        raise ValueError("1-3 contiguous tensors of one shape")
++    _check_records(records, batch * tokens * heads, len(tensors), head_dim)
++    padded = list(tensors) + [first] * (3 - len(tensors))
++    with torch.get_device_module(first.device).device(first.device):
++        _dequantize_records[(triton.cdiv(tokens, _BLOCK), heads, batch)](
++            *padded,
++            records.view(torch.float8_e4m3fn),
++            records.view(torch.float32),
++            batch,
++            tokens,
++            heads,
++            world,
++            N=len(tensors),
++            D=head_dim,
++            BLOCK_D=triton.next_power_of_2(head_dim),
++            BLOCK=_BLOCK,
++            SPLIT=split,
++        )
+diff --git a/python/sglang/multimodal_gen/configs/sample/sampling_params.py b/python/sglang/multimodal_gen/configs/sample/sampling_params.py
+index c62b8b3490fe..8115827f4135 100644
+--- a/python/sglang/multimodal_gen/configs/sample/sampling_params.py
++++ b/python/sglang/multimodal_gen/configs/sample/sampling_params.py
+@@ -524,6 +524,11 @@ class SamplingParams:
+     # takes the model's pipeline_config.high_quality_step_precision.
+     step_precision: dict[str, Any] | None = None
+ 
++    # "fp8": carry the Ulysses all-to-alls of dense 16-bit attention in E4M3,
++    # one FP32 scale per token and head (about half the bytes). An explicit
++    # lossy opt-in for PCIe and multi-node groups; not with quality="exact".
++    ulysses_comm_quantization: str | None = None
++
+     # Spectrum parameters
+     enable_spectrum: bool = False
+     spectrum_params: Any = None  # SpectrumParams
+@@ -821,6 +826,15 @@ def _validate(self):
+             raise ValueError(
+                 "step_precision changes precision per step and needs quality='high'"
+             )
++        if self.ulysses_comm_quantization not in (None, "fp8"):
++            raise ValueError(
++                "ulysses_comm_quantization must be None or 'fp8', got "
++                f"{self.ulysses_comm_quantization!r}"
++            )
++        if self.ulysses_comm_quantization is not None and self.quality == "exact":
++            raise ValueError(
++                "ulysses_comm_quantization is lossy and cannot run with quality='exact'"
++            )
+ 
+         # These are always required to be sane regardless of pipeline.
+         if (
+@@ -1344,6 +1358,11 @@ def add_argument(*name_or_flags, **kwargs):
+             "--step-precision",
+             type=json.loads,
+         )
++        add_argument(
++            "--ulysses-comm-quantization",
++            type=str,
++            choices=["fp8"],
++        )
+         add_argument(
+             "--enable-spectrum",
+             action="store_true",
+diff --git a/python/sglang/multimodal_gen/runtime/entrypoints/openai/image_api.py b/python/sglang/multimodal_gen/runtime/entrypoints/openai/image_api.py
+index 51e0114643f3..a8c505680d2a 100644
+--- a/python/sglang/multimodal_gen/runtime/entrypoints/openai/image_api.py
++++ b/python/sglang/multimodal_gen/runtime/entrypoints/openai/image_api.py
+@@ -311,6 +311,9 @@ async def generations(
+             ),
+             skip_softmax_params=request_extra_value(request, "skip_softmax_params"),
+             step_precision=request_extra_value(request, "step_precision"),
++            ulysses_comm_quantization=request_extra_value(
++                request, "ulysses_comm_quantization"
++            ),
+             quality=_runtime_sampling_quality(request.quality),
+             output_compression=request.output_compression,
+             output_quality=request.output_quality,
+diff --git a/python/sglang/multimodal_gen/runtime/entrypoints/openai/video_api.py b/python/sglang/multimodal_gen/runtime/entrypoints/openai/video_api.py
+index 0b5eae5a1596..b1f303cefafc 100644
+--- a/python/sglang/multimodal_gen/runtime/entrypoints/openai/video_api.py
++++ b/python/sglang/multimodal_gen/runtime/entrypoints/openai/video_api.py
+@@ -118,6 +118,7 @@ async def shutdown_video_jobs() -> None:
+     "quality",
+     "skip_softmax_params",
+     "step_precision",
++    "ulysses_comm_quantization",
+ )
+ 
+ 
+@@ -284,6 +285,9 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
+         ),
+         "skip_softmax_params": request_extra_value(request, "skip_softmax_params"),
+         "step_precision": request_extra_value(request, "step_precision"),
++        "ulysses_comm_quantization": request_extra_value(
++            request, "ulysses_comm_quantization"
++        ),
+         "enable_frame_interpolation": request.enable_frame_interpolation,
+         "frame_interpolation_exp": request.frame_interpolation_exp,
+         "frame_interpolation_scale": request.frame_interpolation_scale,
+diff --git a/python/sglang/multimodal_gen/runtime/layers/attention/backends/attention_backend.py b/python/sglang/multimodal_gen/runtime/layers/attention/backends/attention_backend.py
+index f7f10ff2f1fa..a3b72db291a4 100644
+--- a/python/sglang/multimodal_gen/runtime/layers/attention/backends/attention_backend.py
++++ b/python/sglang/multimodal_gen/runtime/layers/attention/backends/attention_backend.py
+@@ -126,6 +126,13 @@ def attend(self, received: torch.Tensor) -> torch.Tensor:
+         Returns the [B, S, H / world, D] output ``forward`` would return.
+         """
+ 
++    def exchange_output(self, output: torch.Tensor) -> torch.Tensor | None:
++        """Return ``attend``'s output to the sequence shards, [B, S / world, H, D].
++
++        None takes the BF16 output all-to-all.
++        """
++        return None
++
+ 
+ class AttentionImpl(ABC, Generic[T]):
+     @abstractmethod
+diff --git a/python/sglang/multimodal_gen/runtime/layers/attention/layer.py b/python/sglang/multimodal_gen/runtime/layers/attention/layer.py
+index 6b827399e8a0..8a692d9e1d96 100644
+--- a/python/sglang/multimodal_gen/runtime/layers/attention/layer.py
++++ b/python/sglang/multimodal_gen/runtime/layers/attention/layer.py
+@@ -43,6 +43,9 @@
+     get_ulysses_parallel_rank,
+     get_ulysses_parallel_world_size,
+ )
++
++# a module import: it imports this package back, so its names resolve at call time
++from sglang.multimodal_gen.runtime.layers.attention import ulysses_fp8_exchange
+ from sglang.multimodal_gen.runtime.layers.attention.autotune import (
+     install as install_attention_backend_autotune,
+ )
+@@ -1665,19 +1668,32 @@ def _forward_in_qkv_format(
+         """Dense Ulysses attention exchanged in the backend's own Q/K/V format.
+ 
+         The same bytes as the BF16 exchange (UlyssesQKVFormat's contract) with
+-        fewer of them on the wire; None when the backend offers no format.
++        fewer of them on the wire. A request that opted into FP8 exchanges
++        (``ulysses_comm_quantization="fp8"``) gets them for a 16-bit backend.
++        None when neither applies.
+         """
+         if (
+-            not envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT
+-            or torch.compiler.is_compiling()
++            torch.compiler.is_compiling()
+             or get_request_skip_softmax_params() is not None
+         ):
+             return None
++        qkv_format = None
+         # duck-typed impls that are not AttentionImpl subclasses offer no format
+         offer = getattr(self.attn_impl, "ulysses_qkv_format", None)
+-        if offer is None:
+-            return None
+-        qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
++        if envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT and offer is not None:
++            qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
++        world = get_ulysses_parallel_world_size()
++        if (
++            qkv_format is None
++            and ulysses_fp8_exchange.request_wants_fp8_exchange()
++            and ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, world)
++        ):
++            metadata = get_forward_context().attn_metadata
++            qkv_format = ulysses_fp8_exchange.Fp8ExchangeFormat(
++                lambda q, k, v: self.attn_impl.forward(q, k, v, metadata),
++                world,
++                q.shape[-1],
++            )
+         if qkv_format is None:
+             return None
+         return ulysses_attention_in_format(qkv_format, q, k, v)
+diff --git a/python/sglang/multimodal_gen/runtime/layers/attention/ulysses_fp8_exchange.py b/python/sglang/multimodal_gen/runtime/layers/attention/ulysses_fp8_exchange.py
+new file mode 100644
+index 000000000000..5a1c06ca8014
+--- /dev/null
++++ b/python/sglang/multimodal_gen/runtime/layers/attention/ulysses_fp8_exchange.py
+@@ -0,0 +1,107 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Ulysses exchanges in FP8 for 16-bit attention (lossy, opt-in per request).
++
++On PCIe and multi-node groups the two all-to-alls around dense Ulysses
++attention take a large share of the layer. Carried as E4M3 with one FP32 scale
++per (token, head) row, they move 52% of the 16-bit bytes at head_dim 128. The
++attention kernel still sees 16-bit operands, rounded through E4M3. Requests opt
++in with ``ulysses_comm_quantization="fp8"``.
++"""
++
++import torch
++
++from sglang.kernels.ops.quantization import ulysses_fp8
++from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
++    UlyssesQKVFormat,
++)
++from sglang.multimodal_gen.runtime.layers.usp import (
++    _a2a_staging_buffer,
++    _usp_all_to_all_single,
++)
++from sglang.multimodal_gen.runtime.managers.forward_context import (
++    get_forward_context_or_none,
++)
++from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
++
++logger = init_logger(__name__)
++
++
++def request_wants_fp8_exchange() -> bool:
++    """Whether the request of this forward pass asked for FP8 Ulysses exchanges."""
++    context = get_forward_context_or_none()
++    batch = None if context is None else context.forward_batch
++    sampling_params = getattr(batch, "sampling_params", None)
++    return getattr(sampling_params, "ulysses_comm_quantization", None) == "fp8"
++
++
++class Fp8ExchangeFormat(UlyssesQKVFormat):
++    """BF16/FP16 attention with both Ulysses exchanges carried in E4M3 (lossy).
++
++    Every (token, head) row of Q, K, V and the output travels as E4M3 with one
++    FP32 scale (amax / 448), about 52% of the 16-bit bytes; the attention
++    itself runs on the dequantized 16-bit operands.
++    """
++
++    def __init__(self, attend, world: int, head_dim: int) -> None:
++        logger.info_once("Ulysses exchanges carried in FP8 (ulysses_comm_quantization)")
++        self._attend = attend
++        self.world = world
++        self.record_bytes = ulysses_fp8.record_bytes(3, head_dim)
++
++    @staticmethod
++    def supports(q, k, v, world: int) -> bool:
++        """Whether these [B, S_local, H, D] shards can take this exchange."""
++        return (
++            q.is_cuda
++            and torch.version.hip is None
++            and q.dtype in (torch.bfloat16, torch.float16)
++            and q.shape == k.shape == v.shape
++            and q.dtype == k.dtype == v.dtype
++            and q.stride() == k.stride() == v.stride()
++            and q.stride(-1) == 1
++            and q.shape[2] % world == 0
++            and q.shape[3] % 4 == 0
++            and q.shape[3] <= 256
++            and not torch.cuda.is_current_stream_capturing()
++        )
++
++    def encode(self, q, k, v, out):
++        self._dtype = q.dtype
++        ulysses_fp8.quantize_records(
++            (q, k, v), out, world=self.world, split=ulysses_fp8.SPLIT_HEADS
++        )
++
++    def attend(self, received):
++        *shape, _ = received.shape
++        head_dim = self.record_bytes // 3 - 4
++        q, k, v = (
++            torch.empty((*shape, head_dim), dtype=self._dtype, device=received.device)
++            for _ in range(3)
++        )
++        ulysses_fp8.dequantize_records(received.reshape(-1), (q, k, v))
++        return self._attend(q, k, v)
++
++    def exchange_output(self, output):
++        batch, tokens, heads, head_dim = output.shape
++        rows = tokens // self.world
++        send = _a2a_staging_buffer(
++            "usp_fp8_output_src",
++            (self.world, batch * rows, heads, ulysses_fp8.record_bytes(1, head_dim)),
++            torch.uint8,
++            output.device,
++        )
++        ulysses_fp8.quantize_records(
++            (output.contiguous(),),
++            send,
++            world=self.world,
++            split=ulysses_fp8.SPLIT_TOKENS,
++        )
++        received = _usp_all_to_all_single(send, role="usp_fp8_output_recv")
++        result = output.new_empty((batch, rows, self.world * heads, head_dim))
++        ulysses_fp8.dequantize_records(
++            received.reshape(-1),
++            (result,),
++            world=self.world,
++            split=ulysses_fp8.SPLIT_HEADS,
++        )
++        return result
+diff --git a/python/sglang/multimodal_gen/runtime/layers/usp.py b/python/sglang/multimodal_gen/runtime/layers/usp.py
+index 9c2b9b9beac1..f17adf9c3ca8 100644
+--- a/python/sglang/multimodal_gen/runtime/layers/usp.py
++++ b/python/sglang/multimodal_gen/runtime/layers/usp.py
+@@ -538,7 +538,11 @@ def ulysses_attention_in_format(fmt, q, k, v) -> torch.Tensor:
+             .permute(1, 0, 2, 3, 4)
+             .reshape(batch, world * rows, *record)
+         )
+-    return _usp_output_all_to_all(fmt.attend(received), head_dim=2)
++    out = fmt.attend(received)
++    exchanged = fmt.exchange_output(out)
++    if exchanged is None:
++        exchanged = _usp_output_all_to_all(out, head_dim=2)
++    return exchanged
+ 
+ 
+ def ulysses_head_group_pipelined_attention(
+diff --git a/python/sglang/multimodal_gen/test/single_test_file/bench_usp_fp8_exchange.py b/python/sglang/multimodal_gen/test/single_test_file/bench_usp_fp8_exchange.py
+new file mode 100644
+index 000000000000..270e8163659b
+--- /dev/null
++++ b/python/sglang/multimodal_gen/test/single_test_file/bench_usp_fp8_exchange.py
+@@ -0,0 +1,98 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Time one dense Ulysses attention layer with BF16 and FP8 exchanges.
++
++Runs USPAttention on cuDNN SDPA at Wan shapes and reports the median layer time
++with the all-to-alls in BF16 and with ulysses_comm_quantization="fp8":
++
++    torchrun --standalone --nproc_per_node=2 \
++        python/sglang/multimodal_gen/test/single_test_file/bench_usp_fp8_exchange.py
++
++Add NCCL_P2P_DISABLE=1 NCCL_SHM_DISABLE=1 NCCL_NET=Socket NCCL_SOCKET_IFNAME=lo
++to send the exchanges over TCP loopback instead.
++"""
++
++import os
++import statistics
++
++import torch
++import torch.distributed as dist
++
++# (name, gathered sequence, heads)
++SHAPES = (
++    ("wan2.1-14b 720p 81f", 75600, 40),
++    ("wan2.1-14b 480p 81f", 32760, 40),
++    ("wan2.1-1.3b 480p 81f", 32760, 12),
++)
++WARMUP, ITERS = 3, 10
++
++
++def _time(attn, q, k, v, quantization) -> float:
++    from sglang.multimodal_gen.test.single_test_file.test_usp_fp8_exchange_2_gpu import (
++        _request,
++    )
++
++    with _request(quantization):
++        for _ in range(WARMUP):
++            attn.forward(q, k, v)
++        times = []
++        for _ in range(ITERS):
++            dist.barrier()
++            start = torch.cuda.Event(enable_timing=True)
++            end = torch.cuda.Event(enable_timing=True)
++            start.record()
++            attn.forward(q, k, v)
++            end.record()
++            end.synchronize()
++            times.append(start.elapsed_time(end))
++    return statistics.median(times)
++
++
++@torch.inference_mode()
++def main():
++    import sglang.multimodal_gen.runtime.layers.attention.layer as L
++    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
++        init_distributed_environment,
++        initialize_model_parallel,
++    )
++    from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
++        CudnnSDPAImpl,
++    )
++    from sglang.multimodal_gen.test.single_test_file.test_usp_fp8_exchange_2_gpu import (
++        _layer,
++    )
++
++    rank = int(os.environ["RANK"])
++    world = int(os.environ["WORLD_SIZE"])
++    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
++    init_distributed_environment(world_size=world, rank=rank, local_rank=rank)
++    initialize_model_parallel(
++        sequence_parallel_degree=world, ulysses_degree=world, ring_degree=1
++    )
++
++    for name, sequence, heads in SHAPES:
++        rows = sequence // world
++        attn = _layer(heads, 128)
++        attn.attn_impl = CudnnSDPAImpl(
++            num_heads=heads, head_size=128, causal=False, softmax_scale=128**-0.5
++        )
++        attn.backend = L.AttentionBackendEnum.TORCH_CUDNN_SDPA
++        qkv = torch.randn(
++            (1, rows, 3 * heads * 128), device="cuda", dtype=torch.bfloat16
++        )
++        q, k, v = (
++            qkv[..., i * heads * 128 : (i + 1) * heads * 128].view(1, rows, heads, 128)
++            for i in range(3)
++        )
++        bf16 = _time(attn, q, k, v, None)
++        fp8 = _time(attn, q, k, v, "fp8")
++        if rank == 0:
++            print(
++                f"{name:22s} U{world}: bf16 exchange {bf16:8.2f} ms, "
++                f"fp8 exchange {fp8:8.2f} ms ({fp8 / bf16 - 1:+.1%})",
++                flush=True,
++            )
++    dist.barrier()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/python/sglang/multimodal_gen/test/single_test_file/test_usp_fp8_exchange_2_gpu.py b/python/sglang/multimodal_gen/test/single_test_file/test_usp_fp8_exchange_2_gpu.py
+new file mode 100644
+index 000000000000..81fa1146f9de
+--- /dev/null
++++ b/python/sglang/multimodal_gen/test/single_test_file/test_usp_fp8_exchange_2_gpu.py
+@@ -0,0 +1,173 @@
++# SPDX-License-Identifier: Apache-2.0
++"""FP8 Ulysses exchanges for 16-bit attention, opted into per request.
++
++With ulysses_comm_quantization="fp8" USPAttention carries Q/K/V and the output
++through E4M3 records; the output must stay within E4M3 rounding of the BF16
++exchange. Without the field it must be the BF16 exchange's bytes. Needs two
++CUDA GPUs.
++
++    pytest -v python/sglang/multimodal_gen/test/single_test_file/test_usp_fp8_exchange_2_gpu.py
++"""
++
++from __future__ import annotations
++
++import os
++import subprocess
++import sys
++import unittest
++
++import torch
++
++from sglang.test.test_utils import CustomTestCase
++
++_WORLD = 2
++
++
++def _layer(heads: int, head_dim: int):
++    import sglang.multimodal_gen.runtime.layers.attention.layer as L
++    from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import SDPAImpl
++
++    scale = head_dim**-0.5
++    attn = L.USPAttention.__new__(L.USPAttention)
++    torch.nn.Module.__init__(attn)
++    attn.causal = False
++    attn.softmax_scale = scale
++    attn.attn_impl = SDPAImpl(
++        num_heads=heads, head_size=head_dim, causal=False, softmax_scale=scale
++    )
++    attn.skip_sequence_parallel = False
++    attn.enable_packed_qkv_input_a2a = False
++    attn.allow_cudnn_sdp = False
++    attn.capture_dense_attention = False
++    attn.backend = L.AttentionBackendEnum.TORCH_SDPA
++    attn.dtype = torch.bfloat16
++    attn.dropout_p = 0.0
++    attn.is_cross_attention = False
++    attn.sp_attention_mode = "ulysses"
++    attn.sp_attention_mode_is_auto = False
++    attn._pipeline_declined = set()
++    return attn
++
++
++def _request(quantization):
++    from types import SimpleNamespace
++
++    from sglang.multimodal_gen.runtime.managers.forward_context import (
++        set_forward_context,
++    )
++
++    batch = SimpleNamespace(
++        sampling_params=SimpleNamespace(
++            ulysses_comm_quantization=quantization, quality="lossless"
++        ),
++        extra={},
++    )
++    return set_forward_context(
++        current_timestep=0, attn_metadata=None, forward_batch=batch
++    )
++
++
++def _worker() -> int:
++    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
++        init_distributed_environment,
++        initialize_model_parallel,
++    )
++
++    rank = int(os.environ["RANK"])
++    world = int(os.environ["WORLD_SIZE"])
++    torch.cuda.set_device(rank)
++    init_distributed_environment(world_size=world, rank=rank, local_rank=rank)
++    initialize_model_parallel(
++        sequence_parallel_degree=world, ulysses_degree=world, ring_degree=1
++    )
++    import sglang.multimodal_gen.runtime.layers.attention.layer as L
++
++    taken = []
++    in_format = L.ulysses_attention_in_format
++
++    def counting(*args, **kwargs):
++        taken.append(True)
++        return in_format(*args, **kwargs)
++
++    L.ulysses_attention_in_format = counting
++
++    failures = []
++    device = torch.device(f"cuda:{rank}")
++    for batch, rows, heads, dim in ((1, 1024, 8, 128), (2, 333, 4, 64)):
++        attn = _layer(heads, dim)
++        generator = torch.Generator(device=device).manual_seed(rows)
++        q, k, v = (
++            torch.randn(
++                (batch, rows * world, heads, dim),
++                device=device,
++                dtype=torch.bfloat16,
++                generator=generator,
++            )[:, rank * rows : (rank + 1) * rows]
++            for _ in range(3)
++        )
++        with _request(None):
++            expected = attn.forward(q, k, v)
++        if taken:
++            failures.append("format path taken without the request field")
++        with _request("fp8"):
++            out = attn.forward(q, k, v)
++        if len(taken) != 1:
++            failures.append(f"B={batch} S={rows}: FP8 exchange not taken")
++        taken.clear()
++        error = (out.float() - expected.float()).pow(2).mean().sqrt()
++        relative = float(error / expected.float().pow(2).mean().sqrt())
++        cosine = float(
++            torch.nn.functional.cosine_similarity(
++                out.float().flatten(), expected.float().flatten(), dim=0
++            )
++        )
++        print(
++            f"rank{rank} B={batch} S={rows} H={heads} D={dim}: "
++            f"relative RMS {relative:.4f}, cosine {cosine:.6f}",
++            flush=True,
++        )
++        # E4M3 rounding of Q, K, V and the output: about 5% relative RMS on
++        # random normal inputs, the class of fp8_fa_sm120's per-call error.
++        if out.shape != expected.shape or relative > 0.08 or cosine < 0.998:
++            failures.append(f"B={batch} S={rows}: rms={relative} cos={cosine}")
++
++    for failure in failures:
++        print(f"FAILURE rank{rank}: {failure}", flush=True)
++    return 1 if failures else 0
++
++
++class TestUSPFp8Exchange(CustomTestCase):
++    def test_fp8_exchange_tracks_bf16(self):
++        if not torch.cuda.is_available() or torch.cuda.device_count() < _WORLD:
++            self.skipTest(f"needs {_WORLD} CUDA GPUs")
++        procs = []
++        for rank in range(_WORLD):
++            env = os.environ.copy()
++            env.update(
++                {
++                    "RANK": str(rank),
++                    "LOCAL_RANK": str(rank),
++                    "WORLD_SIZE": str(_WORLD),
++                    "MASTER_ADDR": "127.0.0.1",
++                    "MASTER_PORT": "29754",
++                }
++            )
++            procs.append(
++                subprocess.Popen(
++                    [sys.executable, __file__],
++                    env=env,
++                    stdout=subprocess.PIPE,
++                    stderr=subprocess.STDOUT,
++                    text=True,
++                )
++            )
++        outputs = [p.communicate(timeout=600)[0] for p in procs]
++        print("\n".join(outputs))
++        if any(p.returncode for p in procs):
++            self.fail("worker failed:\n" + "\n".join(outputs))
++
++
++if __name__ == "__main__":
++    if "RANK" in os.environ:
++        sys.exit(_worker())
++    unittest.main()
+diff --git a/python/sglang/multimodal_gen/test/unit/test_ulysses_fp8_exchange_request.py b/python/sglang/multimodal_gen/test/unit/test_ulysses_fp8_exchange_request.py
+new file mode 100644
+index 000000000000..b0336a35993b
+--- /dev/null
++++ b/python/sglang/multimodal_gen/test/unit/test_ulysses_fp8_exchange_request.py
+@@ -0,0 +1,39 @@
++# SPDX-License-Identifier: Apache-2.0
++"""ulysses_comm_quantization: validation and the per-request switch."""
++
++import unittest
++from types import SimpleNamespace
++
++from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
++from sglang.multimodal_gen.runtime.layers.attention.ulysses_fp8_exchange import (
++    request_wants_fp8_exchange,
++)
++from sglang.multimodal_gen.runtime.managers.forward_context import (
++    set_forward_context,
++)
++
++
++class TestUlyssesCommQuantization(unittest.TestCase):
++    def test_values(self):
++        SamplingParams(prompt="p")
++        SamplingParams(prompt="p", ulysses_comm_quantization="fp8")
++        SamplingParams(prompt="p", ulysses_comm_quantization="fp8", quality="high")
++        with self.assertRaises(ValueError):
++            SamplingParams(prompt="p", ulysses_comm_quantization="int8")
++        with self.assertRaises(ValueError):
++            SamplingParams(prompt="p", ulysses_comm_quantization="fp8", quality="exact")
++
++    def test_request_switch(self):
++        self.assertFalse(request_wants_fp8_exchange())
++        for value, wanted in ((None, False), ("fp8", True)):
++            batch = SimpleNamespace(
++                sampling_params=SimpleNamespace(ulysses_comm_quantization=value)
++            )
++            with set_forward_context(0, None, forward_batch=batch):
++                self.assertEqual(request_wants_fp8_exchange(), wanted)
++        with set_forward_context(0, None):
++            self.assertFalse(request_wants_fp8_exchange())
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/kernels/ops/quantization/test_ulysses_fp8.py b/test/registered/kernels/ops/quantization/test_ulysses_fp8.py
+new file mode 100644
+index 000000000000..23976c017d42
+--- /dev/null
++++ b/test/registered/kernels/ops/quantization/test_ulysses_fp8.py
+@@ -0,0 +1,149 @@
++# SPDX-License-Identifier: Apache-2.0
++"""E4M3 records for a Ulysses all-to-all: layout and rounding.
++
++Each row is quantized by the same arithmetic whatever rank it goes to, so the
++records split by head (or token), moved through a simulated all-to-all and read
++back must equal the rows quantized in place and moved by torch.
++"""
++
++import sys
++
++import pytest
++import torch
++
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
++
++if not torch.cuda.is_available() or torch.version.hip is not None:
++    pytest.skip("CUDA E4M3 records", allow_module_level=True)
++
++from sglang.kernels.ops.quantization.ulysses_fp8 import (  # noqa: E402
++    SPLIT_HEADS,
++    SPLIT_TOKENS,
++    dequantize_records,
++    quantize_records,
++    record_bytes,
++)
++
++
++def _round_trip(tensors):
++    """Quantize and read back each row in place (no split)."""
++    batch, tokens, heads, dim = tensors[0].shape
++    records = torch.empty(
++        batch * tokens * heads * record_bytes(len(tensors), dim),
++        dtype=torch.uint8,
++        device="cuda",
++    )
++    quantize_records(tuple(tensors), records)
++    outputs = tuple(
++        torch.empty_like(x, memory_format=torch.contiguous_format) for x in tensors
++    )
++    dequantize_records(records, outputs)
++    return outputs
++
++
++def _all_to_all(records, world):
++    """Rank p's block p of every rank's records, as a [world (source), ...] stack."""
++    return torch.stack([torch.stack([r[p] for r in records]) for p in range(world)])
++
++
++@pytest.mark.parametrize("world", [2, 4])
++@pytest.mark.parametrize("batch", [1, 2])
++@pytest.mark.parametrize("dim", [64, 72, 128])
++@torch.inference_mode()
++def test_input_exchange_layout(world, batch, dim):
++    torch.manual_seed(world * 100 + batch * 10 + dim)
++    tokens, heads = 37, 4 * world
++    full = torch.randn(batch, tokens * world, 3 * heads, dim, device="cuda").to(
++        torch.bfloat16
++    )
++    full[:, 3, 1] = 0  # an all-zero row
++    q, k, v = full.split(heads, dim=2)  # strided views, one stride set
++    shards = [
++        tuple(x[:, r * tokens : (r + 1) * tokens] for x in (q, k, v))
++        for r in range(world)
++    ]
++    local_heads = heads // world
++    size = record_bytes(3, dim)
++    sent = []
++    for shard in shards:
++        records = torch.empty(
++            (world, batch * tokens, local_heads, size), dtype=torch.uint8, device="cuda"
++        )
++        quantize_records(shard, records, world=world, split=SPLIT_HEADS)
++        sent.append(records)
++    received = _all_to_all(sent, world)  # [rank, source, B*S, Hl, R]
++    expected = _round_trip((q, k, v))
++    for rank in range(world):
++        gathered = (
++            received[rank]
++            .view(world, batch, tokens, local_heads, size)
++            .permute(1, 0, 2, 3, 4)
++            .reshape(-1)
++        )
++        outputs = tuple(
++            torch.empty(
++                (batch, world * tokens, local_heads, dim),
++                dtype=torch.bfloat16,
++                device="cuda",
++            )
++            for _ in range(3)
++        )
++        dequantize_records(gathered, outputs)
++        heads_of_rank = slice(rank * local_heads, (rank + 1) * local_heads)
++        for got, want in zip(outputs, expected):
++            assert torch.equal(got, want[:, :, heads_of_rank])
++
++
++@pytest.mark.parametrize("world", [2, 4])
++@pytest.mark.parametrize("batch", [1, 2])
++@torch.inference_mode()
++def test_output_exchange_layout(world, batch):
++    torch.manual_seed(world + batch)
++    tokens, local_heads, dim = 23, 3, 128
++    outputs = [
++        torch.randn(batch, tokens * world, local_heads, dim, device="cuda").to(
++            torch.float16
++        )
++        for _ in range(world)
++    ]
++    size = record_bytes(1, dim)
++    sent = []
++    for out in outputs:
++        records = torch.empty(
++            (world, batch * tokens, local_heads, size), dtype=torch.uint8, device="cuda"
++        )
++        quantize_records((out,), records, world=world, split=SPLIT_TOKENS)
++        sent.append(records)
++    received = _all_to_all(sent, world)
++    for rank in range(world):
++        result = torch.empty(
++            (batch, tokens, world * local_heads, dim),
++            dtype=torch.float16,
++            device="cuda",
++        )
++        dequantize_records(
++            received[rank].reshape(-1), (result,), world=world, split=SPLIT_HEADS
++        )
++        rows = slice(rank * tokens, (rank + 1) * tokens)
++        want = torch.cat([_round_trip((o,))[0][:, rows] for o in outputs], dim=2)
++        assert torch.equal(result, want)
++
++
++@torch.inference_mode()
++def test_rounding_error_is_one_e4m3_step():
++    torch.manual_seed(0)
++    x = torch.randn(1, 4096, 8, 128, device="cuda").to(torch.bfloat16)
++    x[0, 7] *= 1e-3  # rows of very different magnitude keep their own scale
++    (y,) = _round_trip((x,))
++    relative = (y.float() - x.float()).abs() / x.float().abs().amax(-1, keepdim=True)
++    # E4M3 keeps 3 mantissa bits: at most half a step of the row's largest binade
++    assert relative.max() <= 2**-4 + 2**-8
++    rms = (y.float() - x.float()).pow(2).mean().sqrt() / x.float().pow(2).mean().sqrt()
++    assert rms < 0.03, rms
++    assert torch.equal(_round_trip((torch.zeros_like(x),))[0], torch.zeros_like(x))
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))

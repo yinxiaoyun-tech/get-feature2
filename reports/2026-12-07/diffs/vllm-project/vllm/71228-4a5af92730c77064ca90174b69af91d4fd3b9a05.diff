@@ -1,0 +1,1044 @@
+diff --git a/docs/features/ec_cpu_connector.md b/docs/features/ec_cpu_connector.md
+index d529b34f5075e..c30a7b1f24aef 100644
+--- a/docs/features/ec_cpu_connector.md
++++ b/docs/features/ec_cpu_connector.md
+@@ -98,6 +98,19 @@ vllm serve <model> --ec-transfer-config '{
+ - **Producer restart recovery**: the `XferAck` carries the producer's NIXL agent metadata, so a consumer can recover a READ against a restarted producer without a fresh handshake round-trip.
+ - **Timeouts**: consumer XferAck wait 2s; NIXL read 20s (then quarantined — not evicted — for up to 60s to let an unabortable DMA settle); the producer releases an unclaimed pinned grant after a 30s pin lease.
+ 
++A dedicated encoder-only `ECCPUConnector` P2P producer can reuse a ready CPU entry
++when the same encoding has been evicted from its GPU cache. It publishes the
++existing entry without running the encoder or copying the embedding back to the
++GPU. The producer pins the entry through descriptor construction unless saving
++another embedding needs the space. This includes saves from the GPU encoder
++cache. If the entry is evicted, the producer leaves the original media available
++for the consumer. Its row count still applies to UUID validation for outstanding
++requests that reused the entry. A remote READ is protected by its own grant.
++
++An encoder-cache reset invalidates existing CPU entries and releases publication
++pins. In-flight transfers retain their blocks until completion. A fresh
++encoding can be reused after its CPU save completes.
++
+ ## Configuration
+ 
+ EC transfer is configured via `--ec-transfer-config` (CLI) or the `ec_transfer_config` field of `VllmConfig` (`ECTransferConfig`, `vllm/config/ec_transfer.py`):
+diff --git a/tests/v1/core/test_scheduler.py b/tests/v1/core/test_scheduler.py
+index ea870037e5179..461012ea66d71 100644
+--- a/tests/v1/core/test_scheduler.py
++++ b/tests/v1/core/test_scheduler.py
+@@ -9536,6 +9536,623 @@ def save_completed(req):
+         connector.shutdown()
+ 
+ 
++def _make_ec_publication_scheduler(monkeypatch, cpu_blocks):
++    from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
++
++    monkeypatch.setenv("VLLM_EC_SIDE_CHANNEL_HOST", "127.0.0.1")
++    monkeypatch.setenv("VLLM_EC_SIDE_CHANNEL_PORT", "0")
++    data = Mock()
++    data.get_new_notifs.return_value = {}
++    data.region_in_use.return_value = False
++    monkeypatch.setattr(ECCPUScheduler, "_create_data_transport", lambda *_: data)
++    config = ECTransferConfig(
++        ec_connector="ECCPUConnector",
++        ec_role="ec_producer",
++        ec_connector_extra_config={
++            "ec_cpu_bytes": cpu_blocks * 8192,
++            "ec_enable_p2p": True,
++        },
++    )
++    config.mm_encoder_output_widths = {"image": 4096}
++    scheduler = create_scheduler(
++        model="llava-hf/llava-1.5-7b-hf",
++        use_ec_connector=config,
++        mm_encoder_only=True,
++    )
++    connector = scheduler.ec_connector
++    assert isinstance(connector, ECCPUConnector)
++    return scheduler, connector
++
++
++def _complete_ec_saves(connector, *hashes):
++    connector.update_connector_output(
++        ECConnectorOutput(
++            ec_connector_worker_meta=ECCPUWorkerMetadata(completed_saves=list(hashes))
++        )
++    )
++
++
++def _seed_ec_publication_entry(connector, request):
++    connector.update_state_after_alloc(request, 0)
++    metadata = connector.build_connector_meta(SchedulerOutput.make_empty())
++    mm_hash = request.mm_features[0].identifier
++    assert metadata.saves.keys() == {mm_hash}
++    _complete_ec_saves(connector, mm_hash)
++
++
++def test_ec_encoder_producer_rejects_cpu_embed_count_mismatch(monkeypatch):
++    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
++    matching = _create_mm_request_with_embedding_positions(
++        "matching", "reused-uuid", [True, False]
++    )
++    mismatched = _create_mm_request_with_embedding_positions(
++        "mismatched", "reused-uuid", [True, True]
++    )
++    try:
++        _seed_ec_publication_entry(connector, matching)
++        scheduler.add_request(matching)
++        scheduler.add_request(mismatched)
++        output = scheduler.schedule()
++        assert set(output.num_scheduled_tokens) == {matching.request_id}
++        assert not output.scheduled_encoder_inputs
++        assert not output.ec_connector_metadata.saves
++        assert mismatched.request_id in scheduler.encoder_cache_mismatch_reqs
++
++        outputs = scheduler.update_from_output(
++            output, make_empty_encoder_model_runner_output(output)
++        )
++        assert mismatched.status == RequestStatus.FINISHED_ERROR
++        results = {
++            result.request_id: result
++            for result in outputs[matching.client_index].outputs
++        }
++        assert results[mismatched.request_id].finish_reason == FinishReason.ERROR
++        assert not results[mismatched.request_id].ec_transfer_params
++        assert results[matching.request_id].ec_transfer_params["reused-uuid"][
++            "shape"
++        ] == [1, 4096]
++    finally:
++        connector.shutdown()
++
++
++def test_ec_encoder_producer_omits_descriptor_for_incompatible_cpu_entry(monkeypatch):
++    _, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
++    matching = _create_mm_request_with_embedding_positions(
++        "matching", "reused-uuid", [True, False]
++    )
++    mismatched = _create_mm_request_with_embedding_positions(
++        "mismatched", "reused-uuid", [True, True]
++    )
++    try:
++        _seed_ec_publication_entry(connector, matching)
++        _, params = connector.request_finished(mismatched)
++        descriptor = params["reused-uuid"]
++        assert descriptor["metadata"] == {}
++        assert not {"peer_host", "peer_port", "size_bytes", "shape"} & descriptor.keys()
++    finally:
++        connector.shutdown()
++
++
++@pytest.mark.parametrize("split_request", [False, True])
++def test_ec_encoder_producer_keeps_row_identity_after_pin_reclamation(
++    monkeypatch, split_request
++):
++    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
++    uuid = "reused"
++    if split_request:
++        scheduler.scheduler_config.long_prefill_token_threshold = 2
++        (old,) = create_requests(
++            num_requests=1,
++            num_tokens=4,
++            req_ids=["old"],
++            mm_hashes_list=[[uuid, uuid]],
++            mm_positions=[
++                [
++                    PlaceholderRange(
++                        offset=0, length=2, is_embed=torch.tensor([True, False])
++                    ),
++                    PlaceholderRange(offset=2, length=2),
++                ]
++            ],
++        )
++        incompatible = old
++    else:
++        old = _create_mm_request_with_embedding_positions("old", uuid, [True])
++        incompatible = _create_mm_request_with_embedding_positions(
++            "incompatible", uuid, [True, True]
++        )
++    cold = _create_mm_request_with_embedding_positions("cold", "cold", [True, True])
++    try:
++        _seed_ec_publication_entry(connector, old)
++        scheduler.add_request(old)
++        scheduler.add_request(cold)
++        first = scheduler.schedule()
++        assert first.scheduled_encoder_inputs == {"cold": [0]}
++        assert first.ec_connector_metadata.saves.keys() == {"cold"}
++        state = connector.connector_scheduler
++        assert state._cache.get(uuid) is None
++        assert not state._publication_pins
++        _complete_ec_saves(connector, "cold")
++
++        if not split_request:
++            scheduler.add_request(incompatible)
++        second = scheduler.schedule()
++        assert incompatible.request_id in scheduler.encoder_cache_mismatch_reqs
++        assert not second.scheduled_encoder_inputs
++        assert not second.ec_connector_metadata.saves
++        first_results = scheduler.update_from_output(
++            first, make_empty_encoder_model_runner_output(first)
++        )
++        second_results = scheduler.update_from_output(
++            second, make_empty_encoder_model_runner_output(second)
++        )
++        results = {
++            result.request_id: result
++            for outputs in (first_results, second_results)
++            for client in outputs.values()
++            for result in client.outputs
++        }
++        error = results[incompatible.request_id]
++        assert error.finish_reason == FinishReason.ERROR
++        assert not error.ec_transfer_params
++        if not split_request:
++            result = results[old.request_id]
++            assert "peer_host" not in result.ec_transfer_params[uuid]
++        assert not state._publication_rows
++    finally:
++        connector.shutdown()
++
++
++def test_ec_encoder_producer_rejected_lookup_does_not_change_eviction(monkeypatch):
++    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
++    seed, valid, gpu_only, cold = create_requests(
++        num_requests=4,
++        num_tokens=8,
++        mm_hashes_list=[["a"], ["b"], ["d"], ["c"]],
++        mm_positions=[[PlaceholderRange(offset=0, length=1)]] * 4,
++    )
++    (invalid,) = create_requests(
++        num_requests=1,
++        num_tokens=8,
++        req_ids=["invalid"],
++        mm_hashes_list=[["a", "d"]],
++        mm_positions=[
++            [PlaceholderRange(offset=0, length=1), PlaceholderRange(offset=1, length=2)]
++        ],
++    )
++    try:
++        _seed_ec_publication_entry(connector, seed)
++        _seed_ec_publication_entry(connector, valid)
++        scheduler.encoder_cache_manager.allocate(gpu_only, 0)
++        for request in (valid, invalid, cold):
++            scheduler.add_request(request)
++        output = scheduler.schedule()
++        assert invalid.request_id in scheduler.encoder_cache_mismatch_reqs
++        assert invalid.request_id not in output.num_scheduled_tokens
++        assert output.ec_connector_metadata.saves.keys() == {"c"}
++        state = connector.connector_scheduler
++        assert invalid.request_id not in state._publication_pins
++        assert state._cache.get("a") is None
++        outputs = scheduler.update_from_output(
++            output, make_empty_encoder_model_runner_output(output)
++        )
++        results = {
++            result.request_id: result for result in outputs[valid.client_index].outputs
++        }
++        assert results[invalid.request_id].finish_reason == FinishReason.ERROR
++        assert results[valid.request_id].ec_transfer_params["b"]["peer_port"] > 0
++        assert not state._publication_pins
++        assert not state._publication_rows
++    finally:
++        connector.shutdown()
++
++
++def test_ec_encoder_producer_reclaims_one_sufficient_publication_pin(monkeypatch):
++    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=3)
++    small = _create_mm_request_with_embedding_positions("small", "small", [True])
++    large = _create_mm_request_with_embedding_positions("large", "large", [True, True])
++    cold = _create_mm_request_with_embedding_positions("cold", "cold", [True, True])
++    try:
++        _seed_ec_publication_entry(connector, small)
++        _seed_ec_publication_entry(connector, large)
++        for request in (small, large, cold):
++            scheduler.add_request(request)
++        output = scheduler.schedule()
++        assert output.ec_connector_metadata.saves.keys() == {"cold"}
++        state = connector.connector_scheduler
++        assert state._publication_pins == {"small": {"small"}}
++        outputs = scheduler.update_from_output(
++            output, make_empty_encoder_model_runner_output(output)
++        )
++        results = {
++            result.request_id: result for result in outputs[small.client_index].outputs
++        }
++        assert results["small"].ec_transfer_params["small"]["peer_port"] > 0
++        assert "peer_port" not in results["large"].ec_transfer_params["large"]
++        assert not state._publication_pins
++    finally:
++        connector.shutdown()
++
++
++def test_ec_encoder_producer_waiting_retry_does_not_pin_until_admitted(monkeypatch):
++    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=1)
++    request = _create_mm_request_with_embedding_positions("waiting", "cached", [True])
++    try:
++        _seed_ec_publication_entry(connector, request)
++        scheduler.add_request(request)
++        state = connector.connector_scheduler
++        with monkeypatch.context() as admission:
++            admission.setattr(
++                scheduler.kv_cache_manager, "allocate_slots", lambda *a, **kw: None
++            )
++            for _ in range(2):
++                assert not scheduler.schedule().num_scheduled_tokens
++                assert not state._publication_pins
++                assert not state._publication_rows
++        output = scheduler.schedule()
++        assert output.num_scheduled_tokens.keys() == {"waiting"}
++        assert state._publication_pins == {"waiting": {"cached"}}
++        scheduler.finish_requests("waiting", RequestStatus.FINISHED_ABORTED)
++        assert not state._publication_pins
++        assert not state._publication_rows
++    finally:
++        connector.shutdown()
++
++
++@pytest.mark.parametrize(
++    "outcome", ["publish", "abort", "reset", "reset-with-pin", "reset-with-pin-publish"]
++)
++def test_ec_encoder_producer_reuses_ready_cpu_entry(monkeypatch, outcome):
++    """A ready producer CPU hit needs no runner-cache entry or transfer to HBM."""
++    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=1)
++    cached, repeat, cold, fresh = create_requests(
++        num_requests=4,
++        num_tokens=8,
++        mm_hashes_list=[["cached"], ["cached"], ["cold"], ["cached"]],
++        mm_positions=[[PlaceholderRange(offset=0, length=1)]] * 4,
++    )
++    try:
++        _seed_ec_publication_entry(connector, cached)
++        if outcome == "reset":
++            scheduler.reset_encoder_cache()
++        scheduler.add_request(repeat)
++        output = scheduler.schedule()
++        metadata = output.ec_connector_metadata
++        assert isinstance(metadata, ECCPUConnectorMetadata)
++        assert metadata.loads == {}
++        if outcome == "reset":
++            assert output.scheduled_encoder_inputs == {repeat.request_id: [0]}
++            assert metadata.saves.keys() == {"cached"}
++            _complete_ec_saves(connector, "cached")
++            scheduler.update_from_output(
++                output, make_empty_encoder_model_runner_output(output)
++            )
++            assert repeat.is_finished()
++            # Simulate GPU eviction while retaining the newly saved CPU entry.
++            scheduler.encoder_cache_manager.reset()
++            scheduler.add_request(fresh)
++            output = scheduler.schedule()
++            assert output.scheduled_encoder_inputs == {}
++            metadata = output.ec_connector_metadata
++            assert isinstance(metadata, ECCPUConnectorMetadata)
++            assert not metadata.saves and not metadata.loads
++            return
++
++        assert metadata.saves == {}
++
++        assert output.scheduled_encoder_inputs == {}
++        assert (
++            scheduler.encoder_cache_manager.get_cached_num_encoder_embeds(repeat, 0)
++            is None
++        )
++        # The ordinary cache allocator cannot evict a live publication pin.
++        cache = connector.connector_scheduler._cache
++        assert cache.alloc("cold", 1) is None
++        if outcome.startswith("reset-with-pin"):
++            scheduler.reset_encoder_cache()
++            assert cache.get("cached") is None
++            assert connector.get_cache_publication_rows(cached, 0) is None
++        if outcome in ("abort", "reset-with-pin"):
++            scheduler.finish_requests(repeat.request_id, RequestStatus.FINISHED_ABORTED)
++        else:
++            outputs = scheduler.update_from_output(
++                output, make_empty_encoder_model_runner_output(output)
++            )
++            assert repeat.is_finished()
++            [result] = outputs[repeat.client_index].outputs
++            assert result.ec_transfer_params is not None
++            descriptor = result.ec_transfer_params["cached"]
++            if outcome == "reset-with-pin-publish":
++                assert not {"peer_host", "peer_port", "size_bytes"} & descriptor.keys()
++                assert descriptor["metadata"] == {}
++                assert cache.get("cached") is None
++            else:
++                assert descriptor["size_bytes"] == 8192
++                assert descriptor["peer_port"] > 0
++
++        connector.update_state_after_alloc(cold, 0)
++        assert (
++            "cold" in connector.build_connector_meta(SchedulerOutput.make_empty()).saves
++        )
++    finally:
++        connector.shutdown()
++
++
++@pytest.mark.parametrize(
++    "read_held", [False, True], ids=["publication-only", "read-held"]
++)
++def test_ec_encoder_producer_saves_same_uuid_before_reset_request_finishes(
++    monkeypatch, read_held
++):
++    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
++    old, fresh = create_requests(
++        num_requests=2,
++        num_tokens=8,
++        mm_hashes_list=[["cached"], ["cached"]],
++        mm_positions=[[PlaceholderRange(offset=0, length=1)]] * 2,
++    )
++    try:
++        _seed_ec_publication_entry(connector, old)
++        cache = connector.connector_scheduler._cache
++        if read_held:
++            entry = cache.pin_if_ready("cached")
++            assert entry is not None and entry.ready
++        scheduler.add_request(old)
++        old_output = scheduler.schedule()
++        assert not old_output.scheduled_encoder_inputs
++        assert not old.is_finished()
++
++        scheduler.reset_encoder_cache()
++        assert not connector.connector_scheduler._publication_rows
++        scheduler.add_request(fresh)
++        fresh_output = scheduler.schedule()
++        assert fresh_output.scheduled_encoder_inputs == {fresh.request_id: [0]}
++        assert fresh_output.ec_connector_metadata.saves.keys() == (
++            set() if read_held else {"cached"}
++        )
++        assert not old.is_finished()
++
++        if read_held:
++            assert cache.get("cached") is entry and entry.stale
++            cache.unpin("cached")
++            assert cache.get("cached") is None
++        else:
++            _complete_ec_saves(connector, "cached")
++        scheduler.update_from_output(
++            old_output, make_empty_encoder_model_runner_output(old_output)
++        )
++        assert old.is_finished()
++        if not read_held:
++            entry = cache.get("cached")
++            assert entry is not None and entry.evictable
++        scheduler.update_from_output(
++            fresh_output, make_empty_encoder_model_runner_output(fresh_output)
++        )
++        assert fresh.is_finished()
++    finally:
++        connector.shutdown()
++
++
++def test_ec_encoder_producer_shared_cpu_entry_survives_peer_abort(monkeypatch):
++    """One pin per request protects a shared entry until the last descriptor."""
++    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=1)
++    aborted, survivor = create_requests(
++        num_requests=2,
++        num_tokens=8,
++        mm_hashes_list=[["cached"], ["cached", "cached"]],
++        mm_positions=[
++            [PlaceholderRange(offset=0, length=1)],
++            [PlaceholderRange(offset=i, length=1) for i in range(2)],
++        ],
++    )
++    try:
++        _seed_ec_publication_entry(connector, aborted)
++        scheduler.add_request(aborted)
++        scheduler.add_request(survivor)
++        output = scheduler.schedule()
++        assert output.scheduled_encoder_inputs == {}
++        assert set(output.num_scheduled_tokens) == {
++            aborted.request_id,
++            survivor.request_id,
++        }
++        scheduler.finish_requests(aborted.request_id, RequestStatus.FINISHED_ABORTED)
++
++        cache = connector.connector_scheduler._cache
++        assert cache.alloc("cold", 1) is None
++        outputs = scheduler.update_from_output(
++            output, make_empty_encoder_model_runner_output(output)
++        )
++        [result] = outputs[survivor.client_index].outputs
++        assert survivor.is_finished()
++        assert result.ec_transfer_params is not None
++        assert result.ec_transfer_params["cached"]["peer_port"] > 0
++
++        # A redundant pin for the duplicate hash would prevent reclaiming it.
++        assert cache.alloc("cold", 1) is not None
++    finally:
++        connector.shutdown()
++
++
++def test_ec_encoder_producer_mixed_cpu_hits_under_pressure(monkeypatch):
++    """One cold item fits per step while the ready CPU hit stays publishable."""
++    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
++    scheduler.max_num_encoder_input_tokens = 1
++    (request,) = create_requests(
++        num_requests=1,
++        num_tokens=8,
++        mm_hashes_list=[["cached", "first", "second"]],
++        mm_positions=[[PlaceholderRange(offset=i, length=1) for i in range(3)]],
++    )
++    try:
++        _seed_ec_publication_entry(connector, request)
++        scheduler.add_request(request)
++        for idx, cold in enumerate(("first", "second"), start=1):
++            output = scheduler.schedule()
++            assert output.scheduled_encoder_inputs == {request.request_id: [idx]}
++            metadata = output.ec_connector_metadata
++            assert isinstance(metadata, ECCPUConnectorMetadata)
++            assert not metadata.loads
++            assert metadata.saves.keys() == {cold}
++            assert (
++                scheduler.encoder_cache_manager.get_cached_num_encoder_embeds(
++                    request, 0
++                )
++                is None
++            )
++            _complete_ec_saves(connector, cold)
++            outputs = scheduler.update_from_output(
++                output, make_empty_encoder_model_runner_output(output)
++            )
++            assert request.is_finished() == (idx == 2)
++
++        [result] = outputs[request.client_index].outputs
++        assert result.ec_transfer_params is not None
++        assert result.ec_transfer_params["cached"]["peer_port"] > 0
++        assert result.ec_transfer_params["second"]["peer_port"] > 0
++        assert "peer_port" not in result.ec_transfer_params["first"]
++
++        # A two-block allocation can reclaim the full CPU cache after completion.
++        (replacement,) = create_requests(
++            num_requests=1,
++            num_tokens=8,
++            mm_hashes_list=[["replacement"]],
++            mm_positions=[[PlaceholderRange(offset=0, length=2)]],
++        )
++        connector.update_state_after_alloc(replacement, 0)
++        assert (
++            len(
++                connector.build_connector_meta(SchedulerOutput.make_empty()).saves[
++                    "replacement"
++                ]
++            )
++            == 2
++        )
++    finally:
++        connector.shutdown()
++
++
++@pytest.mark.parametrize(
++    ("same_request", "num_hits", "read_held"),
++    [
++        (True, 1, False),
++        (False, 1, False),
++        (False, 1, True),
++        (False, 2, False),
++        (False, 2, True),
++    ],
++    ids=[
++        "same-request",
++        "separate-requests",
++        "read-held",
++        "shared",
++        "shared-read-held",
++    ],
++)
++def test_ec_encoder_producer_cold_save_can_displace_publication_pin(
++    monkeypatch, same_request, num_hits, read_held
++):
++    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
++    hit = PlaceholderRange(offset=0, length=1)
++    cold = PlaceholderRange(offset=1 if same_request else 0, length=2)
++    requests = create_requests(
++        num_requests=1 if same_request else num_hits + 1,
++        num_tokens=8,
++        mm_hashes_list=(
++            [["cached", "cold"]]
++            if same_request
++            else [["cached"]] * num_hits + [["cold"]]
++        ),
++        mm_positions=[[hit, cold]] if same_request else [[hit]] * num_hits + [[cold]],
++    )
++    try:
++        _seed_ec_publication_entry(connector, requests[0])
++        connector_scheduler = connector.connector_scheduler
++        cache = connector_scheduler._cache
++        if read_held:
++            cache.pin("cached")  # Model the independent NIXL READ grant.
++        for request in requests:
++            scheduler.add_request(request)
++        output = scheduler.schedule()
++        cold_index = 1 if same_request else 0
++        assert output.scheduled_encoder_inputs == {
++            requests[-1].request_id: [cold_index]
++        }
++        metadata = output.ec_connector_metadata
++        assert isinstance(metadata, ECCPUConnectorMetadata)
++        assert not metadata.loads
++        assert metadata.saves.keys() == (set() if read_held else {"cold"})
++        expected_pins = (
++            {request.request_id: {"cached"} for request in requests[:-1]}
++            if read_held
++            else {}
++        )
++        assert connector_scheduler._publication_pins == expected_pins
++        if not read_held:
++            _complete_ec_saves(connector, "cold")
++        outputs = scheduler.update_from_output(
++            output, make_empty_encoder_model_runner_output(output)
++        )
++        results = {
++            result.request_id: result.ec_transfer_params
++            for result in outputs[requests[0].client_index].outputs
++        }
++        cold_params = results[requests[-1].request_id]
++        assert cold_params is not None
++        for request in requests[:num_hits]:
++            hit_params = results[request.request_id]
++            assert hit_params is not None
++            assert ("peer_port" in hit_params["cached"]) == read_held
++        assert not connector_scheduler._publication_pins
++        if read_held:
++            assert "peer_port" not in cold_params["cold"]
++            assert cache.alloc("probe", 2) is None
++            cache.unpin("cached")
++            assert cache.alloc("probe", 2) is not None
++        else:
++            assert cold_params["cold"]["size_bytes"] == 2 * 8192
++            assert cold_params["cold"]["peer_port"] > 0
++    finally:
++        connector.shutdown()
++
++
++def test_ec_encoder_producer_republish_can_displace_publication_pin(monkeypatch):
++    scheduler, connector = _make_ec_publication_scheduler(monkeypatch, cpu_blocks=2)
++    (request,) = create_requests(
++        num_requests=1,
++        num_tokens=8,
++        mm_hashes_list=[["cpu-only", "hbm-only"]],
++        mm_positions=[
++            [PlaceholderRange(offset=0, length=1), PlaceholderRange(offset=1, length=2)]
++        ],
++    )
++    try:
++        _seed_ec_publication_entry(connector, request)
++        manager = scheduler.encoder_cache_manager
++        manager.allocate(request, 1)
++        manager.free(request)
++        scheduler.add_request(request)
++
++        output = scheduler.schedule()
++        metadata = output.ec_connector_metadata
++        assert isinstance(metadata, ECCPUConnectorMetadata)
++        assert not metadata.loads
++        assert metadata.saves.keys() == {"hbm-only"}
++        assert len(metadata.saves["hbm-only"]) == 2
++
++        _complete_ec_saves(connector, "hbm-only")
++        outputs = scheduler.update_from_output(
++            output, make_empty_encoder_model_runner_output(output)
++        )
++        [result] = outputs[request.client_index].outputs
++        assert result.ec_transfer_params is not None
++        assert "peer_port" not in result.ec_transfer_params["cpu-only"]
++        assert result.ec_transfer_params["cpu-only"]["metadata"] == {}
++        assert result.ec_transfer_params["hbm-only"]["peer_port"] > 0
++        assert output.scheduled_encoder_inputs == {}
++    finally:
++        connector.shutdown()
++
++
+ @pytest.mark.parametrize("cpu_blocks", [1, 2])
+ def test_ec_republish_preserves_selected_cpu_load(cpu_blocks):
+     """A runner hit can only republish using space left after pinning loads."""
+diff --git a/vllm/distributed/ec_transfer/ec_connector/base.py b/vllm/distributed/ec_transfer/ec_connector/base.py
+index 484670f8d87b2..9581fa1ab3075 100644
+--- a/vllm/distributed/ec_transfer/ec_connector/base.py
++++ b/vllm/distributed/ec_transfer/ec_connector/base.py
+@@ -287,6 +287,21 @@ def has_cache_item(
+         """
+         pass
+ 
++    def get_cache_publication_rows(
++        self, request: "Request", input_id: int
++    ) -> int | None:
++        """Return the row count of a ready or incompatible publication entry.
++
++        This lookup does not acquire a pin. Return None when neither applies.
++        """
++        return None
++
++    def commit_cache_publication(
++        self, request: "Request", input_ids: list[int], start: int, end: int
++    ) -> None:
++        """Reserve publication entries used in the committed token range."""
++        return None
++
+     def ensure_cache_available(
+         self,
+         request: "Request",
+diff --git a/vllm/distributed/ec_transfer/ec_connector/cpu/connector.py b/vllm/distributed/ec_transfer/ec_connector/cpu/connector.py
+index 5218bb7be4487..28e738c0b92bb 100644
+--- a/vllm/distributed/ec_transfer/ec_connector/cpu/connector.py
++++ b/vllm/distributed/ec_transfer/ec_connector/cpu/connector.py
+@@ -106,6 +106,20 @@ def has_cache_item(self, identifier: str) -> bool:
+         assert self.connector_scheduler is not None
+         return self.connector_scheduler.has_cache_item(identifier)
+ 
++    def get_cache_publication_rows(
++        self, request: "Request", input_id: int
++    ) -> int | None:
++        assert self.connector_scheduler is not None
++        return self.connector_scheduler.get_cache_publication_rows(request, input_id)
++
++    def commit_cache_publication(
++        self, request: "Request", input_ids: list[int], start: int, end: int
++    ) -> None:
++        assert self.connector_scheduler is not None
++        self.connector_scheduler.commit_cache_publication(
++            request, input_ids, start, end
++        )
++
+     def ensure_cache_available(
+         self,
+         request: "Request",
+diff --git a/vllm/distributed/ec_transfer/ec_connector/cpu/scheduler/__init__.py b/vllm/distributed/ec_transfer/ec_connector/cpu/scheduler/__init__.py
+index df1b6f94db0c2..ada652d8320d0 100644
+--- a/vllm/distributed/ec_transfer/ec_connector/cpu/scheduler/__init__.py
++++ b/vllm/distributed/ec_transfer/ec_connector/cpu/scheduler/__init__.py
+@@ -8,6 +8,7 @@
+ """
+ 
+ import time
++from collections import Counter
+ from collections.abc import Callable
+ from typing import TYPE_CHECKING, Any
+ 
+@@ -108,6 +109,16 @@ def __init__(self, vllm_config: "VllmConfig") -> None:
+             if isinstance(raw_p2p, bool)
+             else str(raw_p2p).strip().lower() in ("true", "1", "yes")
+         )
++        self._publication_reuse_enabled = (
++            self._nixl_enabled
++            and self._is_producer
++            and not self._is_consumer
++            and vllm_config.is_mm_encoder_only
++            and ec_config.ec_connector == "ECCPUConnector"
++        )
++        self._publication_pins: dict[str, set[str]] = {}
++        # Row counts remain authoritative if save pressure revokes a pin.
++        self._publication_rows: dict[str, tuple[int, set[str]]] = {}
+         # NIXL fields default to None/empty so the gate-off path is untouched.
+         self._data: Any = None
+         # Set at teardown if the data transport may still write into the
+@@ -245,6 +256,49 @@ def has_cache_item(self, identifier: str) -> bool:
+         entry = self._cache.get(identifier)
+         return entry is not None and entry.ready
+ 
++    def get_cache_publication_rows(
++        self, request: "Request", input_id: int
++    ) -> int | None:
++        if not self._publication_reuse_enabled:
++            return None
++        feature = request.mm_features[input_id]
++        mm_hash = feature.identifier
++        requested_rows = feature.mm_position.get_num_embeds()
++        claim = self._publication_rows.get(mm_hash)
++        if claim is not None and claim[0] != requested_rows:
++            return claim[0]
++        entry = self._cache.get(mm_hash)
++        if entry is None or entry.stale or entry.shape is None:
++            return None
++        num_embeds = entry.shape[0]
++        if entry.ready or num_embeds != requested_rows:
++            return num_embeds
++        return None
++
++    def commit_cache_publication(
++        self, request: "Request", input_ids: list[int], start: int, end: int
++    ) -> None:
++        for input_id in input_ids:
++            feature = request.mm_features[input_id]
++            pos = feature.mm_position
++            first = max(0, start - pos.offset)
++            last = min(pos.length, end - pos.offset)
++            if first >= last:
++                continue
++            first_row, last_row = pos.get_embeds_indices_in_range(first, last)
++            if first_row == last_row:
++                continue
++            mm_hash = feature.identifier
++            claim = self._publication_rows.get(mm_hash)
++            if claim is None:
++                claim = (pos.get_num_embeds(), set())
++                self._publication_rows[mm_hash] = claim
++            claim[1].add(request.request_id)
++            pins = self._publication_pins.setdefault(request.request_id, set())
++            if mm_hash not in pins:
++                self._cache.pin(mm_hash)
++                pins.add(mm_hash)
++
+     def bind_encoder_cache_query(
+         self, query: Callable[["Request", int], int | None]
+     ) -> None:
+@@ -611,7 +665,22 @@ def _prepare_save(self, feature: "MultiModalFeatureSpec") -> None:
+                 feature.mm_position.get_num_embeds(),
+                 get_encoder_output_width(self._vllm_config, feature.modality),
+             )
+-            entry = self._cache.alloc(mm_hash, self._num_blocks(shape), shape)
++            n_blocks = self._num_blocks(shape)
++            entry = self._cache.alloc(mm_hash, n_blocks, shape)
++            if entry is None and self._publication_pins:
++                counts = Counter(
++                    key for pins in self._publication_pins.values() for key in pins
++                )
++                keys = self._cache.pins_to_release_for_allocation(n_blocks, counts)
++                if keys:
++                    # Saves take priority over unpublished descriptors.
++                    for req_id, pins in list(self._publication_pins.items()):
++                        for key in pins & keys:
++                            self._cache.unpin(key)
++                        pins.difference_update(keys)
++                        if not pins:
++                            del self._publication_pins[req_id]
++                    entry = self._cache.alloc(mm_hash, n_blocks, shape)
+             if entry is not None:
+                 self._pending_saves[mm_hash] = list(entry.block_ids)
+ 
+@@ -748,20 +817,38 @@ def request_finished(
+     ) -> tuple[bool, "dict[str, Any] | None"]:
+         for feature in request.mm_features:
+             self._deferred_since.pop((request.request_id, feature.identifier), None)
++            claim = self._publication_rows.get(feature.identifier)
++            if claim is not None:
++                claim[1].discard(request.request_id)
++                if not claim[1]:
++                    del self._publication_rows[feature.identifier]
+         if not (self._nixl_enabled and self._is_producer):
+             return False, None
+         if not request.mm_features:
+             return False, None
+ 
+-        items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
++        try:
++            return False, self._build_transfer_params(request)
++        finally:
++            for mm_hash in self._publication_pins.pop(request.request_id, ()):
++                self._cache.unpin(mm_hash)
+ 
+-        for feature in request.mm_features:
+-            mm_hash = feature.identifier
++    def _build_transfer_params(self, request: "Request") -> dict[str, Any]:
++        items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
++        for mm_hash, item in items.items():
+             entry = self._cache.get(mm_hash)
+-            if entry is None or entry.stale:
+-                # Keep the original media when the consumer cannot fetch
+-                # the encoding, including if a reset invalidated it.
+-                items[mm_hash]["metadata"] = {}
++            if (
++                entry is None
++                or entry.stale
++                or entry.shape is None
++                or any(
++                    entry.shape[0]
++                    != request.mm_features[i].mm_position.get_num_embeds()
++                    for i in item["item_indices"]
++                )
++            ):
++                # Keep the original media when the cached encoding is unusable.
++                item["metadata"] = {}
+                 logger.debug(
+                     "EC producer: mm_hash=%s unavailable at request_finished; "
+                     "announcing no metadata so the media is not rewritten away",
+@@ -774,9 +861,8 @@ def request_finished(
+             # A read arriving before the save lands is NACKed NACK_NOT_READY,
+             # which the consumer retries on a later step rather than treating
+             # as a miss.
+-            assert entry.shape is not None
+             size_bytes = len(entry.block_ids) * self._region.block_size_bytes
+-            items[mm_hash].update(
++            item.update(
+                 peer_host=self._peer_host,
+                 peer_port=self._peer_port,
+                 size_bytes=size_bytes,
+@@ -787,7 +873,7 @@ def request_finished(
+             request.request_id,
+             items,
+         )
+-        return False, items
++        return items
+ 
+     def reset(self) -> None:
+         """Stop serving encodings computed before a model weight update.
+@@ -796,9 +882,17 @@ def reset(self) -> None:
+         released, but are never served again (see `EmbeddingCache.reset`).
+         """
+         self._cache.reset()
++        # Publication pins have no in-flight copy to protect after invalidation.
++        for pins in self._publication_pins.values():
++            for mm_hash in pins:
++                self._cache.unpin(mm_hash)
++        self._publication_pins.clear()
++        self._publication_rows.clear()
+ 
+     def shutdown(self) -> None:
+         self._pending_saves.clear()
++        self._publication_pins.clear()
++        self._publication_rows.clear()
+         self._republish_candidates.clear()
+         self._pending_loads.clear()
+         self._load_acks.clear()
+diff --git a/vllm/distributed/ec_transfer/ec_connector/cpu/scheduler/embedding_cache.py b/vllm/distributed/ec_transfer/ec_connector/cpu/scheduler/embedding_cache.py
+index e96a4b6f76e16..747849bae12cf 100644
+--- a/vllm/distributed/ec_transfer/ec_connector/cpu/scheduler/embedding_cache.py
++++ b/vllm/distributed/ec_transfer/ec_connector/cpu/scheduler/embedding_cache.py
+@@ -152,6 +152,34 @@ def mark_ready(self, key: str) -> None:
+             if self._enable_events:
+                 self._events.append(ECStored([key], MEDIUM_CPU))
+ 
++    def pins_to_release_for_allocation(
++        self, n_blocks: int, releasable: dict[str, int]
++    ) -> set[str]:
++        """Find entries whose supplied pins can make a failed allocation fit."""
++        with self._lock:
++            needed = n_blocks - len(self._free_blocks) - self._evictable_block_count
++            eligible = [
++                (key, len(entry.block_ids))
++                for key, count in releasable.items()
++                if (entry := self._entries[key])._pin_count == count
++            ]
++            single = min(
++                ((key, size) for key, size in eligible if size >= needed),
++                key=lambda item: item[1],
++                default=None,
++            )
++            keys: set[str] = set()
++            reclaimed = 0
++            for key, size in eligible:
++                keys.add(key)
++                reclaimed += size
++                if reclaimed >= needed:
++                    # Prefer one victim when it also frees no more blocks.
++                    if single is not None and single[1] <= reclaimed:
++                        return {single[0]}
++                    return keys
++            return set()
++
+     def take_events(self) -> list[ECCacheEvent]:
+         """Take the cache events recorded since the last call."""
+         with self._lock:
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 9f3b8165e8e98..9d2c7d68b7acf 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -876,6 +876,9 @@ def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+             encoder_inputs_to_schedule = None
+             external_load_encoder_input: list[int] = []
+             duplicate_encoder_inputs: list[int] = []
++            publication_inputs: list[int] | None = (
++                [] if self.is_mm_encoder_only else None
++            )
+             evictions: list[tuple[str, int]] = []
+             new_encoder_compute_budget = encoder_compute_budget
+             if request.has_encoder_inputs:
+@@ -892,6 +895,7 @@ def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+                     num_new_tokens,
+                     encoder_compute_budget,
+                     shift_computed_tokens=self.num_prefill_lookahead,
++                    publication_inputs=publication_inputs,
+                 )
+ 
+             # Multi-module MTP: avoid ending a prefill chunk within
+@@ -1059,6 +1063,13 @@ def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+                 request.spec_token_ids = []
+ 
+             # Encoder-related.
++            if publication_inputs and self.ec_connector is not None:
++                self.ec_connector.commit_cache_publication(
++                    request,
++                    publication_inputs,
++                    request.num_computed_tokens,
++                    request.num_computed_tokens + num_new_tokens,
++                )
+             if encoder_inputs_to_schedule:
+                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
+                 if iteration_details is not None:
+@@ -1350,6 +1361,7 @@ def skip_request(from_queue: RequestQueue) -> None:
+                 encoder_inputs_to_schedule = None
+                 external_load_encoder_input = []
+                 duplicate_encoder_inputs = []
++                publication_inputs = [] if self.is_mm_encoder_only else None
+                 evictions = []
+                 new_encoder_compute_budget = encoder_compute_budget
+                 pad_spec_decode = False
+@@ -1477,6 +1489,7 @@ def skip_request(from_queue: RequestQueue) -> None:
+                             num_new_tokens,
+                             encoder_compute_budget,
+                             shift_computed_tokens=self.num_prefill_lookahead,
++                            publication_inputs=publication_inputs,
+                         )
+ 
+                     # Multi-module MTP: avoid ending a prefill chunk within
+@@ -1694,6 +1707,13 @@ def skip_request(from_queue: RequestQueue) -> None:
+                     self._inflight_prefills.add(request)
+                 self._unreserve_parked(request)
+                 # Encoder-related.
++                if publication_inputs and self.ec_connector is not None:
++                    self.ec_connector.commit_cache_publication(
++                        request,
++                        publication_inputs,
++                        num_computed_tokens,
++                        num_computed_tokens + num_new_tokens,
++                    )
+                 if encoder_inputs_to_schedule:
+                     scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
+                     if iteration_details is not None:
+@@ -2221,6 +2241,8 @@ def _plan_encoder_inputs(
+         num_new_tokens: int,
+         encoder_compute_budget: int,
+         shift_computed_tokens: int,
++        *,
++        publication_inputs: list[int] | None = None,
+     ) -> tuple[list[int], int, int, list[int], list[int], list[tuple[str, int]]]:
+         with self.encoder_cache_manager.plan_evictions() as evictions:
+             inputs = self._try_schedule_encoder_inputs(
+@@ -2230,6 +2252,7 @@ def _plan_encoder_inputs(
+                 encoder_compute_budget,
+                 shift_computed_tokens=shift_computed_tokens,
+                 pending_evictions=evictions,
++                publication_inputs=publication_inputs,
+             )
+         return (*inputs, evictions)
+ 
+@@ -2242,6 +2265,7 @@ def _try_schedule_encoder_inputs(
+         shift_computed_tokens: int = 0,
+         *,
+         pending_evictions: list[tuple[str, int]] | None = None,
++        publication_inputs: list[int] | None = None,
+     ) -> tuple[list[int], int, int, list[int], list[int]]:
+         """Determine which encoder inputs need to be scheduled in the current step,
+         and update `num_new_tokens` and encoder token budget accordingly.
+@@ -2397,6 +2421,23 @@ def _try_schedule_encoder_inputs(
+             if curr_embeds_start == curr_embeds_end:
+                 continue
+ 
++            if publication_inputs is not None and self.ec_connector is not None:
++                publication_num_embeds = self.ec_connector.get_cache_publication_rows(
++                    request, i
++                )
++                if publication_num_embeds is not None:
++                    if self._reject_on_encoder_cache_embed_mismatch(
++                        request,
++                        i,
++                        item_identifier,
++                        publication_num_embeds,
++                        num_encoder_embeds,
++                    ):
++                        return [], 0, encoder_compute_budget, [], []
++                    publication_inputs.append(i)
++                    mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
++                    continue
++
+             # Earlier allocations may evict a runner hit. If the connector
+             # still needs to fetch it, retry admission on the next step.
+             needs_readmission = (

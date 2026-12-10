@@ -1,0 +1,445 @@
+diff --git a/tests/v1/kv_connector/unit/utils.py b/tests/v1/kv_connector/unit/utils.py
+index 2ab614a751e37..cf7b7a1a8c655 100644
+--- a/tests/v1/kv_connector/unit/utils.py
++++ b/tests/v1/kv_connector/unit/utils.py
+@@ -5,6 +5,7 @@
+ from collections.abc import Callable, Sequence
+ from dataclasses import dataclass, replace
+ from itertools import count
++from pathlib import Path
+ from typing import TYPE_CHECKING, Any, Literal
+ from unittest.mock import MagicMock, Mock, patch
+ 
+@@ -34,6 +35,7 @@
+     KVConnectorMetadata,
+     KVConnectorRole,
+     KVConnectorWorkerMetadata,
++    SupportsHMA,
+ )
+ from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (  # noqa
+     ExampleConnector,
+@@ -43,6 +45,7 @@
+ from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+ from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+ from vllm.platforms import current_platform
++from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+ from vllm.utils.hashing import sha256
+ from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+@@ -64,6 +67,7 @@
+     MambaSpec,
+     ManagerConfig,
+     MultiComponentSpec,
++    group_kernel_blocks,
+ )
+ from vllm.v1.metrics.cache_hit_source import CacheHitSource
+ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+@@ -436,6 +440,99 @@ def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
+         return KVCacheAccess.EXPORTS_FD
+ 
+ 
++@dataclass
++class DeferredReadMetadata(KVConnectorMetadata):
++    snapshot_blocks: list[int]
++    reads_to_finish: list[int]
++    checks_page_zeroing: bool
++
++
++class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
++    """Test storage that reads released KV only when its blocks are reused."""
++
++    def __init__(self, vllm_config, role, kv_cache_config):
++        super().__init__(vllm_config, role, kv_cache_config)
++        assert kv_cache_config.needs_kv_cache_zeroing
++        self.group_id, group = next(
++            (i, group)
++            for i, group in enumerate(kv_cache_config.kv_cache_groups)
++            if group.manager_cls is FullAttentionManager
++        )
++        self.layer_name = group.layer_names[0]
++        self.result_path = Path(
++            self._kv_transfer_config.kv_connector_extra_config["result_path"]
++        )
++        self.snapshots: dict[int, torch.Tensor] = {}
++        self.pending_reads: set[int] = set()
++
++    def register_kv_caches(self, kv_caches):
++        self.cache = group_kernel_blocks(
++            kv_caches[self.layer_name], self._kv_cache_config.num_blocks
++        )
++
++    def get_num_new_matched_tokens(self, request, num_computed_tokens):
++        return 0, False
++
++    def update_state_after_alloc(self, request, blocks, num_external_tokens):
++        pass
++
++    def request_finished_all_groups(self, request, block_ids):
++        self.pending_reads.update(block_ids[self.group_id])
++        return False, None
++
++    def build_connector_meta(self, scheduler_output):
++        new_requests = scheduler_output.scheduled_new_reqs
++        # Any cache group can be the next owner of a released physical block.
++        reused = self.pending_reads.intersection(
++            block_id
++            for request in new_requests
++            for group_blocks in request.block_ids
++            for block_id in group_blocks
++        )
++        self.pending_reads.difference_update(reused)
++        return DeferredReadMetadata(
++            snapshot_blocks=[
++                block_id
++                for request in new_requests
++                for block_id in request.block_ids[self.group_id]
++            ],
++            reads_to_finish=sorted(reused),
++            checks_page_zeroing=not reused.isdisjoint(
++                scheduler_output.new_block_ids_to_zero or ()
++            ),
++        )
++
++    def start_load_kv(self, forward_context, **kwargs):
++        pass
++
++    def wait_for_layer_load(self, layer_name):
++        pass
++
++    def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
++        pass
++
++    def wait_for_save(self):
++        metadata = self._get_connector_metadata()
++        assert isinstance(metadata, DeferredReadMetadata)
++        with gpu_sync_allowed():
++            for block_id in metadata.snapshot_blocks:
++                # The reference is an oracle, not the deferred read's source.
++                self.snapshots[block_id] = (
++                    self.cache[block_id].contiguous().view(torch.uint8).cpu().clone()
++                )
++
++    def handle_preemptions(self, kv_connector_metadata):
++        assert isinstance(kv_connector_metadata, DeferredReadMetadata)
++        with gpu_sync_allowed():
++            for block_id in kv_connector_metadata.reads_to_finish:
++                expected = self.snapshots.pop(block_id)
++                actual = self.cache[block_id].contiguous().view(torch.uint8).cpu()
++                assert expected.any(), "the reference must contain computed KV"
++                assert torch.equal(actual, expected), "pending KV read corrupted"
++        if kv_connector_metadata.checks_page_zeroing:
++            self.result_path.touch()
++
++
+ class TestExampleConnector(ExampleConnector):
+     __test__ = False
+ 
+diff --git a/tests/v1/worker/test_gpu_kv_connector.py b/tests/v1/worker/test_gpu_kv_connector.py
+index 4f6041d3e2690..d9ffa9335ac3e 100644
+--- a/tests/v1/worker/test_gpu_kv_connector.py
++++ b/tests/v1/worker/test_gpu_kv_connector.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import threading
++from contextlib import nullcontext
+ from copy import copy
+ from types import SimpleNamespace
+ from unittest.mock import Mock
+@@ -11,9 +12,16 @@
+ 
+ import vllm.v1.worker.gpu.kv_connector as kv_connector_module
+ from vllm.config import KVTransferConfig
+-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
++from vllm.distributed.kv_transfer.kv_connector.v1.base import (
++    KVConnectorMetadata,
++    KVConnectorTransferResults,
++)
++from vllm.v1.core.sched.output import SchedulerOutput
+ from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
+ from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
++from vllm.v1.worker.gpu.model_runner import GPUModelRunner
++from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
++from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
+ 
+ 
+ def _make_connector(
+@@ -61,13 +69,12 @@ def get_transfer_results(_finished_req_ids):
+ 
+ def _scheduler_output(
+     has_sync_kv_loads: bool, has_pending_kv_transfers: bool = False
+-) -> SimpleNamespace:
+-    return SimpleNamespace(
+-        kv_connector_metadata=object(),
+-        finished_req_ids=set(),
+-        has_sync_kv_loads=has_sync_kv_loads,
+-        has_pending_kv_transfers=has_pending_kv_transfers,
+-    )
++) -> SchedulerOutput:
++    output = SchedulerOutput.make_empty()
++    output.kv_connector_metadata = KVConnectorMetadata()
++    output.has_sync_kv_loads = has_sync_kv_loads
++    output.has_pending_kv_transfers = has_pending_kv_transfers
++    return output
+ 
+ 
+ @pytest.mark.parametrize("has_sync_kv_loads", [False, True])
+@@ -85,6 +92,7 @@ def test_load_start_phase(
+         idx_mapping=request_indices, req_ids=request_ids, num_tokens=5
+     )
+     attn_metadata = {"layer": object()}
++    connector.handle_preemptions(output)
+     connector.pre_forward(output, input_batch, attn_metadata=attn_metadata)
+     assert events == (
+         ["handle", "bind", "start"] if has_sync_kv_loads else ["handle", "bind"]
+@@ -103,7 +111,9 @@ def test_load_start_phase(
+     assert kwargs["attn_metadata"] is attn_metadata
+ 
+     # A subsequent step without a forward must not reuse the prior batch.
+-    connector.no_forward(_scheduler_output(False))
++    no_forward_output = _scheduler_output(False)
++    connector.handle_preemptions(no_forward_output)
++    connector.no_forward(no_forward_output)
+     assert start_load_kv.call_count == 2
+     assert start_load_kv.call_args.kwargs == {}
+ 
+@@ -112,7 +122,9 @@ def test_no_forward_starts_deferred_load_once(monkeypatch: pytest.MonkeyPatch):
+     events: list[str] = []
+     connector = _make_connector(monkeypatch, events)
+ 
+-    connector.no_forward(_scheduler_output(False))
++    output = _scheduler_output(False)
++    connector.handle_preemptions(output)
++    connector.no_forward(output)
+ 
+     assert events == ["handle", "bind", "start", "wait", "results", "clear"]
+ 
+@@ -125,7 +137,9 @@ def test_deferred_finalize_collects_results_before_saving(
+     drafter writes its KV."""
+     events: list[str] = []
+     connector = _make_connector(monkeypatch, events)
+-    connector.pre_forward(_scheduler_output(False))
++    output = _scheduler_output(False)
++    connector.handle_preemptions(output)
++    connector.pre_forward(output)
+ 
+     connector.post_forward(set(), defer_finalize=True)
+     assert events == ["handle", "bind", "start", "results"]
+@@ -448,3 +462,133 @@ def test_consecutive_sync_load_failures_stay_with_their_steps(
+     assert [o.invalid_block_ids for o in outputs] == [{1}, {2}, {3}, set()]
+     assert outputs[2].finished_recving == {"async"}
+     assert not (outputs[0].finished_recving or outputs[1].finished_recving)
++
++
++def test_connector_reads_old_kv_before_block_reuse(
++    vllm_runner, monkeypatch: pytest.MonkeyPatch, tmp_path
++):
++    """Reassigning a KV block must preserve a connector's pending read."""
++    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
++    result_path = tmp_path / "reuse_checked"
++    config = KVTransferConfig(
++        kv_connector="DeferredReadConnector",
++        kv_connector_module_path="tests.v1.kv_connector.unit.utils",
++        kv_role="kv_both",
++        kv_connector_extra_config={"result_path": str(result_path)},
++    )
++    with vllm_runner(
++        "Qwen/Qwen3.5-0.8B",
++        language_model_only=True,
++        max_model_len=2048,
++        max_num_batched_tokens=2048,
++        max_num_seqs=1,
++        num_gpu_blocks_override=8,
++        gpu_memory_utilization=0.4,
++        enforce_eager=True,
++        async_scheduling=False,
++        enable_prefix_caching=False,
++        disable_hybrid_kv_cache_manager=False,
++        kv_transfer_config=config,
++    ) as runner:
++        # Each prefill uses four attention blocks out of seven usable blocks.
++        # At least one released attention block must be cleared for the next owner.
++        runner.generate_greedy([[42] * 1920], max_tokens=1)
++        runner.generate_greedy([[43] * 1920], max_tokens=1)
++
++    assert result_path.exists(), "no pending read was checked before page zeroing"
++
++
++@pytest.mark.parametrize(
++    "runner_cls,dummy_run,num_tokens,disabled",
++    [
++        (GPUModelRunner, False, 0, False),
++        (GPUModelRunner, False, 1, False),
++        (GPUModelRunner, True, 0, False),
++        (GPUModelRunner, True, 1, False),
++        (GPUModelRunner, True, 0, True),
++        (GPUModelRunner, True, 1, True),
++        (MMEncoderModelRunner, False, 0, False),
++        (MMEncoderModelRunner, False, 1, False),
++    ],
++    ids=[
++        "decoder-zero",
++        "decoder-work",
++        "dummy-zero",
++        "dummy-work",
++        "disabled-dummy-zero",
++        "disabled-dummy-work",
++        "encoder-zero",
++        "encoder-work",
++    ],
++)
++def test_runner_drains_preempted_saves_before_reusing_pages(
++    monkeypatch: pytest.MonkeyPatch,
++    runner_cls: type[GPUModelRunner],
++    dummy_run: bool,
++    num_tokens: int,
++    disabled: bool,
++):
++    events: list[str] = []
++    connector = _make_connector(monkeypatch, events)
++    output = _scheduler_output(False)
++    if disabled:
++        monkeypatch.setattr(
++            kv_connector_module.kv_transfer_state, "_KV_CONNECTOR_AGENT", None
++        )
++        connector.set_disabled(True)
++        output.kv_connector_metadata = None
++    output.total_num_scheduled_tokens = num_tokens
++    output.num_scheduled_tokens = {"new": num_tokens}
++    runner = object.__new__(runner_cls)
++    if isinstance(runner, MMEncoderModelRunner):
++        monkeypatch.setattr(runner, "input_tensor_semaphore", nullcontext)
++    runner.kv_connector = connector
++    runner.aux_output_connector = None
++    runner.encoder_cache = None
++    runner.draft_tokens_handler = DraftTokensHandler(torch.device("cpu"))
++    monkeypatch.setattr(runner, "update_pp_decode_requests", Mock())
++    monkeypatch.setattr(runner, "finish_requests", Mock())
++    monkeypatch.setattr(runner, "free_states", Mock())
++    monkeypatch.setattr(runner, "add_requests", Mock())
++
++    def reuse_pages(_):
++        assert events == ["handle"], "a pending save can still read reused pages"
++        events.append("reuse")
++
++    monkeypatch.setattr(runner, "update_requests", reuse_pages)
++    runner.block_tables = SimpleNamespace(apply_staged_writes=lambda: None)
++    monkeypatch.setattr(
++        runner, "_merge_ec_connector_no_forward", lambda _, result: result
++    )
++
++    expected_events = [] if disabled else ["handle"]
++    if not dummy_run:
++        expected_events.append("reuse")
++    if dummy_run and not num_tokens:
++        runner.lora_config = None
++        runner.is_encoder_decoder = False
++        runner.cudagraph_manager = None
++        runner.parallel_config = SimpleNamespace(
++            data_parallel_size=1, data_parallel_rank=0
++        )
++        runner.ubatch_runner = None
++        runner.decode_query_len = 1
++        runner.execute_model(output, dummy_run=True, is_profile=True)
++    elif num_tokens:
++
++        class InputsReached(Exception):
++            pass
++
++        monkeypatch.setattr(
++            runner, "gather_batch_req_state", Mock(side_effect=InputsReached)
++        )
++        with pytest.raises(InputsReached):
++            runner.execute_model(output, dummy_run=dummy_run)
++    else:
++        runner.execute_model(output)
++    if not num_tokens and not disabled:
++        expected_events.extend(["bind", "start", "wait", "results", "clear"])
++    assert events == expected_events
++    handle_preemptions = connector.kv_connector.handle_preemptions
++    assert isinstance(handle_preemptions, Mock)
++    assert handle_preemptions.call_count == int(not disabled)
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/base.py b/vllm/distributed/kv_transfer/kv_connector/v1/base.py
+index 6b006542c10fc..aead016c7f80e 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/base.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/base.py
+@@ -414,7 +414,10 @@ def reset_capture_state(self) -> None:
+ 
+     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata):
+         """Handle preempted requests or evicted blocks BEFORE they are overwritten.
+-        Needed for connectors which use async saves (e.g., OffloadingConnector)
++
++        The model runner calls this before updating request state, including
++        steps with no scheduled tokens. Connectors with asynchronous saves must
++        ensure their reads complete before page reuse.
+         """
+         return
+ 
+diff --git a/vllm/v1/worker/gpu/kv_connector.py b/vllm/v1/worker/gpu/kv_connector.py
+index ca745d7778a0f..6e0cd85e0c11b 100644
+--- a/vllm/v1/worker/gpu/kv_connector.py
++++ b/vllm/v1/worker/gpu/kv_connector.py
+@@ -56,7 +56,14 @@ def _merge_transfer_results(dst: KVConnectorOutput, src: KVConnectorOutput) -> N
+ 
+ 
+ class KVConnector:
+-    """KVConnector interface used by GPUModelRunner."""
++    """KVConnector interface used by GPUModelRunner.
++
++    The runner calls handle_preemptions before request-state updates can
++    overwrite KV cache blocks.
++    """
++
++    def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
++        pass
+ 
+     # Whether the connector may access a step's blocks without further GPU sync
+     # once the scheduler has that step's output.
+@@ -159,6 +166,14 @@ def __init__(
+         self._last_step_time = 0.0
+         self._next_poll_time = 0.0
+ 
++    def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
++        if self._disabled:
++            return
++
++        kv_connector_metadata = scheduler_output.kv_connector_metadata
++        assert kv_connector_metadata is not None
++        self.kv_connector.handle_preemptions(kv_connector_metadata)
++
+     def pre_forward(
+         self,
+         scheduler_output: "SchedulerOutput",
+@@ -173,7 +188,6 @@ def pre_forward(
+         self._last_step_time = time.monotonic()
+         kv_connector_metadata = scheduler_output.kv_connector_metadata
+         assert kv_connector_metadata is not None
+-        self.kv_connector.handle_preemptions(kv_connector_metadata)
+         self.kv_connector.bind_connector_metadata(kv_connector_metadata)
+         self._pending_load_kwargs = self._build_load_kwargs(
+             scheduler_output, input_batch, attn_metadata
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 381f1af6ca0d0..e038368d21da7 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1875,6 +1875,8 @@ def execute_model(
+         valid_dummy_state_slots: bool = False,
+         randomize_inputs: bool = False,
+     ) -> ModelRunnerOutput | IntermediateTensors | None:
++        # Drain transfers that still read pages this step may reuse.
++        self.kv_connector.handle_preemptions(scheduler_output)
+         if not dummy_run:
+             self.draft_tokens_handler.begin_step(scheduler_output)
+             # Update the request states.
+diff --git a/vllm/v1/worker/mm_encoder_model_runner.py b/vllm/v1/worker/mm_encoder_model_runner.py
+index e51fa7ba8d722..420914f2cf035 100644
+--- a/vllm/v1/worker/mm_encoder_model_runner.py
++++ b/vllm/v1/worker/mm_encoder_model_runner.py
+@@ -131,6 +131,7 @@ def execute_model(
+     ) -> ModelRunnerOutput:
+         assert not dummy_run, "An encoder-only instance runs no dummy batch."
+ 
++        self.kv_connector.handle_preemptions(scheduler_output)
+         with self.input_tensor_semaphore():
+             self.update_pp_decode_requests()
+             self.finish_requests(scheduler_output)

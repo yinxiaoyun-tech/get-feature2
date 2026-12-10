@@ -1,0 +1,2202 @@
+diff --git a/.buildkite/test_areas/kernels.yaml b/.buildkite/test_areas/kernels.yaml
+index 12f6b22432c6b..bd91731f6b6f2 100644
+--- a/.buildkite/test_areas/kernels.yaml
++++ b/.buildkite/test_areas/kernels.yaml
+@@ -1001,7 +1001,7 @@ steps:
+   mirror:
+     amd:
+       automatic_shard: true
+-      label: ":amd: (MI355) NVFP4 Dense Emulation"
++      label: ":amd: (MI355) NVFP4 Emulation"
+       dind: false
+       device: mi355_1
+       num_devices: 1
+@@ -1014,17 +1014,24 @@ steps:
+       - tests/kernels/quantization/nvfp4_utils.py
+       - tests/conftest.py
+       - vllm/model_executor/kernels/linear/
++      - vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py
++      - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
++      - vllm/model_executor/layers/fused_moe/utils.py
++      - vllm/model_executor/layers/quantization/modelopt.py
+       - vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
+       - vllm/config/kernel.py
+       - vllm/platforms/
+       - vllm/envs.py
+       - vllm/utils/torch_utils.py
+       - requirements/test/rocm.txt
+-      # W4A4 format numerics and replay via emulation. TODO: native packed
+-      # activation/KV-cache layouts and CUDA-only kernels need AMD backends.
+       commands:
+       - amd-smi
+-      - pytest -v -s tests/kernels/quantization/test_nvfp4_emulation.py -k test_nvfp4_dense_emulation
++      - >-
++        pytest -v -s
++        tests/kernels/quantization/test_nvfp4_emulation.py::test_nvfp4_dense_emulation
++        tests/kernels/quantization/test_nvfp4_emulation.py::test_nvfp4_moe_correctness
++        tests/kernels/quantization/test_nvfp4_emulation.py::test_nvfp4_per_token_quant_dequant
++        tests/kernels/quantization/test_nvfp4_emulation.py::test_modelopt_per_token_nvfp4_backend
+ 
+ - label: ":nvidia: (B200) Gate Linear CuTeDSL Kernels"
+   key: kernels-gate-linear-cutedsl-b200
+diff --git a/.buildkite/test_areas/quantization.yaml b/.buildkite/test_areas/quantization.yaml
+index ebf3ad66ae153..95ccc5ae1dbf9 100644
+--- a/.buildkite/test_areas/quantization.yaml
++++ b/.buildkite/test_areas/quantization.yaml
+@@ -143,6 +143,8 @@ steps:
+       - image-build-amd
+       source_file_dependencies:
+       - tests/quantization/test_gfx950_moe.py
++      - tests/quantization/test_online.py
++      - tests/quantization/test_online_shared_expert_fusion.py
+       - tests/quantization/test_rocm_moe.py
+       - tests/utils.py
+       - vllm/model_executor/models/deepseek_v2.py
+@@ -160,6 +162,10 @@ steps:
+       commands:
+       - pytest -v -s tests/quantization/test_rocm_moe.py
+       - pytest -v -s tests/quantization/test_gfx950_moe.py
++      - >-
++        pytest -v -s
++        'tests/quantization/test_online.py::test_online_nvfp4_per_token_moe[emulation]'
++        tests/quantization/test_online_shared_expert_fusion.py::test_nvfp4_moe_requantization_on_rocm
+ 
+ - label: ":nvidia: (H200 MIG 35GB) Quantized Models"
+   device: h200_35gb
+diff --git a/benchmarks/kernels/benchmark_nvfp4_emulation_moe.py b/benchmarks/kernels/benchmark_nvfp4_emulation_moe.py
+new file mode 100644
+index 0000000000000..e39dff745ffb2
+--- /dev/null
++++ b/benchmarks/kernels/benchmark_nvfp4_emulation_moe.py
+@@ -0,0 +1,553 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Tune or compare ROCm NVFP4 MoE emulation.
++
++Use synthetic inputs with explicit dimensions or load real compressed-tensors
++or ModelOpt NVFP4 weights with separate gate, up, and down tensors per expert.
++
++This is a per-TP-shard benchmark: it times the routed experts (including
++alignment, activation QDQ, and the local top-k sum), not routing, shared
++experts, or TP communication. Tuning distributes token counts across the
++visible GPUs, with one copy of the same TP shard per worker.
++"""
++
++import argparse
++import itertools
++import json
++import multiprocessing as mp
++import statistics
++from collections.abc import Callable, Iterator
++from concurrent.futures import ProcessPoolExecutor
++from contextlib import ExitStack
++from functools import partial
++from pathlib import Path
++from typing import Any
++
++import regex as re
++import torch
++from safetensors import safe_open
++from utils import Bench, CudaGraphBenchParams
++
++from vllm.model_executor.layers.fused_moe.activation import MoEActivation
++from vllm.model_executor.layers.fused_moe.config import (
++    FusedMoEConfig,
++    FusedMoEParallelConfig,
++    RoutingMethodType,
++    nvfp4_moe_quant_config,
++)
++from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
++    Nvfp4QuantizationEmulationTritonExperts,
++)
++from vllm.platforms import current_platform
++from vllm.triton_utils import triton
++
++Config = dict[str, Any]
++ConfigPair = tuple[Config, Config]
++
++
++def shard_width(intermediate: int, tp_size: int) -> int:
++    width, remainder = divmod(intermediate, tp_size)
++    if remainder or width <= 0 or width % 16:
++        raise ValueError("TP-sharded intermediate width must be divisible by 16")
++    return width
++
++
++def load_layer(model: Path, layer: int, rank: int, tp_size: int):
++    """Read a TP shard from an NVFP4 checkpoint with per-expert tensors."""
++    index_path = model / "model.safetensors.index.json"
++    with ExitStack() as stack:
++        files = {}
++        if index_path.is_file():
++            weight_map = json.loads(index_path.read_text())["weight_map"]
++        else:
++            name = "model.safetensors"
++            handle = stack.enter_context(safe_open(model / name, framework="pt"))
++            files[name] = handle
++            weight_map = dict.fromkeys(handle.keys(), name)
++
++        def source(key):
++            shard = weight_map[key]
++            if shard not in files:
++                files[shard] = stack.enter_context(
++                    safe_open(model / shard, framework="pt")
++                )
++            return files[shard]
++
++        pattern = re.compile(
++            rf"(.+\.layers\.{layer}\..+)\.experts\.(\d+)\."
++            r"(w1|gate_proj)\.(weight_packed|weight)"
++        )
++        matches = []
++        for key in weight_map:
++            if match := pattern.fullmatch(key):
++                prefix, expert, proj, weight_kind = match.groups()
++                scale_kind = (
++                    "weight_global_scale"
++                    if weight_kind == "weight_packed"
++                    else "weight_scale_2"
++                )
++                stem = f"{prefix}.experts.{expert}.{proj}"
++                if f"{stem}.{scale_kind}" in weight_map:
++                    matches.append((prefix, expert, proj, weight_kind, scale_kind))
++        layers = {(prefix, proj, w, s) for prefix, _, proj, w, s in matches}
++        if len(layers) != 1:
++            raise ValueError(
++                f"Expected one per-expert NVFP4 MoE in layer {layer}; found {layers}. "
++                "Check --layer or use synthetic dimensions instead."
++            )
++        ((prefix, gate_proj, weight_kind, scale_kind),) = layers
++        experts = sorted(int(expert) for _, expert, _, _, _ in matches)
++        up, down = ("w3", "w2") if gate_proj == "w1" else ("up_proj", "down_proj")
++
++        def key_for(expert, proj, kind):
++            return f"{prefix}.experts.{expert}.{proj}.{kind}"
++
++        def shape(proj, kind):
++            key = key_for(experts[0], proj, kind)
++            return source(key).get_slice(key).get_shape()
++
++        intermediate = shape(gate_proj, weight_kind)[0]
++        hidden, packed_columns = shape(down, weight_kind)
++        if intermediate % packed_columns:
++            raise ValueError("Unsupported padded NVFP4 checkpoint format")
++        width = shard_width(intermediate, tp_size)
++        start, end = rank * width, (rank + 1) * width
++        values_per_packed_column = intermediate // packed_columns
++
++        def read_expert(expert, proj, kind):
++            key = key_for(expert, proj, kind)
++            shard = source(key)
++            if kind == scale_kind:
++                return shard.get_tensor(key).reshape(())
++            view = shard.get_slice(key)
++            if proj != down:
++                return view[start:end, :]
++            pack = values_per_packed_column if kind == weight_kind else 16
++            if width % pack:
++                raise ValueError("TP shard splits a packed weight or scale group")
++            return view[:, start // pack : end // pack]
++
++        bundles = []
++        for projections in ((gate_proj, up), (down,)):
++            tensors = []
++            for kind in (weight_kind, "weight_scale", scale_kind):
++                parts = []
++                for expert in experts:
++                    p = [read_expert(expert, proj, kind) for proj in projections]
++                    if kind == scale_kind:
++                        if len(p) == 2 and not torch.equal(*p):
++                            raise ValueError("FC1 gate and up global scales differ")
++                        parts.append(p[0])
++                    else:
++                        parts.append(torch.cat(p, dim=0))
++                tensors.append(torch.stack(parts).cuda())
++            packed, scale, global_scale = tensors
++            # Compressed-tensors stores the encode multiplier; ModelOpt
++            # already stores the decode multiplier.
++            global_scale = global_scale.float()
++            if scale_kind == "weight_global_scale":
++                global_scale = global_scale.reciprocal()
++            bundles.append((packed.view(torch.uint8), scale, global_scale))
++
++        def get_optional(suffix):
++            key = f"{prefix}.{suffix}"
++            if key in weight_map:
++                return source(key).get_tensor(key).cuda().float()
++            return None
++
++        # Gate rows are indexed by expert ID. With sparse IDs, use synthetic
++        # routing rather than mistake a gate's row index for a loaded expert.
++        gate = (
++            get_optional("gate.weight")
++            if experts == list(range(len(experts)))
++            else None
++        )
++        bias = get_optional("e_score_correction_bias") if gate is not None else None
++    return bundles, gate, bias, len(experts), hidden, width
++
++
++def synthetic_weights(num_experts: int, hidden: int, width: int):
++    def weight(n, k):
++        w = torch.randint(
++            256, (num_experts, n, k // 2), device="cuda", dtype=torch.uint8
++        )
++        s = (torch.rand((num_experts, n, k // 16), device="cuda") + 0.125).to(
++            torch.float8_e4m3fn
++        )
++        g = torch.full((num_experts,), 0.125, device="cuda", dtype=torch.float32)
++        return w, s, g
++
++    return weight(2 * width, hidden), weight(hidden, width)
++
++
++class ConfiguredExperts(Nvfp4QuantizationEmulationTritonExperts):
++    configs: ConfigPair | None = None
++
++    def _get_gemm_configs(self, *args, **kwargs) -> ConfigPair:
++        if self.configs is not None:
++            return self.configs
++        return super()._get_gemm_configs(*args, **kwargs)
++
++
++def benchmark_us(fn: Callable[[], None], repeats: int = 20, samples: int = 5) -> float:
++    graph = Bench(CudaGraphBenchParams(repeats), "NVFP4 MoE", "", "", fn).g
++    assert graph is not None
++    graph.replay()
++    start = torch.cuda.Event(enable_timing=True)
++    end = torch.cuda.Event(enable_timing=True)
++    timings = []
++    for _ in range(samples):
++        start.record()
++        graph.replay()
++        end.record()
++        end.synchronize()
++        timings.append(start.elapsed_time(end) * 1000 / repeats)
++    return statistics.median(timings)
++
++
++def candidates(m: int, stage: int, bm: int, seed: Config) -> Iterator[Config]:
++    """Narrow the standard ROCm MoE space for packed K16 weight scales."""
++    seed = {**seed, "BLOCK_SIZE_M": bm}
++    yield seed
++    ns = (16, 32, 64) if m <= 8 else (32, 64, 128)
++    ks = (32, 64, 128, 256) if stage == 0 else (32, 64, 128)
++    warps = (1, 2, 4) if bm <= 32 else (2, 4)
++    for bn, bk, w in itertools.product(ns, ks, warps):
++        if not 256 * w <= bn * bk <= 8192 * w:
++            continue
++        yield {
++            "BLOCK_SIZE_M": bm,
++            "BLOCK_SIZE_N": bn,
++            "BLOCK_SIZE_K": bk,
++            "GROUP_SIZE_M": 1,
++            "num_warps": w,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "USE_GFX950_FP4_CVT": seed["USE_GFX950_FP4_CVT"],
++            "COMPACT_SCALE_LOAD": seed.get("COMPACT_SCALE_LOAD", False),
++        }
++
++
++def tune(
++    m: int,
++    seed: ConfigPair,
++    experts: ConfiguredExperts,
++    run: Callable[[ConfiguredExperts], None],
++    matches: Callable[[], bool],
++) -> ConfigPair:
++    """Sweep each GEMM in turn with a shared routing block size."""
++    block_sizes = (16,) if m <= 32 else (16, 32, 64)
++    seen = {}
++
++    def score(pair: ConfigPair) -> float:
++        key = json.dumps(pair, sort_keys=True)
++        if key not in seen:
++            experts.configs = pair
++            try:
++                run(experts)
++                seen[key] = (
++                    benchmark_us(lambda: run(experts), repeats=12, samples=3)
++                    if matches()
++                    else float("inf")
++                )
++            except triton.runtime.errors.OutOfResources:
++                seen[key] = float("inf")
++        return seen[key]
++
++    finalists = [seed]
++    for bm in block_sizes:
++        first, second = ({**cfg, "BLOCK_SIZE_M": bm} for cfg in seed)
++        if bm >= 64:
++            first["num_warps"] = max(2, first.get("num_warps", 4))
++            second["num_warps"] = max(2, second.get("num_warps", 4))
++        first = min(candidates(m, 0, bm, first), key=lambda c: score((c, second)))
++        second = min(candidates(m, 1, bm, second), key=lambda c: score((first, c)))
++        for stage in (0, 1):
++            base = (first, second)[stage]
++            variants = (
++                {
++                    **base,
++                    "COMPACT_SCALE_LOAD": compact,
++                    "num_stages": stages,
++                    "waves_per_eu": waves,
++                }
++                for compact, stages, waves in itertools.product(
++                    (False, True), (1, 2, 3), (0, 1, 3)
++                )
++            )
++            if stage == 0:
++                first = min(
++                    itertools.chain((first,), variants),
++                    key=lambda c: score((c, second)),
++                )
++            else:
++                second = min(
++                    itertools.chain((second,), variants),
++                    key=lambda c: score((first, c)),
++                )
++        finalists.append((first, second))
++    return min(finalists, key=score)
++
++
++@torch.inference_mode()
++def benchmark_on_gpu(
++    args: argparse.Namespace, gpu_id: int, batch_sizes: list[int]
++) -> dict[int, dict[str, Config]]:
++    torch.accelerator.set_device_index(gpu_id)
++    from vllm.platforms.rocm import on_gfx950
++
++    if not on_gfx950():
++        raise RuntimeError("This benchmark requires ROCm gfx950")
++    torch.manual_seed(args.seed)
++    config = {}
++    gate = bias = None
++    if args.model is not None:
++        model_config = json.loads((args.model / "config.json").read_text())
++        config = model_config.get("text_config", model_config)
++        bundles, gate, bias, num_experts, hidden, width = load_layer(
++            args.model, args.layer, args.rank, args.tp_size
++        )
++    else:
++        num_experts, hidden = args.num_experts, args.hidden_size
++        width = shard_width(args.intermediate_size, args.tp_size)
++        bundles = synthetic_weights(num_experts, hidden, width)
++    if hidden <= 0 or hidden % 16:
++        raise ValueError("Hidden size must be divisible by 16")
++    top_k = (
++        args.top_k
++        or config.get("num_experts_per_tok")
++        or config.get("num_experts_per_token")
++    )
++    if top_k is None or not 0 < top_k <= num_experts:
++        raise ValueError("Pass --top-k between 1 and the number of experts")
++    (w1, s1, g1), (w2, s2, g2) = bundles
++    limit, alpha, beta = config.get("swiglu_limit"), config.get("swiglu_alpha"), 1.0
++    activation = (
++        MoEActivation.SWIGLUOAI_UNINTERLEAVE
++        if limit is not None and alpha is not None
++        else MoEActivation.SILU
++    )
++    if gate is not None and gate.shape != (num_experts, hidden):
++        raise ValueError("Checkpoint gate dimensions do not match the expert weights")
++    scoring = config.get("scoring_func", "sigmoid" if bias is not None else "softmax")
++    if scoring not in ("sigmoid", "softmax"):
++        raise ValueError(f"Unsupported router scoring function {scoring!r}")
++    moe = FusedMoEConfig(
++        num_experts=num_experts,
++        experts_per_token=top_k,
++        hidden_dim=hidden,
++        intermediate_size=width,
++        num_local_experts=num_experts,
++        num_logical_experts=num_experts,
++        activation=activation,
++        device="cuda",
++        routing_method=RoutingMethodType.TopK,
++        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
++        in_dtype=torch.bfloat16,
++        swiglu_limit=limit,
++        swiglu_alpha=alpha,
++        swiglu_beta=beta,
++    )
++    a_scale = torch.ones((), device="cuda", dtype=torch.float32)
++
++    def make_experts():
++        quant = nvfp4_moe_quant_config(
++            g1,
++            g2,
++            a_scale,
++            a_scale,
++            s1,
++            s2,
++            is_scale_swizzled=False,
++            gemm1_alpha=alpha,
++            gemm1_beta=beta,
++            gemm1_clamp_limit=limit,
++        )
++        return ConfiguredExperts(moe, quant, per_token_activation=True)
++
++    baseline, tuned = make_experts(), make_experts()
++    # Recover the original software decode and generic launch settings.
++    baseline.use_gfx950_fp4_cvt = False
++
++    def benchmark_batch(m: int) -> dict[str, Config]:
++        torch.manual_seed(args.seed)
++        x = torch.randn(m, hidden, device="cuda", dtype=torch.bfloat16)
++        logits = (
++            torch.randn(m, num_experts, device=x.device)
++            if gate is None
++            else x.float() @ gate.T
++        )
++        scores = logits.sigmoid() if scoring == "sigmoid" else logits.softmax(dim=-1)
++        selection_scores = scores if bias is None else scores + bias
++        ids = selection_scores.topk(top_k, sorted=False).indices.int().contiguous()
++        weights = scores.gather(1, ids.long())
++        if config.get("norm_topk_prob", True):
++            weights = weights / weights.sum(1, keepdim=True)
++        weights = weights * config.get("routed_scaling_factor", 1.0)
++        out = torch.empty_like(x)
++        workspace13 = torch.empty(m * top_k * width, device="cuda", dtype=x.dtype)
++        workspace2 = torch.empty(
++            m * top_k * max(hidden, 2 * width), device="cuda", dtype=x.dtype
++        )
++
++        def run(experts):
++            experts.apply(
++                out,
++                x,
++                w1,
++                w2,
++                weights,
++                ids,
++                activation,
++                num_experts,
++                expert_map=None,
++                a1q_scale=None,
++                a2_scale=None,
++                workspace13=workspace13,
++                workspace2=workspace2,
++                expert_tokens_meta=None,
++                apply_router_weight_on_input=False,
++            )
++
++        run(baseline)
++        reference = out.clone().view(torch.int16)
++
++        def matches():
++            return torch.equal(reference, out.view(torch.int16))
++
++        tuned.configs = None
++        seed = tuned._get_gemm_configs(w1, w2, x.dtype, m, top_k)
++        # Tune hardware decode last so its config is exported as before.
++        for use_fp4_cvt in (False, True) if args.tune else (True,):
++            if args.tune:
++                fc1, fc2 = seed
++                arm_seed = (
++                    {**fc1, "USE_GFX950_FP4_CVT": use_fp4_cvt},
++                    {**fc2, "USE_GFX950_FP4_CVT": use_fp4_cvt},
++                )
++                tuned.configs = tune(m, arm_seed, tuned, run, matches)
++            run(tuned)
++            equal = matches()
++            if not equal:
++                raise RuntimeError(f"Non-bitwise result at M={m}, TP rank {args.rank}")
++            times = [[], []]
++            arms = (baseline, tuned)
++            for i in range(4):
++                for arm in (i % 2, 1 - i % 2):
++                    times[arm].append(benchmark_us(partial(run, arms[arm]), repeats=40))
++            base_us, tuned_us = map(statistics.median, times)
++            result = {
++                "m": m,
++                "gpu": gpu_id,
++                "rank": args.rank,
++                "baseline_us": round(base_us, 2),
++                "tuned_us": round(tuned_us, 2),
++                "speedup": round(base_us / tuned_us, 3),
++                "bitwise_equal": equal,
++            }
++            if args.tune:
++                result["use_gfx950_fp4_cvt"] = use_fp4_cvt
++            print(json.dumps(result), flush=True)
++        pair = tuned.configs or seed
++        return {
++            stage: {k: v for k, v in cfg.items() if k != "USE_GFX950_FP4_CVT"}
++            for stage, cfg in zip(("fc1", "fc2"), pair, strict=True)
++        }
++
++    return {m: benchmark_batch(m) for m in batch_sizes}
++
++
++def main(args: argparse.Namespace) -> None:
++    if not current_platform.is_rocm():
++        raise SystemExit("This benchmark requires ROCm gfx950")
++    if not 0 <= args.rank < args.tp_size:
++        raise SystemExit("--rank must be in [0, --tp-size)")
++    if any(m <= 0 for m in args.batch_sizes):
++        raise SystemExit("--batch-sizes must be positive")
++    if len(set(args.batch_sizes)) != len(args.batch_sizes):
++        raise SystemExit("--batch-sizes must not contain duplicates")
++    synthetic_dims = (args.num_experts, args.hidden_size, args.intermediate_size)
++    if args.model is None:
++        if any(v is None or v <= 0 for v in (*synthetic_dims, args.top_k)):
++            raise SystemExit(
++                "Synthetic mode needs --num-experts, --hidden-size, "
++                "--intermediate-size and --top-k"
++            )
++    elif any(v is not None for v in synthetic_dims):
++        raise SystemExit("Do not combine --model with synthetic dimensions")
++    if args.top_k is not None and args.top_k <= 0:
++        raise SystemExit("--top-k must be positive")
++
++    visible_gpus = torch.accelerator.device_count()
++    if not visible_gpus:
++        raise SystemExit("No visible GPUs")
++    num_gpus = args.num_gpus
++    if num_gpus is None:
++        num_gpus = visible_gpus if args.tune else 1
++    if not 1 <= num_gpus <= visible_gpus:
++        raise SystemExit(f"--num-gpus must be in [1, {visible_gpus}]")
++    num_gpus = min(num_gpus, len(args.batch_sizes))
++
++    if num_gpus == 1:
++        configs = benchmark_on_gpu(args, 0, args.batch_sizes)
++    else:
++        # As in the block-FP8 tuner, load one problem per GPU and split M.
++        # Start with the largest shapes to spread the more expensive searches.
++        shapes = sorted(args.batch_sizes, reverse=True)
++        batches = [shapes[i::num_gpus] for i in range(num_gpus)]
++        for gpu_id, batch_sizes in enumerate(batches):
++            print(f"GPU {gpu_id}: M={batch_sizes}", flush=True)
++        configs = {}
++        with ProcessPoolExecutor(
++            max_workers=num_gpus, mp_context=mp.get_context("spawn")
++        ) as executor:
++            futures = [
++                executor.submit(benchmark_on_gpu, args, gpu_id, batch_sizes)
++                for gpu_id, batch_sizes in enumerate(batches)
++            ]
++            for future in futures:
++                configs.update(future.result())
++
++    if args.output is not None:
++        output_configs = {"triton_version": triton.__version__}
++        output_configs.update((str(m), configs[m]) for m in sorted(configs))
++        args.output.write_text(json.dumps(output_configs, indent=4) + "\n")
++        print(f"Wrote {args.output}", flush=True)
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--model", type=Path, help="Local per-expert NVFP4 checkpoint")
++    parser.add_argument(
++        "--layer", type=int, default=3, help="MoE layer in the checkpoint"
++    )
++    parser.add_argument(
++        "--num-experts", type=int, help="Expert count for synthetic mode"
++    )
++    parser.add_argument(
++        "--hidden-size", type=int, help="Hidden width for synthetic mode"
++    )
++    parser.add_argument(
++        "--intermediate-size",
++        type=int,
++        help="Unsharded expert width for synthetic mode",
++    )
++    parser.add_argument(
++        "--top-k", type=int, help="Experts per token; inferred for checkpoint mode"
++    )
++    parser.add_argument("--tp-size", type=int, default=1)
++    parser.add_argument("--rank", type=int, default=0)
++    parser.add_argument("--seed", type=int, default=123)
++    parser.add_argument("--batch-sizes", type=int, nargs="+", required=True)
++    parser.add_argument(
++        "--num-gpus",
++        type=int,
++        help="Number of visible GPUs to use (default: all for tuning, one otherwise)",
++    )
++    parser.add_argument(
++        "--tune", action="store_true", help="Search instead of using the saved configs"
++    )
++    parser.add_argument(
++        "--output", type=Path, help="Write the selected configs as JSON"
++    )
++    main(parser.parse_args())
+diff --git a/docs/features/quantization/online.md b/docs/features/quantization/online.md
+index dd1e4eda8a5d9..d884920bab0f4 100644
+--- a/docs/features/quantization/online.md
++++ b/docs/features/quantization/online.md
+@@ -66,6 +66,7 @@ vllm serve Qwen/Qwen3.6-35B-A3B --quantization lut_b_moe
+ | `mxfp4` | fp4_e2m1 data, e8m0 per-1x32-block scale ([OCP MX specs](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)) | - linear: fp4_e2m1 data, e8m0 per-1x32-block scale in some backends, or BF16. <br> - MOE: fp4_e2m1 data, e8m0 per-1x32-block scale. | Linear MXFP4 backend is auto-selected per platform, not enforcing activation dtype. Some use BF16 activation. Use `--linear-backend` to pin one (e.g. `--linear-backend flashinfer`). |
+ | `lut_b_moe` | MoE only: 3-bit indices into an E4M3 codebook per 8x64 tile, with an e8m0 scale per 1x32 block | MoE only: fp8_e4m3 data, e8m0 per-1x32-block scale | Native on Rubin (SM 10.7) via the tensor core LUT decode. Other GPUs emulate the same numerics for accuracy checks with dequantized weights. Dense layers stay unquantized. |
+ | `mxfp4_hadamard32` | `mxfp4`, with the weight rotated along its input dimension by a 32-wide block Hadamard matrix before quantization | `mxfp4`, with activations rotated by the same matrix before quantization | Linear only. The rotation is orthogonal, so the GEMM is unchanged up to quantization error, which it shrinks by spreading outliers across each 32-element block. The activation rotation runs in PyTorch before the selected MXFP4 linear backend. |
++| `nvfp4_per_token` | MoE only: FP4 E2M1 values, E4M3 scales per 16 values, and one FP32 scale per expert weight matrix | Dynamic FP32 outer scale per input token at FC1 and per routed row at FC2, with E4M3 scales per 16 values | Native on Blackwell. On ROCm, the default backend selection uses Triton emulation: activations are quantized and dequantized as NVFP4, and GEMMs run in the model dtype. Dense layers stay unquantized. |
+ | `nvfp4_weight_only` | fp4_e2m1 data, fp8_e4m3 per-1x16-block scale, fp32 per-tensor global scale | None (activations stay in the model dtype) | Linear only; MoE stays unquantized. The W4A16 linear backend is auto-selected per platform (e.g. FlashInfer CuTe-DSL on SM 10.0/10.3, Marlin on SM 12.x); pin one with `--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"marlin"}}'`. Also accepted as `quantization` in `--speculative-config` to quantize a BF16 drafter at load time. |
+ 
+ ## RL Weight Updates with Direct Reload
+diff --git a/recipes/models/MiniMaxAI/MiniMax-M3.1-Flash.yaml b/recipes/models/MiniMaxAI/MiniMax-M3.1-Flash.yaml
+index 6d9327d2275d4..7eb041f635f1a 100644
+--- a/recipes/models/MiniMaxAI/MiniMax-M3.1-Flash.yaml
++++ b/recipes/models/MiniMaxAI/MiniMax-M3.1-Flash.yaml
+@@ -1935,7 +1935,9 @@ guide: |
+   - `indexer_decode_cp` splits the indexer's decode scoring across the TP ranks
+     by context instead of by index head.
+   - `--quantization-config.moe mxfp8` re-quantizes the NVFP4 experts to MXFP8 at
+-    load for the AITER MoE.
++    load for the AITER MoE. Omit this option to keep the checkpoint's NVFP4
++    expert weights and emulate per-token NVFP4 activations with the default
++    MoE backend selection.
+   - With a seven-token DSpark draft (`num_speculative_tokens: 7`),
+     `--monokernel` runs draft steps of up to 10 requests as fused FlyDSL
+     kernels.
+diff --git a/tests/kernels/quantization/test_nvfp4_emulation.py b/tests/kernels/quantization/test_nvfp4_emulation.py
+index 93bb25ad6b270..b27e0b938b8a4 100644
+--- a/tests/kernels/quantization/test_nvfp4_emulation.py
++++ b/tests/kernels/quantization/test_nvfp4_emulation.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import json
+ from typing import cast
+ 
+ import pytest
+@@ -19,6 +20,7 @@
+ from vllm.model_executor.kernels.linear.nvfp4.emulation import (
+     EmulationNvFp4LinearKernel,
+ )
++from vllm.model_executor.layers.fused_moe import override_config
+ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+ from vllm.model_executor.layers.fused_moe.config import (
+     FusedMoEConfig,
+@@ -31,16 +33,27 @@
+     Nvfp4QuantizationEmulationTritonExperts,
+ )
+ from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
++from vllm.model_executor.layers.fused_moe.fused_moe import (
++    get_config_file_name,
++    get_moe_configs,
++)
++from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
++from vllm.model_executor.layers.quantization.modelopt import (
++    ModelOptNvFp4Config,
++    ModelOptNvFp4FusedMoE,
++)
+ from vllm.model_executor.layers.quantization.utils import (
+     nvfp4_emulation_utils,
+ )
+ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+     dequantize_to_dtype,
++    nvfp4_per_token_quant_dequant,
+     ref_nvfp4_quant_dequant,
+ )
+ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     QuantKey,
+     kNvfp4Dynamic,
++    kNvfp4DynamicToken,
+     kNvfp4Static,
+ )
+ from vllm.platforms import current_platform
+@@ -639,44 +652,76 @@ def _load_nvfp4_moe_weights(
+     not current_platform.is_cuda_alike(),
+     reason="Triton NVFP4 kernel requires CUDA.",
+ )
+-@pytest.mark.parametrize("num_tokens", [1, 2, 4, 1024])
+-@pytest.mark.parametrize("top_k", [4])
+-@pytest.mark.parametrize("model_id", list(MOE_MODEL_CONFIGS.keys()))
+ @pytest.mark.parametrize(
+-    "tensor_parallel_size",
+-    [pytest.param(val, id=f"tensor_parallel_size:{val}") for val in [1, 2, 4, 8]],
++    ("model_id", "num_tokens", "tensor_parallel_size", "variant"),
++    [
++        pytest.param(model, m, tp, None, id=f"{model}-M{m}-TP{tp}")
++        for model in MOE_MODEL_CONFIGS
++        for m in (1, 2, 4, 1024)
++        for tp in (1, 2, 4, 8)
++    ]
++    + [
++        pytest.param(
++            None,
++            3,
++            1,
++            (per_token, compact, hw),
++            marks=pytest.mark.skipif(hw and not on_gfx950(), reason="gfx950"),
++            id=f"masked_k-per_token={per_token}-compact={compact}-hw={hw}",
++        )
++        for per_token in (False, True)
++        for compact in (False, True)
++        for hw in (False, True)
++    ],
+ )
+ def test_nvfp4_moe_correctness(
+-    loaded_model_files,
++    request: pytest.FixtureRequest,
++    monkeypatch: pytest.MonkeyPatch,
++    tmp_path,
++    model_id: str | None,
+     num_tokens: int,
+-    top_k: int,
+-    model_id: str,
+     tensor_parallel_size: int,
++    variant: tuple[bool, bool, bool] | None,
+ ) -> None:
+-    """Compare Nvfp4QuantizationEmulationTritonExperts (fused weight dequant + compute)
+-    against the unfused reference Nvfp4QuantizationEmulationTritonExpertsReference.
++    """Check checkpoint weights against unfused MoE and variants bitwise."""
++    if model_id is not None:
++        top_k = 4
++        (
++            w1,
++            w1_scale,
++            w1_gscale,
++            w2,
++            w2_scale,
++            w2_gscale,
++            a1_gscale,
++            a2_gscale,
++            num_experts,
++            hidden_dim,
++            intermediate_size,
++        ) = _load_nvfp4_moe_weights(
++            request.getfixturevalue("loaded_model_files"),
++            model_id,
++            tensor_parallel_size,
++            max_experts=8,
++        )
++    else:
++        # Neither K=80 nor K=48 is divisible by the chosen K tile of 64.
++        # Keep this case independent of checkpoint downloads and tiling heuristics.
++        set_random_seed(42)
++        num_experts, hidden_dim, intermediate_size, top_k = 4, 80, 48, 2
++
++        def make_weight(n: int, k: int):
++            weight = torch.randint(
++                256, (num_experts, n, k // 2), dtype=torch.uint8, device="cuda"
++            )
++            scale = (torch.rand(num_experts, n, k // 16, device="cuda") + 0.125).to(
++                torch.float8_e4m3fn
++            )
++            return weight, scale, torch.rand(num_experts, device="cuda") * 0.25
+ 
+-    Both must produce bit-identical results.
+-    """
+-    num_test_experts = max(8, top_k)
+-    (
+-        w1,
+-        w1_scale,
+-        w1_gscale,
+-        w2,
+-        w2_scale,
+-        w2_gscale,
+-        a1_gscale,
+-        a2_gscale,
+-        num_experts,
+-        hidden_dim,
+-        intermediate_size,
+-    ) = _load_nvfp4_moe_weights(
+-        loaded_model_files,
+-        model_id,
+-        tensor_parallel_size,
+-        max_experts=num_test_experts,
+-    )
++        w1, w1_scale, w1_gscale = make_weight(2 * intermediate_size, hidden_dim)
++        w2, w2_scale, w2_gscale = make_weight(hidden_dim, intermediate_size)
++        a1_gscale = a2_gscale = torch.ones((), device="cuda")
+ 
+     moe_config = FusedMoEConfig(
+         num_experts=num_experts,
+@@ -703,14 +748,14 @@ def _make_quant_config():
+             w2_scale=w2_scale.clone(),
+         )
+ 
+-    ref_experts = Nvfp4QuantizationEmulationTritonExpertsReference(
+-        moe_config=moe_config,
+-        quant_config=_make_quant_config(),
+-    )
+-    fused_experts = Nvfp4QuantizationEmulationTritonExperts(
+-        moe_config=moe_config,
+-        quant_config=_make_quant_config(),
+-    )
++    per_token_activation = variant[0] if variant is not None else False
++
++    def make_fused_experts():
++        return Nvfp4QuantizationEmulationTritonExperts(
++            moe_config=moe_config,
++            quant_config=_make_quant_config(),
++            per_token_activation=per_token_activation,
++        )
+ 
+     torch.manual_seed(42)
+     hidden_states = torch.randn(
+@@ -730,14 +775,6 @@ def _make_quant_config():
+     ws13_size = num_tokens * top_k * max(intermediate_size, K)
+     ws2_size = num_tokens * top_k * max(N, K)
+ 
+-    workspace13_ref = torch.zeros(ws13_size, dtype=torch.bfloat16, device="cuda")
+-    workspace2_ref = torch.zeros(ws2_size, dtype=torch.bfloat16, device="cuda")
+-    output_ref = torch.zeros(num_tokens, K, dtype=torch.bfloat16, device="cuda")
+-
+-    workspace13_fused = torch.zeros_like(workspace13_ref)
+-    workspace2_fused = torch.zeros_like(workspace2_ref)
+-    output_fused = torch.zeros_like(output_ref)
+-
+     apply_kwargs = dict(
+         hidden_states=hidden_states,
+         w1=w1,
+@@ -753,35 +790,128 @@ def _make_quant_config():
+         apply_router_weight_on_input=False,
+     )
+ 
+-    # Unfused reference.
+-    ref_experts.apply(
+-        output=output_ref,
+-        workspace13=workspace13_ref,
+-        workspace2=workspace2_ref,
+-        **apply_kwargs,
+-    )
++    def run(experts):
++        output = torch.zeros_like(hidden_states)
++        experts.apply(
++            output=output,
++            workspace13=hidden_states.new_zeros(ws13_size),
++            workspace2=hidden_states.new_zeros(ws2_size),
++            **apply_kwargs,
++        )
++        assert torch.isfinite(output).all(), "NVFP4 MoE produced non-finite outputs"
++        return output
++
++    fused_experts = make_fused_experts()
++    if variant is None:
++        ref_experts = Nvfp4QuantizationEmulationTritonExpertsReference(
++            moe_config=moe_config,
++            quant_config=_make_quant_config(),
++        )
++        # Fused and unfused GEMMs can lower to different MMA tilings on
++        # H100, MI325, and MI300; require exact equality on gfx950.
++        torch.testing.assert_close(
++            run(fused_experts),
++            run(ref_experts),
++            atol=0.0 if on_gfx950() else 0.02,
++            rtol=0,
++        )
++        return
+ 
+-    # Fused implementation.
+-    fused_experts.apply(
+-        output=output_fused,
+-        workspace13=workspace13_fused,
+-        workspace2=workspace2_fused,
+-        **apply_kwargs,
++    _, compact_scale_load, hw_decode = variant
++    base_config = dict(
++        BLOCK_SIZE_M=16, BLOCK_SIZE_N=32, BLOCK_SIZE_K=64, GROUP_SIZE_M=1
++    )
++    ref_experts = make_fused_experts()
++    ref_experts.use_gfx950_fp4_cvt = False
++    with override_config(base_config):
++        expected = run(ref_experts)
++
++    # Use different flags for FC1 and FC2 to check that each stage sees its
++    # own config. Both mask a K tail, including the compact scale load.
++    fc1 = {**base_config, "COMPACT_SCALE_LOAD": compact_scale_load}
++    fc2 = {**base_config, "COMPACT_SCALE_LOAD": not compact_scale_load}
++    if hw_decode:
++        assert (
++            fused_experts.use_gfx950_fp4_cvt
++        )  # Also true for static activation scales.
++        config_path = tmp_path / get_config_file_name(
++            num_experts, intermediate_size, "nvfp4_emulation"
++        )
++        config_path.write_text(json.dumps({num_tokens: {"fc1": fc1, "fc2": fc2}}))
++        # The config cache is keyed by shape, not by the override directory.
++        with monkeypatch.context() as mp:
++            mp.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tmp_path))
++            get_moe_configs.cache_clear()
++            try:
++                cfg1, cfg2 = fused_experts._get_gemm_configs(
++                    w1, w2, hidden_states.dtype, num_tokens, top_k
++                )
++                assert cfg1 == {**fc1, "USE_GFX950_FP4_CVT": True}
++                assert cfg2 == {**fc2, "USE_GFX950_FP4_CVT": True}
++                actual = run(fused_experts)
++            finally:
++                get_moe_configs.cache_clear()
++    else:
++        monkeypatch.setattr(fused_experts, "_get_gemm_configs", lambda *_: (fc1, fc2))
++        actual = run(fused_experts)
++
++    # Same packed weights, activation mode, and tiles; changing only decode
++    # and scale loading must preserve every output bit, including signed zero.
++    torch.testing.assert_close(
++        actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
+     )
+ 
+-    # Not strict equality on H100, MI325, MI300 (< 0.1% elements).
+-    # The fused on-the-fly dequant path can lower to a slightly
+-    # different Triton/MMA tiling than the pre-dequantized
+-    # reference; experiments with reference-like tiling/masking
+-    # reduced some diffs were not kept because they regress
+-    # the fused kernel speed.
+-    # Strict equality validated on MI355.
++
++@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Requires Triton")
++@pytest.mark.parametrize("m", [0, 1, 3])
++def test_nvfp4_per_token_quant_dequant(m: int) -> None:
++    x = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
++    if m == 3:
++        x[1] *= 16
++        x[2].zero_()
++    reference = []
++    for row in x.split(1):
++        if row.numel() and (amax := row.abs().max().float()).item() > 0:
++            scale = (448 * FLOAT4_E2M1_MAX) / amax
++            reference.append(ref_nvfp4_quant_dequant(row, scale, block_size=16))
++        else:
++            reference.append(row)
+     torch.testing.assert_close(
+-        output_fused,
+-        output_ref,
+-        atol=0.0 if on_gfx950() else 0.02,
++        nvfp4_per_token_quant_dequant(x),
++        torch.cat(reference) if reference else x,
+         rtol=0,
++        atol=0,
++    )
++
++
++@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm NVFP4 emulation")
++@pytest.mark.parametrize("moe_backend", ["auto", "emulation", "cutlass"])
++def test_modelopt_per_token_nvfp4_backend(moe_backend: str) -> None:
++    """The oracle accepts emulation and rejects an incompatible explicit backend."""
++    moe = FusedMoEConfig(
++        num_experts=4,
++        experts_per_token=2,
++        hidden_dim=256,
++        intermediate_size=256,
++        num_local_experts=4,
++        num_logical_experts=4,
++        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
++        activation=MoEActivation.SILU,
++        in_dtype=torch.bfloat16,
++        device="cuda",
++        routing_method=RoutingMethodType.TopK,
++        moe_backend=moe_backend,
+     )
++    config = ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
++    config.moe_activation_override = kNvfp4DynamicToken
++    with set_current_vllm_config(VllmConfig()):
++        if moe_backend == "cutlass":
++            with pytest.raises(ValueError, match="does not support per-token NVFP4"):
++                ModelOptNvFp4FusedMoE(config, moe)
++        else:
++            method = ModelOptNvFp4FusedMoE(config, moe)
++            assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
++            assert method.per_token_activation
+ 
+ 
+ def _dense_nvfp4_reference(
+diff --git a/tests/quantization/test_modelopt.py b/tests/quantization/test_modelopt.py
+index 3029c174dd847..af1213d824d5c 100644
+--- a/tests/quantization/test_modelopt.py
++++ b/tests/quantization/test_modelopt.py
+@@ -7,7 +7,6 @@
+ 
+ import json
+ import os
+-from contextlib import nullcontext
+ from copy import deepcopy
+ from types import SimpleNamespace
+ from typing import Any, NoReturn
+@@ -1649,12 +1648,23 @@ def test_modelopt_nvfp4_moe_activation_override(quantization, per_token):
+             "FLASHINFER_TRTLLM",
+             "Unsupported.*activation override",
+         ),
+-        ("NVFP4", kNvfp4DynamicToken, "MARLIN", "requires the FlashInfer TRTLLM"),
++        (
++            "NVFP4",
++            kNvfp4DynamicToken,
++            "MARLIN",
++            "moe_backend='marlin' does not support per-token NVFP4",
++        ),
+     ],
+ )
+ def test_modelopt_nvfp4_moe_validates_activation_override(
+     quant_method, activation, backend, error
+ ):
++    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
++    from vllm.model_executor.layers.fused_moe.config import (
++        FusedMoEConfig,
++        FusedMoEParallelConfig,
++        RoutingMethodType,
++    )
+     from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+     from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
+ 
+@@ -1662,17 +1672,41 @@ def test_modelopt_nvfp4_moe_validates_activation_override(
+         quant_method=quant_method,
+         quantization_args=QuantizationConfigArgs(moe={"activation": activation}),
+     )
+-    expected = pytest.raises(ValueError, match=error) if error else nullcontext()
+-    with (
+-        patch(
++    if backend == "MARLIN":
++        assert error is not None
++        # The selector, not the ModelOpt constructor, rejects this backend.
++        moe = FusedMoEConfig(
++            num_experts=4,
++            experts_per_token=2,
++            hidden_dim=256,
++            intermediate_size=256,
++            num_local_experts=4,
++            num_logical_experts=4,
++            moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
++            activation=MoEActivation.SILU,
++            in_dtype=torch.bfloat16,
++            device="cuda",
++            routing_method=RoutingMethodType.TopK,
++            moe_backend="marlin",
++        )
++        with (
++            set_current_vllm_config(VllmConfig()),
++            pytest.raises(ValueError, match=error),
++        ):
++            ModelOptNvFp4FusedMoE(config, moe)
++    elif error is not None:
++        # These activation overrides are rejected before backend selection.
++        with pytest.raises(ValueError, match=error):
++            ModelOptNvFp4FusedMoE(config, Mock())
++    else:
++        # Verify the activation key is forwarded without requiring TRTLLM support.
++        with patch(
+             "vllm.model_executor.layers.quantization.modelopt.select_nvfp4_moe_backend",
+             return_value=(NvFp4MoeBackend[backend], Mock()),
+-        ) as select_backend,
+-        expected,
+-    ):
+-        method = ModelOptNvFp4FusedMoE(config, Mock())
+-        assert method.per_token_activation
+-        assert select_backend.call_args.kwargs["activation_key"] == activation
++        ) as select_backend:
++            method = ModelOptNvFp4FusedMoE(config, Mock())
++            assert method.per_token_activation
++            assert select_backend.call_args.kwargs["activation_key"] == activation
+ 
+ 
+ @pytest.mark.parametrize(
+diff --git a/tests/quantization/test_online.py b/tests/quantization/test_online.py
+index e4a25d5e0b9dc..5f2659a1bb237 100644
+--- a/tests/quantization/test_online.py
++++ b/tests/quantization/test_online.py
+@@ -3014,36 +3014,62 @@ def record_info(message: str, *args: object) -> None:
+     ]
+ 
+ 
+-@pytest.mark.skipif(
+-    not (
+-        current_platform.is_cuda()
+-        and current_platform.is_device_capability_family(100)
+-        and has_flashinfer_trtllm_fused_moe()
+-    ),
+-    reason="nvfp4_per_token needs a Blackwell (SM100) GPU + FlashInfer TRTLLM MoE.",
++@pytest.mark.parametrize(
++    ("moe_backend", "expected_backend"),
++    [
++        pytest.param(
++            "flashinfer_trtllm",
++            "flashinfer_trtllm",
++            id="flashinfer_trtllm",
++            marks=pytest.mark.skipif(
++                not (
++                    current_platform.is_cuda()
++                    and current_platform.is_device_capability_family(100)
++                    and has_flashinfer_trtllm_fused_moe()
++                ),
++                reason="Requires Blackwell (SM100) and FlashInfer TRTLLM MoE.",
++            ),
++        ),
++        pytest.param(
++            "auto",
++            "emulation",
++            id="emulation",
++            marks=pytest.mark.skipif(
++                not current_platform.is_rocm(), reason="ROCm emulation test."
++            ),
++        ),
++    ],
+ )
+-def test_online_nvfp4_per_token_moe(vllm_runner, monkeypatch) -> None:
++def test_online_nvfp4_per_token_moe(
++    vllm_runner, monkeypatch, moe_backend: str, expected_backend: str
++) -> None:
+     """Online NVFP4 quantizes the MoE and leaves dense layers unquantized."""
+     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+ 
+     with vllm_runner(
+         "ibm-granite/granite-3.0-1b-a400m-base",
+         quantization="nvfp4_per_token",
++        kernel_config=KernelConfig(moe_backend=moe_backend),
+         enforce_eager=True,
+     ) as llm:
+ 
+         def check_model(model):
+             layer = model.model.layers[0]
+-            assert isinstance(
+-                layer.block_sparse_moe.experts._quant_method, Nvfp4OnlineMoEMethod
+-            )
++            experts = layer.block_sparse_moe.experts.routed_experts
++            method = experts.quant_method
++            assert isinstance(method, Nvfp4OnlineMoEMethod)
++            assert method.nvfp4_backend.value.lower() == expected_backend
++            assert method.per_token_activation
++            if expected_backend == "emulation":
++                assert experts.w13_weight.dtype == torch.uint8
++                assert experts.w2_weight.dtype == torch.uint8
+             assert isinstance(
+                 layer.self_attn.o_proj.quant_method, UnquantizedLinearMethod
+             )
+ 
+         llm.apply_model(check_model)
+         outputs = llm.generate_greedy(["Hello my name is"], max_tokens=4)
+-        print(outputs[0][1])
++        assert outputs[0][0]
+ 
+ 
+ def _check_loaded_ep_experts(model: torch.nn.Module) -> None:
+diff --git a/tests/quantization/test_online_shared_expert_fusion.py b/tests/quantization/test_online_shared_expert_fusion.py
+index 8e83f4416e310..b9ac7b65a4fa5 100644
+--- a/tests/quantization/test_online_shared_expert_fusion.py
++++ b/tests/quantization/test_online_shared_expert_fusion.py
+@@ -23,7 +23,7 @@
+     resolve_quantization_config,
+ )
+ from vllm.logger import _print_warning_once
+-from vllm.model_executor.layers.fused_moe import FusedMoEFactory
++from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
+ from vllm.model_executor.layers.fused_moe.experts import rocm_aiter_moe
+ from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
+ from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+@@ -1351,11 +1351,7 @@ def test_nvfp4_moe_requantization_on_rocm(
+     workspace_init,
+     monkeypatch: pytest.MonkeyPatch,
+ ) -> None:
+-    """NVFP4 routed experts must be requantized online on ROCm.
+-
+-    NVFP4 -> MXFP4 requantization with `--moe-backend aiter` skips the NVFP4 oracle:
+-    `aiter` is not an NVFP4 backend.
+-    """
++    """Keep shipped NVFP4 experts in emulation or requantize them for AITER."""
+     _enable_aiter(monkeypatch)
+     if not requantize:
+         _write_minimal_moe_config(
+@@ -1364,17 +1360,20 @@ def test_nvfp4_moe_requantization_on_rocm(
+             _MINIMAX_NVFP4_ROUTED_MXFP8_SHARED_QUANT_CONFIG,
+         )
+         _use_checkpoint_quantization(monkeypatch)
+-        with pytest.raises(
+-            NotImplementedError,
+-            match="NVFP4 MoE experts .* is not supported on ROCm",
+-        ):
+-            load_model_without_vllm_runner(
+-                str(tmp_path),
+-                dtype="bfloat16",
+-                model_loader_cls=DummyModelLoader,
+-            )
++        model, _ = load_model_without_vllm_runner(
++            str(tmp_path),
++            dtype="bfloat16",
++            model_loader_cls=DummyModelLoader,
++        )
++        experts = next(m for m in model.modules() if isinstance(m, RoutedExperts))
++        method = experts.quant_method
++        assert isinstance(method, CompressedTensorsW4A4Nvfp4MoEMethod)
++        assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
++        assert method.per_token_activation
++        assert experts.w13_weight.dtype == experts.w2_weight.dtype == torch.uint8
+         return
+ 
++    # AITER is not an NVFP4 backend; requantization must skip the NVFP4 oracle.
+     if not ROCM_GFX950:
+         pytest.skip("AITER MXFP4 MoE requires gfx950")
+     default_vllm_config.model_config = ModelConfig()
+diff --git a/vllm/model_executor/layers/fused_moe/configs/E=128,N=384,device_name=AMD_Instinct_MI350X,dtype=nvfp4_emulation.json b/vllm/model_executor/layers/fused_moe/configs/E=128,N=384,device_name=AMD_Instinct_MI350X,dtype=nvfp4_emulation.json
+new file mode 100644
+index 0000000000000..011f04b1f0f3f
+--- /dev/null
++++ b/vllm/model_executor/layers/fused_moe/configs/E=128,N=384,device_name=AMD_Instinct_MI350X,dtype=nvfp4_emulation.json
+@@ -0,0 +1,43 @@
++{
++    "triton_version": "3.8.0",
++    "1": {
++        "fc1": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 16, "BLOCK_SIZE_K": 256, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 3, "matrix_instr_nonkdim": 16, "waves_per_eu": 3, "COMPACT_SCALE_LOAD": true},
++        "fc2": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 3, "matrix_instr_nonkdim": 16, "COMPACT_SCALE_LOAD": true}
++    },
++    "4": {
++        "fc1": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 16, "BLOCK_SIZE_K": 256, "GROUP_SIZE_M": 1, "num_warps": 1, "num_stages": 2, "matrix_instr_nonkdim": 16, "waves_per_eu": 1, "COMPACT_SCALE_LOAD": true},
++        "fc2": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 1, "num_warps": 1, "num_stages": 2, "matrix_instr_nonkdim": 16}
++    },
++    "16": {
++        "fc1": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 256, "GROUP_SIZE_M": 1, "num_warps": 1, "num_stages": 1, "matrix_instr_nonkdim": 16, "COMPACT_SCALE_LOAD": true},
++        "fc2": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "matrix_instr_nonkdim": 16}
++    },
++    "32": {
++        "fc1": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 1, "num_warps": 1, "num_stages": 2, "matrix_instr_nonkdim": 16, "waves_per_eu": 1},
++        "fc2": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "matrix_instr_nonkdim": 16, "COMPACT_SCALE_LOAD": true}
++    },
++    "64": {
++        "fc1": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 1, "num_warps": 1, "num_stages": 2, "matrix_instr_nonkdim": 16, "waves_per_eu": 1},
++        "fc2": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 1, "matrix_instr_nonkdim": 16, "COMPACT_SCALE_LOAD": true}
++    },
++    "128": {
++        "fc1": {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 1, "num_warps": 1, "num_stages": 2, "matrix_instr_nonkdim": 16, "waves_per_eu": 1, "COMPACT_SCALE_LOAD": true},
++        "fc2": {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 3, "matrix_instr_nonkdim": 16, "waves_per_eu": 3, "COMPACT_SCALE_LOAD": true}
++    },
++    "256": {
++        "fc1": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 2, "matrix_instr_nonkdim": 16, "COMPACT_SCALE_LOAD": true},
++        "fc2": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 2, "matrix_instr_nonkdim": 16, "waves_per_eu": 3, "COMPACT_SCALE_LOAD": true}
++    },
++    "512": {
++        "fc1": {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "matrix_instr_nonkdim": 16, "COMPACT_SCALE_LOAD": true},
++        "fc2": {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 1, "num_warps": 2, "num_stages": 2, "matrix_instr_nonkdim": 16, "waves_per_eu": 3}
++    },
++    "1024": {
++        "fc1": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 2, "matrix_instr_nonkdim": 16, "COMPACT_SCALE_LOAD": true},
++        "fc2": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 2, "matrix_instr_nonkdim": 16, "waves_per_eu": 3, "COMPACT_SCALE_LOAD": true}
++    },
++    "2048": {
++        "fc1": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 2, "matrix_instr_nonkdim": 16, "COMPACT_SCALE_LOAD": true},
++        "fc2": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 2, "matrix_instr_nonkdim": 16, "waves_per_eu": 3, "COMPACT_SCALE_LOAD": true}
++    }
++}
+diff --git a/vllm/model_executor/layers/fused_moe/configs/E=128,N=768,device_name=AMD_Instinct_MI350X,dtype=nvfp4_emulation.json b/vllm/model_executor/layers/fused_moe/configs/E=128,N=768,device_name=AMD_Instinct_MI350X,dtype=nvfp4_emulation.json
+new file mode 100644
+index 0000000000000..2317e2458cc7b
+--- /dev/null
++++ b/vllm/model_executor/layers/fused_moe/configs/E=128,N=768,device_name=AMD_Instinct_MI350X,dtype=nvfp4_emulation.json
+@@ -0,0 +1,291 @@
++{
++    "triton_version": "3.8.0",
++    "1": {
++        "fc1": {
++            "BLOCK_SIZE_M": 16,
++            "BLOCK_SIZE_N": 16,
++            "BLOCK_SIZE_K": 256,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 1,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 3
++        },
++        "fc2": {
++            "BLOCK_SIZE_M": 16,
++            "BLOCK_SIZE_N": 16,
++            "BLOCK_SIZE_K": 128,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 1,
++            "num_stages": 1,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 3
++        }
++    },
++    "2": {
++        "fc1": {
++            "BLOCK_SIZE_M": 16,
++            "BLOCK_SIZE_N": 16,
++            "BLOCK_SIZE_K": 256,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 1,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 3
++        },
++        "fc2": {
++            "BLOCK_SIZE_M": 16,
++            "BLOCK_SIZE_N": 64,
++            "BLOCK_SIZE_K": 32,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 1,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 0
++        }
++    },
++    "4": {
++        "fc1": {
++            "BLOCK_SIZE_M": 16,
++            "BLOCK_SIZE_N": 16,
++            "BLOCK_SIZE_K": 128,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 1,
++            "num_stages": 1,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 0
++        },
++        "fc2": {
++            "BLOCK_SIZE_M": 16,
++            "BLOCK_SIZE_N": 64,
++            "BLOCK_SIZE_K": 32,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 1,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": false,
++            "waves_per_eu": 0
++        }
++    },
++    "8": {
++        "fc1": {
++            "BLOCK_SIZE_M": 16,
++            "BLOCK_SIZE_N": 32,
++            "BLOCK_SIZE_K": 128,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 1,
++            "num_stages": 1,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 3
++        },
++        "fc2": {
++            "BLOCK_SIZE_M": 16,
++            "BLOCK_SIZE_N": 64,
++            "BLOCK_SIZE_K": 32,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 1,
++            "num_stages": 1,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 0
++        }
++    },
++    "16": {
++        "fc1": {
++            "BLOCK_SIZE_M": 16,
++            "BLOCK_SIZE_N": 32,
++            "BLOCK_SIZE_K": 128,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 1,
++            "num_stages": 1,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 3
++        },
++        "fc2": {
++            "BLOCK_SIZE_M": 16,
++            "BLOCK_SIZE_N": 64,
++            "BLOCK_SIZE_K": 64,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 2,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 3
++        }
++    },
++    "32": {
++        "fc1": {
++            "BLOCK_SIZE_M": 16,
++            "BLOCK_SIZE_N": 64,
++            "BLOCK_SIZE_K": 128,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 2,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 3
++        },
++        "fc2": {
++            "BLOCK_SIZE_M": 16,
++            "BLOCK_SIZE_N": 64,
++            "BLOCK_SIZE_K": 64,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 2,
++            "num_stages": 3,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 0
++        }
++    },
++    "64": {
++        "fc1": {
++            "BLOCK_SIZE_M": 16,
++            "BLOCK_SIZE_N": 64,
++            "BLOCK_SIZE_K": 128,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 2,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 3
++        },
++        "fc2": {
++            "BLOCK_SIZE_M": 16,
++            "BLOCK_SIZE_N": 64,
++            "BLOCK_SIZE_K": 64,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 2,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 0
++        }
++    },
++    "128": {
++        "fc1": {
++            "BLOCK_SIZE_M": 32,
++            "BLOCK_SIZE_N": 64,
++            "BLOCK_SIZE_K": 128,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 2,
++            "num_stages": 1,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 0
++        },
++        "fc2": {
++            "BLOCK_SIZE_M": 32,
++            "BLOCK_SIZE_N": 64,
++            "BLOCK_SIZE_K": 64,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 2,
++            "num_stages": 1,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 0
++        }
++    },
++    "256": {
++        "fc1": {
++            "BLOCK_SIZE_M": 32,
++            "BLOCK_SIZE_N": 64,
++            "BLOCK_SIZE_K": 128,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 2,
++            "num_stages": 1,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 0
++        },
++        "fc2": {
++            "BLOCK_SIZE_M": 32,
++            "BLOCK_SIZE_N": 64,
++            "BLOCK_SIZE_K": 64,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 2,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 0
++        }
++    },
++    "512": {
++        "fc1": {
++            "BLOCK_SIZE_M": 64,
++            "BLOCK_SIZE_N": 128,
++            "BLOCK_SIZE_K": 64,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 4,
++            "num_stages": 3,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 0
++        },
++        "fc2": {
++            "BLOCK_SIZE_M": 64,
++            "BLOCK_SIZE_N": 128,
++            "BLOCK_SIZE_K": 32,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 4,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 3
++        }
++    },
++    "1024": {
++        "fc1": {
++            "BLOCK_SIZE_M": 64,
++            "BLOCK_SIZE_N": 128,
++            "BLOCK_SIZE_K": 64,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 2,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 0
++        },
++        "fc2": {
++            "BLOCK_SIZE_M": 64,
++            "BLOCK_SIZE_N": 128,
++            "BLOCK_SIZE_K": 32,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 2,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 0
++        }
++    },
++    "2048": {
++        "fc1": {
++            "BLOCK_SIZE_M": 64,
++            "BLOCK_SIZE_N": 128,
++            "BLOCK_SIZE_K": 64,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 2,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 0
++        },
++        "fc2": {
++            "BLOCK_SIZE_M": 64,
++            "BLOCK_SIZE_N": 128,
++            "BLOCK_SIZE_K": 32,
++            "GROUP_SIZE_M": 1,
++            "num_warps": 2,
++            "num_stages": 2,
++            "matrix_instr_nonkdim": 16,
++            "COMPACT_SCALE_LOAD": true,
++            "waves_per_eu": 0
++        }
++    }
++}
+diff --git a/vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py b/vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py
+index f52473c68fffa..dfef098548be6 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py
+@@ -5,9 +5,8 @@
+ This file implements NVFP4 emulation for NVFP4 MOE in case the hardware used does not
+ natively support NVFP4 MOE.
+ 
+-Weights are dequantized on the fly during each forward, we fall back to calling
+-`TritonExperts` using BF16, and fake NVFP4 quantize-dequantize
+-is applied on `a13`, `a2`.
++The Triton GEMMs dequantize packed weights on the fly. Fake NVFP4
++quantize-dequantize is applied to the inputs of both GEMMs.
+ """
+ 
+ from typing import Any
+@@ -23,6 +22,7 @@
+ )
+ from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+ from vllm.model_executor.layers.fused_moe.fused_moe import (
++    get_moe_configs,
+     try_get_optimal_moe_config,
+     write_zeros_to_output,
+ )
+@@ -39,8 +39,10 @@
+ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     QuantKey,
+     kNvfp4Dynamic,
++    kNvfp4DynamicToken,
+     kNvfp4Static,
+ )
++from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ 
+ logger = init_logger(__name__)
+@@ -84,6 +86,8 @@ def fused_moe_nvfp4_emulation_kernel(
+     top_k: tl.constexpr,
+     compute_type: tl.constexpr,
+     group_size: tl.constexpr,
++    USE_GFX950_FP4_CVT: tl.constexpr = False,
++    COMPACT_SCALE_LOAD: tl.constexpr = False,
+ ):
+     """Fused MoE kernel for emulated NVFP4 weight-only dequantization + GEMM.
+ 
+@@ -198,30 +202,67 @@ def fused_moe_nvfp4_emulation_kernel(
+             kp_mask = offs_k_packed[None, :] < (K // 2) - k * BLOCK_SIZE_K_PACKED
+             raw_bytes = tl.load(b_ptrs, mask=kp_mask, other=0)
+ 
+-        # Extract both nibbles from each byte (each [N, K_packed]).
+-        low_nibble = raw_bytes & 0x0F
+-        high_nibble = (raw_bytes >> 4) & 0x0F
+-
+-        low_decoded = _e2m1_inline(low_nibble)
+-        high_decoded = _e2m1_inline(high_nibble)
+-
+-        # Load and apply per-block FP8 scales.
+-        # Scale shape: [BLOCK_SIZE_N, BLOCK_SIZE_K_PACKED], one scale per
+-        # group_size_packed packed elements.
+-        b_scale_ptrs = (
+-            b_scale_ptr
+-            + off_experts * stride_bse
+-            + offs_bn[:, None] * stride_bsn
+-            + ((offs_k_packed[None, :] + BLOCK_SIZE_K_PACKED * k) // group_size_packed)
+-            * stride_bsk
+-        )
+-        if block_k_diviable:
+-            b_scale_raw = tl.load(b_scale_ptrs)
++        if USE_GFX950_FP4_CVT:
++            # Decode at unity scale. Apply the real scales in FP32 below,
++            # before the single rounding to the GEMM input dtype.
++            decoded = tl.inline_asm_elementwise(
++                "v_cvt_scalef32_pk_bf16_fp4 $0, $1, 1.0 op_sel:[0,0,0]",
++                constraints="=v,v",
++                args=[raw_bytes.to(tl.uint32)],
++                dtype=tl.uint32,
++                is_pure=True,
++                pack=1,
++            )
++            lo = decoded.to(tl.uint16).to(tl.bfloat16, bitcast=True)
++            hi = (decoded >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
++            low_decoded = lo.to(tl.float32)
++            high_decoded = hi.to(tl.float32)
+         else:
+-            b_scale_raw = tl.load(b_scale_ptrs, mask=kp_mask, other=0.0)
++            low_decoded = _e2m1_inline(raw_bytes & 0x0F)
++            high_decoded = _e2m1_inline((raw_bytes >> 4) & 0x0F)
++
++        # Load per-block FP8 scales and combine with the global scale in FP32.
++        if COMPACT_SCALE_LOAD:
++            # Decode one scale per group, then broadcast across its bytes.
++            groups_per_tile: tl.constexpr = BLOCK_SIZE_K // group_size
++            groups = k * groups_per_tile + tl.arange(0, groups_per_tile)
++            scale_ptrs = (
++                b_scale_ptr
++                + off_experts * stride_bse
++                + offs_bn[:, None] * stride_bsn
++                + groups[None, :] * stride_bsk
++            )
++            if block_k_diviable:
++                scale_raw = tl.load(scale_ptrs)
++            else:
++                scale_raw = tl.load(
++                    scale_ptrs, mask=groups[None, :] < K // group_size, other=0.0
++                )
++            scale = tl.cast(scale_raw, tl.float8e4nv, bitcast=True).to(tl.float32)
++            scale = scale * w_global_scale
++            scale = tl.broadcast_to(
++                scale[:, :, None],
++                (BLOCK_SIZE_N, groups_per_tile, group_size_packed),
++            )
++            b_scale = tl.reshape(scale, (BLOCK_SIZE_N, BLOCK_SIZE_K_PACKED))
++        else:
++            b_scale_ptrs = (
++                b_scale_ptr
++                + off_experts * stride_bse
++                + offs_bn[:, None] * stride_bsn
++                + (
++                    (offs_k_packed[None, :] + BLOCK_SIZE_K_PACKED * k)
++                    // group_size_packed
++                )
++                * stride_bsk
++            )
++            if block_k_diviable:
++                b_scale_raw = tl.load(b_scale_ptrs)
++            else:
++                b_scale_raw = tl.load(b_scale_ptrs, mask=kp_mask, other=0.0)
+ 
+-        b_scale = tl.cast(b_scale_raw, tl.float8e4nv, bitcast=True).to(tl.float32)
+-        b_scale = b_scale * w_global_scale
++            b_scale = tl.cast(b_scale_raw, tl.float8e4nv, bitcast=True).to(tl.float32)
++            b_scale = b_scale * w_global_scale
+ 
+         # Scale both halves with the same per-block scale (the two
+         # elements packed in one byte always belong to the same group).
+@@ -328,6 +369,19 @@ def invoke_fused_moe_nvfp4_emulation_kernel(
+         BLOCK_SIZE_N=config["BLOCK_SIZE_N"],
+         BLOCK_SIZE_K=config["BLOCK_SIZE_K"],
+         GROUP_SIZE_M=config["GROUP_SIZE_M"],
++        USE_GFX950_FP4_CVT=config.get("USE_GFX950_FP4_CVT", False),
++        COMPACT_SCALE_LOAD=config.get("COMPACT_SCALE_LOAD", False),
++        **{
++            key: config[key]
++            for key in (
++                "num_warps",
++                "num_stages",
++                "waves_per_eu",
++                "matrix_instr_nonkdim",
++                "kpack",
++            )
++            if key in config
++        },
+     )
+ 
+ 
+@@ -342,8 +396,15 @@ def __init__(
+         self,
+         moe_config: FusedMoEConfig,
+         quant_config: FusedMoEQuantConfig,
++        per_token_activation: bool = False,
+     ):
+         super().__init__(moe_config, quant_config)
++        self.per_token_activation = per_token_activation
++        self.use_gfx950_fp4_cvt = False
++        if current_platform.is_rocm():
++            from vllm.platforms.rocm import on_gfx950
++
++            self.use_gfx950_fp4_cvt = on_gfx950()
+         logger.warning_once(
+             "Using Nvfp4QuantizationEmulationTritonExperts MOE backend. This will"
+             " dequantize weights on the fly and may be slower than native"
+@@ -404,7 +465,51 @@ def _supports_quant_scheme(
+         weight_key: QuantKey | None,
+         activation_key: QuantKey | None,
+     ) -> bool:
+-        return (weight_key, activation_key) == (kNvfp4Static, kNvfp4Dynamic)
++        return weight_key == kNvfp4Static and activation_key in (
++            kNvfp4Dynamic,
++            kNvfp4DynamicToken,
++        )
++
++    def _get_gemm_configs(
++        self,
++        w1: torch.Tensor,
++        w2: torch.Tensor,
++        dtype: torch.dtype,
++        num_tokens: int,
++        top_k: int,
++    ) -> tuple[dict[str, Any], dict[str, Any]]:
++        from vllm.model_executor.layers.fused_moe import get_config
++
++        use_hw_decode = self.use_gfx950_fp4_cvt and dtype == torch.bfloat16
++        if use_hw_decode and not get_config():
++            # Match the usual MoE config naming convention: N is the
++            # uncompressed, TP-sharded intermediate width.
++            configs = get_moe_configs(w2.size(0), w2.size(2) * 2, "nvfp4_emulation")
++            if configs:
++                config = configs[min(configs, key=lambda m: abs(m - num_tokens))]
++                config1 = {**config["fc1"], "USE_GFX950_FP4_CVT": True}
++                config2 = {**config["fc2"], "USE_GFX950_FP4_CVT": True}
++                assert config1["BLOCK_SIZE_M"] == config2["BLOCK_SIZE_M"], (
++                    "NVFP4 emulation GEMMs share one routing alignment"
++                )
++                return config1, config2
++
++        config = try_get_optimal_moe_config(
++            w1.size(),
++            w2.size(),
++            top_k,
++            self.quant_config.config_name(dtype),
++            num_tokens,
++            block_shape=None,
++        )
++        # Non-NVFP4 configs only supply tiles. Keep this launcher's original
++        # Triton defaults for compiler options when no dedicated config exists.
++        fallback = {
++            key: config[key]
++            for key in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "GROUP_SIZE_M")
++        }
++        fallback["USE_GFX950_FP4_CVT"] = use_hw_decode
++        return fallback, fallback
+ 
+     def apply(
+         self,
+@@ -424,13 +529,8 @@ def apply(
+         expert_tokens_meta: mk.ExpertTokensMetadata | None,
+         apply_router_weight_on_input: bool,
+     ):
+-        """Apply emulated quantized MoE computation.
+-
+-        This dequantizes the weights on the fly and calls fused_experts_impl
+-        with activation quantization support.
+-        """
+-        # Dequantize weights if they are quantized
+-        # For NVFP4, weights are packed in uint8 format
++        """Apply QDQ to activations and dequantize weights inside each GEMM."""
++        # NVFP4 weights are packed in uint8 format.
+         # w1 shape: [num_experts, 2*intermediate_size, hidden_size//2]
+         # w2 shape: [num_experts, hidden_size, intermediate_size//2]
+         assert w1.dtype == torch.uint8
+@@ -448,15 +548,8 @@ def apply(
+         if global_num_experts == -1:
+             global_num_experts = E
+ 
+-        # TODO: There is actually no support for tuning of the underlying triton
+-        # hyperparameters in benchmarks/kernels/benchmark_moe.py, to be added.
+-        config = try_get_optimal_moe_config(
+-            w1.size(),
+-            w2.size(),
+-            top_k_num,
+-            self.quant_config.config_name(hidden_states.dtype),
+-            num_tokens,
+-            block_shape=None,
++        config1, config2 = self._get_gemm_configs(
++            w1, w2, hidden_states.dtype, num_tokens, top_k_num
+         )
+ 
+         if hidden_states.dtype == torch.bfloat16:
+@@ -477,18 +570,17 @@ def apply(
+ 
+         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+             topk_ids,
+-            config["BLOCK_SIZE_M"],
++            config1["BLOCK_SIZE_M"],
+             global_num_experts,
+             expert_map,
+         )
+ 
+-        # Activation NVFP4 QDQ.
+         hidden_states_qdq, _ = moe_kernel_quantize_input(
+             A=hidden_states,
+             A_scale=self.quant_config.a1_gscale,
+-            quant_dtype="nvfp4",
+-            per_act_token_quant=False,
+-            quantization_emulation=True,
++            quant_dtype=self.quant_dtype,
++            per_act_token_quant=self.per_token_activation,
++            quantization_emulation=self.quantization_emulation,
+         )
+ 
+         # w13: fused weight dequant + GEMM.
+@@ -505,7 +597,7 @@ def apply(
+             num_tokens_post_padded,
+             False,  # mul_routed_weight
+             top_k_num,
+-            config,
++            config1,
+             compute_type=compute_type,
+         )
+ 
+@@ -513,13 +605,13 @@ def apply(
+             activation, intermediate_cache2, intermediate_cache1.view(-1, N)
+         )
+ 
+-        # Activation NVFP4 QDQ.
++        # FC2 gets a fresh scale per (token, expert) row in per-token mode.
+         intermediate_cache2_qdq, _ = moe_kernel_quantize_input(
+             A=intermediate_cache2,
+             A_scale=self.quant_config.a2_gscale,
+-            quant_dtype="nvfp4",
+-            per_act_token_quant=False,
+-            quantization_emulation=True,
++            quant_dtype=self.quant_dtype,
++            per_act_token_quant=self.per_token_activation,
++            quantization_emulation=self.quantization_emulation,
+         )
+ 
+         # w2: fused weight dequant + GEMM.
+@@ -536,7 +628,7 @@ def apply(
+             num_tokens_post_padded,
+             not apply_router_weight_on_input,
+             1,
+-            config,
++            config2,
+             compute_type=compute_type,
+         )
+ 
+diff --git a/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py b/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+index 597ee775a3d23..ac2b9d884dff1 100644
+--- a/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
++++ b/vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+@@ -38,6 +38,7 @@
+ )
+ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     QuantKey,
++    kNvfp4DynamicToken,
+ )
+ from vllm.model_executor.utils import move_parameter, refill_derived
+ 
+@@ -64,6 +65,7 @@ class NvFp4MoeBackend(Enum):
+ # token. ``make_nvfp4_moe_kernel`` only hands ``per_token_activation`` to these.
+ PER_TOKEN_NVFP4_MOE_BACKENDS = frozenset(
+     {
++        NvFp4MoeBackend.EMULATION,
+         NvFp4MoeBackend.FLASHINFER_CUTEDSL,
+         NvFp4MoeBackend.FLASHINFER_TRTLLM,
+     }
+@@ -260,6 +262,11 @@ def select_nvfp4_moe_backend(
+         NvFp4MoeBackend.EMULATION,
+     ]
+     AVAILABLE_BACKENDS = prioritize_humming(AVAILABLE_BACKENDS)
++    per_token_activation = activation_key == kNvfp4DynamicToken
++    if per_token_activation:
++        AVAILABLE_BACKENDS = [
++            b for b in AVAILABLE_BACKENDS if b in PER_TOKEN_NVFP4_MOE_BACKENDS
++        ]
+ 
+     NVFP4_BACKENDS_WITH_CLAMP = {
+         NvFp4MoeBackend.B12X,
+@@ -294,6 +301,14 @@ def select_nvfp4_moe_backend(
+             and requested_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL
+         ):
+             requested_backend = NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED
++        if (
++            per_token_activation
++            and requested_backend not in PER_TOKEN_NVFP4_MOE_BACKENDS
++        ):
++            raise ValueError(
++                f"moe_backend={runner_backend!r} does not support per-token "
++                "NVFP4 activation for this activation format."
++            )
+         if (
+             config.swiglu_limit is not None
+             and requested_backend not in NVFP4_BACKENDS_WITH_CLAMP
+diff --git a/vllm/model_executor/layers/fused_moe/utils.py b/vllm/model_executor/layers/fused_moe/utils.py
+index 901eb8266dbab..16c1bed2e9534 100644
+--- a/vllm/model_executor/layers/fused_moe/utils.py
++++ b/vllm/model_executor/layers/fused_moe/utils.py
+@@ -34,6 +34,7 @@
+     xpu_mxfp8_quantize,
+ )
+ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
++    nvfp4_per_token_quant_dequant,
+     ref_nvfp4_quant_dequant,
+ )
+ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
+@@ -624,10 +625,11 @@ def moe_kernel_quantize_input(
+     elif quant_dtype == "nvfp4":
+         if not quantization_emulation:
+             return _nvfp4_quantize(A, A_scale, is_sf_swizzled_layout=is_scale_swizzled)
+-        else:
+-            assert A_scale is not None
+-            A = ref_nvfp4_quant_dequant(A, A_scale, block_size=16)
+-            return A, None
++        if per_act_token_quant:
++            # Derive a fresh global scale for each row instead of using A_scale.
++            return nvfp4_per_token_quant_dequant(A), None
++        assert A_scale is not None
++        return ref_nvfp4_quant_dequant(A, A_scale, block_size=16), None
+     elif quant_dtype == "mxfp4":
+         if not current_platform.is_xpu() and not quantization_emulation:
+             raise NotImplementedError(
+diff --git a/vllm/model_executor/layers/quantization/modelopt.py b/vllm/model_executor/layers/quantization/modelopt.py
+index 8f28c827267ca..1fac052433bbf 100644
+--- a/vllm/model_executor/layers/quantization/modelopt.py
++++ b/vllm/model_executor/layers/quantization/modelopt.py
+@@ -947,16 +947,6 @@ def __init__(
+             weight_key=kNvfp4Static,
+             activation_key=activation_key,
+         )
+-        # NONE: requantization source, which has no compute backend.
+-        if self.per_token_activation and self.nvfp4_backend not in (
+-            NvFp4MoeBackend.FLASHINFER_TRTLLM,
+-            NvFp4MoeBackend.NONE,
+-        ):
+-            raise ValueError(
+-                "Per-token NVFP4 activation for pre-quantized weights "
+-                "requires the FlashInfer TRTLLM MoE backend."
+-            )
+-
+         self.use_global_sf = is_global_sf_supported_for_nvfp4_backend(
+             self.nvfp4_backend
+         )
+diff --git a/vllm/model_executor/layers/quantization/online/nvfp4.py b/vllm/model_executor/layers/quantization/online/nvfp4.py
+index 9e6a2d8541c97..ea2037a68e484 100644
+--- a/vllm/model_executor/layers/quantization/online/nvfp4.py
++++ b/vllm/model_executor/layers/quantization/online/nvfp4.py
+@@ -66,11 +66,17 @@ def _quantize_nvfp4(
+         amax.float().reshape(()) / (FLOAT4_E2M1_MAX * FLOAT8_E4M3_MAX)
+     ).clamp(min=1e-12)
+     inv_global_scale = (1.0 / global_scale).reshape(())
++    packed, scales = _pack_nvfp4(weight, inv_global_scale, chunk_rows)
++    return packed, scales, global_scale
++
++
++def _pack_nvfp4(
++    weight: torch.Tensor, inv_global_scale: torch.Tensor, chunk_rows: int = 8192
++) -> tuple[torch.Tensor, torch.Tensor]:
+     if weight.dtype in (torch.float16, torch.bfloat16) and cutlass_fp4_supported():
+-        packed, scales = scaled_fp4_quant(
++        return scaled_fp4_quant(
+             weight.contiguous(), inv_global_scale, is_sf_swizzled_layout=False
+         )
+-        return packed, scales, global_scale
+     # E2M1 magnitudes 0, 0.5, ..., 6 doubled to integers, mapped to their codes.
+     code_of = torch.zeros(13, dtype=torch.uint8, device=weight.device)
+     code_of[torch.tensor([0, 1, 2, 3, 4, 6, 8, 12])] = torch.arange(
+@@ -89,7 +95,7 @@ def _quantize_nvfp4(
+         codes = code_of[(values.abs() * 2).long()] | ((values < 0).to(torch.uint8) << 3)
+         packed[rows] = codes[:, 0::2] | (codes[:, 1::2] << 4)
+         scales[rows] = block_scales.to(torch.float8_e4m3fn)
+-    return packed, scales, global_scale
++    return packed, scales
+ 
+ 
+ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
+@@ -207,9 +213,7 @@ def _quantize_moe_weight_to_nvfp4(
+         else:
+             expert_scale = global_scale[expert]
+         weight_scale_2[expert] = 1.0 / expert_scale
+-        qweight[expert], block_scale[expert] = scaled_fp4_quant(
+-            expert_weight, expert_scale, is_sf_swizzled_layout=False
+-        )
++        qweight[expert], block_scale[expert] = _pack_nvfp4(expert_weight, expert_scale)
+     return (
+         qweight,
+         block_scale,
+@@ -220,9 +224,9 @@ def _quantize_moe_weight_to_nvfp4(
+ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
+     """Online NVFP4 MoE quantization with per-token activation scales.
+ 
+-    Quantizes fp16/bf16 expert weights to NVFP4 at load time; the FlashInfer
+-    TRTLLM kernel computes per-token activation scales at runtime. Blackwell
+-    (SM100) only.
++    Quantizes fp16/bf16 expert weights to NVFP4 at load time. The selected
++    backend computes per-token activation scales at runtime, natively on
++    Blackwell or with Triton emulation on ROCm.
+     """
+ 
+     activation_quant_key = kNvfp4DynamicToken
+@@ -232,9 +236,13 @@ def __init__(
+         *,
+         moe: FusedMoEConfig,
+     ):
+-        if not current_platform.is_device_capability_family(100):
++        if not (
++            current_platform.is_device_capability_family(100)
++            or current_platform.is_rocm()
++        ):
+             raise ValueError(
+-                "nvfp4_per_token online quantization requires a Blackwell (SM100) GPU."
++                "nvfp4_per_token online quantization requires a Blackwell (SM100) "
++                "or ROCm GPU."
+             )
+         super().__init__(moe)
+         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
+diff --git a/vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py b/vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
+index c33bacfd85cc8..870023357525c 100644
+--- a/vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
+@@ -392,6 +392,7 @@ def _nvfp4_quant_dequant_kernel(
+     BLOCK_SIZE: tl.constexpr,
+     FP4_MAX_RECIPROCAL: tl.constexpr,
+     TILE_BLOCKS: tl.constexpr,
++    PER_TOKEN: tl.constexpr,
+ ):
+     """Fused NVFP4 quantize-dequantize kernel.
+ 
+@@ -401,7 +402,8 @@ def _nvfp4_quant_dequant_kernel(
+     """
+     row_idx = tl.program_id(0)
+     tile_idx = tl.program_id(1)
+-    global_scale = tl.load(global_scale_ptr).to(tl.float32)
++    global_scale = tl.load(global_scale_ptr + (row_idx if PER_TOKEN else 0))
++    global_scale = global_scale.to(tl.float32)
+     row_offset = row_idx * k
+ 
+     start_block = tile_idx * TILE_BLOCKS
+@@ -467,6 +469,7 @@ def _triton_nvfp4_quant_dequant(
+         block_size,
+         FLOAT4_E2M1_MAX_RECIPROCAL,
+         tile_blocks,
++        PER_TOKEN=global_scale.ndim == 1,
+     )
+ 
+     return output
+@@ -810,10 +813,20 @@ def ref_nvfp4_quant_dequant(
+ ) -> torch.Tensor:
+     """NVFP4 quantize-dequantize operation.
+ 
+-    `global_scale` is expected to have a single element.
++    `global_scale` is a scalar or a vector of FP32 quantization multipliers
++    with one entry per row of `x`.
+     """
++    global_scale = global_scale.reshape(-1)
++    if global_scale.numel() == 1:
++        global_scale = global_scale.squeeze(0)
++    else:
++        assert global_scale.numel() == x.shape[0]
++    if x.shape[0] == 0:
++        return x
+     if current_platform.is_cuda_alike():
+         return _triton_nvfp4_quant_dequant(x, global_scale, block_size)
++    if global_scale.ndim == 1:
++        global_scale = global_scale[:, None, None]
+ 
+     x_m, x_k = x.shape
+     output_dtype = x.dtype
+@@ -829,6 +842,17 @@ def ref_nvfp4_quant_dequant(
+     return x_dq
+ 
+ 
++def nvfp4_per_token_quant_dequant(x: torch.Tensor) -> torch.Tensor:
++    """Emulate NVFP4 with one dynamic FP32 outer scale per activation row."""
++    row_amax = x.abs().amax(dim=-1).float()
++    # 448 * 6 is the largest product of an E4M3 scale and E2M1 value.
++    # Use a finite encode multiplier for zero and tiny rows.
++    global_scale = ((448.0 * FLOAT4_E2M1_MAX) / row_amax).clamp_max(
++        torch.finfo(torch.float32).max
++    )
++    return ref_nvfp4_quant_dequant(x, global_scale, block_size=16)
++
++
+ def run_nvfp4_emulations(
+     x: torch.Tensor,
+     input_global_scale: torch.Tensor,
+diff --git a/vllm/models/minimax_m3/amd/model.py b/vllm/models/minimax_m3/amd/model.py
+index 0679346aa54a7..c4401120b34ac 100644
+--- a/vllm/models/minimax_m3/amd/model.py
++++ b/vllm/models/minimax_m3/amd/model.py
+@@ -57,7 +57,6 @@
+ from vllm.model_executor.layers.fused_moe import (
+     FusedMoEFactory,
+     GateLinear,
+-    RoutedExperts,
+     RoutedScaleMode,
+     fused_moe_make_expert_params_mapping,
+ )
+@@ -76,13 +75,15 @@
+ )
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+-from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+     MXFP8_BLOCK_SIZE,
+     MXFP8_SCALE_DTYPE,
+     MXFP8_VALUE_DTYPE,
+ )
+-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
++from vllm.model_executor.layers.quantization.utils.quant_utils import (
++    kMxfp8Dynamic,
++    kNvfp4DynamicToken,
++)
+ from vllm.model_executor.layers.rotary_embedding import get_rope
+ from vllm.model_executor.layers.vocab_parallel_embedding import (
+     ParallelLMHead,
+@@ -458,30 +459,6 @@ def __init__(
+                 f"the number of experts {config.num_local_experts}."
+             )
+ 
+-        # MiniMax-M3.1 like checkpoints (`quant_method: mxfp8`, `moe_quant_algo:
+-        # NVFP4`) have no native NVFP4 MoE backend on ROCm: the routed experts must be
+-        # re-quantized online.
+-        experts_prefix = f"{prefix}.experts"
+-        if (
+-            isinstance(quant_config, ModelOptMxFp8Config)
+-            and quant_config.moe_quant_algo == "NVFP4"
+-            and not quant_config.is_layer_excluded(experts_prefix)
+-            and (
+-                quant_config.online_quantization_config is None
+-                or quant_config.online_quantization_config.resolve_quant_method_cls(
+-                    RoutedExperts, experts_prefix
+-                )
+-                is None
+-            )
+-        ):
+-            raise NotImplementedError(
+-                "This MiniMax model with NVFP4 MoE experts "
+-                "(`moe_quant_algo: NVFP4`, `moe_quant_format: nvfp4-pack-quantized`) "
+-                "is not supported on ROCm. Please use `--quantization-config.moe "
+-                "mxfp8` (or `--quantization-config.moe mxfp4`) to re-quantize the "
+-                "MoE to MXFP8 (or MXFP4) when loading to serve on ROCm."
+-            )
+-
+         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
+         self.n_shared_experts = 1
+ 
+@@ -560,6 +537,8 @@ def __init__(
+             if self.use_aiter_moe_fse
+             else RoutedScaleMode.OUTPUT,
+             router_logits_dtype=self.gate.out_dtype,
++            # The NVFP4 checkpoint's input_global_scale values are placeholders.
++            qat_activation_key=kNvfp4DynamicToken,
+             shared_experts=self.shared_experts,
+             n_shared_experts=(
+                 self.n_shared_experts if self.is_fused_shared_expert_enabled else None
+diff --git a/vllm/platforms/rocm.py b/vllm/platforms/rocm.py
+index 1363ba5f8d736..d5670de5a912b 100644
+--- a/vllm/platforms/rocm.py
++++ b/vllm/platforms/rocm.py
+@@ -680,6 +680,7 @@ class RocmPlatform(Platform):
+         "fp8_per_channel",
+         "mxfp4_hadamard32",
+         "lut_b_moe",
++        "nvfp4_per_token",
+         "online",
+         "gpt_oss_mxfp4",
+         "inkling2",

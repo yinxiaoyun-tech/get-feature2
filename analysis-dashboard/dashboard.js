@@ -19,6 +19,7 @@ const sortOptions = {
   oldest: { key: "mergedAt", label: "合入时间（最早优先）", ascending: true },
   performance: { key: "performanceScore", label: "性能提升程度" },
   adaptation: { key: "adaptationScore", label: "适配优先级" },
+  difficulty: { key: "adaptationDifficulty", label: "适配难度（从低到高）", ascending: true },
 };
 const defaultSortOrder = ["adaptation", "performance", "newest"];
 const sortControls = ["sort-order", "sort-secondary", "sort-tertiary"].map($);
@@ -44,7 +45,7 @@ const filterLabels = {
   "performance-grade": "全部收益等级",
 };
 const defaultFilterMatches = {
-  "adaptation-priority": (value) => value === "已评分",
+  "adaptation-priority": (value) => value === "已评分" || value === "待评估",
   category: (value) => ["feature", "performance"].includes(value),
 };
 const fields = Object.keys(filterLabels);
@@ -106,8 +107,10 @@ function normalize(report, record) {
   const summary = typeof analysis.reason === "string" ? analysis.reason.trim() : "";
   const category = recorded(analysis.category);
   const grade = recorded(analysis.adaptation?.grade);
+  const gradeIndex = gradeOrder.indexOf(grade);
   const performanceGrade = recorded(analysis.performance?.grade);
   const priorityScore = recordedScore(analysis.adaptation_priority?.score, report.priorityMax);
+  const unscoredPriority = analysis.adaptation_priority?.state === "pending" ? "待评估" : "未评分";
   const status = recorded(analysis.status);
   const featureTypes = textValues(analysis.feature_types);
   const platform = textValues(analysis.applicable_platforms);
@@ -121,8 +124,9 @@ function normalize(report, record) {
   ].flat().filter(Boolean).join(" ").toLocaleLowerCase();
   return { ...record, archive: report.id, repo, summary, category, grade, status,
     "performance-grade": performanceGrade, "feature-type": featureTypes, platform, model, searchTerms,
-    "adaptation-priority": priorityScore === null ? "未评分" : "已评分",
+    "adaptation-priority": priorityScore === null ? unscoredPriority : "已评分",
     compactPerformance: report.compactPerformance,
+    adaptationDifficulty: gradeIndex === -1 ? null : gradeIndex,
     performanceScore: recordedScore(analysis.performance?.score) ?? legacyPerformanceScores.get(performanceGrade) ?? null,
     adaptationScore: priorityScore === null ? null : priorityScore / (report.priorityMax / 10) };
 }
@@ -369,7 +373,11 @@ function initializeFilterMenu(field) {
 function fillFilters() {
   const groupers = { "feature-type": featureTypeOptions, model: modelOptions };
   for (const field of filters) {
-    const values = Array.from(new Set(allRecords.flatMap((record) => filterValues(record, field)))).sort(nameOrder.compare);
+    const available = new Set(allRecords.flatMap((record) => filterValues(record, field)));
+    if (field === "adaptation-priority" && reports.some((report) => report.hasPriorityAssessment)) {
+      available.add("已评分");
+    }
+    const values = [...available].sort(nameOrder.compare);
     const matchesDefault = defaultFilterMatches[field];
     if (matchesDefault) {
       const selected = selections.get(field);
@@ -758,6 +766,7 @@ function prepareReport({ id, analysis, titles = {}, mergeTimes = {} }) {
     title,
     baseline: analysis.baseline,
     compactPerformance: analysis.compact_performance === true,
+    hasPriorityAssessment: Boolean(analysis.adaptation_priority_schema),
     priorityMax: analysis.adaptation_priority_schema?.max_score === 10 ? 10 : 100,
     prs: analysis.prs.map((row) => {
       const key = `${row.repo}#${row.number}`;

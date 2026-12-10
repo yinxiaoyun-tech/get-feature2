@@ -1,0 +1,500 @@
+diff --git a/python/sglang/kernels/ops/memory/__init__.py b/python/sglang/kernels/ops/memory/__init__.py
+index be993434a5f0..cc24861fd84f 100644
+--- a/python/sglang/kernels/ops/memory/__init__.py
++++ b/python/sglang/kernels/ops/memory/__init__.py
+@@ -21,6 +21,7 @@
+     ("virtual_slot", "translate_token_ids"),
+     ("page_pack", "pack_pairs"),
+     ("page_pack", "remap_packed_pages"),
++    ("scatter_ranges", "scatter_ranges"),
+ ]
+ for _mod, _fn in _TRITON_KERNELS:
+     register_kernel(
+diff --git a/python/sglang/kernels/ops/memory/scatter_ranges.py b/python/sglang/kernels/ops/memory/scatter_ranges.py
+new file mode 100644
+index 000000000000..1372beb6e9f9
+--- /dev/null
++++ b/python/sglang/kernels/ops/memory/scatter_ranges.py
+@@ -0,0 +1,37 @@
++"""Copy many small byte ranges between device addresses in one launch."""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _scatter_ranges_kernel(
++    src_ptrs,
++    dst_ptrs,
++    num_words,
++    BLOCK: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    src = tl.load(src_ptrs + pid).to(tl.pointer_type(tl.int64))
++    dst = tl.load(dst_ptrs + pid).to(tl.pointer_type(tl.int64))
++    n = tl.load(num_words + pid)
++    for start in range(0, n, BLOCK):
++        offsets = start + tl.arange(0, BLOCK)
++        mask = offsets < n
++        tl.store(dst + offsets, tl.load(src + offsets, mask=mask), mask=mask)
++
++
++def scatter_ranges(
++    src_ptrs: torch.Tensor, dst_ptrs: torch.Tensor, sizes: torch.Tensor
++) -> None:
++    """Copy ``sizes[i]`` bytes from ``src_ptrs[i]`` to ``dst_ptrs[i]``.
++
++    All three are int64 device tensors; every address and size must be a
++    multiple of 8 bytes, and the ranges must not overlap.
++    """
++    if src_ptrs.numel() == 0:
++        return
++    _scatter_ranges_kernel[(src_ptrs.numel(),)](
++        src_ptrs, dst_ptrs, sizes // 8, BLOCK=1024, num_warps=4
++    )
+diff --git a/python/sglang/srt/mem_cache/storage/mooncake_store/README.md b/python/sglang/srt/mem_cache/storage/mooncake_store/README.md
+index 13d985fecfa6..1fcad24eb9a3 100644
+--- a/python/sglang/srt/mem_cache/storage/mooncake_store/README.md
++++ b/python/sglang/srt/mem_cache/storage/mooncake_store/README.md
+@@ -65,6 +65,20 @@ until every rank stops writing, then discard them without publishing. Pending
+ slots count toward GPU capacity. Reset and shutdown drain reads before freeing slots.
+ The deprecated HiCache extra config is used only when linker JSON is omitted.
+ 
++### Staged loads
++
++Each load reads every page object's layers as separate ranges, one transfer per
++page, layer and pool. Mooncake's NVLink transport serves each range at a fixed
++cost of a few microseconds, which caps loads from peer HBM far below link
++bandwidth. Set `linker_load_staging_mb` in the linker JSON to read whole objects
++into a per-rank device buffer of that size and scatter their layers with one
++kernel launch; both load modes use it. It requires protocol `nvlink`, the
++transport for HBM segments that engines lend to the pool; RDMA loses only about
++1.5x to per-range cost. Size it to the largest load you expect in one pass;
++larger loads take several passes. The buffer is allocated after the KV pool and
++is not counted in `--mem-fraction-static`, so lower that fraction to leave room
++for it.
++
+ ### Decode context parallelism (DCP)
+ 
+ Mooncake L3 supports DCP for one materialized MLA KV pool and optional KDA
+diff --git a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_direct_linker.py b/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_direct_linker.py
+index 25cb6484d1aa..c912bc479725 100644
+--- a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_direct_linker.py
++++ b/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_direct_linker.py
+@@ -12,6 +12,7 @@
+ import numpy as np
+ import torch
+ 
++from sglang.kernels.ops.memory.scatter_ranges import scatter_ranges
+ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+ from sglang.srt.mem_cache.hicache_storage import (
+     HiCacheStorageConfig,
+@@ -205,6 +206,22 @@ def __init__(
+             self.storage = MooncakeStore(storage_config, mem_pool=None)
+         else:
+             self.storage = storage
++        self.device = device_module.current_device()
++        # Whole-object reads into this device buffer, then one scatter launch:
++        # NVLink range reads cost a fixed few us each, which dominates for
++        # peer-HBM segments that otherwise deliver hundreds of GB/s.
++        staging_mb = int(extra_config.get("linker_load_staging_mb", 0))
++        self.staging = None
++        if staging_mb > 0:
++            if self.storage.config.protocol != "nvlink":
++                raise ValueError(
++                    "linker_load_staging_mb requires protocol 'nvlink', "
++                    f"got {self.storage.config.protocol!r}."
++                )
++            self.staging = torch.empty(
++                staging_mb << 20, dtype=torch.uint8, device=self.device
++            )
++            self.load_stream = device_module.Stream(device=self.device)
+         self.storage.mem_pool_host = self.pool_group
+         self.storage.registered_pools = self.pools
+         # A page-interleaved page has one owner rank, and a load may place it
+@@ -329,12 +346,16 @@ def register_buffers(self) -> None:
+                 if allocation in seen:
+                     continue
+                 seen.add(allocation)
+-                result = self.storage.store.register_buffer(*allocation)
+-                if result not in (0, None):
+-                    raise RuntimeError(
+-                        "Failed to register GPU KV buffer with Mooncake, "
+-                        f"error code: {result}."
+-                    )
++                self._register_buffer(*allocation)
++        if self.staging is not None:
++            self._register_buffer(self.staging.data_ptr(), self.staging.numel())
++
++    def _register_buffer(self, ptr: int, size: int) -> None:
++        result = self.storage.store.register_buffer(ptr, size)
++        if result not in (0, None):
++            raise RuntimeError(
++                f"Failed to register GPU KV buffer with Mooncake, error code: {result}."
++            )
+ 
+     def _gather_pp_stage_suffixes(
+         self, params: CacheInitParams, local_suffixes: dict
+@@ -463,6 +484,28 @@ def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
+         return future
+ 
+     def load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
++        if self.staging is not None:
++            batches = {
++                t.name: (
++                    self.storage._tag_keys(
++                        self.storage._get_hybrid_page_component_keys(list(t.keys), t)[0]
++                    ),
++                    self.pools[t.name].prepare_locations(t.host_indices),
++                )
++                for t in transfers
++            }
++            keys = [key for pool_keys, _ in batches.values() for key in pool_keys]
++            # Ranged reads need a get session, like the layer-wise path.
++            if list(self.storage.store.batch_get_session_start(keys)) != [0] * len(
++                keys
++            ):
++                self.storage.store.batch_get_session_end(keys)
++                return False
++            try:
++                self._load_staged(batches)
++            finally:
++                self.storage.store.batch_get_session_end(keys)
++            return True
+         for transfer in transfers:
+             keys, multiplier = self.storage._get_hybrid_page_component_keys(
+                 list(transfer.keys), transfer
+@@ -642,14 +685,16 @@ def load_layer_wise(
+                 range(start, min(start + self.load_layer_group, self.num_layers))
+                 for start in range(0, self.num_layers, self.load_layer_group)
+             ]
+-            reads = [
+-                [
+-                    read
+-                    for name, (keys, locations) in batches.items()
+-                    for read in self._range_get_reads(name, keys, locations, group)
++            reads = []
++            if self.staging is None:
++                reads = [
++                    [
++                        read
++                        for name, (keys, locations) in batches.items()
++                        for read in self._range_get_reads(name, keys, locations, group)
++                    ]
++                    for group in groups
+                 ]
+-                for group in groups
+-            ]
+             # Wait before opening sessions so the slot fence does not consume
+             # their leases.
+             if ready_event is not None:
+@@ -663,6 +708,11 @@ def load_layer_wise(
+                         f"Mooncake get session start failed: keys={len(session_keys)}, "
+                         f"results={result}"
+                     )
++            if self.staging is not None:
++                self._load_staged(batches)
++                for layer in range(self.num_layers):
++                    self.layer_done_counter.complete(counter_index, layer)
++                return
+             completed = 0
+             for group_reads in reads:
+                 group_futures = []
+@@ -720,6 +770,81 @@ def _complete_groups(
+                 self.layer_done_counter.complete(counter_index, layer)
+         return len(futures)
+ 
++    def _load_staged(self, batches: dict) -> None:
++        """Read whole objects of every pool into the staging buffer with one
++        Mooncake call per chunk, then scatter their per-layer ranges into the
++        device pools with one kernel launch."""
++        keys, object_sizes, range_keys, src_offsets, dst_ptrs, range_sizes = (
++            [] for _ in range(6)
++        )
++        for name, (pool_keys, locations) in batches.items():
++            meta = self.pools[name].get_prepared_layers_range_meta(
++                locations, range(self.num_layers)
++            )
++            if meta is None or not pool_keys:
++                continue
++            ptrs, sizes, offsets = (np.asarray(m, dtype=np.int64) for m in meta)
++            first = len(keys)
++            keys.extend(pool_keys)
++            object_sizes.append((offsets + sizes).max(axis=1))
++            range_keys.append(np.repeat(np.arange(first, len(keys)), ptrs.shape[1]))
++            src_offsets.append(offsets.ravel())
++            dst_ptrs.append(ptrs.ravel())
++            range_sizes.append(sizes.ravel())
++        if not keys:
++            return
++        object_sizes, range_keys, src_offsets, dst_ptrs, range_sizes = (
++            np.concatenate(parts)
++            for parts in (object_sizes, range_keys, src_offsets, dst_ptrs, range_sizes)
++        )
++        if np.bitwise_or.reduce(src_offsets | dst_ptrs | range_sizes) & 7:
++            raise ValueError("Staged linker loads need 8-byte aligned ranges.")
++        # Slots are 64-byte aligned so every staged range stays 8-byte aligned.
++        slots = (object_sizes + 63) // 64 * 64
++        capacity = self.staging.numel()
++        if slots.max() > capacity:
++            raise ValueError(
++                "linker_load_staging_mb is smaller than one object "
++                f"({int(slots.max())} bytes)."
++            )
++        start = first_range = 0
++        while start < len(keys):
++            end = start + int(
++                np.searchsorted(np.cumsum(slots[start:]), capacity, "right")
++            )
++            base = self.staging.data_ptr() + np.concatenate(
++                ([0], np.cumsum(slots[start : end - 1]))
++            )
++            self._range_get(
++                "staged",
++                keys[start:end],
++                base[:, None].tolist(),
++                object_sizes[start:end, None].tolist(),
++                [[0]] * (end - start),
++            )
++            # Ranges are grouped by key, so a key chunk owns a contiguous run.
++            last_range = int(np.searchsorted(range_keys, end))
++            chunk = slice(first_range, last_range)
++            table = torch.from_numpy(
++                np.stack(
++                    (
++                        base[range_keys[chunk] - start] + src_offsets[chunk],
++                        dst_ptrs[chunk],
++                        range_sizes[chunk],
++                    )
++                )
++            )
++            # I/O threads start on device 0; launch on the pool's device.
++            with (
++                device_module.device(self.device),
++                device_module.stream(self.load_stream),
++            ):
++                table = table.to(self.device)
++                scatter_ranges(table[0], table[1], table[2])
++            # The next chunk reuses the staging buffer.
++            self.load_stream.synchronize()
++            start, first_range = end, last_range
++
+     def _range_get_reads(
+         self, name: PoolName, keys: list[str], locations: np.ndarray, group: range
+     ) -> list[tuple]:
+@@ -791,7 +916,7 @@ def _get_layer_ranges(self, keys, ptrs, sizes, offsets):
+                 result[index] = value
+         return result
+ 
+-    def _range_get(self, name: PoolName, keys, ptrs, sizes, offsets) -> None:
++    def _range_get(self, name: str, keys, ptrs, sizes, offsets) -> None:
+         result = self._get_layer_ranges(keys, ptrs, sizes, offsets)
+         expected = [sum(item) for item in sizes]
+         if result is None or isinstance(result, int) or list(result) != expected:
+diff --git a/test/registered/kernels/ops/memory/test_scatter_ranges.py b/test/registered/kernels/ops/memory/test_scatter_ranges.py
+new file mode 100644
+index 000000000000..fba7b7ef3145
+--- /dev/null
++++ b/test/registered/kernels/ops/memory/test_scatter_ranges.py
+@@ -0,0 +1,39 @@
++import unittest
++
++import torch
++
++from sglang.kernels.ops.memory.scatter_ranges import scatter_ranges
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
++
++
++@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
++class TestScatterRanges(CustomTestCase):
++    def test_copies_each_range_and_nothing_else(self):
++        sizes = [8, 8192, 8200, 40960, 24, 65536 + 8]
++        src = torch.randint(0, 256, (sum(sizes),), dtype=torch.uint8, device="cuda")
++        dst = torch.zeros(2 * sum(sizes) + 64, dtype=torch.uint8, device="cuda")
++        src_offsets = [sum(sizes[:i]) for i in range(len(sizes))]
++        dst_offsets = [2 * o + 16 for o in src_offsets]
++        expected = torch.zeros_like(dst)
++        for s, d, n in zip(src_offsets, dst_offsets, sizes):
++            expected[d : d + n] = src[s : s + n]
++
++        def table(base, offsets):
++            return torch.tensor(
++                [base + o for o in offsets], dtype=torch.int64, device="cuda"
++            )
++
++        scatter_ranges(
++            table(src.data_ptr(), src_offsets),
++            table(dst.data_ptr(), dst_offsets),
++            torch.tensor(sizes, dtype=torch.int64, device="cuda"),
++        )
++        torch.cuda.synchronize()
++        self.assertTrue(torch.equal(dst, expected))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/mem_cache/test_linker_pool_assembler.py b/test/registered/unit/mem_cache/test_linker_pool_assembler.py
+index bbb0c122df71..c8fd6823a6ad 100644
+--- a/test/registered/unit/mem_cache/test_linker_pool_assembler.py
++++ b/test/registered/unit/mem_cache/test_linker_pool_assembler.py
+@@ -456,6 +456,7 @@ def get_ranges(keys, ptrs, sizes, offsets):
+             return [sum(item) for item in sizes]
+ 
+         linker = object.__new__(MooncakeDirectLinker)
++        linker.staging = None
+         linker.num_layers = group.num_layers
+         linker.load_layer_group, linker.load_threads = 3, 1
+         linker.load_io_executor = ThreadPoolExecutor(1)
+diff --git a/test/registered/unit/mem_cache/test_mooncake_direct_linker_load.py b/test/registered/unit/mem_cache/test_mooncake_direct_linker_load.py
+index ba23e42998de..ec503d888ba3 100644
+--- a/test/registered/unit/mem_cache/test_mooncake_direct_linker_load.py
++++ b/test/registered/unit/mem_cache/test_mooncake_direct_linker_load.py
+@@ -104,6 +104,7 @@ def make_linker(store, *, num_layers, layer_group, threads, pools):
+     linker.pools = pools
+     linker.storage = FakeStorage(store)
+     linker.layer_done_counter = RecordingCounter(num_layers)
++    linker.staging = None
+     return linker
+ 
+ 
+diff --git a/test/registered/unit/mem_cache/test_unified_cache_linker.py b/test/registered/unit/mem_cache/test_unified_cache_linker.py
+index a5a344c288b8..387492965f79 100644
+--- a/test/registered/unit/mem_cache/test_unified_cache_linker.py
++++ b/test/registered/unit/mem_cache/test_unified_cache_linker.py
+@@ -261,6 +261,7 @@ def stop():
+     def _linker(self, read):
+         linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+         linker.load_mode = "prefetch"
++        linker.staging = None
+         linker.num_layers = 2
+         linker.layer_done_counter = LayerWiseLoadCounter(2)
+         linker.gc_frozen = True
+@@ -382,6 +383,124 @@ def read(keys, pointers, sizes, failure=failure):
+                 assert not torch.any(buffers[1])
+ 
+ 
++class _StagedLayerPool:
++    def __init__(self, rows, row_bytes, mapped_layers):
++        self.row = row_bytes
++        self.mapped = mapped_layers
++        self.layers = {
++            layer: torch.zeros(rows * row_bytes, dtype=torch.uint8, device="cuda")
++            for layer in mapped_layers
++        }
++
++    def prepare_locations(self, host_indices):
++        return list(host_indices)
++
++    def get_prepared_layers_range_meta(self, locations, layers):
++        layers = [layer for layer in layers if layer in self.mapped]
++        ptrs = [
++            [self.layers[layer].data_ptr() + row * self.row for layer in layers]
++            for row in locations
++        ]
++        offsets = [[i * self.row for i in range(len(layers))] for _ in locations]
++        return ptrs, [[self.row] * len(layers) for _ in locations], offsets
++
++
++class _StagedObjectStore:
++    def __init__(self, objects, staging):
++        self.objects = objects
++        self.staging = staging
++        self.calls = []
++        self.open_sessions = set()
++
++    def batch_get_session_start(self, keys):
++        self.open_sessions.update(keys)
++        return [0] * len(keys)
++
++    def batch_get_session_end(self, keys):
++        self.open_sessions.difference_update(keys)
++
++    def batch_get_into_multi_buffer_ranges(self, keys, ptrs, sizes, offsets):
++        self.calls.append(len(keys))
++        for key, (ptr,), (size,), (offset,) in zip(keys, ptrs, sizes, offsets):
++            assert key in self.open_sessions
++            start = ptr - self.staging.data_ptr()
++            self.staging[start : start + size] = self.objects[key][
++                offset : offset + size
++            ]
++        return [sum(s) for s in sizes]
++
++
++@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
++class TestStagedLoad(CustomTestCase):
++    def setUp(self):
++        self.rows = [5, 0, 3, 6, 1, 4, 2]
++        self.pools = {
++            PoolName.KV: _StagedLayerPool(
++                rows=8, row_bytes=40, mapped_layers=[0, 1, 2]
++            ),
++            PoolName.INDEXER: _StagedLayerPool(
++                rows=8, row_bytes=24, mapped_layers=[0, 2]
++            ),
++        }
++        self.keys = {
++            name: [f"{name.value}{i}" for i in range(7)] for name in self.pools
++        }
++        self.objects = {
++            key: torch.randint(
++                0,
++                256,
++                (len(pool.mapped) * pool.row,),
++                dtype=torch.uint8,
++                device="cuda",
++            )
++            for name, pool in self.pools.items()
++            for key in self.keys[name]
++        }
++        linker = object.__new__(MooncakeDirectLinker)
++        linker.num_layers = 3
++        linker.device = torch.cuda.current_device()
++        linker.load_stream = torch.cuda.Stream()
++        linker.staging = torch.zeros(3 * 128, dtype=torch.uint8, device="cuda")
++        self.store = _StagedObjectStore(self.objects, linker.staging)
++        linker.storage = SimpleNamespace(
++            store=self.store,
++            _get_hybrid_page_component_keys=lambda keys, transfer: (keys, None),
++            _tag_keys=lambda keys: keys,
++        )
++        linker.pools = self.pools
++        linker.load_layer_group = 1
++        linker.layer_done_counter = LayerWiseLoadCounter(3)
++        self.linker = linker
++        self.transfers = [
++            PoolTransfer(name=name, keys=self.keys[name], host_indices=self.rows)
++            for name in self.pools
++        ]
++
++    def assert_rows_landed(self):
++        self.assertGreater(len(self.store.calls), 1)
++        self.assertFalse(self.store.open_sessions)
++        for name, pool in self.pools.items():
++            for key, row in zip(self.keys[name], self.rows):
++                for i, layer in enumerate(pool.mapped):
++                    self.assertTrue(
++                        torch.equal(
++                            pool.layers[layer][row * pool.row : (row + 1) * pool.row],
++                            self.objects[key][i * pool.row : (i + 1) * pool.row],
++                        ),
++                        (key, layer),
++                    )
++
++    def test_layer_wise_chunks_mixing_pools_land_every_row(self):
++        index = self.linker.layer_done_counter.update_producer()
++        self.linker.load_layer_wise(index, [self.transfers])
++        self.assertTrue(self.linker.layer_done_counter.finish(index))
++        self.assert_rows_landed()
++
++    def test_prefetch_lands_every_row_and_closes_sessions(self):
++        self.assertTrue(self.linker.load_all_layers(self.transfers))
++        self.assert_rows_landed()
++
++
+ class TestLinkerDevicePrefetch(CustomTestCase):
+     def _fixture(
+         self,

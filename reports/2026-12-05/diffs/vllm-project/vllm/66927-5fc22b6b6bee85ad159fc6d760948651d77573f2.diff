@@ -1,0 +1,1955 @@
+diff --git a/docs/serving/data_parallel_deployment.md b/docs/serving/data_parallel_deployment.md
+index 104262cdb68a2..a2d94949604da 100644
+--- a/docs/serving/data_parallel_deployment.md
++++ b/docs/serving/data_parallel_deployment.md
+@@ -148,3 +148,32 @@ The coordinator process also runs in this scenario, co-located with the DP rank
+ </figure>
+ 
+ In the above diagram, each of the dotted boxes corresponds to a separate launch of `vllm serve` - these could be separate Kubernetes pods, for example.
++
++## Cross-DP Prefill Hold
++
++In MoE DP attention + EP deployments, all DP ranks execute forward passes in lockstep, so a prefill scheduled on a single rank stalls running decodes across every rank. Cross-DP prefill hold coordinates all ranks to briefly hold prefills and release them together in aligned mixed steps, improving decode interactivity (ITL) while bounding how long each hold lasts.
++
++Disabled by default. Enable it with `--enable-prefill-hold`:
++
++```bash
++vllm serve $MODEL --data-parallel-size 8 --enable-expert-parallel \
++                  --enable-prefill-hold
++```
++
++`--prefill-hold-ttft-weight` (default `1.0`) is the main control: it sets when a hold ends with a `cost` release. Higher values hold less (favouring TTFT), lower values hold longer (favouring ITL).
++
++`--prefill-hold-max-wait` (`T`, default `1.0`) is a backstop: a hold ends with a `deadline` release once it has lasted `T` seconds. Time spent running a released prefill step is not part of a hold. It bounds each hold, not a request's TTFT: a prompt that needs `k` steps to prefill can be held before each of them, up to about `k * T` in total.
++
++Tuning:
++
++- **Tune the weight first.** Holds usually end on `cost` before `T`, so the weight alone trades TTFT against ITL.
++- **Lowering `T` far enough makes it the control instead**: once most releases are `deadline`, the weight has little effect, and TTFT falls at the cost of ITL and, at high load, throughput.
++- **Check whether `T` is binding** in the summary DP rank 0 logs every 30 s (`DP prefill hold: cost=... deadline=... wait=... | ...`): it is when `deadline` is a sizeable share of `cost + deadline`.
++
++Notes and limitations:
++
++- Requires `--data-parallel-size > 1` on a MoE model and cannot be combined with `--prefill-schedule-interval > 1` or `--pipeline-parallel-size > 1`.
++- Performs a per-step DP CPU all-reduce (overriding `--dp-sync-interval`), which may add overhead on high-latency multi-node networks with very short decode steps.
++- The step-cost model is calibrated for text prefills; multimodal vision encoder time is not modeled separately.
++- Every request weighs the same: with `--scheduling-policy priority`, a high-priority request is held as long as any other.
++- Has no effect on prefill-only or decode-only instances of disaggregated serving.
+diff --git a/tests/distributed/test_cpu_all_reduce.py b/tests/distributed/test_cpu_all_reduce.py
+index 9f010698686c2..cc695a120ce32 100644
+--- a/tests/distributed/test_cpu_all_reduce.py
++++ b/tests/distributed/test_cpu_all_reduce.py
+@@ -10,6 +10,7 @@
+ import torch.distributed as dist
+ import torch.multiprocessing as mp
+ 
++from vllm.config.parallel import ParallelConfig
+ from vllm.distributed.parallel_state import GroupCoordinator
+ from vllm.distributed.utils import (
+     cpu_all_reduce_,
+@@ -73,6 +74,16 @@ def _worker(rank: int, world_size: int, port: int, stateless_port: int):
+     cpu_all_reduce_(t, stateless_pg)
+     torch.testing.assert_close(t, expected, rtol=0, atol=0)
+ 
++    # The DP state sync all-gathers per-rank scheduler state in the same reduce.
++    has_unfinished, pause_consensus, states = ParallelConfig().sync_dp_state(
++        stateless_pg,
++        has_unfinished=rank == 0,
++        pending_pause=True,
++        scheduler_state=[rank + 0.1, -rank / 3],
++    )
++    assert has_unfinished and pause_consensus
++    assert states == [[r + 0.1, -r / 3] for r in range(world_size)]
++
+     dist.destroy_process_group()
+ 
+ 
+diff --git a/tests/v1/core/test_async_scheduler.py b/tests/v1/core/test_async_scheduler.py
+index a6601d43b1242..532c867aaa5a4 100644
+--- a/tests/v1/core/test_async_scheduler.py
++++ b/tests/v1/core/test_async_scheduler.py
+@@ -303,6 +303,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
+     request.num_output_placeholders = 1
+ 
+     scheduler.perf_metrics = None
++    scheduler.prefill_hold = None
+     scheduler.connector = None
+     scheduler.ec_connector = None
+     scheduler.structured_output_manager = Mock()
+diff --git a/tests/v1/core/test_dp_prefill_hold.py b/tests/v1/core/test_dp_prefill_hold.py
+new file mode 100644
+index 0000000000000..46a273172116d
+--- /dev/null
++++ b/tests/v1/core/test_dp_prefill_hold.py
+@@ -0,0 +1,571 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import math
++import random
++
++import pytest
++
++from tests.v1.core.utils import create_requests, create_scheduler
++from tests.v1.kv_connector.unit.utils import MockKVConfig
++from vllm.config import ModelConfig
++from vllm.v1.core.sched import dp_prefill_hold as dph
++from vllm.v1.core.sched.dp_prefill_hold import PrefillHoldPolicy, _RankRow
++from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
++from vllm.v1.request import RequestStatus
++
++pytestmark = pytest.mark.cpu_test
++
++T = 15.0
++T_DEC = 0.025
++RANKS = 8
++# Extra ms of a mixed step: fixed F, slowest-rank a * M, total b * S.
++TRUTH = (15.0, 12.0, 3.0)
++
++
++@pytest.fixture(autouse=True)
++def _moe_model(monkeypatch):
++    """The hold needs DP on a MoE model; the dense test model stands in."""
++    monkeypatch.setattr(ModelConfig, "is_moe", property(lambda self: True))
++
++
++def _row(
++    *,
++    done: float = 0.0,
++    period: float = 0.0,
++    done_tokens: float = 0.0,
++    work: float = 0.0,
++    x: float = 0.0,
++    decodes: float = 0.0,
++    queued: float = 0.0,
++) -> _RankRow:
++    return _RankRow(done, period, done_tokens, work, x, decodes, queued)
++
++
++def _extra_ms(tokens: list[int], truth: tuple[float, float, float] = TRUTH) -> float:
++    f, a, b = truth
++    return f + a * max(tokens) / 1e3 + b * sum(tokens) / 1e3
++
++
++def _measure(
++    hold: PrefillHoldPolicy,
++    rng: random.Random,
++    steps: int,
++    max_work: int = RANKS,
++    truth: tuple[float, float, float] = TRUTH,
++) -> None:
++    """Feed `steps` measured mixed steps with 1 to `max_work` ranks prefilling."""
++    for _ in range(steps):
++        n_work = rng.randint(1, max_work)
++        tokens = [rng.randint(256, 8192) if r < n_work else 0 for r in range(RANKS)]
++        period = T_DEC + _extra_ms(tokens, truth) / 1e3 * rng.uniform(0.99, 1.01)
++        hold.update(
++            [_row(done=1, period=period, done_tokens=t, decodes=16) for t in tokens]
++        )
++
++
++def _warm(
++    hold: PrefillHoldPolicy,
++    rng: random.Random,
++    max_work: int = RANKS,
++    truth: tuple[float, float, float] = TRUTH,
++) -> None:
++    decode_only = [_row(done=1, period=T_DEC, decodes=16)] * RANKS
++    for _ in range(4):  # 1 skipped + 3 cold-start samples for median
++        hold.update(decode_only)
++    _measure(hold, rng, 100, max_work, truth)
++
++
++def _policy(max_wait: float = T) -> PrefillHoldPolicy:
++    return PrefillHoldPolicy(
++        max_wait, ttft_weight=1.0, token_budget=8192, input_budget=8192
++    )
++
++
++def _one_rank_queued(
++    period: float = T_DEC, x: float = 2048, decodes: float = 16
++) -> list[_RankRow]:
++    """2K tokens queued on one rank, `decodes` decodes on every rank."""
++    busy = _row(period=period, decodes=decodes, work=1, x=x, queued=1)
++    return [busy] + [_row(period=period, decodes=decodes)] * (RANKS - 1)
++
++
++def test_cold_start_median_and_stall_recovery():
++    """Cold-start median drops an initial compile spike; a single stall is
++    rejected, while `_MAX_STALL_REJECTS` consecutive high steps adapt to a true
++    regime shift."""
++    hold = _policy()
++    # First sync skipped; next 3 samples include a 0.5s compile spike.
++    hold.update([_row(done=1, period=0.02, decodes=16)] * RANKS)
++    hold.update([_row(done=1, period=0.50, decodes=16)] * RANKS)
++    assert hold._t_dec == pytest.approx(0.50)
++    # Sample 2 takes min, immediately dropping the compile spike.
++    hold.update([_row(done=1, period=T_DEC, decodes=16)] * RANKS)
++    assert hold._t_dec == pytest.approx(T_DEC)
++    hold.update([_row(done=1, period=T_DEC, decodes=16)] * RANKS)
++    assert hold._t_dec == pytest.approx(T_DEC)
++    assert hold._t_dec_warm
++
++    _measure(hold, random.Random(0), 80)
++    t_dec = hold._t_dec
++    cost_before = (hold._cost.f, hold._cost.a, hold._cost.b)
++
++    # Single pure-decode stall is rejected.
++    hold.update([_row(done=1, period=10.0, decodes=16)] * RANKS)
++    assert hold._t_dec == t_dec
++
++    # Single mixed-step stall is rejected.
++    tokens = [8192] * RANKS
++    mixed = lambda p: [
++        _row(done=1, period=p, done_tokens=t, decodes=16) for t in tokens
++    ]
++    hold.update(mixed(10.0))
++    assert (hold._cost.f, hold._cost.a, hold._cost.b) == cost_before
++
++    # Consecutive high decode steps indicate a real regime shift and recover.
++    for _ in range(dph._MAX_STALL_REJECTS):
++        hold.update([_row(done=1, period=0.20, decodes=16)] * RANKS)
++    assert hold._t_dec == pytest.approx(0.20)
++
++    # Consecutive high mixed steps also force-accept instead of locking out.
++    w_before = hold._cost.w
++    for _ in range(dph._MAX_STALL_REJECTS):
++        hold.update(mixed(5.0))
++    assert hold._cost.w != w_before
++
++
++@pytest.mark.parametrize("bad_val", [math.nan, math.inf, -math.inf])
++def test_non_finite_row_fails_open(bad_val: float):
++    """Any NaN or Inf in gathered rows immediately releases and skips learning."""
++    hold = _policy()
++    _warm(hold, random.Random(0))
++    assert hold.update(_one_rank_queued()) == "wait"
++    assert hold.hold
++
++    t_dec = hold._t_dec
++    bad_rows = _one_rank_queued()
++    bad_rows[0] = bad_rows[0]._replace(period=bad_val)
++    assert hold.update(bad_rows) == "invalid"
++    assert not hold.hold
++    assert hold._t_dec == t_dec
++
++
++def test_steady_state_collinearity_and_elastic_ep_reset():
++    """Repeated full-budget batches preserve learned (F, a, b) ratios instead of
++    collapsing; changing rank count (Elastic EP) resets the cost model."""
++    hold = _policy()
++    _warm(hold, random.Random(0))
++    assert hold._cost.has_3d
++    f0, a0, b0 = hold._cost.f, hold._cost.a, hold._cost.b
++    assert f0 > 0 and a0 > 0 and b0 > 0
++
++    # Feed 2500 identical full batches (collinear M = 8, S = 64) until the old
++    # variation decays away and _solve_3x3 goes ill-conditioned; ratios hold.
++    full = [8192] * RANKS
++    period = T_DEC + _extra_ms(full) / 1e3
++    for _ in range(2500):
++        hold.update(
++            [_row(done=1, period=period, done_tokens=t, decodes=16) for t in full]
++        )
++    assert hold._cost.f > 0 and hold._cost.a > 0 and hold._cost.b > 0
++    assert hold._cost.a / hold._cost.f == pytest.approx(a0 / f0, rel=0.15)
++    assert hold._cost.b / hold._cost.f == pytest.approx(b0 / f0, rel=0.15)
++    # In this collinear steady state, a 2x step-time shift rescales uniformly.
++    period_2x = T_DEC + 2.0 * _extra_ms(full) / 1e3
++    for _ in range(500):
++        hold.update(
++            [_row(done=1, period=period_2x, done_tokens=t, decodes=16) for t in full]
++        )
++    assert hold._cost.a / hold._cost.f == pytest.approx(a0 / f0, rel=0.15)
++    assert hold._cost.predict_ms(8.192, 8 * 8.192) == pytest.approx(
++        2.0 * _extra_ms(full), rel=0.1
++    )
++
++    # Elastic EP resize: rank count changes from 8 to 4 -> reset model.
++    assert hold.update([_row(period=T_DEC, decodes=16)] * 4) == "cold"
++    assert hold._cost.w == 0.0 and hold._t_dec is None
++
++
++def test_ski_rental_holds_then_releases_and_ignores_non_amortizable_b():
++    """Online Ski-Rental holds while accumulated rent < 0.5 * D * waste_s, then
++    releases; purely non-amortizable `b * S` cost does not justify holding."""
++    hold = _policy()
++    _warm(hold, random.Random(0))
++    assert hold.update(_one_rank_queued()) == "wait"
++    assert hold.hold
++
++    # Accumulate rent until Ski-Rental releases via "cost".
++    reason = ""
++    for _ in range(200):
++        reason = hold.update(_one_rank_queued())
++        if reason != "wait":
++            break
++    assert reason == "cost"
++    assert not hold.hold
++
++    # High ttft_weight releases immediately.
++    hold.ttft_weight = 1e4
++    assert hold.update(_one_rank_queued()) == "cost"
++
++    # Pure b * S hardware (F = 0, a = 0, b = 10 ms/ktok): zero amortizable waste.
++    b_only = _policy()
++    _warm(b_only, random.Random(0), truth=(0.0, 0.0, 10.0))
++    assert b_only.update(_one_rank_queued()) == "cost"
++
++
++def test_max_wait_bounds_each_hold():
++    """A hold ends via deadline once it has lasted `T`; the next hold starts
++    from zero."""
++    hold = _policy(1.0)
++    _warm(hold, random.Random(0))
++    hold.ttft_weight = 1e-9
++    assert hold.update(_one_rank_queued()) == "wait"
++    assert hold.update(_one_rank_queued(period=0.5)) == "wait"
++    assert hold.update(_one_rank_queued(period=0.46)) == "wait"
++    assert hold.update(_one_rank_queued(period=0.04)) == "deadline"
++    assert not hold.hold
++    assert hold.update(_one_rank_queued(period=5.0)) == "wait"
++
++
++def test_async_released_step_is_not_time_held():
++    """With async scheduling a released prefill step runs after the next hold
++    has started: its period is neither time held nor rent."""
++    hold = _policy(1.0)
++    _warm(hold, random.Random(0))
++    hold.ttft_weight = 1e-9
++    assert hold.update(_one_rank_queued()) == "wait"
++    mixed = [
++        r._replace(done=1.0, done_tokens=r.x) for r in _one_rank_queued(period=0.6)
++    ]
++    assert hold.update(mixed) == "wait"
++    assert hold.update(mixed) == "wait"
++    assert hold._rent == 0.0
++    # Decode-only time under the hold counts.
++    assert hold.update(_one_rank_queued(period=0.6)) == "wait"
++    assert hold._rent > 0.0
++    assert hold.update(_one_rank_queued(period=0.6)) == "deadline"
++
++
++def test_idle_n_avail_and_no_local_decode_boundaries():
++    """Covers idle hold, n_avail == 0/1, and no_local_decode piggyback."""
++    hold = _policy()
++    _warm(hold, random.Random(0))
++
++    # All ranks blocked (work=1, x=0) -> "blocked".
++    all_blocked = [_row(period=T_DEC, decodes=16, work=1, x=0)] * RANKS
++    assert hold.update(all_blocked) == "blocked"
++
++    # Idle hold when 0.5 * D * amort_s > ttft_weight * t_dec.
++    idle = [_row(period=T_DEC, decodes=16)] * RANKS
++    assert hold.update(idle) == "idle"
++    assert hold.hold
++
++    # n_avail == 1 with no work uses F only; high weight turns idle into nothing.
++    hold.ttft_weight = 1e4
++    assert hold.update(idle) == "nothing"
++    assert not hold.hold
++
++    # Any rank with decodes=0 and runnable prefill forces piggyback release.
++    hold.ttft_weight = 1.0
++    rows = [_row(period=T_DEC, decodes=0, work=1, x=2048, queued=1)] + [
++        _row(period=T_DEC, decodes=16)
++    ] * (RANKS - 1)
++    assert hold.update(rows) == "no_local_decode"
++    assert not hold.hold
++
++
++def _finish_step(scheduler, output, finished_recving: set[str] | None = None) -> None:
++    """Complete a step, sampling a token for every request done prefilling."""
++    req_ids = list(output.num_scheduled_tokens)
++    scheduler.update_from_output(
++        output,
++        ModelRunnerOutput(
++            req_ids=req_ids,
++            sampled_token_ids=[
++                [] if scheduler.requests[r].is_prefill_chunk else [0] for r in req_ids
++            ],
++            logprobs=None,
++            prompt_logprobs_dict={},
++            pooler_output=[],
++            kv_connector_output=KVConnectorOutput(finished_recving=finished_recving)
++            if finished_recving
++            else None,
++        ),
++    )
++
++
++def _hold_scheduler(max_wait: float = T, **kwargs):
++    """A scheduler with the hold enabled, and its hold."""
++    scheduler = create_scheduler(
++        enable_prefill_hold=True,
++        prefill_hold_max_wait=max_wait,
++        data_parallel_size=2,
++        **kwargs,
++    )
++    hold = scheduler.prefill_hold
++    assert hold is not None
++    return scheduler, hold
++
++
++@pytest.mark.parametrize(("dp_size", "is_moe"), [(1, True), (2, False)])
++def test_requires_dp_on_a_moe_model(monkeypatch, dp_size: int, is_moe: bool):
++    """Only the DP engine core of a MoE model feeds the hold."""
++    monkeypatch.setattr(ModelConfig, "is_moe", property(lambda self: is_moe))
++    with pytest.raises(ValueError, match="requires data parallelism"):
++        create_scheduler(enable_prefill_hold=True, data_parallel_size=dp_size)
++
++
++def test_rejects_pipeline_parallelism():
++    """Overlapped pipeline stages break the hold's step-cost model."""
++    with pytest.raises(ValueError, match="pipeline_parallel_size"):
++        create_scheduler(
++            enable_prefill_hold=True, data_parallel_size=2, pipeline_parallel_size=2
++        )
++
++
++def test_local_row_effective_budget_and_long_prefill_threshold():
++    """Effective budget deducts running decodes, and `long_prefill_token_threshold`
++    caps single-step `x`."""
++    scheduler, hold = _hold_scheduler(
++        10.0,
++        max_num_batched_tokens=500,
++        max_model_len=2048,
++        long_prefill_token_threshold=200,
++        enable_chunked_prefill=True,
++    )
++    (dec,) = create_requests(num_requests=1, num_tokens=16, req_ids=["d"])
++    scheduler.add_request(dec)
++    _finish_step(scheduler, scheduler.schedule())
++
++    (req,) = create_requests(num_requests=1, num_tokens=1000, req_ids=["r"])
++    scheduler.add_request(req)
++    row = hold.local_row()
++    # 1 running decode leaves budget=499, but long_prefill_token_threshold=200
++    # caps single-step x to 200.
++    assert row.decodes == 1
++    assert row.x == 200
++    assert row.queued == 1
++
++
++@pytest.mark.parametrize("num_spec_tokens", [None, 3])
++def test_full_prefix_hit_excluded(num_spec_tokens: int | None):
++    """A full prefix hit leaves 1 token (never deferred): it is not reported as
++    held prefill work, and the step that runs it during a hold is not a
++    prefill step, which would keep the hold from timing out. Spec decode pads
++    that token to `1 + num_spec_tokens`."""
++    scheduler, hold = _hold_scheduler(
++        num_blocks=40,
++        block_size=16,
++        max_model_len=512,
++        enable_prefix_caching=True,
++        num_speculative_tokens=num_spec_tokens,
++    )
++    # 33 tokens = 2 full 16-token blocks + 1 tail token -> 32 cached, 1 left.
++    first, dup = create_requests(
++        num_requests=2, num_tokens=33, req_ids=["r0", "r1"], same_prompt=True
++    )
++    scheduler.add_request(first)
++    _finish_step(scheduler, scheduler.schedule())
++
++    scheduler.add_request(dup)
++    row = hold.local_row()
++    assert row.queued == 0 and row.x == 0
++
++    hold.hold = True
++    output = scheduler.schedule()
++    assert output.num_scheduled_tokens["r1"] == 1 + (num_spec_tokens or 0)
++    _finish_step(scheduler, output)
++    row = hold.local_row()
++    assert row.done == 1 and row.done_tokens == 0
++
++
++def test_finished_step_reports_prefill_chunks_only():
++    """A finished step is reported once with its prefill tokens, decodes excluded."""
++    scheduler, hold = _hold_scheduler(
++        max_num_seqs=16, max_num_batched_tokens=50, enable_chunked_prefill=True
++    )
++
++    def done() -> tuple[float, float]:
++        row = hold.local_row()
++        return row.done, row.done_tokens
++
++    (dec,) = create_requests(num_requests=1, num_tokens=4, req_ids=["dec0"])
++    scheduler.add_request(dec)
++    output = scheduler.schedule()
++    assert done() == (0, 0)
++    _finish_step(scheduler, output)
++    assert done() == (1, 4)
++    assert done() == (0, 0)
++
++    (chunk,) = create_requests(num_requests=1, num_tokens=80, req_ids=["chk0"])
++    scheduler.add_request(chunk)
++    first = scheduler.schedule()
++    n = first.num_scheduled_tokens["chk0"]
++    _finish_step(scheduler, first)
++    assert done() == (1, n)
++    second = scheduler.schedule()
++    m = second.num_scheduled_tokens["chk0"]
++    assert "dec0" in second.num_scheduled_tokens
++    _finish_step(scheduler, second)
++    assert done() == (1, m)
++
++
++def test_queue_scan_stops_at_kv_without_double_probe(monkeypatch):
++    """Once a release stops for lack of KV blocks, the scan stops where KV runs
++    out and probes the prefix cache at most once per waiting request."""
++    scheduler, hold = _hold_scheduler(num_blocks=30, block_size=16, max_model_len=1024)
++    (dec,) = create_requests(num_requests=1, num_tokens=200, req_ids=["d"])
++    scheduler.add_request(dec)
++    _finish_step(scheduler, scheduler.schedule())
++
++    (big,) = create_requests(num_requests=1, num_tokens=300, req_ids=["b"])
++    (small,) = create_requests(num_requests=1, num_tokens=16, req_ids=["s"])
++    scheduler.add_request(big)
++    scheduler.add_request(small)
++
++    calls = 0
++    orig_probe = scheduler.kv_cache_manager.get_num_cached_tokens
++
++    def counted_probe(req):
++        nonlocal calls
++        calls += 1
++        return orig_probe(req)
++
++    monkeypatch.setattr(
++        scheduler.kv_cache_manager, "get_num_cached_tokens", counted_probe
++    )
++
++    assert hold.local_row().queued == 2
++    assert calls == 2
++
++    output = scheduler.schedule()
++    assert output.num_scheduled_tokens.keys() == {"d"}
++    assert scheduler.prefill_kv_stopped
++    row = hold.local_row()
++    assert row.work == 1 and row.x == 0 and row.queued == 0
++    # Cached hits were reused; no extra probe calls on KV-stopped scan.
++    assert calls == 2
++
++    scheduler.finish_requests(dec.request_id, RequestStatus.FINISHED_ABORTED)
++    row = hold.local_row()
++    assert row.x == 316 and row.queued == 2
++
++
++def test_queue_scan_stops_at_free_slots():
++    """Queue scan stops at free running slots."""
++    scheduler, hold = _hold_scheduler(max_num_seqs=2)
++    reqs = create_requests(num_requests=4, num_tokens=8)
++    scheduler.add_request(reqs[0])
++    _finish_step(scheduler, scheduler.schedule())
++    for req in reqs[1:]:
++        scheduler.add_request(req)
++    row = hold.local_row()
++    assert row.x == 8 and row.queued == 1
++
++    _finish_step(scheduler, scheduler.schedule())
++    row = hold.local_row()
++    assert row.decodes == 2
++    assert row.work == 1 and row.x == 0 and row.queued == 0
++
++
++def test_queue_scan_inspects_a_bounded_head(monkeypatch):
++    """Requests that cannot start count toward the scan bound, so a long
++    blocked queue is not walked before every DP sync; a request behind the
++    bound is not seen."""
++    monkeypatch.setattr(dph, "_MAX_QUEUE_SCAN", 2)
++    scheduler, hold = _hold_scheduler()
++    dec, *blocked, ready = create_requests(num_requests=4, num_tokens=8)
++    scheduler.add_request(dec)
++    _finish_step(scheduler, scheduler.schedule())
++    for req in blocked:
++        req.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
++        scheduler.add_request(req)
++    scheduler.add_request(ready)
++    assert hold.local_row().work == 0
++
++    scheduler.finish_requests(blocked[0].request_id, RequestStatus.FINISHED_ABORTED)
++    row = hold.local_row()
++    assert row.work == 1 and row.x == 8 and row.queued == 1
++
++
++def test_finished_kv_load_is_queued_work():
++    """A finished async KV load waits in `kv_holding_waiting` and counts as
++    queued work; an in-progress load does not."""
++    scheduler, hold = _hold_scheduler(
++        use_kv_connector=MockKVConfig(matched_tokens=64, is_async=True)
++    )
++    dec, req = create_requests(num_requests=2, num_tokens=200, req_ids=["d", "r"])
++    scheduler.add_request(dec)
++    _finish_step(scheduler, scheduler.schedule(), finished_recving={"d"})
++    _finish_step(scheduler, scheduler.schedule())
++
++    scheduler.add_request(req)
++    hold.hold = True
++    output = scheduler.schedule()
++    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
++    assert hold.local_row().work == 0
++    _finish_step(scheduler, output, finished_recving={"r"})
++    for _ in range(2):
++        row = hold.local_row()
++        assert row.work == 1 and row.queued == 1
++        assert row.x == 200 - 64
++        output = scheduler.schedule()
++        assert set(output.num_scheduled_tokens) == {"d"}
++        _finish_step(scheduler, output)
++
++    hold.hold = False
++    assert scheduler.schedule().num_scheduled_tokens["r"] == 200 - 64
++
++
++def test_paused_streaming_and_stale_output_not_work():
++    """A paused streaming session or a request with pending stale output is
++    not startable prefill work."""
++    scheduler, hold = _hold_scheduler()
++    dec, session = create_requests(
++        num_requests=2, num_tokens=8, stop_token_ids=[7], req_ids=["d", "s"]
++    )
++    session.resumable = True
++    scheduler.add_request(dec)
++    scheduler.add_request(session)
++    scheduler.update_from_output(
++        scheduler.schedule(),
++        ModelRunnerOutput(req_ids=["d", "s"], sampled_token_ids=[[0], [7]]),
++    )
++    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
++    row = hold.local_row()
++    assert row.work == 0 and row.decodes == 1
++
++    (stale,) = create_requests(num_requests=1, num_tokens=16, req_ids=["stale"])
++    stale.num_stale_output_tokens = 1
++    scheduler.add_request(stale)
++    assert hold.local_row().work == 0
++
++
++@pytest.mark.parametrize("policy", ["fcfs", "priority"])
++def test_scans_waiting_queues_in_admission_order(policy):
++    """Requests in `async_kv_waiting` and `waiting` are scanned in admission order."""
++    scheduler, hold = _hold_scheduler(
++        use_kv_connector=MockKVConfig(), scheduling_policy=policy
++    )
++    scheduler.scheduler_config.max_num_inflight_kv_loads = 8
++    scheduler.connector.may_load_async = lambda r: int(r.request_id) % 2 == 0
++    reqs = create_requests(num_requests=6, num_tokens=8)
++    for i, (req, priority) in enumerate(zip(reqs, (2, 0, 1, 0, 2, 1))):
++        req.arrival_time, req.priority = float(i), priority
++        scheduler.add_request(req)
++    assert len(scheduler.async_kv_waiting) == len(scheduler.waiting) == 3
++
++    scanned = [r.request_id for r in hold._startable_waiting()]
++    admitted = [r.req_id for r in scheduler.schedule().scheduled_new_reqs]
++    assert scanned == admitted
++
++
++def test_sync_that_finds_every_rank_idle_releases():
++    """A sync that finds every rank idle resets the hold; without the hold no
++    DP state is shared."""
++    assert create_scheduler().collect_dp_state() is None
++    scheduler, hold = _hold_scheduler()
++    _warm(hold.policy, random.Random(0))
++    scheduler.update_dp_state(_one_rank_queued(), all_idle=False)
++    assert hold.hold
++    scheduler.update_dp_state(_one_rank_queued(), all_idle=True)
++    assert not hold.hold
+diff --git a/tests/v1/core/test_prefix_replay.py b/tests/v1/core/test_prefix_replay.py
+index fa278c4a50373..968d888b68373 100644
+--- a/tests/v1/core/test_prefix_replay.py
++++ b/tests/v1/core/test_prefix_replay.py
+@@ -414,6 +414,24 @@ def test_hit_no_longer_than_window_is_ignored(via_connector):
+     assert out.num_scheduled_tokens[request.request_id] == NUM_PROMPT_TOKENS
+ 
+ 
++@pytest.mark.parametrize("num_tokens", [WINDOW + 8, NUM_PROMPT_TOKENS, HIT_TOKENS + 1])
++def test_waiting_prefill_estimate_counts_replay(num_tokens: int):
++    """The backlog estimate of a waiting request with a prefix hit matches what
++    the scheduler then runs: a hit no longer than the window is ignored, a
++    longer one replays its last window, even when only one token is uncached."""
++    scheduler = _replay_scheduler()
++    first, request = create_requests(
++        num_requests=2, num_tokens=num_tokens, same_prompt=True, block_size=BLOCK_SIZE
++    )
++    _prefill(scheduler, first)
++    scheduler.add_request(request)
++
++    estimate = scheduler.prefill_estimator.num_prefill_tokens(request)
++    out = scheduler.schedule()
++    assert estimate == out.num_scheduled_tokens[request.request_id]
++    assert estimate > num_tokens % BLOCK_SIZE
++
++
+ @pytest.mark.parametrize("is_async", [True, False])
+ @pytest.mark.parametrize("loads_window", [True, False])
+ def test_kv_load_zeroing_respects_loaded_groups(is_async, loads_window):
+diff --git a/tests/v1/core/test_scheduler.py b/tests/v1/core/test_scheduler.py
+index bbb8dc46d9926..31ae101dfdc83 100644
+--- a/tests/v1/core/test_scheduler.py
++++ b/tests/v1/core/test_scheduler.py
+@@ -5587,6 +5587,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
+     request.num_computed_tokens = request.num_tokens
+ 
+     scheduler.perf_metrics = None
++    scheduler.prefill_hold = None
+     scheduler.connector = None
+     scheduler.ec_connector = None
+     scheduler.structured_output_manager = Mock()
+diff --git a/tests/v1/core/utils.py b/tests/v1/core/utils.py
+index 181e84ae217cc..faf79ca3042d2 100644
+--- a/tests/v1/core/utils.py
++++ b/tests/v1/core/utils.py
+@@ -93,6 +93,8 @@ def create_scheduler(
+     per_request_spec_decode_metrics: str = "none",
+     cache_aware_admission_window: int = 0,
+     cache_aware_admission_threshold: float = 0.5,
++    enable_prefill_hold: bool = False,
++    prefill_hold_max_wait: float = 1.0,
+     scheduling_policy: SchedulerPolicy = "fcfs",
+     diffusion_canvas_length: int | None = None,
+     scheduler_cls: type[Scheduler] | None = None,
+@@ -150,6 +152,8 @@ def create_scheduler(
+         is_encoder_decoder=model_config.is_encoder_decoder,
+         cache_aware_admission_window=cache_aware_admission_window,
+         cache_aware_admission_threshold=cache_aware_admission_threshold,
++        enable_prefill_hold=enable_prefill_hold,
++        prefill_hold_max_wait=prefill_hold_max_wait,
+         # Ensure admission/preemption mechanics are deterministic
+         watermark=0.0,
+         policy=scheduling_policy,
+diff --git a/tests/v1/engine/test_engine_core.py b/tests/v1/engine/test_engine_core.py
+index 48d27b3a6cc54..d6221184b4683 100644
+--- a/tests/v1/engine/test_engine_core.py
++++ b/tests/v1/engine/test_engine_core.py
+@@ -8,7 +8,7 @@
+ from collections import deque
+ from concurrent.futures import Future, ThreadPoolExecutor
+ from functools import partial
+-from unittest.mock import MagicMock, PropertyMock, patch
++from unittest.mock import MagicMock, PropertyMock, call, patch
+ 
+ import pytest
+ import torch
+@@ -751,11 +751,12 @@ def _cadenced_dp_engine_core(
+     core.step_counter = 0
+     core.pending_pause = False
+     core.ignore_start_dp_wave = False
++    core.scheduler = MagicMock(**{"collect_dp_state.return_value": None})
+     synced: list[int] = []
+ 
+-    def scripted_sync(dp_group, has_unfinished, pending_pause):
++    def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
+         synced.append(core.step_counter)
+-        return results.pop(0)
++        return *results.pop(0), None
+ 
+     monkeypatch.setattr(ParallelConfig, "sync_dp_state", staticmethod(scripted_sync))
+     return core, synced
+@@ -792,6 +793,29 @@ def test_dp_sync_interval_idle_pause_consensus_on_first_step(monkeypatch):
+     assert not core.pending_pause
+ 
+ 
++def test_scheduler_dp_state_syncs_every_step(monkeypatch):
++    """A scheduler that provides DP state forces the all-reduce every step and
++    receives the synced DP state back each time."""
++    core, _ = _cadenced_dp_engine_core(monkeypatch, [], dp_sync_interval=32)
++    core.scheduler.collect_dp_state.return_value = [1.0, 2.0, 3.0]
++    states = [[4.0] * 3, [1.0, 2.0, 3.0]]
++    results = [True, True, False]
++
++    def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
++        assert (has_unfinished, pending_pause) == (True, False)
++        assert scheduler_state == [1.0, 2.0, 3.0]
++        return results.pop(0), False, states
++
++    monkeypatch.setattr(ParallelConfig, "sync_dp_state", staticmethod(scripted_sync))
++    for expected in (True, True, False):
++        assert DPEngineCoreProc._has_global_unfinished_reqs(core, True) is expected
++    assert core.scheduler.update_dp_state.call_args_list == [
++        call(states, all_idle=False),
++        call(states, all_idle=False),
++        call(states, all_idle=True),
++    ]
++
++
+ @pytest.mark.parametrize(
+     "request_wave,engines_running,pause_state,announces",
+     [
+diff --git a/vllm/config/parallel.py b/vllm/config/parallel.py
+index cf381a8942b5c..3594071abb82e 100644
+--- a/vllm/config/parallel.py
++++ b/vllm/config/parallel.py
+@@ -3,7 +3,7 @@
+ 
+ import os
+ import socket
+-from collections.abc import Callable
++from collections.abc import Callable, Sequence
+ from datetime import timedelta
+ from functools import cache
+ from typing import TYPE_CHECKING, Any, Literal, Self, overload
+@@ -1092,31 +1092,56 @@ def has_unfinished_dp(dp_group: ProcessGroup, has_unfinished: bool) -> bool:
+         return aggregated_has_unfinished
+ 
+     def sync_dp_state(
+-        self, dp_group: ProcessGroup, has_unfinished: bool, pending_pause: bool
+-    ) -> tuple[bool, bool]:
++        self,
++        dp_group: ProcessGroup,
++        has_unfinished: bool,
++        pending_pause: bool,
++        scheduler_state: Sequence[float] | None = None,
++    ) -> tuple[bool, bool, list[list[float]] | None]:
+         """Combined all-reduce for DP state synchronization.
+ 
+         Uses a single SUM all-reduce on a 2-element tensor:
+-          [0] = 1 if this rank has unfinished work, else 0.
+-                SUM > 0 ≡ logical OR across ranks → any rank has work.
+-          [1] = 1 if this rank has a pending pause request, else 0.
++          `[0]` = 1 if this rank has unfinished work, else 0.
++                SUM > 0 ≡ logical OR across ranks -> any rank has work.
++          `[1]` = 1 if this rank has a pending pause request, else 0.
+                 SUM == dp_size ≡ all ranks reached pause consensus.
+ 
+         has_unfinished_global is true if any rank has unfinished work,
+         or if some ranks are waiting for a pause consensus.
+ 
++        `scheduler_state`, if given, is all-gathered in the same all-reduce:
++        each rank writes it into its own slot of a zeroed
++        `[dp_size, len(scheduler_state)]` block appended to the tensor. Every
++        rank must pass a sequence of the same length.
++
+         Returns:
+-            (has_unfinished_global, pause_consensus)
++            (has_unfinished_global, pause_consensus, scheduler_states), where
++            scheduler_states holds every rank's `scheduler_state` in rank
++            order, or is None when not given.
+ 
+         """
+-        tensor = torch.tensor(
+-            [int(has_unfinished), int(pending_pause)], dtype=torch.int32, device="cpu"
+-        )
+-        cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
+         dp_size = dp_group.size()
+-        pause_count = tensor[1].item()
++        if scheduler_state is None:
++            tensor = torch.tensor(
++                [int(has_unfinished), int(pending_pause)],
++                dtype=torch.int32,
++                device="cpu",
++            )
++        else:
++            n = len(scheduler_state)
++            buf = [0.0] * (2 + dp_size * n)
++            buf[0] = float(has_unfinished)
++            buf[1] = float(pending_pause)
++            start = 2 + dp_group.rank() * n
++            buf[start : start + n] = scheduler_state
++            tensor = torch.tensor(buf, dtype=torch.float64, device="cpu")
++        cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
++        scheduler_states = (
++            None if scheduler_state is None else tensor[2:].view(dp_size, n).tolist()
++        )
++        pause_count = int(tensor[1].item())
+         has_unfinished_global = tensor[0].item() > 0 or pause_count % dp_size != 0
+-        return has_unfinished_global, pause_count == dp_size
++        return has_unfinished_global, pause_count == dp_size, scheduler_states
+ 
+     @staticmethod
+     def sync_kv_cache_memory_size(dp_group: ProcessGroup, kv_cache_memory: int) -> int:
+diff --git a/vllm/config/scheduler.py b/vllm/config/scheduler.py
+index 8b744b8657a3f..ee732abcbceee 100644
+--- a/vllm/config/scheduler.py
++++ b/vllm/config/scheduler.py
+@@ -249,6 +249,30 @@ class SchedulerConfig:
+     already-admitted prompt, so a long prompt can take up to N times as many
+     steps to finish prefilling."""
+ 
++    enable_prefill_hold: bool = False
++    """Hold prefills across data-parallel MoE ranks and release them together.
++
++    With DP attention + EP all ranks step in lockstep, so a prefill on any rank
++    slows every rank's decodes. When enabled, all ranks coordinate to hold
++    prefills briefly and run them in the same steps.
++
++    Requires data parallelism on a MoE model, cannot be combined with
++    `prefill_schedule_interval`, and performs a per-step DP CPU all-reduce
++    (overriding `dp_sync_interval`)."""
++
++    prefill_hold_ttft_weight: float = Field(default=1.0, gt=0)
++    """Weight of waiting requests' TTFT against running decodes' stall time
++    under `enable_prefill_hold`; the main control of how long prefills are
++    held. At 1.0 (the default), the hold targets end-to-end latency. Higher
++    values hold less (favouring TTFT, including at low arrival rates); lower
++    values hold longer (favouring ITL)."""
++
++    prefill_hold_max_wait: float = Field(default=1.0, gt=0)
++    """Longest a hold under `enable_prefill_hold` may last, in seconds. A
++    backstop: holds usually end sooner on `prefill_hold_ttft_weight`. A prompt
++    that takes several steps to prefill can be held this long before each of
++    them."""
++
+     cache_aware_admission_window: int = Field(default=0, ge=0)
+     """Look-ahead window for cache-aware admission. Within the first N waiting
+     requests, those whose prefix is already in the KV cache are admitted ahead
+@@ -364,6 +388,9 @@ def compile_factors(self) -> CompileFactors:
+             "scheduler_reserve_full_isl",
+             "watermark",
+             "prefill_schedule_interval",
++            "enable_prefill_hold",
++            "prefill_hold_ttft_weight",
++            "prefill_hold_max_wait",
+             "async_scheduling",
+             "stream_interval",
+         }
+@@ -396,6 +423,12 @@ def __post_init__(self, max_model_len: int, is_encoder_decoder: bool) -> None:
+                 self.max_num_batched_tokens,
+             )
+ 
++        if self.enable_prefill_hold and self.prefill_schedule_interval > 1:
++            raise ValueError(
++                "enable_prefill_hold cannot be combined with "
++                "prefill_schedule_interval > 1."
++            )
++
+         self.verify_max_model_len(max_model_len)
+ 
+     def verify_max_model_len(self, max_model_len: int) -> Self:
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index 99de6a0b7ad05..86d51a5b0ba85 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -1458,6 +1458,32 @@ def _verify_trace_replay_config(self) -> None:
+         if model_config is None or not model_config.enable_trace_replay:
+             return
+ 
++    def _verify_prefill_hold(self) -> None:
++        # Only the DP engine core feeds the hold; anywhere else it never holds.
++        if not self.scheduler_config.enable_prefill_hold:
++            return
++        if self.parallel_config.data_parallel_size == 1 or (
++            self.model_config is not None and not self.model_config.is_moe
++        ):
++            raise ValueError(
++                "enable_prefill_hold requires data parallelism "
++                "(data_parallel_size > 1) on a MoE model."
++            )
++        if self.parallel_config.pipeline_parallel_size > 1:
++            raise ValueError(
++                "enable_prefill_hold cannot be combined with "
++                "pipeline_parallel_size > 1."
++            )
++        kv_transfer_config = self.kv_transfer_config
++        if kv_transfer_config is not None and (
++            kv_transfer_config.is_kv_producer != kv_transfer_config.is_kv_consumer
++        ):
++            logger.warning(
++                "enable_prefill_hold has no effect on a prefill-only or "
++                "decode-only instance: it holds prefills only while they would "
++                "stall running decodes."
++            )
++
+     def _check_supports_watermarking(
+         self,
+         config: "SamplingParams | BeamSearchParams | None" = None,
+@@ -1722,6 +1748,7 @@ def __post_init__(self):
+ 
+         self._verify_sampling_replay_config()
+         self._verify_trace_replay_config()
++        self._verify_prefill_hold()
+ 
+         # A NIXL side is either fully replicated or fully DCP-sharded; MLA only.
+         if (
+diff --git a/vllm/engine/arg_utils.py b/vllm/engine/arg_utils.py
+index 6340e6a3fab32..83873b39ebbb3 100644
+--- a/vllm/engine/arg_utils.py
++++ b/vllm/engine/arg_utils.py
+@@ -707,6 +707,9 @@ class EngineArgs:
+ 
+     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
+     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
++    enable_prefill_hold: bool = SchedulerConfig.enable_prefill_hold
++    prefill_hold_ttft_weight: float = SchedulerConfig.prefill_hold_ttft_weight
++    prefill_hold_max_wait: float = SchedulerConfig.prefill_hold_max_wait
+     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
+     cache_aware_admission_threshold: float = (
+         SchedulerConfig.cache_aware_admission_threshold
+@@ -1831,6 +1834,18 @@ def add_cli_args(parser: FlexibleArgumentParser) -> FlexibleArgumentParser:
+             "--prefill-schedule-interval",
+             **scheduler_kwargs["prefill_schedule_interval"],
+         )
++        scheduler_group.add_argument(
++            "--enable-prefill-hold",
++            **scheduler_kwargs["enable_prefill_hold"],
++        )
++        scheduler_group.add_argument(
++            "--prefill-hold-ttft-weight",
++            **scheduler_kwargs["prefill_hold_ttft_weight"],
++        )
++        scheduler_group.add_argument(
++            "--prefill-hold-max-wait",
++            **scheduler_kwargs["prefill_hold_max_wait"],
++        )
+         scheduler_group.add_argument(
+             "--cache-aware-admission-window",
+             **scheduler_kwargs["cache_aware_admission_window"],
+@@ -2730,6 +2745,9 @@ def create_engine_config(
+             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
+             watermark=self.watermark,
+             prefill_schedule_interval=self.prefill_schedule_interval,
++            enable_prefill_hold=self.enable_prefill_hold,
++            prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
++            prefill_hold_max_wait=self.prefill_hold_max_wait,
+             cache_aware_admission_window=self.cache_aware_admission_window,
+             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
+             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
+diff --git a/vllm/v1/core/sched/dp_prefill_hold.py b/vllm/v1/core/sched/dp_prefill_hold.py
+new file mode 100644
+index 0000000000000..8990434667fb7
+--- /dev/null
++++ b/vllm/v1/core/sched/dp_prefill_hold.py
+@@ -0,0 +1,647 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Cost-based cross-DP prefill hold for MoE models with DP attention + EP.
++
++Because all DP ranks step in lockstep, a prefill on any rank slows the step
++for every rank's running decodes. Each rank reports a compact `_RankRow`
++piggybacked on the DP state sync all-reduce; every rank runs the same
++deterministic `PrefillHoldPolicy.update` so all ranks hold or release prefills
++together without extra RPCs.
++
++The hold fits an online non-negative 3-parameter mixed-step overhead model
++`extra_ms(M, S) = F + a * M + b * S` (fixed overhead, slowest-rank tokens `M`,
++total tokens `S`), then applies Online Ski-Rental against the amortizable waste
++`(F, a)`, with no hold lasting longer than `T`.
++"""
++
++import heapq
++import itertools
++import math
++import time
++from collections import deque
++from collections.abc import Iterator, Mapping, Sequence
++from typing import TYPE_CHECKING, NamedTuple
++
++from vllm.logger import init_logger
++from vllm.v1.core.sched.request_queue import SchedulingPolicy
++from vllm.v1.request import RequestStatus
++
++if TYPE_CHECKING:
++    from vllm.v1.core.sched.output import SchedulerOutput
++    from vllm.v1.core.sched.scheduler import Scheduler
++    from vllm.v1.request import Request
++
++logger = init_logger(__name__)
++
++# Pure-decode step time EWMA time constant, in seconds.
++_DEC_TAU_S = 10.0
++# Mixed-step exponential forgetting window, in steps.
++_FIT_WINDOW = 200.0
++# Step periods beyond this multiple of the current estimate are treated as
++# stalls until `_MAX_STALL_REJECTS` consecutive samples indicate a regime shift.
++_STALL_FACTOR = 3.0
++_MAX_STALL_REJECTS = 5
++# Cold-start pure-decode samples collected before switching to EWMA.
++_DEC_INIT_SAMPLES = 3
++# Upper bound on waiting requests inspected per step; those behind are not seen.
++_MAX_QUEUE_SCAN = 256
++# Periodic summary log interval on DP rank 0, in seconds.
++_LOG_INTERVAL_S = 30.0
++
++
++class _RankRow(NamedTuple):
++    """Per-rank state all-gathered each step in `sync_dp_state`."""
++
++    # 1 if a step of this rank finished since its previous row, else 0.
++    done: float
++    # Seconds since this rank's previous row.
++    period: float
++    # Prefill tokens that finished step ran, full prefix hits excluded.
++    done_tokens: float
++    # 1 if the rank has prefill to run (an in-flight prefill, or one of its
++    # first `_MAX_QUEUE_SCAN` waiting requests can start), else 0.
++    work: float
++    # Prefill tokens the rank would run next step if released; 0 with `work`
++    # set means it has prefill but no room to run it.
++    x: float
++    # Running requests that are decoding.
++    decodes: float
++    # Requests with prefill left that could run now: in-flight prefills and
++    # waiting requests within the free slots, whether or not `x` fits them.
++    queued: float
++
++
++ROW_SIZE = len(_RankRow._fields)
++
++
++def _solve_3x3(a: list[list[float]], b: list[float]) -> list[float] | None:
++    """Solve a regularized 3x3 linear system with partial pivoting.
++
++    Returns None if the system is ill-conditioned.
++    """
++    col_norms = [max(abs(a[i][k]) for i in range(3)) for k in range(3)]
++    m = [
++        [a[i][j] + (1e-6 * max(1.0, a[i][i]) if i == j else 0.0) for j in range(3)]
++        + [b[i]]
++        for i in range(3)
++    ]
++    for k in range(3):
++        if col_norms[k] < 1e-12:
++            return None
++        p = max(range(k, 3), key=lambda i: abs(m[i][k]))
++        piv = m[p][k]
++        if abs(piv) < 1e-4 * col_norms[k]:
++            return None
++        if p != k:
++            m[k], m[p] = m[p], m[k]
++        for j in range(k, 4):
++            m[k][j] /= piv
++        for i in range(3):
++            if i != k and m[i][k] != 0.0:
++                factor = m[i][k]
++                for j in range(k, 4):
++                    m[i][j] -= factor * m[k][j]
++    return [m[0][3], m[1][3], m[2][3]]
++
++
++class _Cost3D:
++    """Online non-negative WLS for `extra_ms(M, S) = F + a * M + b * S`.
++
++    `M = max_r x_r / 1e3` (busiest-rank ktok) and `S = sum_r x_r / 1e3`
++    (total ktok across ranks). Uses Huber 3-sigma downweighting and an
++    exponential forgetting window of `_FIT_WINDOW` mixed steps.
++    """
++
++    def __init__(self) -> None:
++        self.reset()
++
++    def reset(self) -> None:
++        self.a_mat = [[0.0] * 3 for _ in range(3)]
++        self.b_vec = [0.0, 0.0, 0.0]
++        self.w = 0.0
++        self.mean_y = 0.0
++        self.f = 0.0
++        self.a = 0.0
++        self.b = 0.0
++        self.sig: float | None = None
++        self.s_minus_m_sq = 0.0
++        self.has_3d = False
++
++    def predict_ms(self, m_ktok: float, s_ktok: float) -> float:
++        return self.f + self.a * m_ktok + self.b * s_ktok
++
++    def update(self, m_ktok: float, s_ktok: float, y_ms: float) -> None:
++        y_ms = max(0.0, y_ms)
++        err = abs(y_ms - self.predict_ms(m_ktok, s_ktok))
++        wt = (
++            3.0 * self.sig / err
++            if self.sig is not None and err > 3.0 * self.sig and err > 0.0
++            else 1.0
++        )
++        self.sig = err if self.sig is None else 0.95 * self.sig + 0.05 * err
++
++        keep = 1.0 - 1.0 / _FIT_WINDOW
++        self.w = keep * self.w + wt
++        self.s_minus_m_sq = keep * self.s_minus_m_sq + wt * (s_ktok - m_ktok) ** 2
++        phi = (1.0, m_ktok, s_ktok)
++        for i in range(3):
++            self.b_vec[i] = keep * self.b_vec[i] + wt * phi[i] * y_ms
++            for j in range(3):
++                self.a_mat[i][j] = keep * self.a_mat[i][j] + wt * phi[i] * phi[j]
++        self.mean_y = self.b_vec[0] / self.w
++
++        sol = None
++        if self.w >= 4.0 and self.s_minus_m_sq / self.w > 1e-3:
++            sol = _solve_3x3(self.a_mat, self.b_vec)
++
++        if sol is not None:
++            f, a, b = sol
++            if f < 0.0 or a < 0.0 or b < 0.0:
++                f, a, b = self._nnls_active_set()
++            self.f, self.a, self.b = f, a, b
++            self.has_3d = True
++            return
++
++        m_bar = self.a_mat[0][1] / self.w
++        s_bar = self.a_mat[0][2] / self.w
++        if self.has_3d:
++            # Steady-state collinearity (e.g. repeated full batches): preserve
++            # the learned (F, a, b) ratios and rescale gently to mean_y.
++            pred_bar = self.predict_ms(m_bar, s_bar)
++            if pred_bar > 1e-6 and self.mean_y > 0.0:
++                scale = self.mean_y / pred_bar
++                self.f *= scale
++                self.a *= scale
++                self.b *= scale
++            return
++
++        # Cold-start fallback before multi-rank variation: 2D (F + a * M) -> 1D (F).
++        var_m = self.a_mat[1][1] / self.w - m_bar * m_bar
++        if self.w < 2.0 or var_m <= 1e-4:
++            self.f, self.a, self.b = max(0.0, self.mean_y), 0.0, 0.0
++            return
++        cov_my = self.b_vec[1] / self.w - m_bar * self.mean_y
++        a = max(0.0, cov_my / var_m)
++        f = self.mean_y - a * m_bar
++        if f < 0.0:
++            f = 0.0
++            a = max(0.0, self.b_vec[1] / max(self.a_mat[1][1], 1e-12))
++        self.f, self.a, self.b = f, a, 0.0
++
++    def _nnls_active_set(self) -> tuple[float, float, float]:
++        """Exact non-negative least squares over 1- and 2-variable subsets."""
++        best_obj: float | None = None
++        best_c: tuple[float, float, float] | None = None
++        for mask in range(1, 7):
++            idx = [i for i in range(3) if mask & (1 << i)]
++            if len(idx) == 1:
++                i0 = idx[0]
++                diag = self.a_mat[i0][i0] + 1e-6 * max(1.0, self.a_mat[i0][i0])
++                vals = [self.b_vec[i0] / diag]
++            else:
++                i0, i1 = idx
++                a00 = self.a_mat[i0][i0] + 1e-6 * max(1.0, self.a_mat[i0][i0])
++                a11 = self.a_mat[i1][i1] + 1e-6 * max(1.0, self.a_mat[i1][i1])
++                a01 = self.a_mat[i0][i1]
++                det = a00 * a11 - a01 * a01
++                if abs(det) < 1e-8 * a00 * a11:
++                    continue
++                b0, b1 = self.b_vec[i0], self.b_vec[i1]
++                vals = [(b0 * a11 - b1 * a01) / det, (a00 * b1 - a01 * b0) / det]
++            if any(v < 0.0 for v in vals):
++                continue
++            cand = [0.0, 0.0, 0.0]
++            for i, v in zip(idx, vals):
++                cand[i] = v
++            obj = sum(
++                cand[i]
++                * (
++                    sum(self.a_mat[i][j] * cand[j] for j in range(3))
++                    - 2.0 * self.b_vec[i]
++                )
++                for i in range(3)
++            )
++            if best_obj is None or obj < best_obj:
++                best_obj = obj
++                best_c = (cand[0], cand[1], cand[2])
++        if best_c is not None:
++            return best_c
++        return max(0.0, self.mean_y), 0.0, 0.0
++
++
++class PrefillHoldPolicy:
++    """Decides from every DP rank's `_RankRow` whether all ranks hold their
++    prefills on the next step.
++
++    Its state advances only from the rows, so every rank that feeds `update`
++    the same rows reaches the same decision.
++
++    Args:
++        max_wait: Longest hold `T` in seconds.
++        ttft_weight: Weight of waiting requests' TTFT against running decodes'
++            stall time.
++        token_budget: Max scheduled tokens per step per rank.
++        input_budget: Max model-input tokens per step per rank.
++        decode_tokens_per_req: Scheduled tokens a running decode request uses.
++        draft_slots_per_req: Extra input-budget slots a request reserves for
++            drafting.
++        log_stats: Whether to log a periodic summary.
++
++    """
++
++    def __init__(
++        self,
++        max_wait: float,
++        ttft_weight: float,
++        token_budget: int,
++        input_budget: int,
++        decode_tokens_per_req: int = 1,
++        draft_slots_per_req: int = 0,
++        log_stats: bool = False,
++    ) -> None:
++        self.max_wait = max_wait
++        self.ttft_weight = ttft_weight
++        self.token_budget = token_budget
++        self.input_budget = input_budget
++        self.decode_tokens_per_req = decode_tokens_per_req
++        self.draft_slots_per_req = draft_slots_per_req
++        self.log_stats = log_stats
++        self.hold = False
++
++        self._cost = _Cost3D()
++        self._t_dec: float | None = None
++        self._t_dec_init: list[float] = []
++        self._t_dec_warm = False
++        self._t_dec_at = 0.0
++        self._t_dec_rejects = 0
++        self._mix_rejects = 0
++        self._num_ranks: int | None = None
++        self._clock = 0.0
++        # How long the current hold has lasted, or None when not holding. A
++        # period that ran prefill on any rank is not part of it.
++        self._held: float | None = None
++        self._rent = 0.0
++        self._prev_queued = 0.0
++        self._skip_sample = True
++        self._reasons: dict[str, int] = {}
++        self._logged_at = 0.0
++
++    def _clear_hold(self) -> None:
++        self.hold = False
++        self._held = None
++        self._rent = 0.0
++        self._prev_queued = 0.0
++
++    def reset(self) -> None:
++        """Called when all ranks go idle."""
++        self._clear_hold()
++        self._skip_sample = True
++
++    def prefill_budget(self, decodes: float) -> int:
++        """Token budget left for prefill after `decodes` running decode requests."""
++        d = int(decodes)
++        tok_left = self.token_budget - d * self.decode_tokens_per_req
++        inp_left = (
++            self.input_budget
++            - d * (self.decode_tokens_per_req + self.draft_slots_per_req)
++            - self.draft_slots_per_req
++        )
++        return max(0, min(tok_left, inp_left))
++
++    def update(self, rows: Sequence[Sequence[float]]) -> str:
++        """Advance global state with all ranks' rows and set `hold`.
++
++        Returns:
++            Reason string (`wait` or `idle` hold; all other reasons release).
++
++        """
++        if not rows or any(
++            len(r) != ROW_SIZE or any(not math.isfinite(v) for v in r) for r in rows
++        ):
++            self._clear_hold()
++            self._reasons["invalid"] = self._reasons.get("invalid", 0) + 1
++            return "invalid"
++
++        num_ranks = len(rows)
++        if self._num_ranks is not None and num_ranks != self._num_ranks:
++            self._cost.reset()
++            self._t_dec = None
++            self._t_dec_init.clear()
++            self._t_dec_warm = False
++            self._t_dec_rejects = 0
++            self._mix_rejects = 0
++        self._num_ranks = num_ranks
++
++        parsed = [_RankRow(*r) for r in rows]
++        period = sum(r.period for r in parsed) / num_ranks
++        self._clock += period
++        self._learn(parsed, period)
++
++        # With async scheduling a released step runs after the next hold has
++        # started; a period that ran prefill on any rank is not time held.
++        if self._held is not None and not any(r.done_tokens > 0.0 for r in parsed):
++            self._held += period
++            self._rent += self.ttft_weight * self._prev_queued * period
++
++        reason = self._decide(parsed)
++        self.hold = reason in ("wait", "idle")
++        if reason == "wait":
++            if self._held is None:
++                self._held = 0.0
++            self._prev_queued = sum(r.queued for r in parsed)
++        else:
++            self._held = None
++            self._rent = 0.0
++            self._prev_queued = 0.0
++        if self.log_stats:
++            self._log(reason)
++        return reason
++
++    def _learn(self, rows: list[_RankRow], period: float) -> None:
++        if self._skip_sample:
++            self._skip_sample = False
++            return
++        if period <= 0.0 or not any(r.done for r in rows):
++            return
++        max_tok = max(r.done_tokens for r in rows)
++        if max_tok > 0.0:
++            if self._t_dec is None:
++                return
++            m_ktok = max_tok / 1e3
++            s_ktok = sum(r.done_tokens for r in rows) / 1e3
++            extra_s = self._cost.predict_ms(m_ktok, s_ktok) / 1e3
++            if self._cost.w < 1.0 or period < _STALL_FACTOR * (self._t_dec + extra_s):
++                self._mix_rejects = 0
++                self._cost.update(m_ktok, s_ktok, (period - self._t_dec) * 1e3)
++            else:
++                self._mix_rejects += 1
++                if self._mix_rejects >= _MAX_STALL_REJECTS:
++                    self._mix_rejects = 0
++                    self._cost.update(m_ktok, s_ktok, (period - self._t_dec) * 1e3)
++            return
++
++        if not self._t_dec_warm:
++            self._t_dec_init.append(period)
++            ordered = sorted(self._t_dec_init)
++            # Index (n - 1) // 2 takes min on sample 2 (drops compile spike)
++            # and median on sample 3.
++            self._t_dec = ordered[(len(ordered) - 1) // 2]
++            self._t_dec_at = self._clock
++            if len(self._t_dec_init) >= _DEC_INIT_SAMPLES:
++                self._t_dec_warm = True
++                self._t_dec_init.clear()
++        elif self._t_dec is not None and period < _STALL_FACTOR * self._t_dec:
++            self._t_dec_rejects = 0
++            w = math.exp(-(self._clock - self._t_dec_at) / _DEC_TAU_S)
++            self._t_dec = w * self._t_dec + (1.0 - w) * period
++            self._t_dec_at = self._clock
++        else:
++            self._t_dec_rejects += 1
++            if self._t_dec_rejects >= _MAX_STALL_REJECTS:
++                self._t_dec = period
++                self._t_dec_at = self._clock
++                self._t_dec_rejects = 0
++
++    def _decide(self, rows: list[_RankRow]) -> str:
++        decodes = sum(r.decodes for r in rows)
++        if decodes == 0.0:
++            return "no_decode"
++        if self._t_dec is None or self._cost.w < 1.0:
++            return "cold"
++        # Mirror scheduler.py's per-rank no-decode exemption: if any rank will
++        # run a prefill anyway, release all ranks to piggyback on the step.
++        if any(r.decodes == 0.0 and r.x > 0.0 for r in rows):
++            return "no_local_decode"
++
++        avail = [r for r in rows if not (r.work > 0.0 and r.x == 0.0)]
++        n_avail = len(avail)
++        if n_avail == 0:
++            return "blocked"
++
++        t_dec = self._t_dec
++        c = self._cost
++        if not any(r.work for r in rows):
++            m_typ = c.a_mat[0][1] / c.w if c.w > 0.0 else 0.0
++            amort_ms = (
++                (c.f + c.a * m_typ) * (1.0 - 1.0 / n_avail) if n_avail > 1 else c.f
++            )
++            if 0.5 * decodes * (amort_ms / 1e3) > self.ttft_weight * t_dec:
++                return "idle"
++            return "nothing"
++
++        if sum(r.x for r in rows) == 0.0:
++            return "blocked"
++
++        m_ktok = max(r.x for r in rows) / 1e3
++        s_ktok = sum(r.x for r in rows) / 1e3
++        h = self.max_wait - (self._held or 0.0)
++        if h <= 0.0:
++            return "deadline"
++
++        avail_budget_ktok = sum(self.prefill_budget(r.decodes) for r in avail) / 1e3
++        f_waste = (
++            c.f * max(0.0, 1.0 - s_ktok / avail_budget_ktok)
++            if avail_budget_ktok > 0.0
++            else 0.0
++        )
++        a_waste = c.a * max(0.0, m_ktok - s_ktok / n_avail)
++        # Factor 0.5 aligns default ttft_weight=1.0 with the E2E optimum.
++        buy_cost = 0.5 * decodes * (f_waste + a_waste) / 1e3
++        wait = min(t_dec, h)
++        queued = sum(r.queued for r in rows)
++        if self._rent + self.ttft_weight * queued * wait < buy_cost:
++            return "wait"
++        return "cost"
++
++    def _log(self, reason: str) -> None:
++        self._reasons[reason] = self._reasons.get(reason, 0) + 1
++        if self._clock - self._logged_at < _LOG_INTERVAL_S:
++            return
++        self._logged_at = self._clock
++        c = self._cost
++        logger.info(
++            "DP prefill hold: %s | t_dec=%.1fms F=%.1fms a=%.1fms/ktok "
++            "b=%.1fms/ktok w=%.0f",
++            " ".join(f"{k}={v}" for k, v in sorted(self._reasons.items())),
++            (self._t_dec or 0.0) * 1e3,
++            c.f,
++            c.a,
++            c.b,
++            c.w,
++        )
++        self._reasons = {}
++
++
++class PrefillHold:
++    """Holds a scheduler's prefills as `PrefillHoldPolicy` decides.
++
++    Reports what this rank's scheduler would prefill next as its `_RankRow`,
++    and takes the decision on every rank's rows from the DP state sync; the
++    DP engine core drives both each step, and without it this never holds.
++
++    Args:
++        scheduler: The scheduler whose queues and configuration the hold reads.
++
++    """
++
++    def __init__(self, scheduler: "Scheduler") -> None:
++        config = scheduler.scheduler_config
++        spec = scheduler.vllm_config.speculative_config
++        self._scheduler = scheduler
++        self.policy = PrefillHoldPolicy(
++            max_wait=config.prefill_hold_max_wait,
++            ttft_weight=config.prefill_hold_ttft_weight,
++            token_budget=scheduler.max_num_scheduled_tokens,
++            input_budget=config.max_num_batched_tokens,
++            decode_tokens_per_req=1 + scheduler.num_spec_tokens,
++            draft_slots_per_req=(
++                spec.max_num_new_slots_for_drafting if spec is not None else 0
++            ),
++            log_stats=scheduler.parallel_config.data_parallel_rank == 0,
++        )
++        self.hold = False
++
++        self._last_sync: float | None = None
++        # `(output, prefill_tokens)` of scheduled steps awaiting their output,
++        # and the prefill tokens of the last finished step not yet reported.
++        self._pending: deque[tuple[SchedulerOutput, int]] = deque()
++        self._done_tokens: int | None = None
++
++    def on_scheduled(
++        self, output: "SchedulerOutput", requests: Mapping[str, "Request"]
++    ) -> None:
++        """Records a scheduled step's prefill tokens.
++
++        Must run before the scheduler advances `num_computed_tokens`, so that
++        `is_prefill_chunk` reflects the pre-step state.
++        """
++        if output.total_num_scheduled_tokens == 0:
++            return
++        num_scheduled = output.num_scheduled_tokens
++        tokens = 0
++        for new in output.scheduled_new_reqs:
++            request = requests[new.req_id]
++            # A full prefix hit has 1 token left and is never held; spec
++            # decode may pad the step it runs in.
++            if request.num_tokens - request.num_computed_tokens > 1:
++                tokens += num_scheduled[new.req_id]
++        for req_id in output.scheduled_cached_reqs.req_ids:
++            if requests[req_id].is_prefill_chunk:
++                tokens += num_scheduled[req_id]
++        self._pending.append((output, tokens))
++
++    def on_step_finished(self, output: "SchedulerOutput") -> None:
++        """Marks a step recorded by `on_scheduled` as finished, to time it."""
++        for i, (pending, tokens) in enumerate(self._pending):
++            if pending is output:
++                for _ in range(i + 1):
++                    self._pending.popleft()
++                self._done_tokens = tokens
++                return
++
++    def local_row(self) -> _RankRow:
++        """This rank's row for the next all-gather."""
++        sched = self._scheduler
++        now = time.monotonic()
++        period = 0.0 if self._last_sync is None else now - self._last_sync
++        self._last_sync = now
++
++        done = 0.0
++        done_tokens = 0.0
++        if self._done_tokens is not None:
++            done = 1.0
++            done_tokens = float(self._done_tokens)
++            self._done_tokens = None
++
++        # HiSparse also tracks async KV loads parked in kv_holding_waiting.
++        chunks = [
++            r for r in sched._inflight_prefills if r.status == RequestStatus.RUNNING
++        ]
++        num_running, num_waiting = sched.get_request_counts()
++        decodes = float(max(0, len(sched.running) - len(chunks)))
++        if not chunks and next(self._startable_waiting(), None) is None:
++            return _RankRow(done, period, done_tokens, 0.0, 0.0, decodes, 0.0)
++
++        budget = self.policy.prefill_budget(decodes)
++        if budget <= 0:
++            return _RankRow(done, period, done_tokens, 1.0, 0.0, decodes, 0.0)
++
++        # Per-request prefill token cap for the next step (0 = uncapped).
++        cap = sched._effective_long_prefill_threshold(num_running + num_waiting)
++        x = queued = 0
++        for remaining in self._prefill_queue(chunks):
++            if x < budget:
++                step_cap = min(remaining, cap) if cap > 0 else remaining
++                x += min(step_cap, budget - x)
++            queued += 1
++        return _RankRow(
++            done, period, done_tokens, 1.0, float(x), decodes, float(queued)
++        )
++
++    def _prefill_queue(self, chunks: list["Request"]) -> Iterator[int]:
++        """Yield queued requests' tokens left to prefill in admission order."""
++        for req in sorted(chunks, key=lambda r: r.arrival_time):
++            remaining = req.num_tokens - req.num_computed_tokens
++            if remaining > 0:
++                yield remaining
++        sched = self._scheduler
++        num_prefill_tokens = sched.prefill_estimator.num_prefill_tokens
++        # Free KV blocks if the last release stopped for lack of them.
++        free = (
++            sched.kv_cache_manager.block_pool.get_num_free_blocks()
++            - sched._inflight_prefill_reserved_blocks()
++            if sched.prefill_kv_stopped
++            else None
++        )
++        # Sessions waiting for their next streaming input keep their slots.
++        slots = sched.max_num_active_reqs - sched.num_waiting_for_streaming_input
++        slots -= len(sched.running)
++        if slots <= 0:
++            return
++        for req in self._startable_waiting():
++            slots -= 1
++            if slots < 0:
++                return
++            remaining = num_prefill_tokens(req)
++            if free is not None:
++                free -= self._num_blocks_to_admit(req, req.num_tokens - remaining)
++                if free < 0:
++                    return
++            # Full prefix hits leave 1 token, which the scheduler never defers.
++            if remaining > 1:
++                yield remaining
++
++    def _startable_waiting(self) -> Iterator["Request"]:
++        """Those of the first `_MAX_QUEUE_SCAN` waiting requests that can start
++        now, in the order `schedule` admits them: `kv_holding_waiting` first,
++        then `waiting` and `async_kv_waiting` merged as `_next_waiting_queue`
++        picks."""
++        sched = self._scheduler
++        merged = heapq.merge(
++            sched.waiting,
++            sched.async_kv_waiting,
++            key=None
++            if sched.policy == SchedulingPolicy.PRIORITY
++            else lambda r: r.arrival_time,
++        )
++        head = itertools.islice(
++            itertools.chain(sched.kv_holding_waiting, merged), _MAX_QUEUE_SCAN
++        )
++        return filter(sched._can_start_waiting, head)
++
++    def _num_blocks_to_admit(self, request: "Request", cached_tokens: int) -> int:
++        """Roughly the KV blocks a waiting request needs to be admitted: those
++        of its full sequence it lacks, less its prefix hit's share."""
++        blocks = self._scheduler._request_remaining_blocks(request)
++        if request.num_computed_tokens or not cached_tokens:
++            return blocks
++        return blocks - blocks * cached_tokens // max(request.num_tokens, 1)
++
++    def on_dp_sync(self, rows: Sequence[Sequence[float]], idle: bool) -> None:
++        """Apply all ranks' rows from a DP state sync, resetting if all idle."""
++        self.policy.update(rows)
++        if idle:
++            self.policy.reset()
++            self._pending.clear()
++            self._done_tokens = None
++        self.hold = self.policy.hold
+diff --git a/vllm/v1/core/sched/interface.py b/vllm/v1/core/sched/interface.py
+index 80d25d34bf08f..3eea03c68fc2b 100644
+--- a/vllm/v1/core/sched/interface.py
++++ b/vllm/v1/core/sched/interface.py
+@@ -2,7 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import enum
+ from abc import ABC, abstractmethod
+-from collections.abc import Iterable
++from collections.abc import Iterable, Sequence
+ from typing import TYPE_CHECKING
+ 
+ from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
+@@ -271,6 +271,20 @@ def shutdown(self) -> None:
+         """Shutdown the scheduler."""
+         raise NotImplementedError
+ 
++    def collect_dp_state(self) -> Sequence[float] | None:
++        """Collect optional per-rank scheduler state to all-gather across DP
++        ranks this step. Called once per step before the DP state sync and may
++        consume per-step state. Returning a non-None sequence forces a DP state
++        sync on every step, so a scheduler must return a fixed-length sequence
++        on every rank and step, or always None (the default)."""
++        return None
++
++    def update_dp_state(  # noqa: B027
++        self, scheduler_states: list[list[float]], all_idle: bool
++    ) -> None:
++        """Apply every rank's `collect_dp_state` result, in rank order, from a
++        DP state sync. `all_idle` is True when no rank has unfinished work."""
++
+     def get_kv_connector(self) -> "KVConnectorBase_V1 | None":
+         return None
+ 
+diff --git a/vllm/v1/core/sched/pp_utils.py b/vllm/v1/core/sched/pp_utils.py
+index d2d64242d0825..7a7c4c57bd408 100644
+--- a/vllm/v1/core/sched/pp_utils.py
++++ b/vllm/v1/core/sched/pp_utils.py
+@@ -4,7 +4,6 @@
+ from typing import TYPE_CHECKING
+ 
+ from vllm.utils.math_utils import cdiv
+-from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
+ from vllm.v1.request import RequestStatus
+ 
+ if TYPE_CHECKING:
+@@ -20,7 +19,6 @@ def __init__(self, scheduler: "Scheduler", pp_size: int, min_tokens: int):
+         self.scheduler = scheduler
+         self.pp_size = pp_size
+         self.min_tokens = min_tokens
+-        self.prefill_estimator = WaitingPrefillEstimator(scheduler.kv_cache_manager)
+ 
+     @classmethod
+     def create(cls, scheduler: "Scheduler", pp_size: int) -> "PPMicrobatchCap | None":
+@@ -58,7 +56,7 @@ def apply(self, budget: int) -> int:
+             if request.num_computed_tokens >= request.num_prompt_tokens
+             and not scheduler._needs_no_more_steps(request)
+         )
+-        num_prefill_tokens = self.prefill_estimator.num_prefill_tokens
++        num_prefill_tokens = scheduler.prefill_estimator.num_prefill_tokens
+         for request in itertools.chain(*waiting_queues):
+             if prefill >= budget * self.pp_size:
+                 break  # cap already at the full budget
+diff --git a/vllm/v1/core/sched/prefill_utils.py b/vllm/v1/core/sched/prefill_utils.py
+index 6912c83b71246..7c2b9a8198b55 100644
+--- a/vllm/v1/core/sched/prefill_utils.py
++++ b/vllm/v1/core/sched/prefill_utils.py
+@@ -14,16 +14,20 @@ class WaitingPrefillEstimator:
+     scheduling policies that size their decisions from the prefill backlog.
+     Prefix-cache lookups are memoized across steps."""
+ 
+-    def __init__(self, kv_cache_manager: "KVCacheManager"):
++    def __init__(self, kv_cache_manager: "KVCacheManager", prefix_replay_tokens: int):
+         self.kv_cache_manager = kv_cache_manager
++        self.prefix_replay_tokens = prefix_replay_tokens
+         # (num_tokens, prefix-cache hit, probed cached prefix) of waiting requests.
+         self._cached_tokens = weakref.WeakKeyDictionary[Request, tuple[int, int, int]]()
+ 
+     def num_prefill_tokens(self, request: Request) -> int:
+         """Estimated tokens left to prefill for a waiting request: those not
+         already computed (e.g. loaded by a KV connector), which the scheduler
+-        resumes from without a prefix-cache lookup, or else not prefix-cached."""
+-        done = request.num_computed_tokens or self._num_cached_tokens(request)
++        resumes from without a prefix-cache lookup, or else not prefix-cached.
++        SWA bounded replay recomputes the last window of a prefix-cache hit."""
++        done = request.num_computed_tokens or max(
++            0, self._num_cached_tokens(request) - self.prefix_replay_tokens
++        )
+         return max(0, request.num_tokens - done)
+ 
+     def _num_cached_tokens(self, request: Request) -> int:
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 1e5355c846210..0327b183457da 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -3,7 +3,7 @@
+ import itertools
+ import time
+ from collections import defaultdict, deque
+-from collections.abc import Iterable
++from collections.abc import Iterable, Sequence
+ from dataclasses import replace
+ from math import lcm
+ from typing import Any
+@@ -46,6 +46,7 @@
+ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import KVCacheBlock
++from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
+ from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+ from vllm.v1.core.sched.output import (
+     CachedRequestData,
+@@ -56,6 +57,7 @@
+     SchedulerOutput,
+ )
+ from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
++from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
+ from vllm.v1.core.sched.request_queue import (
+     RequestQueue,
+     SchedulingPolicy,
+@@ -428,6 +430,17 @@ def __init__(
+         # prefill batch fully drained the waiting queue. Prefill throttling
+         # is disabled in this case.
+         self.prefill_capacity_bound = False
++        # Whether the last release stopped for lack of KV blocks, or preempted.
++        self.prefill_kv_stopped = False
++        # Shared by the scheduling policies that size decisions from the
++        # prefill backlog.
++        self.prefill_estimator = WaitingPrefillEstimator(
++            self.kv_cache_manager, self.prefix_replay_tokens
++        )
++        # Cross-DP prefill hold; replaces `throttle_prefills` when set.
++        self.prefill_hold = (
++            PrefillHold(self) if self.scheduler_config.enable_prefill_hold else None
++        )
+         self.scheduler_reserve_full_isl = (
+             self.scheduler_config.scheduler_reserve_full_isl
+         )
+@@ -783,26 +796,20 @@ def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+ 
+         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
+         # all prefill compute unless saturated.
++        hold = self.prefill_hold
+         defer_prefills = (
+-            throttle_prefills and not self.prefill_capacity_bound
++            hold.hold
++            if hold is not None
++            else throttle_prefills and not self.prefill_capacity_bound
+         ) and any(not r.is_prefill_chunk for r in self.running)
+ 
+         # `long_prefill_token_threshold` exists to stop a long prefill from
+         # starving other requests of the token budget. When it is the only
+         # request there is nobody to starve, so let it use the whole budget.
+         num_running, num_waiting = self.get_request_counts()
+-        num_eligible_reqs = num_running + num_waiting
+-        long_prefill_token_threshold = (
+-            self.scheduler_config.long_prefill_token_threshold
+-            if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
+-            else 0
++        long_prefill_token_threshold = self._effective_long_prefill_threshold(
++            num_running + num_waiting
+         )
+-        if long_prefill_token_threshold > 0 and self.adaptive_long_prefill_threshold:
+-            # Floor the cap at a fair share of the input budget so it never
+-            # cuts a request below max_num_batched_tokens / num requests.
+-            long_prefill_token_threshold = max(
+-                long_prefill_token_threshold, input_budget // num_eligible_reqs
+-            )
+ 
+         # First, schedule the RUNNING requests.
+         req_index = 0
+@@ -1064,6 +1071,7 @@ def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+             assert len(scheduled_loras) <= self.lora_config.max_loras
+ 
+         # Next, schedule the WAITING requests.
++        stopped_on_kv = bool(preempted_reqs)
+         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+             if self.cache_aware_window and not defer_prefills:
+                 self._reorder_waiting_by_cached_prefix()
+@@ -1538,6 +1546,7 @@ def skip_request(from_queue: RequestQueue) -> None:
+                     # manager
+                     if request.has_encoder_inputs:
+                         self.encoder_cache_manager.free(request)
++                    stopped_on_kv = True
+                     break
+ 
+                 # KVTransfer: the connector uses this info to determine
+@@ -1695,6 +1704,8 @@ def skip_request(from_queue: RequestQueue) -> None:
+             if not defer_prefills:
+                 _, num_waiting = self.get_request_counts()
+                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
++        if not defer_prefills:
++            self.prefill_kv_stopped = stopped_on_kv
+ 
+         # Check if the scheduling constraints are satisfied.
+         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
+@@ -1853,6 +1864,8 @@ def skip_request(from_queue: RequestQueue) -> None:
+         if self.defer_block_free and total_num_scheduled_tokens > 0:
+             self.sched_step_seq += 1
+ 
++        if hold is not None:
++            hold.on_scheduled(scheduler_output, self.requests)
+         with record_function_or_nullcontext("schedule: update_after_schedule"):
+             self._update_after_schedule(scheduler_output)
+         if (
+@@ -2426,6 +2439,9 @@ def update_from_output(
+                 model_runner_output.aux_dropped_objects
+             )
+ 
++        if self.prefill_hold is not None:
++            self.prefill_hold.on_step_finished(scheduler_output)
++
+         # Every GPU write enqueued by this and earlier steps has completed, so it is
+         # safe to return deferred-free blocks to the pool.
+         if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
+@@ -3263,6 +3279,27 @@ def add_request(self, request: Request) -> None:
+             if self.ec_connector is not None:
+                 self.ec_connector.on_new_request(request)
+ 
++    def _effective_long_prefill_threshold(self, num_eligible_reqs: int) -> int:
++        scheduler_config = self.scheduler_config
++        if not scheduler_config.enable_chunked_prefill or num_eligible_reqs <= 1:
++            return 0
++        threshold = scheduler_config.long_prefill_token_threshold
++        if threshold <= 0 or not self.adaptive_long_prefill_threshold:
++            return threshold
++        # Floor the cap at a fair share of the input budget so it never
++        # cuts a request below max_num_batched_tokens / num requests.
++        max_num_batched_tokens = scheduler_config.max_num_batched_tokens
++        return max(threshold, max_num_batched_tokens // num_eligible_reqs)
++
++    def collect_dp_state(self) -> Sequence[float] | None:
++        return None if self.prefill_hold is None else self.prefill_hold.local_row()
++
++    def update_dp_state(
++        self, scheduler_states: list[list[float]], all_idle: bool
++    ) -> None:
++        if self.prefill_hold is not None:
++            self.prefill_hold.on_dp_sync(scheduler_states, idle=all_idle)
++
+     def finish_requests(
+         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
+     ) -> list[Request]:
+@@ -3880,6 +3917,19 @@ def _update_waiting_for_remote_kv(self, request: Request) -> None:
+             request.num_computed_tokens = request.num_tokens - 1
+         self.finished_recving_kv_req_ids.remove(request.request_id)
+ 
++    def _can_start_waiting(self, request: Request) -> bool:
++        """Whether `_handle_blocked_waiting_request` and the stale-output guard
++        would let `request` proceed, without promoting it."""
++        if request.num_stale_output_tokens and not request.drop_stale_output:
++            return False
++        if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
++            return request.request_id in self.finished_recving_kv_req_ids
++        if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
++            struct_output_req = request.structured_output_request
++            grammar = struct_output_req.grammar if struct_output_req else None
++            return grammar is not None and not isinstance(grammar, Exception)
++        return request.status != RequestStatus.WAITING_FOR_STREAMING_REQ
++
+     def _handle_blocked_waiting_request(self, request: Request) -> bool:
+         """Returns True if scheduling of this request should proceed, False if
+         it should be skipped for this step."""
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index 7db808f33c766..228ccae6e46f0 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -2974,15 +2974,24 @@ def run_busy_loop(self):
+     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
+         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
+         self.step_counter += 1
+-        if self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0:
++        scheduler_state = self.scheduler.collect_dp_state()
++        if scheduler_state is None and (
++            self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0
++        ):
+             return True
+ 
+-        parallel_config = self.vllm_config.parallel_config
+-        has_unfinished, pause_consensus = parallel_config.sync_dp_state(
+-            self.dp_group,
+-            has_unfinished=local_unfinished,
+-            pending_pause=self.pending_pause,
++        has_unfinished, pause_consensus, scheduler_states = (
++            self.vllm_config.parallel_config.sync_dp_state(
++                self.dp_group,
++                has_unfinished=local_unfinished,
++                pending_pause=self.pending_pause,
++                scheduler_state=scheduler_state,
++            )
+         )
++        if scheduler_states is not None:
++            self.scheduler.update_dp_state(
++                scheduler_states, all_idle=not has_unfinished
++            )
+ 
+         if pause_consensus:
+             self.ignore_start_dp_wave = True

@@ -1,0 +1,1778 @@
+diff --git a/python/sglang/kernels/jit/csrc/hunyuan/ihc_cluster.cuh b/python/sglang/kernels/jit/csrc/hunyuan/ihc_cluster.cuh
+new file mode 100644
+index 000000000000..38f57e0af060
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/hunyuan/ihc_cluster.cuh
+@@ -0,0 +1,651 @@
++// Hy4 iHC post + pre + RMSNorm for small token counts, one token row per thread-block cluster.
++//
++// Per token (bf16 roundings where the unfused model path stores bf16):
++//   o    = bf16(out * rsqrt(mean(out^2) + out_eps) * w_out)       (kOutNorm; else out as is)
++//   x_m  = bf16(post_m * o + residual_m)                           (kHasOut; else x = residual)
++//   mix  = (x . hc_fn^T) * rsqrt(mean(x^2) + norm_eps)
++//   pre  = sigmoid(mix[:HC] * scale[0] + base[:HC]) + hc_eps
++//   post = magnitude * sigmoid(mix[HC:] * scale[1] + base[HC:]) + hc_eps
++//   r    = bf16(sum_m pre_m * x_m);  y = bf16(r * rsqrt(mean(r^2) + rms_eps) * w)
++//   kQuant: y also as fp8 e4m3 with one fp32 scale per 128 columns, bit-identical to per_token_group_quant.
++//
++// Grid (kSplit, ceil(T / kTB)), cluster (kSplit, 1, 1): cluster y handles tokens [y * kTB, y * kTB + kTB) and rank r
++// owns the 128-column groups [r * kGPC, (r + 1) * kGPC) of every stream. A 16-lane half-warp owns one group of one
++// stream, 8 columns per lane. Both row reductions (sum x^2 with the hc_fn dots, then sum r^2) are exchanged through
++// distributed shared memory: every CTA sends its per-group partials to every rank with st.async, and every CTA sums
++// all kG group partials with the same fixed tree. A group's partial does not depend on kSplit or kTB, so a row's
++// result is bitwise independent of the launch configuration and of the other tokens in the batch.
++#pragma once
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <sgl_kernel/ptx/barrier.cuh>
++
++#include <tvm/ffi/container/tensor.h>
++#include <tvm/ffi/optional.h>
++
++#include <cstdint>
++#include <cuda_fp8.h>
++
++namespace sglang {
++
++namespace device::hy4_ihc::ptx {
++
++SGL_DEVICE void st_async(uint32_t remote_addr, float x, uint32_t remote_bar) {
++  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.f32 [%0], %1, [%2];" ::"r"(remote_addr),
++               "f"(x),
++               "r"(remote_bar)
++               : "memory");
++}
++
++SGL_DEVICE void st_async(uint32_t remote_addr, float4 v, uint32_t remote_bar) {
++  asm volatile(
++      "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.f32 [%0], {%1, %2, %3, %4}, [%5];" ::"r"(remote_addr),
++      "f"(v.x),
++      "f"(v.y),
++      "f"(v.z),
++      "f"(v.w),
++      "r"(remote_bar)
++      : "memory");
++}
++
++// Phase 0 of an mbarrier that peer CTAs complete with st.async: a relaxed cluster-scope wait plus an acquire fence
++// restricted to shared::cluster, which orders the peers' writes without invalidating L1.
++SGL_DEVICE void mbar_wait_peers(uint64_t* bar) {
++  asm volatile(
++      "{\n\t.reg .pred p;\n\t"
++      "WAIT_%=: mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 p, [%0], 0;\n\t"
++      "@!p bra WAIT_%=;\n\t}\n" ::"r"(device::ptx::to_shared(bar))
++      : "memory");
++  asm volatile("fence.acquire.sync_restrict::shared::cluster.cluster;" ::: "memory");
++}
++
++// per_token_group_quant is built with --use_fast_math; these reproduce its two scale instructions.
++SGL_DEVICE float div_approx_ftz(float a, float b) {
++  float r;
++  asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
++  return r;
++}
++
++SGL_DEVICE float mul_ftz(float a, float b) {
++  float r;
++  asm("mul.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
++  return r;
++}
++
++}  // namespace device::hy4_ihc::ptx
++
++namespace device::hy4_ihc {
++
++inline constexpr int kGroup = 128;  // columns per half-warp task and per fp8 scale
++inline constexpr int kLanes = 16;
++inline constexpr int kVec = 8;  // bf16 columns per lane
++using V = AlignedVector<bf16x2_t, kVec / 2>;
++
++SGL_DEVICE float bf16_round(float x) {
++  return __bfloat162float(__float2bfloat16_rn(x));
++}
++
++SGL_DEVICE void unpack(const V& v, float (&f)[kVec]) {
++#pragma unroll
++  for (int k = 0; k < kVec / 2; ++k) {
++    const auto pair = cast<fp32x2_t>(v[k]);
++    f[2 * k] = pair.x;
++    f[2 * k + 1] = pair.y;
++  }
++}
++
++SGL_DEVICE V pack(const float (&f)[kVec]) {
++  V v;
++#pragma unroll
++  for (int k = 0; k < kVec / 2; ++k)
++    v[k] = cast<bf16x2_t>(fp32x2_t{f[2 * k], f[2 * k + 1]});
++  return v;
++}
++
++// Pairwise sum of p[0], p[stride], ..., p[(N - 1) * stride] in a shape fixed by N alone.
++template <int N>
++SGL_DEVICE float tree_sum(const float* p, int stride) {
++  if constexpr (N == 1) {
++    return p[0];
++  } else {
++    constexpr int kHalf = N / 2;
++    return __fadd_rn(tree_sum<kHalf>(p, stride), tree_sum<N - kHalf>(p + kHalf * stride, stride));
++  }
++}
++
++// Only this thread's half-warp: the other half may take a different branch.
++SGL_DEVICE uint32_t halfwarp_mask() {
++  return 0xffffu << (threadIdx.x & kLanes);
++}
++
++SGL_DEVICE float halfwarp_sum(float x) {
++#pragma unroll
++  for (int o = kLanes / 2; o > 0; o /= 2)
++    x = __fadd_rn(x, __shfl_xor_sync(halfwarp_mask(), x, o));
++  return x;
++}
++
++template <int kOffset, int N>
++SGL_DEVICE void halfwarp_reduce_scatter_step(float (&v)[N], bool upper) {
++#pragma unroll
++  for (int i = 0; i < N; i += kLanes) {
++#pragma unroll
++    for (int k = 0; k < kOffset; ++k) {
++      const float lo = v[i + k];
++      const float hi = v[i + k + kOffset];
++      v[i + k] = __fadd_rn(upper ? hi : lo, __shfl_xor_sync(halfwarp_mask(), upper ? lo : hi, kOffset));
++    }
++  }
++}
++
++// Sums v over the 16 lanes of a half-warp, scattered: afterwards v[16 * i] of lane l holds the total of
++// v[16 * i + l]. 15 shuffles per 16 values instead of 64 for a butterfly of each.
++template <int N>
++SGL_DEVICE void halfwarp_reduce_scatter(float (&v)[N], uint32_t lane) {
++  static_assert(N % kLanes == 0);
++  halfwarp_reduce_scatter_step<8>(v, lane & 8);
++  halfwarp_reduce_scatter_step<4>(v, lane & 4);
++  halfwarp_reduce_scatter_step<2>(v, lane & 2);
++  halfwarp_reduce_scatter_step<1>(v, lane & 1);
++}
++
++}  // namespace device::hy4_ihc
++
++struct Hy4IhcClusterParams {
++  const bf16_t* residual;         // [T, HC, H]
++  const bf16_t* out;              // [T, H] (kHasOut)
++  const float* post;              // [T, HC] (kHasOut)
++  const bf16_t* out_norm_weight;  // [H] (kOutNorm)
++  const float* hc_fn;             // [2 HC, HC H]
++  const float* hc_scale;          // [2]
++  const float* hc_base;           // [2 HC]
++  const bf16_t* rms_weight;       // [H]
++  bf16_t* new_residual;           // [T, HC, H] (kHasOut)
++  bf16_t* y;                      // [T, H]
++  float* next_post;               // [T, HC]
++  fp8_e4m3_t* y_q;                // [T, H] (kQuant)
++  float* y_s;                     // [T, H / 128] at the strides below (kQuant)
++  int64_t y_s_token_stride;
++  int64_t y_s_group_stride;
++  uint32_t num_tokens;
++  float out_eps, norm_eps, hc_eps, rms_eps, magnitude;
++};
++
++template <int kHC, int kH, int kSplit, int kTB>
++struct Hy4IhcClusterShape {
++  static constexpr int kG = kH / device::hy4_ihc::kGroup;  // groups per stream
++  static constexpr int kGPC = kG / kSplit;                 // groups per CTA per stream
++  static constexpr int kHalfWarps = kHC * kGPC;
++  static constexpr int kThreads = kHalfWarps * device::hy4_ihc::kLanes;
++  static constexpr int kNG = 2 * kHC;               // hc_fn dot products
++  static constexpr int kNP = kNG + 1;               // and the sum of squares
++  static constexpr int kNQ = (kNP + 3) / 4 * 4;     // exchanged record, whole float4s
++  static constexpr int kNV = (kNP + 15) / 16 * 16;  // reduce-scatter width
++  static constexpr int kTasks2 = kTB * kGPC;        // (token, group) tasks of the combine
++  static constexpr int kIters2 = (kTasks2 + kHalfWarps - 1) / kHalfWarps;
++  static constexpr int kTasksOut = kTB * kG;  // (token, group) tasks of the out-norm (whole row in every CTA)
++  static constexpr int kItersOut = (kTasksOut + kHalfWarps - 1) / kHalfWarps;
++  // The hc_fn slice stays in registers when it fits (kNG * 8 floats per lane); larger hc_mult reloads it per use.
++  static constexpr bool kPreloadFn = kNG <= 8;
++
++  struct Smem {
++    alignas(16) bf16_t x[kTB][kHC][kGPC * device::hy4_ihc::kGroup];
++    alignas(16) float part[kTB][kHC][kGPC][kNQ];
++    alignas(16) float pool1[kTB][kG][kNQ];
++    float pool2[kTB][kG];
++    float out_part[kTB][kG];
++    float inv_out[kTB];
++    float pre[kTB][kHC];
++    uint64_t bar[2];
++  };
++
++  static constexpr bool kValid = kH % device::hy4_ihc::kGroup == 0 && kG % kSplit == 0 && kThreads % 32 == 0 &&
++                                 kThreads <= 1024 && sizeof(Smem) <= 48 * 1024 && kSplit >= 1 && kSplit <= 8;
++};
++
++template <int kHC, int kH, int kSplit, int kTB, bool kHasOut, bool kOutNorm, bool kQuant, bool kUsePDL>
++__global__ __launch_bounds__(Hy4IhcClusterShape<kHC, kH, kSplit, kTB>::kThreads, 1) void hy4_ihc_cluster_kernel(
++    const __grid_constant__ Hy4IhcClusterParams p) {
++  using namespace device;
++  using namespace device::hy4_ihc;
++  using S = Hy4IhcClusterShape<kHC, kH, kSplit, kTB>;
++  static_assert(S::kValid);
++  static_assert(kHasOut || !kOutNorm);
++  constexpr int kG = S::kG, kGPC = S::kGPC, kNG = S::kNG, kNP = S::kNP, kNQ = S::kNQ;
++  constexpr int64_t kK = int64_t{kHC} * kH;
++  __shared__ typename S::Smem s;
++
++  const uint32_t tid = threadIdx.x;
++  const uint32_t lane = tid % kLanes;
++  const uint32_t hw = tid / kLanes;
++  const uint32_t rank = blockIdx.x;
++  const uint32_t first_token = blockIdx.y * kTB;
++
++  if (tid == 0) {
++    device::ptx::mbar_init(&s.bar[0], 1);
++    device::ptx::mbar_init(&s.bar[1], 1);
++    device::ptx::mbar_arrive_expect_tx(&s.bar[0], kTB * kG * kNQ * sizeof(float));
++    device::ptx::mbar_arrive_expect_tx(&s.bar[1], kTB * kG * sizeof(float));
++    device::ptx::fence_barrier_init();
++  }
++  device::ptx::bar_cluster_arrive_relaxed();
++
++  // Tail tokens recompute the last row and store nothing; every CTA still sends all of its partials.
++  const auto token = [&](int b) -> int64_t { return min(first_token + b, p.num_tokens - 1); };
++  const auto valid = [&](int b) { return first_token + b < p.num_tokens; };
++
++  // Combine-and-reduce ownership: stream m, group (rank * kGPC + gi), 8 columns from col.
++  const int m = hw / kGPC;
++  const int gi = hw % kGPC;
++  const int vid = (rank * kGPC + gi) * (kGroup / kVec) + lane;  // V index within a stream row
++
++  // Parameters only, nothing the previous kernel writes: loaded before the PDL wait.
++  float4 fn[S::kPreloadFn ? kNG : 1][2];
++  const auto fn_ptr = [&](int n) { return reinterpret_cast<const float4*>(p.hc_fn + n * kK + m * kH) + vid * 2; };
++  if constexpr (S::kPreloadFn) {
++#pragma unroll
++    for (int n = 0; n < kNG; ++n) {
++      fn[n][0] = __ldg(fn_ptr(n));
++      fn[n][1] = __ldg(fn_ptr(n) + 1);
++    }
++  }
++  V w_out;
++  if constexpr (kOutNorm) w_out.load(p.out_norm_weight, vid);
++  V w_rms[S::kIters2];
++#pragma unroll
++  for (int it = 0; it < S::kIters2; ++it) {
++    const int task = hw + it * S::kHalfWarps;
++    if (task < S::kTasks2) w_rms[it].load(p.rms_weight, (rank * kGPC + task % kGPC) * (kGroup / kVec) + lane);
++  }
++
++  PDLWaitPrimary<kUsePDL>();
++
++  V res[kTB], out[kTB];
++  float gate[kTB];
++#pragma unroll
++  for (int b = 0; b < kTB; ++b) {
++    res[b].load(p.residual + token(b) * kK + m * kH, vid);
++    if constexpr (kHasOut) {
++      out[b].load(p.out + token(b) * kH, vid);
++      gate[b] = p.post[token(b) * kHC + m];
++    }
++  }
++
++  if constexpr (kOutNorm) {
++    V row[S::kItersOut];
++#pragma unroll
++    for (int it = 0; it < S::kItersOut; ++it) {
++      const int task = hw + it * S::kHalfWarps;
++      if (task < S::kTasksOut) row[it].load(p.out + token(task / kG) * kH, (task % kG) * (kGroup / kVec) + lane);
++    }
++#pragma unroll
++    for (int it = 0; it < S::kItersOut; ++it) {
++      const int task = hw + it * S::kHalfWarps;
++      if (task < S::kTasksOut) {
++        float f[kVec];
++        unpack(row[it], f);
++        float sum = 0.f;
++#pragma unroll
++        for (int k = 0; k < kVec; ++k)
++          sum = __fmaf_rn(f[k], f[k], sum);
++        sum = halfwarp_sum(sum);
++        if (lane == 0) s.out_part[task / kG][task % kG] = sum;
++      }
++    }
++    __syncthreads();
++    if (tid < kTB)
++      s.inv_out[tid] = rsqrtf(__fadd_rn(__fdiv_rn(tree_sum<kG>(s.out_part[tid], 1), float(kH)), p.out_eps));
++    __syncthreads();
++  }
++
++  // ---- new residual slice, its partial sum of squares and hc_fn dots, reduced per (stream, group)
++#pragma unroll
++  for (int b = 0; b < kTB; ++b) {
++    float x[kVec];
++    if constexpr (kHasOut) {
++      float o[kVec], r[kVec], w[kVec];
++      unpack(out[b], o);
++      unpack(res[b], r);
++      if constexpr (kOutNorm) {
++        unpack(w_out, w);
++        const float inv = s.inv_out[b];
++#pragma unroll
++        for (int k = 0; k < kVec; ++k)
++          o[k] = bf16_round(__fmul_rn(__fmul_rn(o[k], inv), w[k]));
++      }
++#pragma unroll
++      for (int k = 0; k < kVec; ++k)
++        x[k] = __fadd_rn(__fmul_rn(gate[b], o[k]), r[k]);
++      const V packed = pack(x);
++      unpack(packed, x);
++      if (valid(b)) packed.store(p.new_residual + token(b) * kK + m * kH, vid);
++      packed.store(&s.x[b][m][0], gi * (kGroup / kVec) + lane);
++    } else {
++      unpack(res[b], x);
++      res[b].store(&s.x[b][m][0], gi * (kGroup / kVec) + lane);
++    }
++
++    float v[S::kNV];
++#pragma unroll
++    for (int n = 0; n < S::kNV; ++n)
++      v[n] = 0.f;
++#pragma unroll
++    for (int n = 0; n < kNG; ++n) {
++      float4 w0, w1;
++      if constexpr (S::kPreloadFn) {
++        w0 = fn[n][0];
++        w1 = fn[n][1];
++      } else {
++        w0 = __ldg(fn_ptr(n));
++        w1 = __ldg(fn_ptr(n) + 1);
++      }
++      const float w[kVec] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
++      float a = 0.f;
++#pragma unroll
++      for (int k = 0; k < kVec; ++k)
++        a = __fmaf_rn(w[k], x[k], a);
++      v[n] = a;
++    }
++#pragma unroll
++    for (int k = 0; k < kVec; ++k)
++      v[kNG] = __fmaf_rn(x[k], x[k], v[kNG]);
++    halfwarp_reduce_scatter(v, lane);
++#pragma unroll
++    for (int i = 0; i < S::kNV; i += kLanes) {
++      const int q = i + lane;
++      if (q < kNQ) s.part[b][m][gi][q] = q < kNP ? v[i] : 0.f;
++    }
++  }
++  __syncthreads();
++
++  // ---- exchange 1: per group, the stream-summed record to every rank
++  device::ptx::bar_cluster_wait_acquire();  // every rank's mbarriers are initialized and armed
++  constexpr int kQuads = kNQ / 4;
++  constexpr int kSends1 = kTB * kGPC * kQuads * kSplit;
++  // Each CTA must send every record unconditionally: a missing byte leaves its peers waiting forever.
++#pragma unroll
++  for (int task = tid; task < kSends1; task += S::kThreads) {
++    const int dst = task % kSplit;
++    const int j = task / kSplit % kQuads;
++    const int g = task / (kSplit * kQuads) % kGPC;
++    const int b = task / (kSplit * kQuads * kGPC);
++    float4 sum = *reinterpret_cast<const float4*>(&s.part[b][0][g][4 * j]);
++#pragma unroll
++    for (int mm = 1; mm < kHC; ++mm) {
++      const float4 t = *reinterpret_cast<const float4*>(&s.part[b][mm][g][4 * j]);
++      sum = make_float4(__fadd_rn(sum.x, t.x), __fadd_rn(sum.y, t.y), __fadd_rn(sum.z, t.z), __fadd_rn(sum.w, t.w));
++    }
++    hy4_ihc::ptx::st_async(
++        device::ptx::mapa_shared(&s.pool1[b][rank * kGPC + g][4 * j], dst),
++        sum,
++        device::ptx::mapa_shared(&s.bar[0], dst));
++  }
++  hy4_ihc::ptx::mbar_wait_peers(&s.bar[0]);
++
++  // ---- gates: identical in every CTA; rank 0 stores next_post
++  if (tid < kTB * kNG) {
++    const int b = tid / kNG;
++    const int q = tid % kNG;
++    const float mix = tree_sum<kG>(&s.pool1[b][0][q], kNQ);
++    const float sumsq = tree_sum<kG>(&s.pool1[b][0][kNG], kNQ);
++    const float rs = rsqrtf(__fadd_rn(__fdiv_rn(sumsq, float(kK)), p.norm_eps));
++    const float z = __fadd_rn(__fmul_rn(__fmul_rn(mix, rs), p.hc_scale[q < kHC ? 0 : 1]), p.hc_base[q]);
++    const float sig = 1.0f / (1.0f + expf(-z));
++    if (q < kHC) {
++      s.pre[b][q] = __fadd_rn(sig, p.hc_eps);
++    } else if (rank == 0 && valid(b)) {
++      p.next_post[token(b) * kHC + (q - kHC)] = __fadd_rn(__fmul_rn(p.magnitude, sig), p.hc_eps);
++    }
++  }
++  __syncthreads();
++
++  // ---- combine, partial sum of r^2 per group to every rank
++  float r[S::kIters2][kVec];
++#pragma unroll
++  for (int it = 0; it < S::kIters2; ++it) {
++    const int task = hw + it * S::kHalfWarps;
++    if (task < S::kTasks2) {
++      const int b = task / kGPC;
++      const int g = task % kGPC;
++      float acc[kVec];
++#pragma unroll
++      for (int mm = 0; mm < kHC; ++mm) {
++        V xv;
++        xv.load(&s.x[b][mm][0], g * (kGroup / kVec) + lane);
++        float xf[kVec];
++        unpack(xv, xf);
++        const float pre = s.pre[b][mm];
++#pragma unroll
++        for (int k = 0; k < kVec; ++k)
++          acc[k] = mm == 0 ? __fmul_rn(pre, xf[k]) : __fadd_rn(acc[k], __fmul_rn(pre, xf[k]));
++      }
++      float sum = 0.f;
++#pragma unroll
++      for (int k = 0; k < kVec; ++k) {
++        r[it][k] = bf16_round(acc[k]);
++        sum = __fmaf_rn(r[it][k], r[it][k], sum);
++      }
++      sum = halfwarp_sum(sum);
++      if (lane < kSplit)
++        hy4_ihc::ptx::st_async(
++            device::ptx::mapa_shared(&s.pool2[b][rank * kGPC + g], lane),
++            sum,
++            device::ptx::mapa_shared(&s.bar[1], lane));
++    }
++  }
++  hy4_ihc::ptx::mbar_wait_peers(&s.bar[1]);
++
++  // ---- RMSNorm, optional fp8 group quant
++#pragma unroll
++  for (int it = 0; it < S::kIters2; ++it) {
++    const int task = hw + it * S::kHalfWarps;
++    if (task < S::kTasks2) {
++      const int b = task / kGPC;
++      const int g = rank * kGPC + task % kGPC;
++      const float inv = rsqrtf(__fadd_rn(__fdiv_rn(tree_sum<kG>(s.pool2[b], 1), float(kH)), p.rms_eps));
++      float w[kVec], yv[kVec];
++      unpack(w_rms[it], w);
++#pragma unroll
++      for (int k = 0; k < kVec; ++k)
++        yv[k] = __fmul_rn(__fmul_rn(r[it][k], inv), w[k]);
++      const V packed = pack(yv);
++      if (valid(b)) packed.store(p.y + token(b) * kH, g * (kGroup / kVec) + lane);
++      if constexpr (kQuant) {
++        unpack(packed, yv);
++        float amax = 0.f;
++#pragma unroll
++        for (int k = 0; k < kVec; ++k)
++          amax = fmaxf(amax, fabsf(yv[k]));
++        amax = fmaxf(warp::reduce_max<kLanes>(amax, halfwarp_mask()), 1e-10f);
++        const float quant_scale = hy4_ihc::ptx::div_approx_ftz(448.0f, amax);
++        AlignedVector<fp8x2_e4m3_t, kVec / 2> q;
++#pragma unroll
++        for (int k = 0; k < kVec / 2; ++k)
++          q[k] = fp8x2_e4m3_t(
++              float2{hy4_ihc::ptx::mul_ftz(yv[2 * k], quant_scale), hy4_ihc::ptx::mul_ftz(yv[2 * k + 1], quant_scale)});
++        if (valid(b)) {
++          q.store(p.y_q + token(b) * kH, g * (kGroup / kVec) + lane);
++          if (lane == 0)
++            p.y_s[token(b) * p.y_s_token_stride + g * p.y_s_group_stride] = hy4_ihc::ptx::mul_ftz(amax, 1.0f / 448.0f);
++        }
++      }
++    }
++  }
++  PDLTriggerSecondary<kUsePDL>();
++}
++
++/**
++ * \brief Hy4 iHC post + pre + RMSNorm (+ out-norm, + fp8 group quant) on a thread-block cluster of kSplit CTAs
++ *        per kTB tokens. Supports hidden sizes that are multiples of 128 split evenly over kSplit.
++ *
++ * \tparam kHC       hc_mult (number of residual streams)
++ * \tparam kH        hidden size
++ * \tparam kSplit    CTAs per cluster; must divide kH / 128
++ * \tparam kTB       tokens per cluster
++ * \tparam kHasOut   fold the previous block's iHC post (`output`, `post` given)
++ * \tparam kOutNorm  apply the previous block's output RMSNorm to `output` first
++ * \tparam kQuant    also write `y` as fp8 e4m3 with fp32 per-128-column scales
++ * \tparam kUsePDL   launch with programmatic dependent launch
++ */
++template <int kHC, int kH, int kSplit, int kTB, bool kHasOut, bool kOutNorm, bool kQuant, bool kUsePDL>
++struct Hy4IhcCluster {
++  using S = Hy4IhcClusterShape<kHC, kH, kSplit, kTB>;
++  static constexpr auto kernel = hy4_ihc_cluster_kernel<kHC, kH, kSplit, kTB, kHasOut, kOutNorm, kQuant, kUsePDL>;
++
++  static cudaLaunchConfig_t config(uint32_t num_clusters, cudaLaunchAttribute* attr) {
++    cudaLaunchConfig_t cfg = {};
++    cfg.gridDim = dim3(kSplit, num_clusters, 1);
++    cfg.blockDim = dim3(S::kThreads, 1, 1);
++    attr[0].id = cudaLaunchAttributeClusterDimension;
++    attr[0].val.clusterDim.x = kSplit;
++    attr[0].val.clusterDim.y = 1;
++    attr[0].val.clusterDim.z = 1;
++    cfg.attrs = attr;
++    cfg.numAttrs = 1;
++    return cfg;
++  }
++
++  /// \brief How many clusters of this configuration the current device holds at once.
++  static int64_t max_active_clusters() {
++    cudaLaunchAttribute attr[1];
++    const auto cfg = config(1024, attr);
++    int clusters = 0;
++    CHECK_CUDA(cudaOccupancyMaxActiveClusters(&clusters, kernel, &cfg));
++    return clusters;
++  }
++
++  static void
++  run(tvm::ffi::TensorView residual,
++      tvm::ffi::Optional<tvm::ffi::TensorView> output,
++      tvm::ffi::Optional<tvm::ffi::TensorView> post,
++      tvm::ffi::Optional<tvm::ffi::TensorView> out_norm_weight,
++      tvm::ffi::TensorView hc_fn,
++      tvm::ffi::TensorView hc_scale,
++      tvm::ffi::TensorView hc_base,
++      tvm::ffi::TensorView rms_weight,
++      tvm::ffi::Optional<tvm::ffi::TensorView> new_residual,
++      tvm::ffi::TensorView y,
++      tvm::ffi::TensorView next_post,
++      tvm::ffi::Optional<tvm::ffi::TensorView> y_q,
++      tvm::ffi::Optional<tvm::ffi::TensorView> y_s,
++      float out_eps,
++      float norm_eps,
++      float hc_eps,
++      float rms_eps,
++      float magnitude) {
++    using namespace host;
++    auto T = SymbolicSize{"num_tokens"};
++    auto dev = SymbolicDevice{};
++    dev.set_options<kDLCUDA>();
++    TensorMatcher({T, kHC, kH})  //
++        .with_dtype<bf16_t>()
++        .with_device(dev)
++        .ensure_alignment(16)
++        .verify(residual);
++    TensorMatcher({T, kH})  //
++        .with_dtype<bf16_t>()
++        .with_device(dev)
++        .ensure_alignment(16)
++        .verify(y);
++    TensorMatcher({T, kHC})  //
++        .with_dtype<fp32_t>()
++        .with_device(dev)
++        .verify(next_post);
++    TensorMatcher({2 * kHC, kHC * kH})  //
++        .with_dtype<fp32_t>()
++        .with_device(dev)
++        .ensure_alignment(16)
++        .verify(hc_fn);
++    TensorMatcher({2})  //
++        .with_dtype<fp32_t>()
++        .with_device(dev)
++        .verify(hc_scale);
++    TensorMatcher({2 * kHC})  //
++        .with_dtype<fp32_t>()
++        .with_device(dev)
++        .verify(hc_base);
++    TensorMatcher({kH})  //
++        .with_dtype<bf16_t>()
++        .with_device(dev)
++        .ensure_alignment(16)
++        .verify(rms_weight);
++    CHECK_HOST(output.has_value() == kHasOut && post.has_value() == kHasOut && new_residual.has_value() == kHasOut)
++        << "output, post and new_residual must be given exactly when the module folds the iHC post";
++    CHECK_HOST(out_norm_weight.has_value() == kOutNorm) << "out_norm_weight must match the module's out-norm flag";
++    CHECK_HOST(y_q.has_value() == kQuant && y_s.has_value() == kQuant) << "y_q / y_s must match the quant flag";
++
++    const int64_t num_tokens = T.unwrap();
++    Hy4IhcClusterParams params{};
++    params.residual = static_cast<const bf16_t*>(residual.data_ptr());
++    params.hc_fn = static_cast<const float*>(hc_fn.data_ptr());
++    params.hc_scale = static_cast<const float*>(hc_scale.data_ptr());
++    params.hc_base = static_cast<const float*>(hc_base.data_ptr());
++    params.rms_weight = static_cast<const bf16_t*>(rms_weight.data_ptr());
++    params.y = static_cast<bf16_t*>(y.data_ptr());
++    params.next_post = static_cast<float*>(next_post.data_ptr());
++    if constexpr (kHasOut) {
++      TensorMatcher({T, kH})  //
++          .with_dtype<bf16_t>()
++          .with_device(dev)
++          .ensure_alignment(16)
++          .verify(output.value());
++      TensorMatcher({T, kHC})  //
++          .with_dtype<fp32_t>()
++          .with_device(dev)
++          .verify(post.value());
++      TensorMatcher({T, kHC, kH})  //
++          .with_dtype<bf16_t>()
++          .with_device(dev)
++          .ensure_alignment(16)
++          .verify(new_residual.value());
++      params.out = static_cast<const bf16_t*>(output.value().data_ptr());
++      params.post = static_cast<const float*>(post.value().data_ptr());
++      params.new_residual = static_cast<bf16_t*>(new_residual.value().data_ptr());
++    }
++    if constexpr (kOutNorm) {
++      TensorMatcher({kH})  //
++          .with_dtype<bf16_t>()
++          .with_device(dev)
++          .ensure_alignment(16)
++          .verify(out_norm_weight.value());
++      params.out_norm_weight = static_cast<const bf16_t*>(out_norm_weight.value().data_ptr());
++    }
++    if constexpr (kQuant) {
++      auto token_stride = SymbolicSize{"scale_token_stride"};
++      auto group_stride = SymbolicSize{"scale_group_stride"};
++      TensorMatcher({T, kH})  //
++          .with_dtype<fp8_e4m3_t>()
++          .with_device(dev)
++          .ensure_alignment(8)
++          .verify(y_q.value());
++      TensorMatcher({T, kH / device::hy4_ihc::kGroup})  //
++          .with_strides({token_stride, group_stride})
++          .with_dtype<fp32_t>()
++          .with_device(dev)
++          .verify(y_s.value());
++      params.y_q = static_cast<fp8_e4m3_t*>(y_q.value().data_ptr());
++      params.y_s = static_cast<float*>(y_s.value().data_ptr());
++      params.y_s_token_stride = token_stride.unwrap();
++      params.y_s_group_stride = group_stride.unwrap();
++    }
++    if (num_tokens == 0) return;
++    const int64_t num_clusters = (num_tokens + kTB - 1) / kTB;
++    CHECK_HOST(num_clusters <= 65535) << "token blocks go in grid.y, got " << num_clusters;
++    params.num_tokens = static_cast<uint32_t>(num_tokens);
++    params.out_eps = out_eps;
++    params.norm_eps = norm_eps;
++    params.hc_eps = hc_eps;
++    params.rms_eps = rms_eps;
++    params.magnitude = magnitude;
++    LaunchKernel(dim3(kSplit, static_cast<uint32_t>(num_clusters)), S::kThreads, dev.unwrap())
++        .config({.use_pdl = kUsePDL, .cluster_dim = dim3(kSplit, 1, 1)})(kernel, params);
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/ops/layernorm/__init__.py b/python/sglang/kernels/ops/layernorm/__init__.py
+index 6865d303c4c8..fe102feca4d6 100644
+--- a/python/sglang/kernels/ops/layernorm/__init__.py
++++ b/python/sglang/kernels/ops/layernorm/__init__.py
+@@ -87,8 +87,9 @@
+     )
+ )
+ 
+-# One dispatcher: the generic two-launch kernels, or the SM90 single-pass kernels
+-# (hy4_ihc_single_pass) when the caller passes single_pass=True.
++# One dispatcher: the generic two-launch kernels, the SM90 single-pass kernels
++# (hy4_ihc_single_pass) with single_pass=True, and the thread-block-cluster kernel
++# (hy4_ihc_cluster) for small token counts with cluster=True.
+ register_kernel(
+     KernelSpec(
+         op="layernorm.hy4_ihc_post_pre_norm",
+@@ -96,6 +97,16 @@
+         target="sglang.kernels.ops.layernorm.hy4_ihc:hy4_ihc_post_pre_norm",
+     )
+ )
++register_kernel(
++    KernelSpec(
++        op="layernorm.hy4_ihc_post_pre_norm",
++        backend=KernelBackend.JIT,
++        target="sglang.kernels.ops.layernorm.hy4_ihc_cluster:hy4_ihc_cluster",
++        capabilities=frozenset(
++            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 3))}
++        ),
++    )
++)
+ 
+ register_kernel(
+     KernelSpec(
+diff --git a/python/sglang/kernels/ops/layernorm/hy4_ihc.py b/python/sglang/kernels/ops/layernorm/hy4_ihc.py
+index 0f3aa821119d..1214e9758bd1 100644
+--- a/python/sglang/kernels/ops/layernorm/hy4_ihc.py
++++ b/python/sglang/kernels/ops/layernorm/hy4_ihc.py
+@@ -7,6 +7,10 @@
+ import triton
+ import triton.language as tl
+ 
++from sglang.kernels.ops.layernorm.hy4_ihc_cluster import (
++    hy4_ihc_cluster,
++    hy4_ihc_cluster_max_tokens,
++)
+ from sglang.kernels.ops.layernorm.hy4_ihc_single_pass import hy4_ihc_single_pass
+ 
+ logger = logging.getLogger(__name__)
+@@ -761,7 +765,9 @@ def hy4_ihc_post_pre_norm(
+     out_norm_weight: torch.Tensor | None = None,
+     out_norm_eps: float = 0.0,
+     single_pass: bool = False,
+-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    cluster: bool = False,
++    quant: bool = False,
++) -> tuple:
+     """iHC post (when `output` is given) + iHC pre + RMSNorm.
+ 
+     Returns (new residual, normalized block input, new post gates). Without
+@@ -770,7 +776,76 @@ def hy4_ihc_post_pre_norm(
+     first; only for token counts where `ihc_fuses_out_norm` holds.
+     `single_pass` selects the SM90 kernels of `hy4_ihc_single_pass`; set it only
+     where `hy4_ihc_single_pass_supported` holds.
++    `cluster` serves token counts up to `hy4_ihc_cluster_max_tokens` with the
++    thread-block-cluster kernel; set it only where `hy4_ihc_cluster_supported`
++    holds and `prepare_hy4_ihc_cluster` ran for the variant.
++    `quant` (with `cluster`) appends the normalized input as an fp8 pair for a
++    block-fp8 linear (see `hy4_ihc_cluster`), or None where the token count took
++    another kernel.
+     """
++    T, hc_mult, hidden_size = residual.shape
++    if cluster and 0 < T <= hy4_ihc_cluster_max_tokens(
++        hc_mult=hc_mult,
++        hidden_size=hidden_size,
++        has_output=output is not None,
++        out_norm=out_norm_weight is not None,
++        quant=quant,
++        device=residual.device,
++    ):
++        # One launch with the row reductions in cluster shared memory: below
++        # the Triton kernels' latency at the token counts one wave holds.
++        result = hy4_ihc_cluster(
++            output=output,
++            residual=residual,
++            post=post,
++            hc_fn=hc_fn,
++            hc_scale=hc_scale,
++            hc_base=hc_base,
++            magnitude=magnitude,
++            norm_eps=norm_eps,
++            hc_eps=hc_eps,
++            rms_weight=rms_weight,
++            rms_eps=rms_eps,
++            out_norm_weight=out_norm_weight,
++            out_norm_eps=out_norm_eps,
++            quant=quant,
++        )
++        return result if quant else result[:3]
++    result = _hy4_ihc_post_pre_norm_triton(
++        output=output,
++        residual=residual,
++        post=post,
++        hc_fn=hc_fn,
++        hc_scale=hc_scale,
++        hc_base=hc_base,
++        magnitude=magnitude,
++        norm_eps=norm_eps,
++        hc_eps=hc_eps,
++        rms_weight=rms_weight,
++        rms_eps=rms_eps,
++        out_norm_weight=out_norm_weight,
++        out_norm_eps=out_norm_eps,
++        single_pass=single_pass,
++    )
++    return (*result, None) if quant else result
++
++
++def _hy4_ihc_post_pre_norm_triton(
++    output: torch.Tensor | None,
++    residual: torch.Tensor,
++    post: torch.Tensor | None,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    magnitude: float,
++    norm_eps: float,
++    hc_eps: float,
++    rms_weight: torch.Tensor,
++    rms_eps: float,
++    out_norm_weight: torch.Tensor | None,
++    out_norm_eps: float,
++    single_pass: bool,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     if single_pass:
+         # H200-tuned, hidden 3072 only (one launch at decode sizes); the kernels
+         # below serve every other architecture and shape.
+diff --git a/python/sglang/kernels/ops/layernorm/hy4_ihc_cluster.py b/python/sglang/kernels/ops/layernorm/hy4_ihc_cluster.py
+new file mode 100644
+index 000000000000..fdade2ad083b
+--- /dev/null
++++ b/python/sglang/kernels/ops/layernorm/hy4_ihc_cluster.py
+@@ -0,0 +1,271 @@
++"""Hy4 iHC post + pre + RMSNorm for small token counts, on thread-block clusters.
++
++Same math and bf16 rounding points as `hy4_ihc_post_pre_norm` (the previous block's
++output RMSNorm folded in, at every token count it serves), optionally with the
++normed output also quantized to fp8 e4m3 with one fp32 scale per 128 columns,
++bit-identical to `sglang_per_token_group_quant_fp8`.
++
++One token row per cluster of `split` CTAs, `tokens_per_cluster` tokens per cluster;
++the row reductions go through distributed shared memory (csrc/hunyuan/ihc_cluster.cuh).
++Coverage: SM90 / SM100 / SM103, bf16 activations, hc_mult 1 / 2 / 4 / 8, hidden a
++multiple of 128 that some cluster size in `_SPLITS` divides into 128-column groups.
++Measured on H200 only. Larger token counts belong to the Triton kernels: the
++dispatcher serves a token count only while one wave of clusters holds it.
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++import msgspec
++import torch
++
++from sglang.kernels.arch import current_arch
++from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
++from sglang.kernels.jit.utils.compile.parallel import parallel_compile
++from sglang.kernels.ops.quantization.fp8_kernel import (
++    create_per_token_group_quant_fp8_output_scale,
++)
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++_GROUP = 128
++_CAPABILITIES = ((9, 0), (10, 0), (10, 3))
++_HC_MULTS = (1, 2, 4, 8)
++# Portable cluster sizes; a split must divide hidden / 128.
++_SPLITS = (2, 3, 4, 6, 8)
++_MIN_PREFERRED_SPLIT = 4
++_TOKENS_PER_CLUSTER = (1, 2, 4)
++_MAX_THREADS = 1024
++_MAX_STATIC_SMEM = 48 * 1024
++
++
++class ClusterConfig(msgspec.Struct, frozen=True):
++    split: int
++    tokens_per_cluster: int
++
++
++class _Variant(msgspec.Struct, frozen=True):
++    hc_mult: int
++    hidden_size: int
++    has_output: bool
++    out_norm: bool
++    quant: bool
++
++
++def _round_up(x: int, m: int) -> int:
++    return (x + m - 1) // m * m
++
++
++def _static_smem_bytes(hc: int, hidden: int, split: int, tb: int) -> int:
++    """Upper bound of the kernel's `Smem` struct (same field list, 16-byte padding)."""
++    groups = hidden // _GROUP
++    gpc = groups // split
++    nq = _round_up(2 * hc + 1, 4)
++    fields = (
++        tb * hc * gpc * _GROUP * 2,
++        tb * hc * gpc * nq * 4,
++        tb * groups * nq * 4,
++        tb * groups * 4,
++        tb * groups * 4,
++        tb * 4,
++        tb * hc * 4,
++        16,
++    )
++    return sum(_round_up(f, 16) for f in fields)
++
++
++def _candidate_configs(hc: int, hidden: int) -> tuple[ClusterConfig, ...]:
++    """The (split, tokens per cluster) configs the kernel compiles for this shape,
++    in dispatch preference order: fewer tokens per cluster first (each extra token
++    is another serial pass over the CTA's columns), then the larger cluster (less
++    work per CTA). Splits below 4 only when no larger one divides the row: on H200
++    they were slower than every config with a split of 4 or more."""
++    if hidden % _GROUP:
++        return ()
++    groups = hidden // _GROUP
++    splits = [
++        s
++        for s in _SPLITS
++        if groups % s == 0
++        and (16 * hc * (groups // s)) % 32 == 0
++        and 16 * hc * (groups // s) <= _MAX_THREADS
++    ]
++    if any(s >= _MIN_PREFERRED_SPLIT for s in splits):
++        splits = [s for s in splits if s >= _MIN_PREFERRED_SPLIT]
++    return tuple(
++        ClusterConfig(s, tb)
++        for tb in _TOKENS_PER_CLUSTER
++        for s in sorted(splits, reverse=True)
++        if _static_smem_bytes(hc, hidden, s, tb) <= _MAX_STATIC_SMEM
++    )
++
++
++def hy4_ihc_cluster_supported(
++    *, hc_mult: int, hidden_size: int, dtype: torch.dtype
++) -> bool:
++    """Whether the local GPU and this shape take the cluster kernel. Initializes
++    CUDA only on an NVIDIA platform."""
++    arch = current_arch()
++    return (
++        any(arch.is_sm(major, minor) for major, minor in _CAPABILITIES)
++        and dtype == torch.bfloat16
++        and hc_mult in _HC_MULTS
++        and len(_candidate_configs(hc_mult, hidden_size)) > 0
++    )
++
++
++@cache_once
++def _module(variant: _Variant, config: ClusterConfig) -> Module:
++    args = (
++        f"{variant.hc_mult}, {variant.hidden_size}, {config.split}, "
++        f"{config.tokens_per_cluster}, {str(variant.has_output).lower()}, "
++        f"{str(variant.out_norm).lower()}, {str(variant.quant).lower()}, "
++        f"{str(is_arch_support_pdl()).lower()}"
++    )
++    return load_jit(
++        "hy4_ihc_cluster",
++        *args.split(", "),
++        cuda_files=["hunyuan/ihc_cluster.cuh"],
++        cuda_wrappers=[
++            ("run", f"Hy4IhcCluster<{args}>::run"),
++            ("max_active_clusters", f"Hy4IhcCluster<{args}>::max_active_clusters"),
++        ],
++    )
++
++
++@cache_once
++def _plan(variant: _Variant, device_index: int) -> tuple[ClusterConfig, ...]:
++    """plan[T] is the config for T tokens; len(plan) - 1 is the largest T served.
++
++    T takes the first config in preference order whose ceil(T / tokens per cluster)
++    clusters fit in one wave (cudaOccupancyMaxActiveClusters on this device). Past
++    one wave of every config the clusters queue, and the Triton kernels, which stream
++    hc_fn through tensor cores, were faster on H200 at every such T.
++    """
++    configs = _candidate_configs(variant.hc_mult, variant.hidden_size)
++    modules = parallel_compile((lambda c=c: _module(variant, c)) for c in configs)
++    with torch.cuda.device(device_index):
++        capacity = [int(m.max_active_clusters()) for m in modules]
++    plan = [ClusterConfig(0, 0)]
++    while True:
++        T = len(plan)
++        for config, clusters in zip(configs, capacity):
++            if -(-T // config.tokens_per_cluster) <= clusters:
++                plan.append(config)
++                break
++        else:
++            return tuple(plan)
++
++
++def _device_index(device: torch.device) -> int:
++    # A bare torch.device("cuda") has no index; forward looks plans up by the tensor's index.
++    return device.index if device.index is not None else torch.cuda.current_device()
++
++
++def hy4_ihc_cluster_max_tokens(
++    *,
++    hc_mult: int,
++    hidden_size: int,
++    has_output: bool,
++    out_norm: bool,
++    quant: bool,
++    device: torch.device,
++) -> int:
++    """Largest token count `hy4_ihc_cluster` serves for this variant on `device`."""
++    variant = _Variant(hc_mult, hidden_size, has_output, out_norm, quant)
++    # Inlined `_device_index`: this runs in every eager iHC dispatch.
++    index = device.index
++    if index is None:
++        index = torch.cuda.current_device()
++    return len(_plan(variant, index)) - 1
++
++
++def prepare_hy4_ihc_cluster(
++    *,
++    hc_mult: int,
++    hidden_size: int,
++    device: torch.device,
++    variants: tuple[tuple[bool, bool, bool], ...],
++) -> None:
++    """Compile every config of each (has_output, out_norm, quant) variant, all in
++    parallel, and build the dispatch tables, so serving never compiles."""
++    variants = [_Variant(hc_mult, hidden_size, *v) for v in variants]
++    configs = _candidate_configs(hc_mult, hidden_size)
++    parallel_compile(
++        (lambda v=v, c=c: _module(v, c)) for v in variants for c in configs
++    )
++    for variant in variants:
++        _plan(variant, _device_index(device))
++
++
++def hy4_ihc_cluster(
++    output: torch.Tensor | None,
++    residual: torch.Tensor,
++    post: torch.Tensor | None,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    magnitude: float,
++    norm_eps: float,
++    hc_eps: float,
++    rms_weight: torch.Tensor,
++    rms_eps: float,
++    out_norm_weight: torch.Tensor | None = None,
++    out_norm_eps: float = 0.0,
++    quant: bool = False,
++    config: ClusterConfig | None = None,
++) -> tuple[
++    torch.Tensor,
++    torch.Tensor,
++    torch.Tensor,
++    tuple[torch.Tensor, torch.Tensor] | None,
++]:
++    """Same contract as `hy4_ihc_post_pre_norm`, for 1 <= T <=
++    `hy4_ihc_cluster_max_tokens`. Returns (new residual, y, next post, y_fp8):
++    y_fp8 is (fp8 [T, hidden], fp32 scales [T, hidden / 128] with token stride 1
++    and group stride ceil(T / 4) * 4, as DeepGEMM reads them) when `quant`, else None.
++    `config` overrides the dispatch table (benchmarks and tests)."""
++    assert residual.dtype == torch.bfloat16, residual.dtype
++    T, hc, hidden = residual.shape
++    has_output = output is not None
++    variant = _Variant(hc, hidden, has_output, out_norm_weight is not None, quant)
++    if config is None:
++        config = _plan(variant, residual.device.index)[T]
++    y = torch.empty((T, hidden), dtype=residual.dtype, device=residual.device)
++    next_post = torch.empty((T, hc), dtype=torch.float32, device=residual.device)
++    new_residual = torch.empty_like(residual) if has_output else None
++    y_fp8 = None
++    if quant:
++        y_fp8 = (
++            torch.empty((T, hidden), dtype=torch.float8_e4m3fn, device=y.device),
++            create_per_token_group_quant_fp8_output_scale(
++                x_shape=(T, hidden),
++                device=y.device,
++                group_size=_GROUP,
++                column_major_scales=True,
++                scale_tma_aligned=True,
++                scale_ue8m0=False,
++            ),
++        )
++    _module(variant, config).run(
++        residual,
++        output,
++        post,
++        out_norm_weight,
++        hc_fn,
++        hc_scale,
++        hc_base,
++        rms_weight,
++        new_residual,
++        y,
++        next_post,
++        *(y_fp8 if quant else (None, None)),
++        out_norm_eps,
++        norm_eps,
++        hc_eps,
++        rms_eps,
++        magnitude,
++    )
++    return (residual if new_residual is None else new_residual), y, next_post, y_fp8
+diff --git a/python/sglang/srt/models/hunyuan_v4_flash.py b/python/sglang/srt/models/hunyuan_v4_flash.py
+index 85eb52627a49..6272f74b0ca0 100644
+--- a/python/sglang/srt/models/hunyuan_v4_flash.py
++++ b/python/sglang/srt/models/hunyuan_v4_flash.py
+@@ -31,6 +31,10 @@
+     hy4_ihc_post_pre_norm,
+     ihc_fuses_out_norm,
+ )
++from sglang.kernels.ops.layernorm.hy4_ihc_cluster import (
++    hy4_ihc_cluster_supported,
++    prepare_hy4_ihc_cluster,
++)
+ from sglang.kernels.ops.layernorm.hy4_ihc_single_pass import (
+     hy4_ihc_single_pass_supported,
+     prepare_hy4_ihc_single_pass,
+@@ -42,6 +46,8 @@
+     parse_dfly_config,
+ )
+ from sglang.srt.distributed import tensor_model_parallel_all_reduce
++from sglang.srt.environ import envs
++from sglang.srt.layers import deep_gemm_wrapper
+ from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+ from sglang.srt.layers.engram import EngramHasher
+ from sglang.srt.layers.layer_boundary import get_attn_tp_context
+@@ -52,6 +58,10 @@
+ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+ from sglang.srt.layers.moe.topk import TopK
+ from sglang.srt.layers.moe.utils import RoutingMethodType
++from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
++from sglang.srt.layers.quantization.fp8_utils import (
++    deepgemm_w8a8_block_fp8_linear_with_fallback,
++)
+ from sglang.srt.layers.rotary_embedding import get_rope
+ from sglang.srt.layers.vocab_parallel_embedding import (
+     ParallelLMHead,
+@@ -84,7 +94,7 @@
+ )
+ from sglang.srt.models.hunyuan_v4_vl import HYV4VisionTransformer
+ from sglang.srt.multimodal.modality import Modality
+-from sglang.srt.runtime_context import get_parallel, get_spec
++from sglang.srt.runtime_context import get_forward, get_parallel, get_spec
+ from sglang.srt.utils import BumpAllocator
+ 
+ logger = logging.getLogger(__name__)
+@@ -1064,6 +1074,24 @@ def _combine_eager(self, kv, hidden, hashes):
+ # ---------------------------------------------------------------------------
+ 
+ 
++def _takes_fp8_group_pair(linear) -> bool:
++    """Whether `linear` runs DeepGEMM on fp8 activations with fp32 1x128 scales,
++    so an (fp8, column-major TMA-aligned scale) pair replaces its activation quant."""
++    method = linear.quant_method
++    return (
++        isinstance(method, Fp8LinearMethod)
++        and method.block_quant
++        and not method.use_marlin
++        and not method.use_mxfp8
++        and not method.block_fp8_as_mxfp8
++        and method.weight_block_size == [128, 128]
++        and method.w8a8_block_fp8_linear is deepgemm_w8a8_block_fp8_linear_with_fallback
++        and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
++        # The opt-in M <= 16 GEMV reads row-major scales.
++        and not envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get()
++    )
++
++
+ class HYV4FlashAttention(HYV4Attention):
+     def __init__(
+         self,
+@@ -1117,6 +1145,7 @@ def __init__(
+             and (self.is_window_layer or not config.dsa_skip_attn_post_norm)
+             else None
+         )
++        self._gate_input = None
+ 
+     def should_run_indexer(self, prev_topk_indices=None) -> bool:
+         return True
+@@ -1125,6 +1154,17 @@ def should_run_indexer(self, prev_topk_indices=None) -> bool:
+     def out_norm(self):
+         return self.post_proj_norm
+ 
++    def prepare_attention_output_gate(self, hidden_states):
++        # The iHC kernel already quantized this activation for linear_gate.
++        pending = self._gate_input
++        if (
++            pending is not None
++            and pending[0] is hidden_states
++            and not get_forward().sp_active
++        ):
++            return self.linear_gate(pending[1])[0]
++        return super().prepare_attention_output_gate(hidden_states)
++
+     def forward(
+         self,
+         positions,
+@@ -1132,9 +1172,20 @@ def forward(
+         forward_batch,
+         zero_allocator,
+         apply_out_norm=True,
++        gate_input_fp8=None,
+         **kwargs,
+     ):
+-        out = super().forward(positions, hidden_states, forward_batch, zero_allocator)
++        """`gate_input_fp8`: `hidden_states` as the (fp8, scale) pair linear_gate
++        consumes, or None."""
++        self._gate_input = (
++            None if gate_input_fp8 is None else (hidden_states, gate_input_fp8)
++        )
++        try:
++            out = super().forward(
++                positions, hidden_states, forward_batch, zero_allocator
++            )
++        finally:
++            self._gate_input = None
+         if isinstance(out, tuple):
+             out = out[0]
+         if apply_out_norm and self.post_proj_norm is not None and out.shape[0] > 0:
+@@ -1280,10 +1331,12 @@ def __init__(
+         alt_stream,
+         rope_store=None,
+         ihc_single_pass=False,
++        ihc_cluster=False,
+     ):
+         super().__init__()
+         self.layer_id = layer_id
+         self.ihc_single_pass = ihc_single_pass
++        self.ihc_cluster = ihc_cluster
+         self.self_attn = HYV4FlashAttention(
+             config,
+             layer_id,
+@@ -1301,6 +1354,11 @@ def __init__(
+         self.hc_attn_layer = HYV4HCLayer(config, f"{prefix}.hc_attn_layer")
+         self.hc_mlp_layer = HYV4HCLayer(config, f"{prefix}.hc_mlp_layer")
+         self.engram_layer: Optional[FlashEngram] = None
++        # The attention iHC kernel also emits the fp8 input of linear_gate,
++        # which saves linear_gate's own activation-quant launch.
++        self.gate_input_fp8 = ihc_cluster and _takes_fp8_group_pair(
++            self.self_attn.linear_gate
++        )
+ 
+     @staticmethod
+     def _ihc_pre(
+@@ -1311,6 +1369,8 @@ def _ihc_pre(
+         post=None,
+         out_norm=None,
+         single_pass=False,
++        cluster=False,
++        quant=False,
+     ):
+         """iHC pre and the block's input RMSNorm, with the previous block's
+         output RMSNorm (`out_norm`) and iHC post folded in when given."""
+@@ -1330,6 +1390,8 @@ def _ihc_pre(
+             out_norm.weight if out_norm is not None else None,
+             out_norm.variance_epsilon if out_norm is not None else 0.0,
+             single_pass=single_pass,
++            cluster=cluster,
++            quant=quant,
+         )
+ 
+     @staticmethod
+@@ -1360,19 +1422,23 @@ def forward(
+             residual = self.hc_attn_layer.prepare_input(hidden_states)
+             if self.engram_layer is not None:
+                 residual = self.engram_layer(residual, engram_hashes)
+-            residual, x, post = self._ihc_pre(
++            residual, x, post, *x_fp8 = self._ihc_pre(
+                 self.hc_attn_layer,
+                 self.input_layernorm,
+                 residual,
+                 single_pass=self.ihc_single_pass,
++                cluster=self.ihc_cluster,
++                quant=self.gate_input_fp8,
+             )
+         else:
+-            residual, x, post = self._ihc_pre(
++            residual, x, post, *x_fp8 = self._ihc_pre(
+                 self.hc_attn_layer,
+                 self.input_layernorm,
+                 hidden_states,
+                 *pending,
+                 single_pass=self.ihc_single_pass,
++                cluster=self.ihc_cluster,
++                quant=self.gate_input_fp8,
+             )
+         context = get_attn_tp_context()
+         context.set_attn_inputs(
+@@ -1385,6 +1451,7 @@ def forward(
+                 forward_batch,
+                 zero_allocator,
+                 apply_out_norm=not defer_norm,
++                gate_input_fp8=x_fp8[0] if x_fp8 else None,
+             )
+         finally:
+             context.clear_attn_inputs()
+@@ -1396,6 +1463,7 @@ def forward(
+             post,
+             self.self_attn.out_norm if defer_norm else None,
+             single_pass=self.ihc_single_pass,
++            cluster=self.ihc_cluster,
+         )
+         x = self.mlp(x, forward_batch, apply_out_norm=not defer_norm)
+         return residual, (x, post, self.mlp.out_norm if defer_norm else None)
+@@ -1427,6 +1495,13 @@ def __init__(
+             hidden_size=config.hidden_size,
+             dtype=self.embed_tokens.weight.dtype,
+         )
++        # The cluster kernel serves the small token counts in front of the
++        # single-pass Triton kernels, so it is enabled only together with them.
++        ihc_cluster = ihc_single_pass and hy4_ihc_cluster_supported(
++            hc_mult=config.hc_mult,
++            hidden_size=config.hidden_size,
++            dtype=self.embed_tokens.weight.dtype,
++        )
+         self.rope_store = (
+             _MRopePositionStore(config.mrope_section)
+             if visual_token_ids is not None
+@@ -1441,6 +1516,7 @@ def __init__(
+                 self.alt_stream,
+                 rope_store=self.rope_store,
+                 ihc_single_pass=ihc_single_pass,
++                ihc_cluster=ihc_cluster,
+             )
+             for i in range(config.num_hidden_layers)
+         )
+@@ -1467,6 +1543,25 @@ def __init__(
+                 self.engram_index[layer_number - 1] = index
+         self.hc_head = HYV4HCHeadLayer(config, f"{prefix}.hc_head")
+         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
++        if ihc_cluster:
++            prepare_hy4_ihc_cluster(
++                hc_mult=config.hc_mult,
++                hidden_size=config.hidden_size,
++                device=torch.device("cuda", torch.cuda.current_device()),
++                variants=self._ihc_cluster_variants(),
++            )
++
++    def _ihc_cluster_variants(self) -> tuple[tuple[bool, bool, bool], ...]:
++        """(has_output, out_norm, quant) of every iHC call the layers make: the
++        attention call folds the previous layer's post unless it is the first
++        layer or an Engram layer; the MLP call always folds the attention's."""
++        variants = set()
++        for i, layer in enumerate(self.layers):
++            folds = i > 0 and layer.engram_layer is None
++            prev_norm = folds and self.layers[i - 1].mlp.out_norm is not None
++            variants.add((folds, prev_norm, layer.gate_input_fp8))
++            variants.add((True, layer.self_attn.out_norm is not None, False))
++        return tuple(sorted(variants))
+ 
+     def forward(
+         self, input_ids, positions, forward_batch, input_embeds=None, mm_pad_ids=None
+diff --git a/test/registered/kernels/benchmark/layernorm/bench_hy4_ihc_cluster.py b/test/registered/kernels/benchmark/layernorm/bench_hy4_ihc_cluster.py
+new file mode 100644
+index 000000000000..d39a7befbf2a
+--- /dev/null
++++ b/test/registered/kernels/benchmark/layernorm/bench_hy4_ihc_cluster.py
+@@ -0,0 +1,120 @@
++"""Hy4-Flash iHC post + pre + RMSNorm at decode / DFly verify token counts: the
++thread-block-cluster kernel vs the single-pass Triton kernels it takes over from,
++and its fused fp8 output vs the separate per-token-group quant op."""
++
++import torch
++
++from sglang.kernels.jit.benchmark import marker
++from sglang.kernels.ops.layernorm import hy4_ihc_cluster as cl
++from sglang.kernels.ops.layernorm import hy4_ihc_single_pass as sp
++from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_group_quant_fp8
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(
++    est_time=60, stage="base-b-kernel-benchmark", runner_config="1-gpu-large"
++)
++
++HC, HIDDEN = 4, 3072
++EPS = dict(magnitude=2.0, norm_eps=1e-5, hc_eps=1e-6, rms_eps=1e-5)
++
++
++def _inputs(T, has_out):
++    g = torch.Generator(device="cuda").manual_seed(T)
++
++    def randn(*shape):
++        return torch.randn(shape, generator=g, device="cuda")
++
++    return dict(
++        output=randn(T, HIDDEN).bfloat16() if has_out else None,
++        residual=randn(T, HC, HIDDEN).bfloat16(),
++        post=(torch.sigmoid(randn(T, HC)) * 2.0) if has_out else None,
++        hc_fn=randn(2 * HC, HC * HIDDEN) * 0.02,
++        hc_scale=torch.tensor([0.4, 0.2], device="cuda"),
++        hc_base=randn(2 * HC) * 0.5,
++        rms_weight=(1.0 + 0.1 * randn(HIDDEN)).bfloat16(),
++        out_norm_weight=(1.0 + 0.1 * randn(HIDDEN)).bfloat16() if has_out else None,
++    )
++
++
++def _cluster(quant):
++    def run(output, residual, post, hc_fn, hc_scale, hc_base, rms_w, out_norm_w):
++        return cl.hy4_ihc_cluster(
++            output,
++            residual,
++            post,
++            hc_fn,
++            hc_scale,
++            hc_base,
++            rms_weight=rms_w,
++            out_norm_weight=out_norm_w,
++            out_norm_eps=1e-5 if out_norm_w is not None else 0.0,
++            quant=quant,
++            **EPS,
++        )
++
++    return run
++
++
++def _cluster_then_quant(
++    output, residual, post, hc_fn, hc_scale, hc_base, rms_w, out_norm_w
++):
++    y = _cluster(False)(
++        output, residual, post, hc_fn, hc_scale, hc_base, rms_w, out_norm_w
++    )[1]
++    return sglang_per_token_group_quant_fp8(
++        y, 128, column_major_scales=True, scale_tma_aligned=True
++    )
++
++
++def _single_pass(output, residual, post, hc_fn, hc_scale, hc_base, rms_w, out_norm_w):
++    return sp.hy4_ihc_single_pass(
++        output,
++        residual,
++        post,
++        hc_fn,
++        hc_scale,
++        hc_base,
++        rms_weight=rms_w,
++        out_norm_weight=out_norm_w,
++        out_norm_eps=1e-5 if out_norm_w is not None else 0.0,
++        **EPS,
++    )
++
++
++FN_MAP = {
++    "cluster": _cluster(False),
++    "single_pass": _single_pass,
++    "cluster_fp8": _cluster(True),
++    "cluster_then_quant": _cluster_then_quant,
++}
++KEYS = ("output", "residual", "post", "hc_fn", "hc_scale", "hc_base", "rms_weight")
++
++
++@marker.parametrize("T", [1, 2, 6, 8, 16, 32, 48, 64, 78, 90, 114, 128], [1, 32, 78])
++@marker.parametrize("has_out", [True, False], [True])
++@marker.benchmark("impl", list(FN_MAP), gate=["cluster", "cluster_fp8"])
++def benchmark(T: int, has_out: bool, impl: str):
++    device = torch.device("cuda")
++    sp.prepare_hy4_ihc_single_pass(device=device, out_norm_variants=(True,))
++    max_t = cl.hy4_ihc_cluster_max_tokens(
++        hc_mult=HC,
++        hidden_size=HIDDEN,
++        has_output=has_out,
++        out_norm=has_out,
++        quant=impl == "cluster_fp8",
++        device=device,
++    )
++    if T > max_t:
++        marker.skip(f"T={T} is past one wave of clusters ({max_t})")
++    x = _inputs(T, has_out)
++    args = tuple(x[k] for k in KEYS) + (x["out_norm_weight"],)
++    return marker.do_bench(
++        FN_MAP[impl],
++        input_args=args,
++        graph_clone_args=[i for i, a in enumerate(args) if a is not None],
++        disable_log_bandwidth=True,
++    )
++
++
++if __name__ == "__main__":
++    benchmark.run()
+diff --git a/test/registered/kernels/ops/layernorm/test_hy4_ihc_cluster.py b/test/registered/kernels/ops/layernorm/test_hy4_ihc_cluster.py
+new file mode 100644
+index 000000000000..fb1086c33987
+--- /dev/null
++++ b/test/registered/kernels/ops/layernorm/test_hy4_ihc_cluster.py
+@@ -0,0 +1,326 @@
++"""Thread-block-cluster Hy4 iHC post + pre + RMSNorm against an fp32 reference,
++the single-pass Triton kernels and the fp8 group quant op."""
++
++import functools
++import sys
++
++import pytest
++import torch
++
++from sglang.kernels.jit.utils import cache_once
++from sglang.kernels.jit.utils.compile.parallel import parallel_compile
++from sglang.kernels.ops.layernorm import hy4_ihc_cluster as cl
++from sglang.kernels.ops.layernorm import hy4_ihc_single_pass as sp
++from sglang.kernels.ops.layernorm.hy4_ihc import hy4_ihc_post_pre_norm
++from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_group_quant_fp8
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-large")
++
++pytestmark = pytest.mark.skipif(
++    not torch.cuda.is_available()
++    or torch.version.cuda is None
++    or torch.cuda.get_device_capability() not in cl._CAPABILITIES,
++    reason="thread-block clusters with st.async: SM90 / SM100 / SM103",
++)
++
++MAGNITUDE, NORM_EPS, HC_EPS, RMS_EPS, OUT_EPS = 2.0, 1e-5, 1e-6, 1e-5, 1e-5
++BF16_HALF_ULP = 2.0**-8
++# Hy4-Flash (hc_mult 4, hidden 3072) and other shapes the kernel claims.
++SHAPES = [(4, 3072), (2, 2048), (8, 4096), (1, 1024), (4, 5120)]
++VARIANTS = [  # (has_output, out_norm, quant)
++    (True, True, False),
++    (True, True, True),
++    (True, False, False),
++    (False, False, False),
++    (False, False, True),
++]
++
++
++def _inputs(T, hc, hidden, has_out, out_norm=True, seed=0):
++    """Ranges follow the tencent/Hy4-flash-FP8 checkpoint (hc params, norm weights)."""
++    g = torch.Generator(device="cuda").manual_seed(seed)
++
++    def randn(*shape):
++        return torch.randn(shape, generator=g, device="cuda")
++
++    def rand(*shape):
++        return torch.rand(shape, generator=g, device="cuda")
++
++    stream_scale = (0.75 + 1.25 * rand(hc))[None, :, None]
++    shared, indep = randn(T, 1, hidden), randn(T, hc, hidden)
++    x = dict(
++        output=None,
++        residual=(stream_scale * (0.6 * shared + 0.8 * indep)).bfloat16(),
++        post=None,
++        hc_fn=randn(2 * hc, hc * hidden) * 0.02,
++        hc_scale=torch.cat([0.2 + 0.4 * rand(1), 0.05 + 0.25 * rand(1)]),
++        hc_base=torch.cat([-1.6 + 1.3 * rand(hc), -2.7 + 2.9 * rand(hc)]),
++        magnitude=MAGNITUDE,
++        norm_eps=NORM_EPS,
++        hc_eps=HC_EPS,
++        rms_weight=(0.05 + 0.25 * rand(hidden)).bfloat16(),
++        rms_eps=RMS_EPS,
++        out_norm_weight=None,
++        out_norm_eps=0.0,
++    )
++    if has_out:
++        x["output"] = ((0.25 + 1.75 * rand(T, 1)) * randn(T, hidden)).bfloat16()
++        x["post"] = MAGNITUDE * torch.sigmoid(-1.0 + 0.75 * randn(T, hc)) + HC_EPS
++        if out_norm:
++            x["out_norm_weight"] = (1.0 + 0.1 * randn(hidden)).bfloat16()
++            x["out_norm_eps"] = OUT_EPS
++    return x
++
++
++def _rms(x, eps):
++    return torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
++
++
++def _reference(x):
++    """fp32 math, bf16 roundings where the unfused model path stores bf16."""
++    residual = x["residual"]
++    hc = residual.shape[1]
++    if x["output"] is None:
++        new_res = residual
++    else:
++        o = x["output"].float()
++        if x["out_norm_weight"] is not None:
++            o = (o * _rms(o, OUT_EPS) * x["out_norm_weight"].float()).bfloat16().float()
++        new_res = (x["post"][:, :, None] * o[:, None, :] + residual.float()).bfloat16()
++    flat = new_res.flatten(1).float()
++    mix = (flat.double() @ x["hc_fn"].double().t()).float() * _rms(flat, NORM_EPS)
++    scale, base = x["hc_scale"], x["hc_base"]
++    pre = torch.sigmoid(mix[:, :hc] * scale[0] + base[:hc]) + HC_EPS
++    next_post = MAGNITUDE * torch.sigmoid(mix[:, hc:] * scale[1] + base[hc:]) + HC_EPS
++    r = (pre[:, :, None] * new_res.float()).sum(1).bfloat16().float()
++    y = (r * _rms(r, RMS_EPS) * x["rms_weight"].float()).bfloat16()
++    return new_res, y, next_post
++
++
++def _differs(actual, ref):
++    a, r = actual.float(), ref.float()
++    return (a - r).abs() > BF16_HALF_ULP * r.abs()
++
++
++def _assert_close(actual, ref, has_out):
++    """The tolerances of test_hy4_ihc_single_pass.py."""
++    new_res, y, next_post = actual[:3]
++    ref_new_res, ref_y, ref_post = ref
++    if has_out:
++        # The out-norm reduction order may flip single bf16 roundings of o.
++        assert _differs(new_res, ref_new_res).float().mean() <= 1e-3
++        err = (new_res.float() - ref_new_res.float()).abs()
++        assert (err <= 2.0**-5 + 2.0**-7 * ref_new_res.float().abs()).all()
++    else:
++        assert new_res is ref_new_res
++    assert _differs(y, ref_y).float().mean() <= 5e-3
++    y_err = (y.float() - ref_y.float()).abs()
++    y_tol = 1.6e-2 * ref_y.float().abs() + 2.0**-7 * ref_y.float().abs().max()
++    assert (y_err <= y_tol).all()
++    post_err = (next_post - ref_post).abs()
++    assert (post_err <= 1e-3).all()
++    assert (post_err > 1e-4).sum() <= max(1, int(1e-3 * post_err.numel()))
++
++
++def _assert_fp8_matches_quant_op(y, y_fp8):
++    """Bitwise the pair linear_gate's DeepGEMM path would have quantized itself."""
++    q_ref, s_ref = sglang_per_token_group_quant_fp8(
++        y, 128, column_major_scales=True, scale_tma_aligned=True
++    )
++    q, s = y_fp8
++    assert s.stride() == s_ref.stride() and s.shape == s_ref.shape
++    assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
++    assert torch.equal(s.view(torch.int32), s_ref.view(torch.int32))
++
++
++def _call(x, quant=False, config=None):
++    return cl.hy4_ihc_cluster(**x, quant=quant, config=config)
++
++
++def _variant(hc, hidden, has_out, out_norm, quant):
++    return cl._Variant(hc, hidden, has_out, out_norm, quant)
++
++
++def _max_tokens(hc, hidden, has_out, out_norm, quant):
++    return len(cl._plan(_variant(hc, hidden, has_out, out_norm, quant), 0)) - 1
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _compiled():
++    jobs = [
++        functools.partial(cl._module, _variant(hc, hidden, *v), c)
++        for hc, hidden in SHAPES
++        for v in VARIANTS
++        for c in cl._candidate_configs(hc, hidden)
++    ]
++    parallel_compile(jobs)
++
++
++def _ts(max_t):
++    """Decode sizes, DFly verify sizes (6 x C), tails of every tokens-per-cluster
++    and the largest count one wave holds."""
++    ts = {1, 2, 3, 5, 6, 8, 9, 16, 33, 48, 61, 64, 78, 90, 114, max_t}
++    return sorted(t for t in ts if t <= max_t)
++
++
++@pytest.mark.parametrize("hc,hidden", SHAPES)
++@pytest.mark.parametrize("has_out,out_norm,quant", VARIANTS)
++def test_matches_reference(hc, hidden, has_out, out_norm, quant):
++    for T in _ts(_max_tokens(hc, hidden, has_out, out_norm, quant)):
++        x = _inputs(T, hc, hidden, has_out, out_norm, seed=T)
++        got = _call(x, quant=quant)
++        _assert_close(got, _reference(x), has_out)
++        if quant:
++            _assert_fp8_matches_quant_op(got[1], got[3])
++        else:
++            assert got[3] is None
++
++
++@pytest.mark.parametrize("hc,hidden", [(4, 3072), (8, 4096)])
++def test_rows_independent_of_config_and_batch(hc, hidden):
++    """A group's partial does not depend on the cluster size or the tokens per
++    cluster, so every config, and every batch a row sits in, gives the same bits."""
++    T = 61
++    x = _inputs(T, hc, hidden, has_out=True, seed=7)
++    # Group magnitudes 2^-6..2^6 make both row sums depend on their summation
++    # order, so a config-dependent order flips bf16 roundings of y.
++    g = torch.Generator(device="cuda").manual_seed(8)
++    groups = torch.randint(-6, 7, (hidden // 128,), generator=g, device="cuda")
++    col_scale = (2.0 ** groups.float()).repeat_interleave(128)
++    x["residual"] = (x["residual"].float() * col_scale).bfloat16()
++    x["output"] = (x["output"].float() * col_scale).bfloat16()
++    expected = _call(x, quant=True, config=cl._candidate_configs(hc, hidden)[0])
++    for config in cl._candidate_configs(hc, hidden)[1:]:
++        got = _call(x, quant=True, config=config)
++        for a, b in zip(got[:3] + got[3], expected[:3] + expected[3]):
++            assert torch.equal(a, b), config
++    row = {
++        k: (
++            v[5:6]
++            if isinstance(v, torch.Tensor) and k in ("output", "residual", "post")
++            else v
++        )
++        for k, v in x.items()
++    }
++    single = _call(row, quant=True)
++    for a, b in zip(single[:3], expected[:3]):
++        assert torch.equal(a, b[5:6])
++
++
++def test_repeat_runs_bitwise_equal():
++    x = _inputs(48, 4, 3072, has_out=True, seed=3)
++    first = _call(x, quant=True)
++    for _ in range(20):
++        again = _call(x, quant=True)
++        for a, b in zip(first[:3] + first[3], again[:3] + again[3]):
++            assert torch.equal(a, b)
++
++
++@pytest.mark.parametrize("T", [1, 6, 47, 64])
++def test_matches_single_pass_triton(T):
++    """Against the kernels it replaces at these token counts (same rounding points,
++    different summation order): mostly the same bf16 values."""
++    x = _inputs(T, 4, 3072, has_out=True, seed=11)
++    sp.prepare_hy4_ihc_single_pass(
++        device=torch.device("cuda"), out_norm_variants=(True,)
++    )
++    got = _call(x)
++    want = sp.hy4_ihc_single_pass(**x)
++    assert _differs(got[0], want[0]).float().mean() <= 1e-3
++    assert _differs(got[1], want[1]).float().mean() <= 5e-3
++    assert ((got[2] - want[2]).abs() <= 1e-4).all()
++
++
++@pytest.mark.parametrize("T,has_out", [(1, True), (78, True), (48, False)])
++def test_graph_replays_match_eager(T, has_out):
++    static = _inputs(T, 4, 3072, has_out=has_out, seed=1)
++    _call(static, quant=True)
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        out = _call(static, quant=True)
++    for seed in (2, 3):
++        fresh = _inputs(T, 4, 3072, has_out=has_out, seed=seed)
++        for k, v in fresh.items():
++            if isinstance(v, torch.Tensor):
++                static[k].copy_(v)
++        graph.replay()
++        expected = _call(fresh, quant=True)
++        for got, want in zip(out[:3] + out[3], expected[:3] + expected[3]):
++            assert torch.equal(got, want)
++
++
++def test_dispatcher_hands_larger_batches_to_triton():
++    """hy4_ihc_post_pre_norm takes the cluster kernel up to its one-wave limit and
++    the single-pass Triton kernels above it, where the fp8 pair is None."""
++    cl.prepare_hy4_ihc_cluster(
++        hc_mult=4,
++        hidden_size=3072,
++        device=torch.device("cuda"),
++        variants=((True, True, True),),
++    )
++    max_t = _max_tokens(4, 3072, True, True, True)
++    assert max_t >= 64
++    for T, fused in ((max_t, True), (max_t + 1, False)):
++        x = _inputs(T, 4, 3072, has_out=True, seed=T)
++        args = [x[k] for k in ("output", "residual", "post", "hc_fn", "hc_scale")]
++        args += [x[k] for k in ("hc_base", "magnitude", "norm_eps", "hc_eps")]
++        args += [
++            x[k] for k in ("rms_weight", "rms_eps", "out_norm_weight", "out_norm_eps")
++        ]
++        got = hy4_ihc_post_pre_norm(*args, single_pass=True, cluster=True, quant=True)
++        assert (got[3] is not None) == fused
++        _assert_close(got, _reference(x), has_out=True)
++        assert len(hy4_ihc_post_pre_norm(*args, single_pass=True, cluster=True)) == 3
++
++
++def test_no_compile_after_prepare(monkeypatch):
++    """From cold caches, prepare_hy4_ihc_cluster builds every config and dispatch
++    table; serving-time token counts then load no module and query no occupancy."""
++    monkeypatch.setattr(cl, "_module", cache_once(cl._module.__wrapped__))
++    build_plan = cl._plan.__wrapped__
++    plans_built = []
++
++    def plan(variant, device_index):
++        plans_built.append((variant, device_index))
++        return build_plan(variant, device_index)
++
++    monkeypatch.setattr(cl, "_plan", cache_once(plan))
++    variants = ((True, True, True), (True, True, False), (False, False, True))
++    cl.prepare_hy4_ihc_cluster(
++        hc_mult=4, hidden_size=3072, device=torch.device("cuda"), variants=variants
++    )
++    assert len(plans_built) == len(variants)
++
++    def no_compile(*args, **kwargs):
++        raise AssertionError(f"compiled after prepare: {args}")
++
++    monkeypatch.setattr(cl, "load_jit", no_compile)
++    for has_out, out_norm, quant in variants:
++        max_tokens = cl.hy4_ihc_cluster_max_tokens(
++            hc_mult=4,
++            hidden_size=3072,
++            has_output=has_out,
++            out_norm=out_norm,
++            quant=quant,
++            device=torch.device("cuda"),
++        )
++        for T in range(1, max_tokens + 1):
++            _call(_inputs(T, 4, 3072, has_out, out_norm, seed=T), quant=quant)
++    assert len(plans_built) == len(variants)
++
++
++def test_supported_shapes_only():
++    ok = dict(hc_mult=4, hidden_size=3072, dtype=torch.bfloat16)
++    assert cl.hy4_ihc_cluster_supported(**ok)
++    for change in (
++        dict(hidden_size=3000),  # not a multiple of 128
++        dict(hidden_size=128 * 13),  # 13 groups: no cluster size divides them
++        dict(hc_mult=3),
++        dict(dtype=torch.float16),
++    ):
++        assert not cl.hy4_ihc_cluster_supported(**{**ok, **change})
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))

@@ -1,0 +1,1273 @@
+diff --git a/python/sglang/kernels/jit/csrc/gemm/dsv3_fused_a_gemm_fp8.cuh b/python/sglang/kernels/jit/csrc/gemm/dsv3_fused_a_gemm_fp8.cuh
+new file mode 100644
+index 000000000000..1d14e997881f
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/gemm/dsv3_fused_a_gemm_fp8.cuh
+@@ -0,0 +1,528 @@
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++
++#include <cooperative_groups.h>
++#include <cstdint>
++#include <cuda_bf16.h>
++
++namespace sglang {
++namespace fused_a_fp8 {
++
++constexpr uint32_t kBlock = 128;
++// K covered by one warp-wide step: the 4 lanes of a mma row each own 16 contiguous elements.
++constexpr uint32_t kStep = 64;
++constexpr uint32_t kMaxSplit = 8;
++
++struct Config {
++  uint32_t warps;
++  uint32_t split;
++  uint32_t row_tiles;
++  bool f16;
++  uint32_t min_ctas;  // __launch_bounds__ minimum CTAs per SM: caps registers so that every CTA of the grid is resident
++  bool pdl;
++};
++
++// Weight rows per mma tile.
++constexpr uint32_t kFeatures = 16;
++
++// Fallback for shapes without a tuned entry: long-K projections want few warps per CTA plus a cluster
++// K-split; short-K ones want one K block per warp and no split.
++constexpr Config default_config(uint32_t k_blocks) {
++  if (k_blocks >= 32) {
++    const uint32_t split = k_blocks / 8 < kMaxSplit ? k_blocks / 8 : kMaxSplit;
++    return {4, split, 1, false, 1, true};
++  }
++  return {k_blocks, 1, 1, false, 1, true};
++}
++
++// Configs for the GLM-5.2 TP4 and TP8 shard shapes; tokens is 8 for M<=8 and 16 for M in 9..16.
++// min_ctas = ceil(CTAs / 128 SMs): the register cap that keeps the whole grid resident in one wave on 128+ SMs.
++constexpr Config tuned_config(uint32_t n, uint32_t k_blocks, uint32_t tokens) {
++  if (n == 2624 && k_blocks == 48) return {8, 3, 2, true, 2, true};   // fused qkv_a
++  if (n == 4096 && k_blocks == 16) return {16, 1, 1, true, 2, true};  // q_b (TP4), indexer wq_b
++  // o_proj: 16 tokens leave too few registers for 2 row tiles per CTA. No PDL launch: behind the cuBLAS BMM that
++  // feeds it, an early start makes the kernel slower.
++  if (n == 6144 && k_blocks == 32) {
++    return tokens > 8 ? Config{8, 1, 1, true, 3, false} : Config{8, 2, 2, true, 3, false};
++  }
++  // q_b (TP8): BF16 operands up to 8 tokens, exact for any activation; FP16 measured under 3% faster there.
++  if (n == 2048 && k_blocks == 16) {
++    return tokens > 8 ? Config{16, 1, 1, true, 1, true} : Config{16, 1, 1, false, 1, true};
++  }
++  if (n == 6144 && k_blocks == 16) return {8, 1, 1, true, 3, false};  // o_proj (TP8), no PDL launch as above
++  return default_config(k_blocks);
++}
++
++SGL_DEVICE void mma(float (&c)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
++  asm volatile(
++      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
++      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
++}
++
++SGL_DEVICE void cluster_arrive_relaxed() {
++  asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
++}
++
++SGL_DEVICE void cluster_arrive_release() {
++  asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
++}
++
++SGL_DEVICE void cluster_wait() {
++  asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
++}
++
++// Two E4M3 bytes (bits [15:8], [31:24]) -> BF16x2, exactly: the 7 magnitude bits placed under the BF16 exponent
++// field read as value * 2^-120 (normals and subnormals alike); the BF16 multiply restores the scale.
++SGL_DEVICE uint32_t widen(uint32_t q) {
++  const uint32_t bits = ((q >> 4) & 0x07f007f0u) | (q & 0x80008000u);
++  const __nv_bfloat162 rebase = __halves2bfloat162(__ushort_as_bfloat16(0x7B80), __ushort_as_bfloat16(0x7B80));
++  const __nv_bfloat162 r = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&bits), rebase);
++  return *reinterpret_cast<const uint32_t*>(&r);
++}
++
++// Four E4M3 bytes -> (bytes 0,1) and (bytes 2,3) as BF16x2.
++SGL_DEVICE void dequant(uint32_t w, uint32_t& lo, uint32_t& hi) {
++  lo = widen(__byte_perm(w, 0, 0x1404));
++  hi = widen(__byte_perm(w, 0, 0x3424));
++}
++
++// FP16 operands (Config::f16): hardware E4M3 -> FP16 is exact, and so is BF16 -> FP16 for 2^-17 <= |x| <= 65504
++// (smaller activations lose low bits to FP16 subnormals, larger ones saturate).
++SGL_DEVICE void mma_f16(float (&c)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
++  asm volatile(
++      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
++      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
++}
++
++// Four E4M3 bytes -> (bytes 0,1) and (bytes 2,3) as FP16x2.
++SGL_DEVICE void dequant_f16(uint32_t w, uint32_t& lo, uint32_t& hi) {
++  asm("{\n\t.reg .b16 l, h;\n\t"
++      "mov.b32 {l, h}, %2;\n\t"
++      "cvt.rn.f16x2.e4m3x2 %0, l;\n\t"
++      "cvt.rn.f16x2.e4m3x2 %1, h;\n\t}"
++      : "=r"(lo), "=r"(hi)
++      : "r"(w));
++}
++
++SGL_DEVICE uint32_t bf16x2_to_f16x2(uint32_t w) {
++  const float lo = __uint_as_float(w << 16);
++  const float hi = __uint_as_float(w & 0xffff0000u);
++  uint32_t r;
++  asm("cvt.rn.satfinite.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
++  return r;
++}
++
++// Weights are streamed once per call: keep them out of L1 and let L2 fetch the whole 256B line.
++SGL_DEVICE uint4 load_stream(const void* ptr) {
++  uint4 v;
++  asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];\n"
++               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++               : "l"(ptr));
++  return v;
++}
++
++// Activations come from the producer kernel. A plain load through the __restrict__ const pointer may be treated as
++// invariant and scheduled above griddepcontrol.wait, so it is a volatile asm that stays ordered after the wait.
++SGL_DEVICE uint4 load_activation(const void* ptr) {
++  uint4 v;
++  asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];\n"
++               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++               : "l"(ptr)
++               : "memory");
++  return v;
++}
++
++SGL_DEVICE uint32_t word(const uint4& v, uint32_t i) {
++  return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
++}
++
++// One K block of a warp, in registers. Per thread (row g = lane / 4, quarter t = lane % 4) and 64-wide step: 16
++// contiguous weights of rows g and g + 8, 16 of token g's activations; the same K permutation keeps each mma exact.
++template <uint32_t kRowTiles, uint32_t kTiles>
++struct Stage {
++  uint4 w[kRowTiles][2][2];
++  uint4 x[kTiles][2][2];
++  float scale;
++};
++
++// The A operand of the swapped GEMM, as in the BF16 kernel: the weights, so the 16 mma rows are output features and
++// the 8 mma columns are tokens. Each warp loads the FP8 rows of its K blocks and their scales into registers.
++template <uint32_t K, uint32_t kRowTiles, uint32_t kTiles, bool kPacked>
++struct GmemLoaderA {
++  SGL_DEVICE GmemLoaderA(
++      const fp8_e4m3_t* weight,
++      const void* scales,
++      int64_t stride_n,
++      int64_t stride_k,
++      uint32_t n,
++      uint32_t g,
++      uint32_t t)
++      : row_(weight + static_cast<size_t>(n + g) * K),
++        scales_(scales),
++        stride_n_(stride_n),
++        stride_k_(stride_k),
++        n_(n),
++        t_(t) {}
++
++  SGL_DEVICE void load(Stage<kRowTiles, kTiles>& s, uint32_t kb) const {
++#pragma unroll
++    for (uint32_t r = 0; r < kRowTiles; ++r) {
++#pragma unroll
++      for (uint32_t step = 0; step < 2; ++step) {
++        const fp8_e4m3_t* p = row_ + r * kFeatures * K + kb * kBlock + step * kStep + t_ * 16;
++        s.w[r][step][0] = load_stream(p);
++        s.w[r][step][1] = load_stream(p + 8 * K);
++      }
++    }
++    s.scale = load_scale(kb);
++  }
++
++ private:
++  SGL_DEVICE float load_scale(uint32_t kb) const {
++    if constexpr (kPacked) {
++      // DeepGEMM replicates scales over N and packs four K-block exponents per int32.
++      const auto word = static_cast<const uint32_t*>(scales_)[n_ * stride_n_ + (kb / 4) * stride_k_];
++      return __uint_as_float(((word >> ((kb % 4) * 8)) & 0xffu) << 23);
++    } else {
++      return static_cast<const float*>(scales_)[(n_ / kBlock) * stride_n_ + kb * stride_k_];
++    }
++  }
++
++  const fp8_e4m3_t* row_;
++  const void* scales_;
++  int64_t stride_n_;
++  int64_t stride_k_;
++  uint32_t n_;
++  uint32_t t_;
++};
++
++// The B operand: the BF16 activations of token g (+ 8 per tile).
++template <uint32_t K, uint32_t kRowTiles, uint32_t kTiles>
++struct GmemLoaderB {
++  SGL_DEVICE GmemLoaderB(const bf16_t* input, uint32_t m, uint32_t g, uint32_t t)
++      : input_(input), m_(m), g_(g), t_(t) {}
++
++  SGL_DEVICE void load(Stage<kRowTiles, kTiles>& s, uint32_t kb) const {
++#pragma unroll
++    for (uint32_t tile = 0; tile < kTiles; ++tile) {
++      const uint32_t token = tile * 8 + g_;
++#pragma unroll
++      for (uint32_t step = 0; step < 2; ++step) {
++        if (token < m_) {
++          const bf16_t* p = input_ + token * K + kb * kBlock + step * kStep + t_ * 16;
++          s.x[tile][step][0] = load_activation(p);
++          s.x[tile][step][1] = load_activation(p + 8);
++        } else {
++          s.x[tile][step][0] = make_uint4(0, 0, 0, 0);
++          s.x[tile][step][1] = make_uint4(0, 0, 0, 0);
++        }
++      }
++    }
++  }
++
++ private:
++  const bf16_t* input_;
++  uint32_t m_;
++  uint32_t g_;
++  uint32_t t_;
++};
++
++// Widens the FP8 weights in registers, multiplies on the tensor cores and reduces the K blocks: over the warps of a
++// CTA through shared memory, then over the ranks of a cluster through distributed shared memory, in a fixed order.
++template <uint32_t N, uint32_t kTokens, uint32_t kWarps, uint32_t kSplit, uint32_t kRowTiles, bool kF16>
++struct MmaComputer {
++  static constexpr uint32_t kTiles = kTokens / 8;
++  static constexpr uint32_t kRows = kRowTiles * kFeatures;
++  static constexpr uint32_t kOutputs = kTokens * kRows;
++
++  // smem: [warp][token * kRows + feature] for this CTA's warps; with a K-split, one slice per rank follows for rank 0
++  // to sum.
++  SGL_DEVICE MmaComputer(char* smem, uint32_t warp, uint32_t lane, uint32_t rank)
++      : partial_(reinterpret_cast<float (*)[kOutputs]>(smem)), warp_(warp), lane_(lane), rank_(rank) {}
++
++  SGL_DEVICE void accumulate(Stage<kRowTiles, kTiles>& s) {
++    float acc[kRowTiles][kTiles][4]{};
++    if constexpr (kF16) {
++      convert_activations_f16(s);
++      compute_f16(acc, s);
++    } else {
++      compute(acc, s);
++    }
++#pragma unroll
++    for (uint32_t r = 0; r < kRowTiles; ++r) {
++#pragma unroll
++      for (uint32_t tile = 0; tile < kTiles; ++tile) {
++#pragma unroll
++        for (uint32_t j = 0; j < 4; ++j) {
++          // Scaling after each K=128 partial preserves the checkpoint block boundaries.
++          total_[r][tile][j] = fmaf(acc[r][tile][j], s.scale, total_[r][tile][j]);
++        }
++      }
++    }
++  }
++
++  // n is the first output feature of this CTA. Pairs with the cluster arrive at kernel start.
++  SGL_DEVICE void epi(bf16_t* out, uint32_t n, uint32_t m) {
++    float* mine = partial_[warp_];
++#pragma unroll
++    for (uint32_t r = 0; r < kRowTiles; ++r) {
++#pragma unroll
++      for (uint32_t tile = 0; tile < kTiles; ++tile) {
++#pragma unroll
++        for (uint32_t j = 0; j < 4; ++j) {
++          const uint32_t feature = r * kFeatures + lane_ / 4 + (j / 2) * 8;
++          const uint32_t token = tile * 8 + (lane_ % 4) * 2 + j % 2;
++          mine[token * kRows + feature] = total_[r][tile][j];
++        }
++      }
++    }
++    __syncthreads();
++    // Fixed summation order (warps, then ranks) keeps the result deterministic.
++    const auto sum_warps = [&](uint32_t i) {
++      float sum = 0.0f;
++#pragma unroll
++      for (uint32_t w = 0; w < kWarps; ++w) {
++        sum += partial_[w][i];
++      }
++      return sum;
++    };
++    if constexpr (kSplit == 1) {
++      for (uint32_t i = threadIdx.x; i < m * kRows; i += kWarps * 32) {
++        out[(i / kRows) * N + n + i % kRows] = device::cast<bf16_t>(sum_warps(i));
++      }
++    } else {
++      // Rank 0's CTA is running, so its shared memory can be written.
++      cluster_wait();
++      float* slice = cooperative_groups::this_cluster().map_shared_rank(partial_[kWarps + rank_], 0);
++      for (uint32_t i = threadIdx.x; i < m * kRows; i += kWarps * 32) {
++        slice[i] = sum_warps(i);
++      }
++      // One barrier: every rank's slice has landed in rank 0's shared memory.
++      cluster_arrive_release();
++      cluster_wait();
++      if (rank_ == 0) {
++        for (uint32_t i = threadIdx.x; i < m * kRows; i += kWarps * 32) {
++          float sum = 0.0f;
++#pragma unroll
++          for (uint32_t s = 0; s < kSplit; ++s) {
++            sum += partial_[kWarps + s][i];
++          }
++          out[(i / kRows) * N + n + i % kRows] = device::cast<bf16_t>(sum);
++        }
++      }
++    }
++  }
++
++ private:
++  static SGL_DEVICE void compute(float (&acc)[kRowTiles][kTiles][4], const Stage<kRowTiles, kTiles>& s) {
++#pragma unroll
++    for (uint32_t step = 0; step < 2; ++step) {
++#pragma unroll
++      for (uint32_t j = 0; j < 4; ++j) {
++#pragma unroll
++        for (uint32_t r = 0; r < kRowTiles; ++r) {
++          uint32_t a[4];
++          dequant(word(s.w[r][step][0], j), a[0], a[2]);
++          dequant(word(s.w[r][step][1], j), a[1], a[3]);
++#pragma unroll
++          for (uint32_t tile = 0; tile < kTiles; ++tile) {
++            const uint32_t b[2] = {
++                word(s.x[tile][step][j / 2], (2 * j) % 4), word(s.x[tile][step][j / 2], (2 * j + 1) % 4)};
++            mma(acc[r][tile], a, b);
++          }
++        }
++      }
++    }
++  }
++
++  static SGL_DEVICE void convert_activations_f16(Stage<kRowTiles, kTiles>& s) {
++#pragma unroll
++    for (uint32_t tile = 0; tile < kTiles; ++tile) {
++#pragma unroll
++      for (uint32_t step = 0; step < 2; ++step) {
++#pragma unroll
++        for (uint32_t i = 0; i < 2; ++i) {
++          uint4& v = s.x[tile][step][i];
++          v.x = bf16x2_to_f16x2(v.x);
++          v.y = bf16x2_to_f16x2(v.y);
++          v.z = bf16x2_to_f16x2(v.z);
++          v.w = bf16x2_to_f16x2(v.w);
++        }
++      }
++    }
++  }
++
++  static SGL_DEVICE void compute_f16(float (&acc)[kRowTiles][kTiles][4], const Stage<kRowTiles, kTiles>& s) {
++#pragma unroll
++    for (uint32_t step = 0; step < 2; ++step) {
++#pragma unroll
++      for (uint32_t j = 0; j < 4; ++j) {
++#pragma unroll
++        for (uint32_t r = 0; r < kRowTiles; ++r) {
++          uint32_t a[4];
++          dequant_f16(word(s.w[r][step][0], j), a[0], a[2]);
++          dequant_f16(word(s.w[r][step][1], j), a[1], a[3]);
++#pragma unroll
++          for (uint32_t tile = 0; tile < kTiles; ++tile) {
++            const uint32_t b[2] = {
++                word(s.x[tile][step][j / 2], (2 * j) % 4), word(s.x[tile][step][j / 2], (2 * j + 1) % 4)};
++            mma_f16(acc[r][tile], a, b);
++          }
++        }
++      }
++    }
++  }
++
++  float (*partial_)[kOutputs];
++  uint32_t warp_;
++  uint32_t lane_;
++  uint32_t rank_;
++  float total_[kRowTiles][kTiles][4]{};
++};
++
++template <
++    uint32_t K,
++    uint32_t N,
++    uint32_t kTokens,
++    uint32_t kWarps,
++    uint32_t kSplit,
++    uint32_t kRowTiles,
++    bool kF16,
++    bool kPacked,
++    bool kUsePDL,
++    uint32_t kMinCtas>
++__global__ __launch_bounds__(kWarps * 32, kMinCtas) __cluster_dims__(kSplit, 1, 1) void kernel(
++    bf16_t* __restrict__ out,
++    const bf16_t* __restrict__ input,
++    const fp8_e4m3_t* __restrict__ weight,
++    const void* __restrict__ scales,
++    int64_t stride_n,
++    int64_t stride_k,
++    uint32_t m) {
++  constexpr uint32_t kTiles = kTokens / 8;
++  constexpr uint32_t kRows = kRowTiles * kFeatures;
++  constexpr uint32_t kBlocks = K / kBlock;
++  static_assert(kBlock % kRows == 0, "the rows of a CTA share one weight-scale block");
++  extern __shared__ __align__(16) char smem[];
++  const uint32_t warp = threadIdx.x / 32;
++  const uint32_t lane = threadIdx.x % 32;
++  const uint32_t g = lane / 4;
++  const uint32_t t = lane % 4;
++  const uint32_t rank = blockIdx.x % kSplit;
++  const uint32_t n = (blockIdx.x / kSplit) * kRows;
++
++  GmemLoaderA<K, kRowTiles, kTiles, kPacked> a_loader(weight, scales, stride_n, stride_k, n, g, t);
++  GmemLoaderB<K, kRowTiles, kTiles> b_loader(input, m, g, t);
++  MmaComputer<N, kTokens, kWarps, kSplit, kRowTiles, kF16> mma_computer(smem, warp, lane, rank);
++  if constexpr (kSplit > 1) {
++    // Rank 0's shared memory is written remotely in the epilogue; its CTA must have started by then.
++    cluster_arrive_relaxed();
++  }
++
++  static_assert(kSplit * kWarps <= kBlocks, "every warp owns at least one K block");
++  const uint32_t first_base = rank * kWarps + warp;
++  uint32_t base = first_base;
++#pragma unroll 1
++  do {
++    Stage<kRowTiles, kTiles> stage;
++    if (base == first_base) {
++      device::PDLWaitPrimary<kUsePDL>();
++    }
++    a_loader.load(stage, base);
++    b_loader.load(stage, base);
++    mma_computer.accumulate(stage);
++    base += kSplit * kWarps;
++  } while (base < kBlocks);
++  mma_computer.epi(out, n, m);
++  device::PDLTriggerSecondary<kUsePDL>();
++}
++
++}  // namespace fused_a_fp8
++
++/// \brief Small-M W8A16 GEMM: out[M, N] = input[M, K] @ dequant(weight[N, K]).T for M in [1, 16].
++/// \tparam K, N Weight shape; the launch configuration comes from tuned_config (see its table).
++/// \tparam kPacked Scales are DeepGEMM's packed UE8M0 int32 instead of FP32 per 128x128 block.
++/// \tparam kUsePDL Launch with programmatic dependent launch (a config may still opt out).
++template <uint32_t K, uint32_t N, bool kPacked, bool kUsePDL>
++struct DSV3FusedAGemmFP8Kernel {
++  static_assert(K > 0 && K % 128 == 0);
++  static_assert(N > 0 && N % 16 == 0);
++
++  static void
++  run(const tvm::ffi::TensorView input,
++      const tvm::ffi::TensorView weight,
++      const tvm::ffi::TensorView scales,
++      const tvm::ffi::TensorView out) {
++    using namespace host;
++    auto m = SymbolicSize{"num_tokens"};
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++    TensorMatcher({m, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(input);
++    TensorMatcher({N, K}).with_dtype<fp8_e4m3_t>().with_device(device).ensure_alignment(16).verify(weight);
++    TensorMatcher({m, N}).with_dtype<bf16_t>().with_device(device).verify(out);
++    if constexpr (kPacked) {
++      TensorMatcher({N, div_ceil(K / 128, 4u)})
++          .with_dtype<int32_t>()
++          .with_strides({-1, -1})
++          .with_device(device)
++          .verify(scales);
++    } else {
++      TensorMatcher({div_ceil(N, 128u), K / 128})
++          .with_dtype<float>()
++          .with_strides({-1, -1})
++          .with_device(device)
++          .verify(scales);
++    }
++    CHECK_HOST(m.unwrap() >= 1 && m.unwrap() <= 16) << "num_tokens must be in [1, 16]";
++    CHECK_HOST(scales.stride(0) > 0 && scales.stride(1) > 0) << "scale strides must be positive";
++    const auto launch = [&]<uint32_t kTokens>() {
++      constexpr auto kConfig = fused_a_fp8::tuned_config(N, K / fused_a_fp8::kBlock, kTokens);
++      static_assert(N % (fused_a_fp8::kFeatures * kConfig.row_tiles) == 0, "N must be a multiple of the rows per CTA");
++      // Every warp's partials, plus with a K-split one slice per rank for rank 0 to sum.
++      constexpr size_t kSmemBytes = (kConfig.split == 1 ? kConfig.warps : kConfig.warps + kConfig.split) * kTokens *
++                                    kConfig.row_tiles * fused_a_fp8::kFeatures * sizeof(float);
++      constexpr bool kPdl = kUsePDL && kConfig.pdl;
++      auto kernel = fused_a_fp8::kernel<
++          K,
++          N,
++          kTokens,
++          kConfig.warps,
++          kConfig.split,
++          kConfig.row_tiles,
++          kConfig.f16,
++          kPacked,
++          kPdl,
++          kConfig.min_ctas>;
++      RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
++      LaunchKernel(
++          N / (fused_a_fp8::kFeatures * kConfig.row_tiles) * kConfig.split,
++          kConfig.warps * 32,
++          device.unwrap(),
++          kSmemBytes)
++          .enable_pdl(kPdl)(
++              kernel,
++              static_cast<bf16_t*>(out.data_ptr()),
++              static_cast<const bf16_t*>(input.data_ptr()),
++              static_cast<const fp8_e4m3_t*>(weight.data_ptr()),
++              scales.data_ptr(),
++              scales.stride(0),
++              scales.stride(1),
++              static_cast<uint32_t>(m.unwrap()));
++    };
++    if (m.unwrap() <= 8) {
++      launch.template operator()<8>();
++    } else {
++      launch.template operator()<16>();
++    }
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/ops/gemm/__init__.py b/python/sglang/kernels/ops/gemm/__init__.py
+index ec47ff67ece9..ac038050832a 100644
+--- a/python/sglang/kernels/ops/gemm/__init__.py
++++ b/python/sglang/kernels/ops/gemm/__init__.py
+@@ -358,6 +358,14 @@ def forward_aot(
+         capabilities=CUDA_ONLY,
+     )
+ )
++register_kernel(
++    KernelSpec(
++        op="gemm.dsv3_fused_a_gemm_fp8",
++        backend=KernelBackend.JIT,
++        target="sglang.kernels.ops.gemm.dsv3_fused_a_gemm:dsv3_fused_a_gemm_fp8",
++        capabilities=_SM10X,
++    )
++)
+ register_kernel(
+     KernelSpec(
+         op="gemm.tiny_gemm",
+diff --git a/python/sglang/kernels/ops/gemm/dsv3_fused_a_gemm.py b/python/sglang/kernels/ops/gemm/dsv3_fused_a_gemm.py
+index 9484e9bf305a..4a5fab6727e3 100644
+--- a/python/sglang/kernels/ops/gemm/dsv3_fused_a_gemm.py
++++ b/python/sglang/kernels/ops/gemm/dsv3_fused_a_gemm.py
+@@ -3,6 +3,8 @@
+ 
+ Runtime-compiled CUDA C++ kernel for SM90+ (Hopper) GPUs.
+ Shapes: hd_in a multiple of 256, hd_out a multiple of 16, num_tokens 1-16, bfloat16.
++
++``dsv3_fused_a_gemm_fp8`` is the W8A16 variant for block-FP8 weights (128x128 scales); SM10x only.
+ """
+ 
+ from __future__ import annotations
+@@ -11,6 +13,7 @@
+ 
+ import torch
+ 
++from sglang.kernels.arch import current_arch
+ from sglang.kernels.jit.utils import (
+     cache_once,
+     is_arch_support_pdl,
+@@ -18,7 +21,7 @@
+     make_cpp_args,
+ )
+ from sglang.kernels.kernel_api_logging import debug_kernel_api
+-from sglang.srt.utils.custom_op import direct_register_custom_op
++from sglang.srt.utils.custom_op import direct_register_custom_op, register_custom_op
+ 
+ if TYPE_CHECKING:
+     from tvm_ffi.module import Module
+@@ -88,3 +91,54 @@ def dsv3_fused_a_gemm(
+         output.copy_(result)
+         return output
+     return result
++
++
++@cache_once
++def dsv3_fused_a_gemm_fp8_module(k: int, n: int, packed_scales: bool) -> Module:
++    if not current_arch().is_sm(10):
++        raise RuntimeError("dsv3_fused_a_gemm_fp8 is validated on SM10x only")
++    args = make_cpp_args(k, n, packed_scales, is_arch_support_pdl())
++    return load_jit(
++        "dsv3_fused_a_gemm_fp8",
++        *args,
++        cuda_files=["gemm/dsv3_fused_a_gemm_fp8.cuh"],
++        cuda_wrappers=[("run", f"DSV3FusedAGemmFP8Kernel<{args}>::run")],
++    )
++
++
++@register_custom_op(op_name="jit_dsv3_fused_a_gemm_fp8", mutates_args=["out"])
++def _dsv3_fused_a_gemm_fp8_run(
++    input: torch.Tensor,
++    weight: torch.Tensor,
++    weight_scale: torch.Tensor,
++    out: torch.Tensor,
++) -> None:
++    module = dsv3_fused_a_gemm_fp8_module(
++        weight.shape[1], weight.shape[0], weight_scale.dtype == torch.int32
++    )
++    module.run(input, weight, weight_scale, out)
++
++
++@debug_kernel_api
++def dsv3_fused_a_gemm_fp8(
++    input: torch.Tensor,
++    weight: torch.Tensor,
++    weight_scale: torch.Tensor,
++    output: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """Compute ``input[M,K] @ dequant(weight[N,K]).T``; BF16 input/output.
++
++    FP8 weights are widened exactly in registers; K=128 FP32 partial sums are scaled
++    per block. On the FP16-operand shapes the BF16 activations are converted to FP16
++    in registers: exact for 2^-17 <= |x| <= 65504, saturated above that.
++
++    Requires contiguous CUDA tensors, M in [1,16], K divisible by 128, and N
++    divisible by 16. Weight is E4M3FN. Scales are either FP32
++    ``[ceil(N/128), K/128]`` or DeepGEMM's packed UE8M0 int32
++    ``[N, ceil(K/512)]``, with positive strides. Optional output must be
++    contiguous BF16 ``[M,N]`` and must not alias the inputs.
++    """
++    if output is None:
++        output = input.new_empty((input.shape[0], weight.shape[0]))
++    _dsv3_fused_a_gemm_fp8_run(input, weight, weight_scale, output)
++    return output
+diff --git a/python/sglang/kernels/ops/gemm/fused_a_gemm.py b/python/sglang/kernels/ops/gemm/fused_a_gemm.py
+index b3afa05b59f2..daf5fb39ae6a 100644
+--- a/python/sglang/kernels/ops/gemm/fused_a_gemm.py
++++ b/python/sglang/kernels/ops/gemm/fused_a_gemm.py
+@@ -9,12 +9,19 @@
+ All backends share the signature ``(mat_a, mat_b, output=None) -> Tensor`` with
+ ``mat_a`` row-major ``[M, K]`` (M in [1, 16], bf16) and ``mat_b`` the column-major
+ weight ``[K, N]`` (``weight.T``).
++
++On SM10x, the block-FP8 projections in ``_FP8_SMALL_M_SHAPES`` are served by the JIT
++W8A16 kernel (row-major weights, BF16 activations): ``Fp8LinearMethod`` checks
++``fp8_small_m_eligible`` once after weight loading and calls ``fp8_small_m_linear``
++from ``apply``. Other layers keep their normal dispatch, and so does every layer when
++``--fp8-gemm-backend`` is set explicitly or ``SGLANG_ENABLE_FP8_SMALL_M_W8A16=0``.
+ """
+ 
+ from enum import Enum
+ 
+ import torch
+ 
++from sglang.srt.environ import envs
+ from sglang.srt.utils.device import get_device_sm, is_cuda, is_sm120_supported
+ 
+ 
+@@ -36,6 +43,18 @@ class FusedAGemmBackend(str, Enum):
+ 
+ _IS_CUDA = is_cuda()
+ _DEVICE_SM = get_device_sm()
++# The kernel's limit: two 8-token MMA tiles.
++_FP8_MAX_TOKENS = 16
++# (N, K) of the block-FP8 self_attn projections served by the W8A16 kernel (GLM-5.2 TP4 and TP8 shards, incl. indexer wq_b).
++_FP8_SMALL_M_SHAPES = frozenset(
++    {
++        (2624, 6144),  # fused qkv_a
++        (4096, 2048),  # q_b (TP4) and indexer wq_b
++        (6144, 4096),  # o_proj (TP4)
++        (2048, 2048),  # q_b (TP8)
++        (6144, 2048),  # o_proj (TP8)
++    }
++)
+ 
+ 
+ def _resolve_backend(backend: FusedAGemmBackend | str) -> FusedAGemmBackend:
+@@ -63,6 +82,49 @@ def fused_a_gemm_weight_eligible(
+     )
+ 
+ 
++def fp8_small_m_eligible(layer: torch.nn.Module, weight_block_size: list[int]) -> bool:
++    # SM10x only (SM100, SM103, SM107), where the kernel is validated; MXFP8-view layers have 32-wide K blocks.
++    if not _IS_CUDA or _DEVICE_SM // 10 != 10 or weight_block_size != [128, 128]:
++        return False
++    from sglang.srt.layers.quantization.fp8_utils import get_fp8_gemm_runner_backend
++    from sglang.srt.runtime_context import get_exec
++
++    # An explicit --fp8-gemm-backend or the kill switch keeps the selected W8A8 backend for every M.
++    if (
++        not envs.SGLANG_ENABLE_FP8_SMALL_M_W8A16.get()
++        or not get_fp8_gemm_runner_backend().is_auto()
++    ):
++        return False
++
++    weight, scale = layer.weight, layer.weight_scale_inv
++    n, k = weight.shape
++    if (
++        (n, k) not in _FP8_SMALL_M_SHAPES
++        or get_exec().deterministic.enable_deterministic_inference
++        or weight.dtype != torch.float8_e4m3fn
++        or not weight.is_contiguous()
++    ):
++        return False
++    if scale.dtype == torch.float32:
++        return tuple(scale.shape) == ((n + 127) // 128, k // 128)
++    return scale.dtype == torch.int32 and tuple(scale.shape) == (n, (k + 511) // 512)
++
++
++def fp8_small_m_linear(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor | None:
++    if (
++        x.ndim != 2
++        or not 1 <= x.shape[0] <= _FP8_MAX_TOKENS
++        or x.dtype != torch.bfloat16
++        or not x.is_contiguous()
++    ):
++        return None
++    from sglang.kernels.ops.gemm.dsv3_fused_a_gemm import dsv3_fused_a_gemm_fp8
++
++    return dsv3_fused_a_gemm_fp8(
++        input=x, weight=layer.weight, weight_scale=layer.weight_scale_inv
++    )
++
++
+ def linear_with_fused_a_gemm(
+     layer: torch.nn.Module,
+     hidden_states: torch.Tensor,
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index fc9ce7bea728..3112b019b035 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1458,6 +1458,11 @@ class Envs:
+     SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE = EnvBool(False)
+     SGLANG_FP8_IGNORED_LAYERS = EnvStr("")
+     SGLANG_FP4_IGNORED_LAYERS = EnvStr("")
++    # On by default; set SGLANG_ENABLE_FP8_SMALL_M_W8A16=0 as a kill switch.
++    # SM10x W8A16 GEMM for the block-FP8 decode projections at M <= 16
++    # (kernels/ops/gemm/fused_a_gemm.py). An explicit --fp8-gemm-backend also
++    # keeps every layer on that backend.
++    SGLANG_ENABLE_FP8_SMALL_M_W8A16 = EnvBool(True)
+     SGLANG_NVFP4_ONLINE_DENSE_LINEAR = EnvBool(False)
+ 
+     # ===================================================================
+diff --git a/python/sglang/srt/layers/quantization/fp8.py b/python/sglang/srt/layers/quantization/fp8.py
+index 10b792e3ada4..54b99c1481a8 100644
+--- a/python/sglang/srt/layers/quantization/fp8.py
++++ b/python/sglang/srt/layers/quantization/fp8.py
+@@ -13,6 +13,10 @@
+ from torch.nn import Module
+ from torch.nn.parameter import Parameter
+ 
++from sglang.kernels.ops.gemm.fused_a_gemm import (
++    fp8_small_m_eligible,
++    fp8_small_m_linear,
++)
+ from sglang.kernels.ops.quantization.fp8_kernel import (
+     fp8_dtype,
+     is_fp8_fnuz,
+@@ -810,6 +814,8 @@ def create_weights(
+         )
+ 
+     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
++        # Per layer, not on self: a DCP q_b_proj replica shares this method.
++        layer.small_m_w8a16 = False
+         if self.use_npu_block_fp8:
+             # G-B consumes checkpoint-layout E4M3 weights and FP32 scales.
+             return
+@@ -1081,6 +1087,10 @@ def process_weights_after_loading_block_quant(self, layer: Module) -> None:
+                 with torch.no_grad():
+                     layer.weight_scale_inv.set_(scale_reordered)
+ 
++        layer.small_m_w8a16 = fp8_small_m_eligible(
++            layer=layer, weight_block_size=self.weight_block_size
++        )
++
+     def _maybe_prepare_dense_mxscale(self, layer: Module) -> None:
+         """SGLANG_DSV4_DENSE_MXSCALE: give a (16, 16)-preshuffled 128x128 block-fp8
+         weight an e8m0 copy of its scale, which routes aiter_w8a8_block_fp8_linear
+@@ -1600,6 +1610,11 @@ def apply(
+                     True,  # is_vnni
+                 )
+ 
++            if layer.small_m_w8a16 and bias is None and not isinstance(x, tuple):
++                small_m_out = fp8_small_m_linear(layer, x)
++                if small_m_out is not None:
++                    return small_m_out
++
+             cached_weight = getattr(layer, "_block_fp8_bf16_weight", None)
+             extra_kwargs = (
+                 {"weight_bf16": cached_weight} if cached_weight is not None else {}
+diff --git a/test/registered/kernels/benchmark/gemm/bench_dsv3_fused_a_gemm.py b/test/registered/kernels/benchmark/gemm/bench_dsv3_fused_a_gemm.py
+index c6e5849029f3..1ef8be108fe3 100644
+--- a/test/registered/kernels/benchmark/gemm/bench_dsv3_fused_a_gemm.py
++++ b/test/registered/kernels/benchmark/gemm/bench_dsv3_fused_a_gemm.py
+@@ -1,5 +1,8 @@
+ """Benchmark for DeepSeek V3 fused QKV-A GEMM: CuTe DSL vs CUDA JIT vs torch.
+ 
++``benchmark_fp8`` (SM10x only) times the complete block-FP8 projection: the W8A16 JIT
++kernel vs DeepGEMM W8A8 vs BF16 GEMMs.
++
+ Run on SM90+ (Hopper or later):
+     python test/registered/kernels/benchmark/gemm/bench_dsv3_fused_a_gemm.py
+ """
+@@ -13,7 +16,10 @@
+ from sglang.kernels.ops.gemm.cutedsl_dsv3_fused_a_gemm import (
+     dsv3_fused_a_gemm as cutedsl_dsv3_fused_a_gemm,
+ )
+-from sglang.kernels.ops.gemm.dsv3_fused_a_gemm import dsv3_fused_a_gemm
++from sglang.kernels.ops.gemm.dsv3_fused_a_gemm import (
++    dsv3_fused_a_gemm,
++    dsv3_fused_a_gemm_fp8,
++)
+ from sglang.test.ci.ci_register import register_cuda_ci
+ from sglang.utils import is_in_ci
+ 
+@@ -77,6 +83,71 @@ def benchmark(num_tokens, provider, hd_in):
+     return _bench(num_tokens, provider, hd_in)
+ 
+ 
++# DeepGEMM includes its activation quantization; the BF16 providers read a resident pre-dequantized copy
++# of the same effective weights (its extra memory is not timed).
++@marker.parametrize("m", [1, 2, 4, 8, 12, 16], ci_vals=[1, 8, 16])
++@marker.parametrize(
++    "n,k",
++    [
++        (2624, 6144),
++        (2112, 7168),
++        (2048, 2048),
++        (4096, 2048),
++        (6144, 4096),
++        (6144, 2048),
++        (1024, 6144),
++        (6144, 512),
++    ],
++)
++@marker.benchmark(
++    "provider", ["fp8-jit", "deepgemm", "bf16-jit-resident", "bf16-torch-resident"]
++)
++def benchmark_fp8(m, n, k, provider):
++    from sglang.srt.layers.deep_gemm_wrapper.configurer import (
++        DEEPGEMM_SCALE_UE8M0,
++        ENABLE_JIT_DEEPGEMM,
++    )
++    from sglang.srt.layers.quantization.fp8_utils import (
++        deepgemm_w8a8_block_fp8_linear_with_fallback,
++        transform_scale_ue8m0,
++    )
++
++    torch.manual_seed(0)
++    x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
++    w = (16 * torch.randn((n, k), device="cuda")).to(torch.float8_e4m3fn)
++    # Exponent bits instead of torch.exp2, which compiles through NVRTC: CUDA 13.0's NVRTC rejects SM107.
++    exponents = torch.randint(119, 125, ((n + 127) // 128, k // 128), device="cuda")
++    scales = (exponents.int() << 23).view(torch.float32)
++    bf16_w = (
++        w.float()
++        * scales.repeat_interleave(128, dim=0)[:n].repeat_interleave(128, dim=1)
++    ).bfloat16()
++
++    if provider.startswith("bf16"):
++        if provider == "bf16-jit-resident":
++            fn, args = dsv3_fused_a_gemm, (x, bf16_w.T)
++        else:
++            fn, args = F.linear, (x, bf16_w)
++    else:
++        if DEEPGEMM_SCALE_UE8M0:
++            scales = transform_scale_ue8m0(scales, mn=n)
++        if provider == "fp8-jit":
++            fn, args = dsv3_fused_a_gemm_fp8, (x, w, scales)
++            torch.testing.assert_close(
++                fn(*args), F.linear(x, bf16_w), rtol=1e-2, atol=1e-3
++            )
++        else:
++            if not ENABLE_JIT_DEEPGEMM:
++                marker.skip("DeepGEMM is not enabled on this device")
++
++            def fn(a, b, s):
++                return deepgemm_w8a8_block_fp8_linear_with_fallback(a, b, [128, 128], s)
++
++            args = (x, w, scales)
++
++    return marker.do_bench(fn, input_args=args, flops=2 * m * n * k)
++
++
+ if __name__ == "__main__":
+     if not current_arch().is_sm_at_least(9):
+         print(
+@@ -84,3 +155,5 @@ def benchmark(num_tokens, provider, hd_in):
+         )
+     else:
+         benchmark.run(print_data=True)
++        if current_arch().is_sm(10):
++            benchmark_fp8.run()
+diff --git a/test/registered/kernels/ops/gemm/test_dsv3_fused_a_gemm.py b/test/registered/kernels/ops/gemm/test_dsv3_fused_a_gemm.py
+index ae7f6eaa2fca..4aa5db5d9432 100644
+--- a/test/registered/kernels/ops/gemm/test_dsv3_fused_a_gemm.py
++++ b/test/registered/kernels/ops/gemm/test_dsv3_fused_a_gemm.py
+@@ -1,17 +1,24 @@
+-"""Tests for JIT dsv3_fused_a_gemm kernel."""
++"""Tests for BF16 and block-FP8 JIT fused-A GEMMs."""
+ 
+ import sys
+ 
+ import pytest
+ import torch
+ import torch.nn.functional as F
++import triton
++import triton.language as tl
+ 
+ from sglang.kernels.arch import current_arch
+-from sglang.kernels.jit.utils import get_ci_test_range
+-from sglang.kernels.ops.gemm.dsv3_fused_a_gemm import dsv3_fused_a_gemm
++from sglang.kernels.jit.utils import get_ci_test_range, is_hip_runtime
++from sglang.kernels.ops.gemm.dsv3_fused_a_gemm import (
++    dsv3_fused_a_gemm,
++    dsv3_fused_a_gemm_fp8,
++)
+ from sglang.test.ci.ci_register import register_cuda_ci
+ 
+-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
++register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-large")
++register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
++register_cuda_ci(est_time=60, stage="base-c", runner_config="4-gpu-gb300")
+ 
+ # hd_in must be a multiple of 256; 2048/6144/7168 cover the real fused-A shapes
+ # (2048 is q_b_proj TP4/TP8, 6144/7168 are qkv_a).
+@@ -43,5 +50,312 @@ def test_dsv3_fused_a_gemm(num_tokens, hd_in, hd_out):
+     torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-3)
+ 
+ 
++@pytest.fixture
++def cuda_device():
++    if not torch.cuda.is_available() or is_hip_runtime():
++        pytest.skip("CUDA required")
++
++
++@pytest.fixture
++def cuda_sm10x(cuda_device):
++    if not current_arch().is_sm(10):
++        pytest.skip("SM10x required")
++
++
++def _fp8_case(m, n, k, scale_format):
++    torch.manual_seed(0)
++    x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
++    w = (16 * torch.randn((n, k), device="cuda")).to(torch.float8_e4m3fn)
++    shape = ((n + 127) // 128, k // 128)
++    if scale_format == "fp32":
++        scales = torch.rand(shape, device="cuda") / 64 + 1 / 128
++        stored = scales
++    else:
++        exponents = torch.randint(119, 125, shape, device="cuda", dtype=torch.int32)
++        # Exponent bits instead of torch.exp2, which compiles through NVRTC: CUDA 13.0's NVRTC rejects SM107.
++        scales = (exponents << 23).view(torch.float32)
++        # Build the packed layout independently of the production scale transform.
++        # Poison unused K bytes to expose reading beyond the last block.
++        padded = torch.full(
++            (n, (k // 128 + 3) // 4 * 4),
++            255,
++            device="cuda",
++            dtype=torch.uint8,
++        )
++        padded[:, : k // 128] = exponents.repeat_interleave(128, dim=0)[:n]
++        packed = padded.view(torch.int32)
++        stored = packed.T.contiguous().T
++    effective_w = w.double() * scales.double().repeat_interleave(128, dim=0)[
++        :n
++    ].repeat_interleave(128, dim=1)
++    return x, w, stored, effective_w
++
++
++@pytest.mark.usefixtures("cuda_sm10x")
++@pytest.mark.parametrize("scale_format", ["fp32", "ue8m0"])
++@pytest.mark.parametrize("m", [1, 3, 8, 9, 16])
++@pytest.mark.parametrize(
++    "n,k",
++    [
++        (16, 128),
++        (144, 640),
++        (2624, 6144),
++        (4096, 2048),
++        (2112, 7168),
++        (6144, 4096),
++        (2048, 2048),
++        (6144, 2048),
++        (1024, 6144),
++        (6144, 512),
++    ],
++)
++def test_fp8_fused_a_gemm(m, n, k, scale_format):
++    x, w, scales, effective_w = _fp8_case(m, n, k, scale_format)
++    ref = (x.double() @ effective_w.T).bfloat16()
++    out = torch.empty_like(ref)
++    result = dsv3_fused_a_gemm_fp8(x, w, scales, output=out)
++    assert result is out
++    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-3)
++
++
++@pytest.mark.usefixtures("cuda_sm10x")
++@pytest.mark.parametrize("m", [6, 12])
++def test_fp8_fused_a_gemm_large_activations(m):
++    # The tuned shapes run FP16 operands: activations in the thousands are exact, and the sums (far beyond
++    # the FP16 range) stay correct only if the accumulation is FP32.
++    x, w, scales, effective_w = _fp8_case(m, 2624, 6144, "fp32")
++    x = x * 2000
++    ref = (x.double() @ effective_w.T).bfloat16()
++    out = dsv3_fused_a_gemm_fp8(x, w, scales)
++    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-3)
++
++
++@pytest.mark.usefixtures("cuda_sm10x")
++@pytest.mark.parametrize("scale_format", ["fp32", "ue8m0"])
++def test_fp8_fused_a_gemm_strided_scales(scale_format):
++    x, w, scales, effective_w = _fp8_case(9, 144, 640, scale_format)
++    storage = torch.empty(
++        (scales.shape[0] * 2, scales.shape[1] * 3),
++        device="cuda",
++        dtype=scales.dtype,
++    )
++    strided = storage[::2, ::3]
++    strided.copy_(scales)
++    out = dsv3_fused_a_gemm_fp8(x, w, strided)
++    ref = (x.double() @ effective_w.T).bfloat16()
++    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-3)
++
++
++@pytest.mark.usefixtures("cuda_sm10x")
++def test_fp8_fused_a_gemm_torch_compile():
++    x, w, scales, effective_w = _fp8_case(9, 144, 640, "fp32")
++    ref = (x.double() @ effective_w.T).bfloat16()
++    compiled = torch.compile(dsv3_fused_a_gemm_fp8, backend="eager", fullgraph=True)
++    torch.testing.assert_close(compiled(x, w, scales), ref, rtol=1e-2, atol=1e-3)
++
++
++@triton.jit
++def _late_writer(src, dst, n_elements, one, zero, spin, BLOCK: tl.constexpr):
++    # Releases its dependent grid first, then stores long after, like a producer whose tail is still running.
++    tl.extra.cuda.gdc_launch_dependents()
++    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = offs < n_elements
++    x = tl.load(src + offs, mask=mask, other=0.0).to(tl.float32)
++    for _ in range(spin):
++        x = x * one + zero
++    tl.store(dst + offs, x.to(tl.bfloat16), mask=mask)
++
++
++@pytest.mark.usefixtures("cuda_sm10x")
++def test_fp8_fused_a_gemm_waits_for_its_pdl_producer():
++    """In a graph, behind a producer that releases its dependent early and stores late, the GEMM reads the new output.
++
++    Regression: activation loads were scheduled above the PDL wait, so each replay used the previous replay's input.
++    """
++    m, n, k = 6, 2624, 6144
++    _, w, scales, effective_w = _fp8_case(m, n, k, "ue8m0")
++    src = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
++    act = torch.zeros_like(src)
++    out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
++
++    def step():
++        _late_writer[(triton.cdiv(m * k, 1024),)](
++            src, act, m * k, 1.0, 0.0, 16384, BLOCK=1024, launch_pdl=True
++        )
++        dsv3_fused_a_gemm_fp8(act, w, scales, output=out)
++
++    step()  # compile before capture, as server graph warmup does
++    stream = torch.cuda.Stream()
++    stream.wait_stream(torch.cuda.current_stream())
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph, stream=stream):
++        step()
++    torch.cuda.current_stream().wait_stream(stream)
++    for _ in range(4):
++        src.normal_()
++        graph.replay()
++        ref = (act.double() @ effective_w.T).bfloat16()
++        torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-3)
++
++
++@pytest.mark.usefixtures("cuda_sm10x")
++@pytest.mark.parametrize("m", [0, 17])
++def test_fp8_fused_a_gemm_rejects_m(m):
++    x, w, scales, _ = _fp8_case(m, 16, 128, "fp32")
++    with pytest.raises(RuntimeError, match="num_tokens"):
++        dsv3_fused_a_gemm_fp8(x, w, scales)
++
++
++@pytest.fixture
++def fp8_projection(cuda_device, monkeypatch):
++    from types import SimpleNamespace
++
++    from sglang.kernels.ops.gemm import fused_a_gemm as dispatch
++    from sglang.srt import runtime_context
++    from sglang.srt.layers.quantization import fp8, fp8_utils
++
++    # Backend selection is unrelated to the stored-layout dispatch contract.
++    monkeypatch.setattr(fp8, "dispatch_w8a8_block_fp8_linear", lambda **kw: None)
++    # No server runtime context is published in a unit test.
++    monkeypatch.setattr(
++        runtime_context,
++        "get_exec",
++        lambda: SimpleNamespace(
++            deterministic=SimpleNamespace(enable_deterministic_inference=False)
++        ),
++    )
++    monkeypatch.setattr(
++        fp8_utils,
++        "get_fp8_gemm_runner_backend",
++        lambda: fp8_utils.Fp8GemmRunnerBackend.AUTO,
++    )
++    monkeypatch.setattr(dispatch, "_DEVICE_SM", 103)
++    monkeypatch.setattr(dispatch, "_FP8_SMALL_M_SHAPES", frozenset({(144, 640)}))
++    method = fp8.Fp8LinearMethod(
++        fp8.Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
++    )
++
++    class Projection(torch.nn.Module):
++        def __init__(self):
++            super().__init__()
++            _, weight, scales, _ = _fp8_case(1, 144, 640, "fp32")
++            self.weight = torch.nn.Parameter(weight, requires_grad=False)
++            self.weight_scale_inv = torch.nn.Parameter(scales, requires_grad=False)
++            self.quant_method = method
++
++    return Projection()
++
++
++def _fp8_projection_reference(layer, x):
++    scales = layer.weight_scale_inv.double()
++    weight = layer.weight.double() * scales.repeat_interleave(128, dim=0)[
++        : layer.weight.shape[0]
++    ].repeat_interleave(128, dim=1)
++    return (x.double() @ weight.T).bfloat16()
++
++
++@pytest.mark.parametrize(
++    "case",
++    [
++        "eligible",
++        "unlisted_shape",
++        "sm90",
++        "sm100",
++        "sm107",
++        "sm120",
++        "deterministic",
++        "block32",
++        "bad_scales",
++        "explicit_backend",
++        "kill_switch",
++    ],
++)
++def test_fp8_small_m_eligible(fp8_projection, monkeypatch, case):
++    from types import SimpleNamespace
++
++    from sglang.kernels.ops.gemm import fused_a_gemm as dispatch
++    from sglang.srt import runtime_context
++    from sglang.srt.environ import envs
++    from sglang.srt.layers.quantization import fp8_utils
++
++    block_size = [128, 128]
++    if case == "unlisted_shape":
++        monkeypatch.setattr(dispatch, "_FP8_SMALL_M_SHAPES", frozenset())
++    elif case in ("sm90", "sm100", "sm107", "sm120"):
++        monkeypatch.setattr(dispatch, "_DEVICE_SM", int(case[2:]))
++    elif case == "deterministic":
++        monkeypatch.setattr(
++            runtime_context,
++            "get_exec",
++            lambda: SimpleNamespace(
++                deterministic=SimpleNamespace(enable_deterministic_inference=True)
++            ),
++        )
++    elif case == "block32":
++        block_size = [1, 32]
++    elif case == "bad_scales":
++        fp8_projection.weight_scale_inv = torch.nn.Parameter(
++            torch.ones((2, 4), device="cuda"), requires_grad=False
++        )
++    elif case == "explicit_backend":
++        monkeypatch.setattr(
++            fp8_utils,
++            "get_fp8_gemm_runner_backend",
++            lambda: fp8_utils.Fp8GemmRunnerBackend.DEEP_GEMM,
++        )
++    with envs.SGLANG_ENABLE_FP8_SMALL_M_W8A16.override(case != "kill_switch"):
++        eligible = dispatch.fp8_small_m_eligible(
++            layer=fp8_projection, weight_block_size=block_size
++        )
++    assert eligible == (case in ("eligible", "sm100", "sm107"))
++
++
++@pytest.mark.parametrize("case", ["too_many_rows", "strided", "fp16"])
++def test_fp8_small_m_linear_declines(fp8_projection, case):
++    from sglang.kernels.ops.gemm.fused_a_gemm import fp8_small_m_linear
++
++    x = torch.randn(
++        (17 if case == "too_many_rows" else 3, 640),
++        device="cuda",
++        dtype=torch.float16 if case == "fp16" else torch.bfloat16,
++    )
++    if case == "strided":
++        x = x.T.contiguous().T
++    assert fp8_small_m_linear(fp8_projection, x) is None
++
++
++@pytest.mark.usefixtures("cuda_sm10x")
++def test_fp8_small_m_apply_after_weight_loading(fp8_projection):
++    method = fp8_projection.quant_method
++    method.process_weights_after_loading_block_quant(fp8_projection)
++    assert fp8_projection.small_m_w8a16
++    x = torch.randn((3, 640), device="cuda", dtype=torch.bfloat16)
++    torch.testing.assert_close(
++        method.apply(fp8_projection, x),
++        _fp8_projection_reference(fp8_projection, x),
++        rtol=1e-2,
++        atol=1e-3,
++    )
++    # The kernel has no bias epilogue, so a call with a bias keeps the W8A8 path.
++    w8a8_out = object()
++    method.w8a8_block_fp8_linear = lambda **kw: w8a8_out
++    bias = torch.ones(144, device="cuda")
++    assert method.apply(fp8_projection, x, bias=bias) is w8a8_out
++
++
++@pytest.mark.usefixtures("cuda_sm10x")
++def test_fp8_small_m_flag_is_per_layer(fp8_projection):
++    """Loading a bias-less module that shares the quant method (the DCP q_b_proj
++    replica) must not raise or change the original layer's flag."""
++    method = fp8_projection.quant_method
++    method.process_weights_after_loading_block_quant(fp8_projection)
++    _, weight, scales, _ = _fp8_case(1, 288, 640, "fp32")
++    replica = torch.nn.Module()
++    replica.weight = torch.nn.Parameter(weight, requires_grad=False)
++    replica.weight_scale_inv = torch.nn.Parameter(scales, requires_grad=False)
++    method.process_weights_after_loading_block_quant(replica)
++    assert fp8_projection.small_m_w8a16 and not replica.small_m_w8a16
++
++
+ if __name__ == "__main__":
+     sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/unit/kernels/test_kernels_namespace.py b/test/registered/unit/kernels/test_kernels_namespace.py
+index a605d3669057..d9af3263ca37 100644
+--- a/test/registered/unit/kernels/test_kernels_namespace.py
++++ b/test/registered/unit/kernels/test_kernels_namespace.py
+@@ -304,6 +304,25 @@ def test_reclassified_public_entry_points_are_inventoried():
+             assert f"sglang.kernels.ops.{module}:{node.name}" in targets
+ 
+ 
++@pytest.mark.parametrize(
++    "sm, expected",
++    [
++        ((9, 0), False),
++        ((10, 0), True),
++        ((10, 3), True),
++        ((10, 7), True),
++        ((12, 0), False),
++    ],
++)
++def test_fp8_fused_a_gemm_registered_architecture_boundaries(sm, expected):
++    spec = K.registry.get_backend("gemm.dsv3_fused_a_gemm_fp8", KernelBackend.JIT)
++    platform = PlatformInfo(
++        device_type="cuda", cuda_arch_major=sm[0], cuda_arch_minor=sm[1]
++    )
++    assert K.capabilities_satisfied(spec.capabilities, platform) is expected
++    assert not K.capabilities_satisfied(spec.capabilities, _CPU)
++
++
+ def test_convrot_int8_specs_match_wrapper_capabilities():
+     """The gemm group cannot import the wrapper, so this pins its three registry
+     entries to the wrapper's SUPPORTED_CAPABILITIES table."""

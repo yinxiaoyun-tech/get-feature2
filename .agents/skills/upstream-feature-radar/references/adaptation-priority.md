@@ -4,10 +4,12 @@
 
 ## 候选资格
 
-1. 类别仅限新增特性 `feature` 和特性优化 `performance`。
-2. 核对 diff 的主次分类和完整实现。涉及新增或修改算子、kernel 特化或分块调优，或在 Ascend 落地必须新增/修改算子时，整条 PR 排除。仅调用已有算子、透传参数或调整框架调度可参与。若算子改动未体现在既有分类中，用 `review.operator_change` 写明 `reason` 和 `evidence`。
-3. `applicable_models` 中至少一项属于 DeepSeek、Qwen、GLM、Kimi、MiniMax、Step 系列，或为「通用」。按标准化系列名匹配，Step 系列的 StepFun 模型使用 `Step / 具体型号`。共享实现是否通用按实际路径判断，框架侧分类和上游测试模型都不能替代适用范围证据。仅有范围外型号且无未知范围时排除。未命中系列或通用，且范围含「待确认」时待复核。
-4. 上游改动可在 NPU 路径执行或可跨设备运行时，目标基线已有等价能力与仅随配套 vLLM 升版即可取得完整能力均可判为「无需适配」。升版场景须确认无需修改 vLLM-Ascend 源码、单独补丁或补齐运行时依赖。「无法适配（原实现）」从排序中排除，Ascend 的独立等价路径记在技术评估里。适配难度待复核时暂缓评分。评分复查如发现原难度未覆盖完整落地成本，在 `review.difficulty` 保存复核后的 `grade`、`reason` 和 `evidence`。原修改的 NPU 兼容性有新证据时，先更新 `adaptation.grade`，再重算评分。
+1. 追踪状态为「已覆盖」时，将 PR 标为 `excluded`。重算时清除其旧适配优先级分数和排名，保留评分证据与独立的性能提升评分。
+2. 类别仅限新增特性 `feature` 和特性优化 `performance`。
+3. 核对 diff 的主次分类和完整实现。涉及新增或修改算子、kernel 特化或分块调优，或在 Ascend 落地必须新增/修改算子时，整条 PR 排除。仅调用已有算子、透传参数或调整框架调度可参与。若算子改动未体现在既有分类中，用 `review.operator_change` 写明 `reason` 和 `evidence`。
+4. `applicable_models` 中至少一项属于 DeepSeek、Qwen、GLM、Kimi、MiniMax、Step 系列，或为「通用」。按标准化系列名匹配，Step 系列的 StepFun 模型使用 `Step / 具体型号`。共享实现是否通用按实际路径判断，框架侧分类和上游测试模型都不能替代适用范围证据。仅有范围外型号且无未知范围时排除。未命中系列或通用，且范围含「待确认」时待复核。
+5. 上游改动可在 NPU 路径执行或可跨设备运行时，目标基线已有等价能力与仅随配套 vLLM 升版即可取得完整能力均可判为「无需适配」。升版场景须确认无需修改 vLLM-Ascend 源码、单独补丁或补齐运行时依赖。「无法适配（原实现）」从排序中排除，Ascend 的独立等价路径记在技术评估里。适配难度待复核时暂缓评分。评分复查如发现原难度未覆盖完整落地成本，在 `review.difficulty` 保存复核后的 `grade`、`reason` 和 `evidence`。原修改的 NPU 兼容性有新证据时，先更新 `adaptation.grade`，再重算评分。
+6. 性能收益以 `review.performance.grade` 为准，未填写复核时读取 `performance.grade`。有上游正收益的候选须完成 Ascend 适用性复核后才计分。评为「无直接收益」或「负收益」时标为 `excluded`。通过其他资格筛选且性能收益评为「待验证」或「收益混合」的 PR 继续待评估，优先级记为 `pending`，保留现有追踪状态。只有 Ascend 侧评为「高收益」「中收益」或「低收益」且符合前述条件的候选参与计分和排名。保留独立的性能提升评分。
 
 ## 分数与排名
 
@@ -16,7 +18,7 @@
 | 评分项 | 权重 | 分值 | 证据要求 |
 | --- | ---: | --- | --- |
 | 适配难度 | 0.60 | 无需适配 10，低 7，中 4，高 1 | 有难度复核时使用 `review.difficulty.grade`。`adaptation.grade` 为「无法适配（原实现）」时直接按该结论排除。 |
-| 性能收益 | 0.25 | 高 10，中 6，低 3，混合、负收益、无直接收益及待验证 0 | 阈值沿用 [性能收益分级](performance-assessment.md)。按 Ascend 基线核对收益机制和对照。目标实测优先，能够映射到目标相同瓶颈的有效上游对照可作为预估，注明指标、平台及适用条件。目标基线已覆盖对应优化时无新增收益，设备专属数字和未证实的同类机制计 0。 |
+| 性能收益 | 0.25 | 高 10，中 6，低 3 | 阈值沿用 [性能收益分级](performance-assessment.md)。按 Ascend 基线核对收益机制和对照。优先使用目标实测，能映射到目标相同瓶颈的有效上游对照可作为预估，注明指标、平台和适用条件。 |
 | 模型验证规模 | 0.15 | 0～10 | 按下表为受影响路径的真实模型验证计分。 |
 
 ### 模型验证规模
@@ -48,7 +50,7 @@
 
 ## 数据与执行
 
-- `adaptation_priority_schema` 由脚本写入，版本为 4，包含范围、`max_score`、`weights`、`small_model_validation_tiers`、其他分值与状态计数。
+- `adaptation_priority_schema` 由脚本写入，版本为 4，包含范围、`excluded_statuses`、`excluded_performance_grades`、`pending_performance_grades`、`max_score`、`weights`、`small_model_validation_tiers`、其他分值与状态计数。
 - 每条 `adaptation_priority` 含 `state` 和 `reason`。`eligible` 有 `difficulty_grade`、`performance_grade`、三项 10 分制原始 `points`、加权 `score` 和 `rank`。`pending` 和 `excluded` 无分数或排名。
 - 在 `adaptation_priority.review` 写入评分证据。`small_model_validation` 字段含 `model`、`total_parameters_b`、`result` 和 `evidence`，旧版既有记录可直接重算。已有上游正收益的候选必须填 `performance`，其中 `grade`、`reason` 和 `evidence` 说明该收益对 Ascend 的可用性。其他候选如有额外性能证据也可填写。`evidence` 使用输出契约的 `label` 和 HTTPS `url` 格式。
-- 填完证据后运行 `python <skill>/scripts/score_priorities.py reports/YYYY-MM-DD/analysis.json`。脚本同时写入 [性能提升评分](performance-assessment.md#性能提升评分)，并按整日报告重算适配资格、适配优先级评分和适配排名。两项评分分别排序，适配优先级的性能加分仍按目标 Ascend 基线可取得的增量登记。复跑保留已有 `review` 和性能证据。
+- 填完证据后运行 `python <skill>/scripts/score_priorities.py reports/YYYY-MM-DD/analysis.json`。PR 转入或退出「已覆盖」时，重新运行脚本更新整份报告的资格、分数和排名。脚本同时写入 [性能提升评分](performance-assessment.md#性能提升评分)。两项评分分别排序，适配优先级的性能加分仍按目标 Ascend 基线可取得的增量登记。复跑保留已有 `review` 和性能证据。

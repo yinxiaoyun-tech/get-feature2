@@ -1,0 +1,3384 @@
+diff --git a/python/sglang/kernels/jit/csrc/gemm/lmhead_mma.cuh b/python/sglang/kernels/jit/csrc/gemm/lmhead_mma.cuh
+new file mode 100644
+index 000000000000..d3ddd17671a8
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/gemm/lmhead_mma.cuh
+@@ -0,0 +1,312 @@
++// lm_head shard GEMM for few rows of x, mma.sync: out[n, w] = bf16(sum_k x[n, k] * W[w, k]), weight far larger than
++// L2. FlashInfer's warp-split-K structure (flashinfer/gemm/kernels/dense_bf16_gemm_warp_splitk.py):
++//
++// - One CTA per BLOCK_M = 16 weight rows, for all N <= BLOCK_N (8 / 16) rows of x over the whole K, several CTAs per
++//   SM: the block scheduler balances the SMs, and no tile needs a cross-CTA reduction.
++// - Warps: 2 weight loaders (cp.async 16 B per lane, L2 evict_first; a warp instruction covers 512 B of one row),
++//   4 MMA warps, BLOCK_N / 8 x loaders (plain cp.async; the only warps that wait for the PDL primary).
++// - Ring of kNumStages stages of BLOCK_K k: the loaders' cp.async complete on the stage's full barrier
++//   (`.noinc` arrive per loader thread); the MMA warps split each stage's k range in four, load all their fragments
++//   of the stage (ldmatrix), issue the MMAs, then release the stage (empty barrier, one arrive per warp).
++//   cp.async and ldmatrix are both generic-proxy accesses, so the release orders the reads before the refill.
++// - Epilogue: the four warps' fp32 partials are summed through shared memory in a fixed order (deterministic).
++#pragma once
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/runtime.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <sgl_kernel/ptx/async.cuh>
++#include <sgl_kernel/ptx/barrier.cuh>
++#include <sgl_kernel/ptx/mma.cuh>
++
++#include <dlpack/dlpack.h>
++#include <tvm/ffi/container/tensor.h>
++
++#include <cstdint>
++#include <optional>
++
++namespace sglang {
++
++namespace device::lmhead_mma {
++
++// mma.sync m16n8k16: M = weight rows, N = rows of x.
++inline constexpr uint32_t MMA_M = 16;
++inline constexpr uint32_t MMA_N = 8;
++inline constexpr uint32_t MMA_K = 16;
++inline constexpr uint32_t BLOCK_M = 16;   // weight rows per CTA
++inline constexpr uint32_t BLOCK_K = 256;  // k per stage: 512 B per row, one row per loader warp instruction
++inline constexpr uint32_t kNumWLoadWarps = 2;
++inline constexpr uint32_t kNumMMAWarps = 4;
++
++enum Role { WARP_W_LOAD_START = 0, WARP_MMA_START = 2, WARP_X_LOAD_START = 6 };
++static_assert(WARP_MMA_START - WARP_W_LOAD_START == kNumWLoadWarps);
++static_assert(WARP_X_LOAD_START - WARP_MMA_START == kNumMMAWarps);
++
++enum NamedBarrier { BAR_EPI = 1 };
++
++template <uint32_t BLOCK_N, uint32_t kNumStages, uint32_t SHAPE_K>
++struct MMATrait {
++  static_assert((BLOCK_N == 8 || BLOCK_N == 16) && SHAPE_K % BLOCK_K == 0);
++  static constexpr uint32_t kNumXLoadWarps = BLOCK_N / 8;
++  static constexpr uint32_t kNumThreads = (WARP_X_LOAD_START + kNumXLoadWarps) * 32;
++  static constexpr uint32_t kChunksPerRow = BLOCK_K / 8;  // 16 B chunks
++  static constexpr uint32_t kWStageBytes = BLOCK_M * BLOCK_K * 2;
++  static constexpr uint32_t kXStageBytes = BLOCK_N * BLOCK_K * 2;
++  static constexpr uint32_t kWCopies = BLOCK_M * kChunksPerRow / (kNumWLoadWarps * 32);
++  static constexpr uint32_t kXCopies = BLOCK_N * kChunksPerRow / (kNumXLoadWarps * 32);
++  static constexpr uint32_t kNumKBlocks = SHAPE_K / BLOCK_K;
++  static constexpr uint32_t kSteps = BLOCK_K / (MMA_K * kNumMMAWarps);  // MMA_K steps per warp and stage
++  static constexpr uint32_t kMIters = BLOCK_M / MMA_M;
++  static constexpr uint32_t kNIters = BLOCK_N / MMA_N;
++  static constexpr uint32_t kRedPitch = BLOCK_M + 4;  // padded against bank conflicts
++  static_assert(kWCopies * kNumWLoadWarps * 32 == BLOCK_M * kChunksPerRow);
++  static_assert(kXCopies * kNumXLoadWarps * 32 == BLOCK_N * kChunksPerRow);
++  static_assert(kSteps % 2 == 0 && kNumStages <= kNumKBlocks);
++};
++
++// Tiles are rows of BLOCK_K bf16; 16 B chunk c of row r sits at chunk c ^ (r % 8), so the 8 rows of an ldmatrix matrix
++// hit distinct banks. The launcher's byte count and the Python occupancy model both use sizeof(MMASmem).
++template <uint32_t BLOCK_N, uint32_t kNumStages, uint32_t SHAPE_K>
++struct MMASmem {
++  using Trait = MMATrait<BLOCK_N, kNumStages, SHAPE_K>;
++  uint8_t w[kNumStages][Trait::kWStageBytes];
++  uint8_t x[kNumStages][Trait::kXStageBytes];
++  float red[kNumMMAWarps][BLOCK_N][Trait::kRedPitch];  // each MMA warp's fp32 partials, [token][weight row]
++  uint64_t full_bar[kNumStages];
++  uint64_t empty_bar[kNumStages];
++};
++
++// Byte offset of 16 B chunk `chunk` of row `row` in a swizzled tile.
++SGL_DEVICE uint32_t tile_off(uint32_t row, uint32_t chunk) {
++  return row * (BLOCK_K * 2) + ((chunk ^ (row % 8)) << 4);
++}
++
++template <uint32_t BLOCK_N, uint32_t kNumStages, uint32_t SHAPE_K, bool kUsePDL>
++__global__ __launch_bounds__(MMATrait<BLOCK_N, kNumStages, SHAPE_K>::kNumThreads) void lmhead_mma_kernel(
++    const bf16_t* __restrict__ x,
++    const bf16_t* __restrict__ w,
++    bf16_t* __restrict__ out,
++    const uint32_t n_rows,
++    const uint32_t ld_out) {
++  using Trait = MMATrait<BLOCK_N, kNumStages, SHAPE_K>;
++  using Smem = MMASmem<BLOCK_N, kNumStages, SHAPE_K>;
++  extern __shared__ __align__(1024) uint8_t smem_raw[];
++  auto& smem = *reinterpret_cast<Smem*>(smem_raw);
++
++  const auto warp_id = warp::reduce_max(threadIdx.x / 32);
++  const auto lane_id = threadIdx.x % 32;
++  const auto row0 = blockIdx.x * BLOCK_M;
++  const auto w_tile = w + static_cast<int64_t>(row0) * SHAPE_K;
++
++  // Weight loader thread t: chunk t + 64 i of the stage's tile.
++  const auto load_w = [&](uint32_t kb, std::optional<uint64_t> policy) {
++#pragma unroll
++    for (uint32_t i = 0; i < Trait::kWCopies; ++i) {
++      const auto q = threadIdx.x - WARP_W_LOAD_START * 32 + i * kNumWLoadWarps * 32;
++      const auto r = q / Trait::kChunksPerRow, c = q % Trait::kChunksPerRow;
++      const auto src = w_tile + r * SHAPE_K + kb * BLOCK_K + c * 8;
++      const auto dst = smem.w[kb % kNumStages] + tile_off(r, c);
++      if (policy.has_value()) {
++        ptx::cp_async_16B_hint(dst, src, *policy);
++      } else {
++        ptx::cp_async_16B(dst, src);
++      }
++    }
++  };
++
++  if (warp_id < WARP_MMA_START) {
++    // Stage 0 waits on no barrier: issue it before the init so its latency overlaps the setup. Without the
++    // evict_first hint: measured 0.6-0.9 us faster than with it (GB300, TP8 / TP16 N <= 16; cause not known).
++    load_w(0, std::nullopt);
++  } else if (warp_id == WARP_MMA_START) {
++    if (lane_id < kNumStages) {
++      ptx::mbar_init(&smem.full_bar[lane_id], (kNumWLoadWarps + Trait::kNumXLoadWarps) * 32);
++      ptx::mbar_init(&smem.empty_bar[lane_id], kNumMMAWarps);
++    }
++    ptx::fence_barrier_init();
++  }
++  __syncthreads();
++
++  if (warp_id < WARP_MMA_START) {
++    // The weight is read once: evict_first keeps it from displacing x, which every CTA re-reads from L2.
++    const auto policy = ptx::createpolicy_evict_first();
++    ptx::cp_async_mbarrier_arrive_noinc(&smem.full_bar[0]);
++#pragma unroll 1
++    for (uint32_t kb = 1; kb < Trait::kNumKBlocks; ++kb) {
++      const auto stage = kb % kNumStages;
++      if (kb >= kNumStages) ptx::mbar_wait_parity(&smem.empty_bar[stage], (kb / kNumStages - 1) & 1);
++      load_w(kb, policy);
++      ptx::cp_async_mbarrier_arrive_noinc(&smem.full_bar[stage]);
++    }
++    // Every weight load of this CTA is issued: let the dependent kernel launch (its griddepcontrol.wait still waits
++    // for this grid to complete). Independent of kUsePDL, which only decides whether the x loads wait on the primary.
++    PDLTriggerSecondary<true>();
++  } else if (warp_id < WARP_X_LOAD_START) {
++    const auto mma_warp = warp_id - WARP_MMA_START;
++    const auto chunk0 = mma_warp * Trait::kSteps * 2;  // this warp's first 16 B chunk of each tile row
++    // Per-lane ldmatrix offsets within a stage's tile.
++    uint32_t a_off[Trait::kMIters][Trait::kSteps], b_off[Trait::kNIters][Trait::kSteps / 2];
++#pragma unroll
++    for (uint32_t m = 0; m < Trait::kMIters; ++m) {
++#pragma unroll
++      for (uint32_t s = 0; s < Trait::kSteps; ++s) {
++        a_off[m][s] = tile_off(m * MMA_M + lane_id % 16, chunk0 + 2 * s + lane_id / 16);
++      }
++    }
++#pragma unroll
++    for (uint32_t n = 0; n < Trait::kNIters; ++n) {
++#pragma unroll
++      for (uint32_t p = 0; p < Trait::kSteps / 2; ++p) {
++        b_off[n][p] = tile_off(n * MMA_N + lane_id % 8, chunk0 + 4 * p + lane_id / 8);
++      }
++    }
++    float acc[Trait::kMIters][Trait::kNIters][4] = {};
++    const auto smem_w = ptx::to_shared(smem.w[0]);
++    const auto smem_x = ptx::to_shared(smem.x[0]);
++#pragma unroll
++    for (uint32_t kb = 0; kb < Trait::kNumKBlocks; ++kb) {
++      const auto stage = kb % kNumStages;
++      ptx::mbar_wait_parity(&smem.full_bar[stage], (kb / kNumStages) & 1);
++      // Every fragment of the stage is loaded before the first MMA.
++      AlignedVector<bf16x2_t, 4> a[Trait::kMIters][Trait::kSteps], b[Trait::kNIters][Trait::kSteps / 2];
++#pragma unroll
++      for (uint32_t m = 0; m < Trait::kMIters; ++m) {
++#pragma unroll
++        for (uint32_t s = 0; s < Trait::kSteps; ++s) {
++          ptx::ldmatrix_x4(smem_w + stage * Trait::kWStageBytes + a_off[m][s], a[m][s]);
++        }
++      }
++#pragma unroll
++      for (uint32_t n = 0; n < Trait::kNIters; ++n) {
++#pragma unroll
++        for (uint32_t p = 0; p < Trait::kSteps / 2; ++p) {
++          ptx::ldmatrix_x4(smem_x + stage * Trait::kXStageBytes + b_off[n][p], b[n][p]);
++        }
++      }
++#pragma unroll
++      for (uint32_t s = 0; s < Trait::kSteps; ++s) {
++#pragma unroll
++        for (uint32_t n = 0; n < Trait::kNIters; ++n) {
++          // One ldmatrix_x4 holds the B fragments of two MMA_K steps.
++          AlignedVector<bf16x2_t, 2> bs;
++          bs[0] = b[n][s / 2][2 * (s % 2)];
++          bs[1] = b[n][s / 2][2 * (s % 2) + 1];
++#pragma unroll
++          for (uint32_t m = 0; m < Trait::kMIters; ++m) {
++            ptx::mma_m16n8k16_bf16(acc[m][n], a[m][s], bs);
++          }
++        }
++      }
++      if (kb + kNumStages < Trait::kNumKBlocks && warp::elect_one_lane()) ptx::mbar_arrive(&smem.empty_bar[stage]);
++    }
++
++    // acc[m][n][j]: weight row m * MMA_M + lane_id / 4 (+ 8 for j >= 2), x row n * MMA_N + 2 (lane_id % 4) (+ 1 for
++    // odd j).
++#pragma unroll
++    for (uint32_t m = 0; m < Trait::kMIters; ++m) {
++#pragma unroll
++      for (uint32_t n = 0; n < Trait::kNIters; ++n) {
++        const auto r = m * MMA_M + lane_id / 4, t = n * MMA_N + 2 * (lane_id % 4);
++        smem.red[mma_warp][t][r] = acc[m][n][0];
++        smem.red[mma_warp][t + 1][r] = acc[m][n][1];
++        smem.red[mma_warp][t][r + 8] = acc[m][n][2];
++        smem.red[mma_warp][t + 1][r + 8] = acc[m][n][3];
++      }
++    }
++    ptx::bar_sync(BAR_EPI, kNumMMAWarps * 32);
++    // Thread i sums weight rows 2 (i % 8), +1 of x row i / 8 over the four warps.
++    const auto i = threadIdx.x - WARP_MMA_START * 32;
++    static_assert(BLOCK_M * BLOCK_N / 2 <= kNumMMAWarps * 32);
++    if (i < BLOCK_M * BLOCK_N / 2) {
++      const auto t = i / (BLOCK_M / 2), r = 2 * (i % (BLOCK_M / 2));
++      fp32x2_t sum = {0.0f, 0.0f};
++#pragma unroll
++      for (uint32_t j = 0; j < kNumMMAWarps; ++j) {
++        AlignedVector<float, 2> v;
++        v.load(&smem.red[j][t][r]);
++        sum.x += v[0];
++        sum.y += v[1];
++      }
++      if (t < n_rows) {
++        AlignedVector<bf16x2_t, 1> o;
++        o[0] = cast<bf16x2_t>(sum);
++        o.store(out + static_cast<int64_t>(t) * ld_out + row0 + r);
++      }
++    }
++  } else {
++    PDLWaitPrimary<kUsePDL>();
++    const auto t = threadIdx.x - WARP_X_LOAD_START * 32;
++#pragma unroll 1
++    for (uint32_t kb = 0; kb < Trait::kNumKBlocks; ++kb) {
++      const auto stage = kb % kNumStages;
++      if (kb >= kNumStages) ptx::mbar_wait_parity(&smem.empty_bar[stage], (kb / kNumStages - 1) & 1);
++#pragma unroll
++      for (uint32_t i = 0; i < Trait::kXCopies; ++i) {
++        const auto q = t + i * Trait::kNumXLoadWarps * 32;
++        const auto r = q / Trait::kChunksPerRow, c = q % Trait::kChunksPerRow;
++        // Rows past n_rows stay unloaded: they only feed output columns that are never stored.
++        if (r < n_rows) {
++          ptx::cp_async_16B(
++              smem.x[stage] + tile_off(r, c), x + static_cast<int64_t>(r) * SHAPE_K + kb * BLOCK_K + c * 8);
++        }
++      }
++      ptx::cp_async_mbarrier_arrive_noinc(&smem.full_bar[stage]);
++    }
++  }
++}
++
++}  // namespace device::lmhead_mma
++
++template <uint32_t BLOCK_N, uint32_t kNumStages, uint32_t SHAPE_K, bool kUsePDL>
++struct LMHeadMMAKernel {
++  static constexpr auto kernel = device::lmhead_mma::lmhead_mma_kernel<BLOCK_N, kNumStages, SHAPE_K, kUsePDL>;
++
++  static void run(tvm::ffi::TensorView x, tvm::ffi::TensorView w, tvm::ffi::TensorView out) {
++    using namespace host;
++    using namespace device::lmhead_mma;
++    using Trait = MMATrait<BLOCK_N, kNumStages, SHAPE_K>;
++    constexpr uint32_t kSmemBytes = sizeof(MMASmem<BLOCK_N, kNumStages, SHAPE_K>);
++    auto N = SymbolicSize{"num_rows"};
++    auto W = SymbolicSize{"out_features"};
++    auto device_ = SymbolicDevice{};
++    device_.set_options<kDLCUDA>();
++    TensorMatcher({N, SHAPE_K})  //
++        .with_dtype<bf16_t>()
++        .with_device(device_)
++        .ensure_alignment(16)
++        .verify(x);
++    TensorMatcher({W, SHAPE_K})  //
++        .with_dtype<bf16_t>()
++        .with_device(device_)
++        .ensure_alignment(16)
++        .verify(w);
++    TensorMatcher({N, W})  //
++        .with_dtype<bf16_t>()
++        .with_device(device_)
++        .ensure_alignment(4)
++        .verify(out);
++    const auto n = static_cast<uint32_t>(N.unwrap());
++    const auto w_rows = static_cast<uint32_t>(W.unwrap());
++    CHECK_HOST(w_rows % BLOCK_M == 0) << "out_features " << w_rows << " must be a multiple of " << BLOCK_M;
++    // One CTA covers every row of x, so each weight byte is read from HBM once.
++    CHECK_HOST(n <= BLOCK_N) << "num_rows " << n << " > " << BLOCK_N;
++    if (n == 0) return;
++    runtime::set_max_dynamic_smem_per_device<kernel>(device_.unwrap(), kSmemBytes);
++    LaunchKernel(w_rows / BLOCK_M, Trait::kNumThreads, device_.unwrap(), kSmemBytes)
++        .config({.use_pdl = kUsePDL})(
++            kernel,
++            static_cast<const bf16_t*>(x.data_ptr()),
++            static_cast<const bf16_t*>(w.data_ptr()),
++            static_cast<bf16_t*>(out.data_ptr()),
++            n,
++            w_rows);
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/jit/csrc/gemm/lmhead_umma.cuh b/python/sglang/kernels/jit/csrc/gemm/lmhead_umma.cuh
+new file mode 100644
+index 000000000000..1c66bdc2cf07
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/gemm/lmhead_umma.cuh
+@@ -0,0 +1,250 @@
++// lm_head shard GEMM, UMMA (tcgen05.mma), one wave: out[n, w] = bf16(sum_k x[n, k] * W[w, k]), N <= 128 rows of x,
++// weight far larger than L2. cuBLAS's structure for this shape on GB300, without its cluster multicast of x:
++//
++// - The weight is the UMMA N operand (B): a CTA's tile is BLOCK_N weight rows (a multiple of 8 / 16), chosen on the
++//   host so that ceil(W / BLOCK_N) tiles fill one wave (TP8 144 rows: 144 CTAs; TP16 72 rows: 146 CTAs). One whole
++//   tile (BLOCK_N rows x the full K) per CTA: no stream-K, no split-K, no tile loop.
++// - x is the UMMA M operand (A): BLOCK_M = 64 or 128 rows (rows >= N are zero-filled by TMA); the fp32 accumulator is
++//   BLOCK_N TMEM columns (lane = x row, column = weight row).
++// - Ring of kNumStages stages of BLOCK_K = 64 (one 128 B swizzle row): full barrier (TMA bytes), empty barrier (MMA
++//   commit); one commit to the accumulator barrier after the last stage.
++// - Epilogue: each thread holds one x row (M = 64, layout F: x row 16 q + i at TMEM lane 32 q + i): kChunk = 16 / 8
++//   consecutive weight rows per tcgen05.ld, packed to bf16 and stored contiguously in out[n, :] (32 / 16 B).
++#pragma once
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/runtime.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <sgl_kernel/ptx/async.cuh>
++#include <sgl_kernel/ptx/barrier.cuh>
++#include <sgl_kernel/ptx/tcgen05.cuh>
++
++#include <dlpack/dlpack.h>
++#include <tvm/ffi/container/tensor.h>
++
++#include <algorithm>
++#include <bit>
++#include <cstdint>
++#include <cuda.h>
++
++namespace sglang {
++
++namespace device::lmhead_umma {
++
++using tcgen05 = ptx::TCGen05<1>;
++
++inline constexpr uint32_t BLOCK_K = 64;  // k per stage: one 128 B swizzle row
++inline constexpr uint32_t UMMA_K = 16;
++
++// Epilogue warp w reads TMEM lane quadrant w % 4.
++enum Role { WARP_TMA = 0, WARP_MMA = 1, WARP_EPI_START = 2 };
++inline constexpr uint32_t kNumThreads = (WARP_EPI_START + 4) * 32;
++
++template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kNumStages>
++struct MMATrait {
++  static_assert((BLOCK_M == 64 || BLOCK_M == 128) && BLOCK_N % (BLOCK_M == 64 ? 8 : 16) == 0 && BLOCK_N <= 256);
++  static constexpr uint32_t kChunk = BLOCK_N % 16 == 0 ? 16 : 8;  // accumulator columns per tcgen05.ld and store
++  static constexpr uint32_t kWTileBytes = BLOCK_N * BLOCK_K * 2;
++  static constexpr uint32_t kXTileBytes = BLOCK_M * BLOCK_K * 2;
++  static constexpr uint32_t kTmemCols = std::max(32u, std::bit_ceil(BLOCK_N));
++  // SW128 K-major tiles start on 1024 B boundaries.
++  static_assert(kWTileBytes % 1024 == 0 && kXTileBytes % 1024 == 0);
++};
++
++template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kNumStages>
++struct MMASmem {
++  using Trait = MMATrait<BLOCK_M, BLOCK_N, kNumStages>;
++  uint8_t w[kNumStages][Trait::kWTileBytes];
++  uint8_t x[kNumStages][Trait::kXTileBytes];
++  uint64_t full_bar[kNumStages];
++  uint64_t empty_bar[kNumStages];
++  uint64_t acc_full;
++  uint32_t tmem_base;
++};
++
++template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kNumStages, bool kUsePDL>
++__global__ void __launch_bounds__(kNumThreads, 1) lmhead_umma_kernel(
++    const __grid_constant__ CUtensorMap map_w,
++    const __grid_constant__ CUtensorMap map_x,
++    bf16_t* __restrict__ out,
++    const uint32_t n_rows,
++    const uint32_t w_rows,
++    const uint32_t num_k_blocks) {
++  using Trait = MMATrait<BLOCK_M, BLOCK_N, kNumStages>;
++  using Smem = MMASmem<BLOCK_M, BLOCK_N, kNumStages>;
++  constexpr uint32_t kChunk = Trait::kChunk;
++  extern __shared__ __align__(1024) uint8_t smem_raw[];
++  auto& smem = *reinterpret_cast<Smem*>(smem_raw);
++
++  const auto warp_id = warp::reduce_max(threadIdx.x / 32);
++  const auto lane_id = threadIdx.x % 32;
++  const auto row0 = blockIdx.x * BLOCK_N;
++
++  if (warp_id == WARP_TMA) {
++    if (warp::elect_one_lane()) {
++      ptx::prefetch_tensormap(&map_w);
++      ptx::prefetch_tensormap(&map_x);
++      for (uint32_t s = 0; s < kNumStages; ++s) {
++        ptx::mbar_init(&smem.full_bar[s], 1);
++        ptx::mbar_init(&smem.empty_bar[s], 1);
++      }
++      ptx::mbar_init(&smem.acc_full, 1);
++      ptx::fence_barrier_init();
++    }
++  } else if (warp_id == WARP_MMA) {
++    tcgen05::alloc(&smem.tmem_base, Trait::kTmemCols);
++    tcgen05::fence_before_thread_sync();
++  }
++  __syncthreads();
++
++  if (warp_id == WARP_TMA) {
++    if (warp::elect_one_lane()) {
++      PDLWaitPrimary<kUsePDL>();
++      // The weight is read once: evict_first keeps it from displacing x, which every CTA re-reads from L2 (measured
++      // at TP8 N = 128: 47.4 vs 49.2 us without; no effect at N <= 32).
++      const auto policy = ptx::createpolicy_evict_first();
++      uint32_t stage = 0, phase = 0;
++      for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
++        ptx::mbar_wait_parity(&smem.empty_bar[stage], phase ^ 1);
++        ptx::mbar_arrive_expect_tx(&smem.full_bar[stage], Trait::kWTileBytes + Trait::kXTileBytes);
++        const auto k = static_cast<int32_t>(kb * BLOCK_K);
++        ptx::cp_async_bulk_tensor_2d_hint(
++            smem.w[stage], &map_w, k, static_cast<int32_t>(row0), &smem.full_bar[stage], policy);
++        ptx::cp_async_bulk_tensor_2d(smem.x[stage], &map_x, k, 0, &smem.full_bar[stage]);
++        if (++stage == kNumStages) {
++          stage = 0;
++          phase ^= 1;
++        }
++      }
++      // Every load of this CTA is issued: let the dependent kernel launch (its griddepcontrol.wait still waits for
++      // this grid to complete). Independent of kUsePDL, which only decides whether this kernel waits on its primary.
++      PDLTriggerSecondary<true>();
++    }
++  } else if (warp_id == WARP_MMA) {
++    tcgen05::fence_after_thread_sync();
++    const auto tmem_base = smem.tmem_base;
++    if (warp::elect_one_lane()) {
++      const auto idesc = tcgen05::make_instr_desc_bf16<BLOCK_M, BLOCK_N>().bits;
++      const auto desc_w = tcgen05::make_desc_kmajor_sw128(smem.w[0]);
++      const auto desc_x = tcgen05::make_desc_kmajor_sw128(smem.x[0]);
++      uint32_t stage = 0, phase = 0;
++      for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
++        ptx::mbar_wait_parity(&smem.full_bar[stage], phase);
++        tcgen05::fence_after_thread_sync();
++#pragma unroll
++        for (uint32_t k = 0; k < BLOCK_K / UMMA_K; ++k) {
++          const auto dw = desc_w.advance_bytes(stage * Trait::kWTileBytes + k * UMMA_K * 2);
++          const auto dx = desc_x.advance_bytes(stage * Trait::kXTileBytes + k * UMMA_K * 2);
++          tcgen05::mma_f16_ss(tmem_base, dx.bits, dw.bits, idesc, (kb | k) != 0 ? 1u : 0u);
++        }
++        tcgen05::commit(&smem.empty_bar[stage]);
++        if (++stage == kNumStages) {
++          stage = 0;
++          phase ^= 1;
++        }
++      }
++      tcgen05::commit(&smem.acc_full);
++    }
++  } else {
++    // Thread = one x row (TMEM lane), kChunk weight rows per load.
++    constexpr uint32_t kQuadRows = BLOCK_M / 4;
++    const auto quad = warp_id % 4;
++    if (quad * kQuadRows < n_rows) {  // warp-uniform: some row of this warp exists
++      ptx::mbar_wait_parity(&smem.acc_full, 0);
++      tcgen05::fence_after_thread_sync();
++      float acc[BLOCK_N];
++#pragma unroll
++      for (uint32_t c = 0; c < BLOCK_N / kChunk; ++c) {
++        tcgen05::ld_32x32b<kChunk>(smem.tmem_base + ((quad * 32) << 16) + c * kChunk, acc + c * kChunk);
++      }
++      // The stores' register dependency waits for the loads; no tcgen05.wait::ld needed for that.
++      const auto n = quad * kQuadRows + lane_id;
++      if (lane_id < kQuadRows && n < n_rows) {
++        const auto dst = out + static_cast<int64_t>(n) * w_rows + row0;
++#pragma unroll
++        for (uint32_t c = 0; c < BLOCK_N / kChunk; ++c) {
++          AlignedVector<bf16x2_t, kChunk / 2> v;
++#pragma unroll
++          for (uint32_t i = 0; i < kChunk / 2; ++i) {
++            v[i] = cast<bf16x2_t>(fp32x2_t{acc[c * kChunk + 2 * i], acc[c * kChunk + 2 * i + 1]});
++          }
++          if (row0 + c * kChunk < w_rows) v.store(dst + c * kChunk);
++        }
++      }
++      // Every TMEM read completes before the barrier after which the MMA warp deallocates.
++      tcgen05::wait_ld();
++      tcgen05::fence_before_thread_sync();
++    }
++  }
++
++  __syncthreads();
++  if (warp_id == WARP_MMA) {
++    tcgen05::fence_after_thread_sync();
++    tcgen05::dealloc(smem.tmem_base, Trait::kTmemCols);
++  }
++}
++
++}  // namespace device::lmhead_umma
++
++template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kNumStages, bool kUsePDL>
++struct LMHeadUMMAKernel {
++  static constexpr auto kernel = device::lmhead_umma::lmhead_umma_kernel<BLOCK_M, BLOCK_N, kNumStages, kUsePDL>;
++
++  static void run(tvm::ffi::TensorView x, tvm::ffi::TensorView w, tvm::ffi::TensorView out) {
++    using namespace host;
++    using namespace device::lmhead_umma;
++    using Trait = MMATrait<BLOCK_M, BLOCK_N, kNumStages>;
++    constexpr uint32_t kSmemBytes = sizeof(MMASmem<BLOCK_M, BLOCK_N, kNumStages>);
++    auto N = SymbolicSize{"num_rows"};
++    auto K = SymbolicSize{"hidden"};
++    auto W = SymbolicSize{"out_features"};
++    auto device_ = SymbolicDevice{};
++    device_.set_options<kDLCUDA>();
++    TensorMatcher({N, K})  //
++        .with_dtype<bf16_t>()
++        .with_device(device_)
++        .ensure_alignment(16)
++        .verify(x);
++    TensorMatcher({W, K})  //
++        .with_dtype<bf16_t>()
++        .with_device(device_)
++        .ensure_alignment(16)
++        .verify(w);
++    TensorMatcher({N, W})  //
++        .with_dtype<bf16_t>()
++        .with_device(device_)
++        .ensure_alignment(16)
++        .verify(out);
++    const auto n = static_cast<uint32_t>(N.unwrap());
++    const auto k = static_cast<uint64_t>(K.unwrap());
++    const auto w_rows = static_cast<uint32_t>(W.unwrap());
++    CHECK_HOST(n <= BLOCK_M) << "num_rows " << n << " > " << BLOCK_M;
++    CHECK_HOST(k % BLOCK_K == 0 && w_rows % Trait::kChunk == 0)
++        << "hidden " << k << " % " << BLOCK_K << ", out_features " << w_rows << " % " << Trait::kChunk;
++    if (n == 0) return;
++    // K-major bf16 rows, a box of BLOCK_K k x `box_rows` rows, 128 B swizzle.
++    const auto make_map = [k](const void* base, uint64_t rows, uint32_t box_rows) {
++      return tma::make_map(
++          base,
++          CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
++          {k, rows},
++          {k * sizeof(bf16_t)},
++          {BLOCK_K, box_rows},
++          {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
++    };
++    const auto map_w = make_map(w.data_ptr(), w_rows, BLOCK_N);
++    const auto map_x = make_map(x.data_ptr(), n, BLOCK_M);
++    runtime::set_max_dynamic_smem_per_device<kernel>(device_.unwrap(), kSmemBytes);
++    LaunchKernel(div_ceil(w_rows, BLOCK_N), kNumThreads, device_.unwrap(), kSmemBytes)
++        .config({.use_pdl = kUsePDL})(
++            kernel, map_w, map_x, static_cast<bf16_t*>(out.data_ptr()), n, w_rows, static_cast<uint32_t>(k / BLOCK_K));
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/jit/csrc/speculative/dflash_local_topk.cuh b/python/sglang/kernels/jit/csrc/speculative/dflash_local_topk.cuh
+new file mode 100644
+index 000000000000..8bd59e3c40b2
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/speculative/dflash_local_topk.cuh
+@@ -0,0 +1,444 @@
++// DFlash2 K1 (local_topk): the top-K of each logits row [N, W] bf16 (one TP rank's shard), sorted (value desc,
++// position asc), as packed words (order16(value) << 16 | position + 1; -0.0 counts as +0.0). One CTA per row: a
++// threshold T from the lanes' maxima (at least K elements are >= T), the elements >= T compacted as distinct keys,
++// each key's rank = the number of larger keys. Rows with more candidates than the cap (heavy ties) are recomputed by
++// an exact radix select.
++//
++// Publish: the producer half of a push plane round (communicator.cuh). Rank r stores row n's words at [n * K, n * K +
++// K) of slot (phase, src = r) in every rank's workspace with one multicast store. K2 is the consumer that polls,
++// refills the zeros and commits the phase. The position is stored + 1, so no word is 0 (the empty
++// marker).
++
++#pragma once
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/algorithm.cuh>
++#include <sgl_kernel/runtime.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <sgl_kernel/distributed/communicator.cuh>
++
++#include <dlpack/dlpack.h>
++#include <tvm/ffi/container/tensor.h>
++
++#include <cstdint>
++
++namespace sglang {
++
++namespace device::dflash_local_topk {
++
++namespace ptx {
++
++using namespace device::ptx;
++
++// count + the number of the four words of v that are <= key (the carry of key - v_j).
++SGL_DEVICE uint32_t count_le4(uint32_t count, uint32_t key, uint4 v) {
++  [[maybe_unused]] uint32_t t;  // the borrow-out scratch of each sub.cc
++  asm("sub.cc.u32 %1, %2, %3;\n\t"
++      "addc.cc.u32 %0, %0, 0;\n\t"
++      "sub.cc.u32 %1, %2, %4;\n\t"
++      "addc.cc.u32 %0, %0, 0;\n\t"
++      "sub.cc.u32 %1, %2, %5;\n\t"
++      "addc.cc.u32 %0, %0, 0;\n\t"
++      "sub.cc.u32 %1, %2, %6;\n\t"
++      "addc.u32 %0, %0, 0;"
++      : "+r"(count), "=&r"(t)
++      : "r"(key), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
++  return count;
++}
++
++}  // namespace ptx
++
++// The raw bits of a bf16 pair (__nv_bfloat162 is not trivially copyable, so no std::bit_cast).
++SGL_DEVICE uint32_t bits32(bf16x2_t x) {
++  return reinterpret_cast<const uint32_t&>(x);
++}
++
++// bf16 bits -> u16 key, larger value -> larger key; -0.0 maps to +0.0's key.
++SGL_DEVICE uint32_t order16(uint32_t bits) {
++  bits = bits == 0x8000u ? 0u : bits;
++  return bits ^ ((bits & 0x8000u) ? 0xFFFFu : 0x8000u);
++}
++
++SGL_DEVICE uint32_t unorder16(uint32_t key) {
++  return key ^ ((key & 0x8000u) ? 0x8000u : 0xFFFFu);
++}
++
++// u32 key of an element: value first, then the lower position. Never 0 (the low half is 0xFFFF - pos > 0).
++SGL_DEVICE uint32_t element_key(uint32_t bits, uint32_t pos) {
++  return order16(bits) << 16 | (0xFFFFu - pos);
++}
++
++// Published word of an element key: the value key stays, the low half becomes position + 1 (never 0).
++SGL_DEVICE uint32_t key_to_word(uint32_t key) {
++  return (key & 0xFFFF0000u) | (0x10000u - (key & 0xFFFFu));
++}
++
++struct LocalTopKParams {
++  const bf16_t* __restrict__ logits;  // [N, W], row stride logits_stride
++  int64_t logits_stride;
++  // Multicast VA of slot (phase 0, src = this rank): rows of [N][K] u32 words; phase 1 is phase_stride bytes on.
++  uint8_t* publish_mc;
++  const distributed::EpochCounter* counter;  // the plane's phase
++  uint32_t phase_stride;                     // world_size * slot_bytes
++};
++
++// K1 shapes: a row of kWidth elements is kNumWarps warps x 32 lanes x kNumVecs 32 B vectors; per warp slice the
++// vectors are laid out [v][lane][16] (a coalesced 1 KB per vector index). Vector v of a lane is chunks 2v and 2v + 1
++// (16 B, 8 elements each): chunk c starts at lane * 16 + (c / 2) * 512 + (c % 2) * 8 of the warp slice.
++template <uint32_t K, uint32_t kWidth>
++struct LocalTopKShape {
++  static constexpr uint32_t kNumVecs = 2;  // per lane
++  static constexpr uint32_t kNumChunks = 2 * kNumVecs;
++  static constexpr uint32_t kElemsPerWarp = 32 * 16 * kNumVecs;
++  static_assert(kWidth % kElemsPerWarp == 0, "the shard width must be a multiple of 1024");
++  static constexpr uint32_t kNumWarps = kWidth / kElemsPerWarp;
++  static constexpr uint32_t kNumThreads = kNumWarps * 32;
++  static constexpr uint32_t kElemsPerRow = kWidth;
++  // Candidates ranked by counting (a half-warp per key, 16 keys per warp); the rank reads up to 2 x 64 slots,
++  // zero-padded past n.
++  static constexpr uint32_t kCountCap = 128;
++  static_assert(K == 16 || K == 32);
++  // 8: kCountCap keys ranked at once, K / kNumWarps <= 4; 32: the CTA's 1024 threads.
++  static_assert(kNumWarps >= 8 && kNumWarps <= 32, "the shard width must be in [8192, 32768]");
++  static_assert(kElemsPerRow <= 0xFFFF);  // position + 1 fits the word's 16 bits
++  static_assert(kNumVecs <= 16);          // the chunk mask: vector v's chunks at bits v and 16 + v
++};
++
++// The exact top-K keys of a row into s_cand[0, K) (the rest of s_cand zeroed), for rows whose chunks or candidates
++// overflow kCountCap: a radix select of the K-th largest element key, 8 bits per pass from the top, until every key
++// of the selected bin is in the top K; then the K keys at or above that bin's lower edge. Slow (a pass over the row
++// per step) but exact for any row.
++template <typename S, uint32_t K>
++SGL_DEVICE void select_exact(const bf16_t* row_src, uint32_t* s_cand, uint32_t* s_hist, uint32_t* s_select) {
++  constexpr uint32_t kNumRowChunks = S::kElemsPerRow / 8;
++  const uint32_t lane_id = threadIdx.x % 32;
++  const auto for_each_key = [&](auto&& fn) {
++#pragma unroll 1
++    for (uint32_t c = threadIdx.x; c < kNumRowChunks; c += S::kNumThreads) {
++      AlignedVector<bf16x2_t, 4> chunk;  // positions [8c, 8c + 8)
++      chunk.load(row_src, c);
++#pragma unroll
++      for (uint32_t i = 0; i < 4; ++i) {
++        const uint32_t bits = bits32(chunk[i]);
++        fn(element_key(bits & 0xFFFFu, c * 8 + 2 * i));
++        fn(element_key(bits >> 16, c * 8 + 2 * i + 1));
++      }
++    }
++  };
++  // The target is the rem-th largest (1-based) of the keys whose bits under `mask` equal `prefix`.
++  uint32_t prefix = 0, mask = 0, rem = K;
++#pragma unroll 1
++  for (int shift = 24; shift >= 0; shift -= 8) {
++    for (uint32_t i = threadIdx.x; i < 256; i += S::kNumThreads) {
++      s_hist[i] = 0;
++    }
++    __syncthreads();
++    for_each_key([&](uint32_t key) {
++      if (((key ^ prefix) & mask) == 0) atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
++    });
++    __syncthreads();
++    if (threadIdx.x < 32) {
++      // lane l: bins 255 - 8l - j for j < 8, highest first; incl = the keys in its bins and all higher ones
++      uint32_t cnt[8], sum = 0;
++#pragma unroll
++      for (uint32_t j = 0; j < 8; ++j) {
++        cnt[j] = s_hist[255 - 8 * lane_id - j];
++        sum += cnt[j];
++      }
++      const uint32_t incl = warp::inclusive_sum(sum, lane_id);
++      const uint32_t owner = __ffs(__ballot_sync(0xFFFFFFFFu, incl >= rem)) - 1;
++      if (lane_id == owner) {
++        uint32_t above = incl - sum;
++        for (uint32_t j = 0; j < 8; ++j) {
++          if (above + cnt[j] >= rem) {
++            s_select[0] = 255 - 8 * lane_id - j, s_select[1] = rem - above, s_select[2] = cnt[j];
++            break;
++          }
++          above += cnt[j];
++        }
++      }
++    }
++    __syncthreads();
++    prefix |= s_select[0] << shift;
++    mask |= 0xFFu << shift;
++    rem = s_select[1];
++    const bool done = rem == s_select[2];
++    __syncthreads();  // s_hist and s_select are rewritten by the next pass
++    if (done) break;
++  }
++  // Exactly K keys are >= prefix: those above the selected bins and the whole last bin.
++  for (uint32_t i = threadIdx.x; i < S::kCountCap; i += S::kNumThreads) {
++    s_cand[i] = 0;
++  }
++  if (threadIdx.x == 0) s_select[3] = 0;
++  __syncthreads();
++  for_each_key([&](uint32_t key) {
++    if (key >= prefix) s_cand[atomicAdd(&s_select[3], 1u)] = key;
++  });
++  __syncthreads();
++}
++
++// Local top-K, one CTA per row (kMinBlocks: CTAs per SM the register allocation must allow; the caller picks the
++// fewest that keep every row's CTA resident):
++//  1. every lane's maximum as a 16-bit order key (the lane key), and the maxima of its 16 B chunks;
++//  2. T: a lower bound of the K-th largest lane key, so at least K elements are >= T;
++//  3. the chunks whose maximum reaches T (they hold every element >= T) are listed in shared memory; then thread t
++//     reloads chunk t (an L1 hit) and writes its elements >= T as distinct u32 keys (element_key) to a shared list;
++//  4. a key's rank is the number of larger keys, ranks < K are stored.
++// A row with more than kCountCap chunks or candidates runs steps 3a / 3b on clipped lists, then select_exact
++// recomputes its K keys before step 4; so does a row with fewer than K candidates, which only a NaN lane maximum
++// causes (no element compares >= a NaN T), so that every row publishes K words.
++template <uint32_t K, uint32_t kWidth, uint32_t kMinBlocks, bool kUsePDL>
++__global__ __launch_bounds__(LocalTopKShape<K, kWidth>::kNumThreads, kMinBlocks)  //
++    void local_topk_kernel(const __grid_constant__ LocalTopKParams p) {
++  using S = LocalTopKShape<K, kWidth>;
++  constexpr uint32_t kNumWarps = S::kNumWarps;
++  constexpr uint32_t kCountCap = S::kCountCap;
++  constexpr uint32_t kNumVecs = S::kNumVecs;
++  constexpr uint32_t kNumChunks = S::kNumChunks;
++  constexpr uint32_t kBinBits = 5;  // the T window: 32 bins, one per lane of the suffix scan
++  constexpr uint32_t kNumBins = 1u << kBinBits;
++  // Each warp's bound is its kWarpBoundRank-th largest lane key: kNumWarps * kWarpBoundRank >= K, so at least K lane
++  // keys of the CTA reach the smallest bound.
++  constexpr uint32_t kWarpBoundRank = (K + kNumWarps - 1) / kNumWarps;
++  static_assert(kWarpBoundRank <= 4);
++  // Every listed chunk holds a candidate, so kCountCap bounds the list too; one thread per listed chunk.
++  static_assert(S::kNumThreads >= kCountCap);
++
++  __shared__ alignas(16) uint32_t s_cand[kCountCap];  // candidate keys, zero-padded
++  // Row offsets of the chunks whose maximum reaches T; stores past kCountCap land in the padding (the row falls back).
++  __shared__ uint32_t s_chunk[kCountCap + kNumChunks];
++  __shared__ alignas(16) uint32_t s_cnt[kNumBins];
++  __shared__ uint32_t s_warp_max_bound[kNumWarps];  // per warp: its largest lane key << 16 | its bound
++  __shared__ uint32_t s_num_chunks, s_num_extra;
++  __shared__ uint32_t s_hist[256], s_select[4];  // select_exact only
++
++  const uint32_t lane_id = threadIdx.x % 32;
++  const uint32_t warp_id = warp::reduce_max(threadIdx.x / 32);
++  const uint32_t row = blockIdx.x;
++
++  const auto row_src = assume_global(p.logits) + p.logits_stride * row;
++  PDLWaitPrimary<kUsePDL>();
++  // The phase after the PDL wait: an earlier grid may trigger its dependents before it commits the phase.
++  const auto publish = reinterpret_cast<uint32_t*>(p.publish_mc + p.counter->load() * p.phase_stride) + row * K;
++  AlignedVector<bf16x2_t, 8> v[kNumVecs];  // 32 B each
++#pragma unroll
++  for (uint32_t i = 0; i < kNumVecs; ++i) {
++    v[i].load(row_src + (threadIdx.x / 32) * S::kElemsPerWarp, i * 32 + lane_id);
++  }
++  // Shared state, while the loads are in flight (ordered before its uses by the first barrier).
++  for (uint32_t i = threadIdx.x; i < kCountCap; i += S::kNumThreads) {
++    s_cand[i] = 0;
++  }
++  if (threadIdx.x < kNumBins) s_cnt[threadIdx.x] = 0;
++  if (threadIdx.x == 0) s_num_chunks = 0, s_num_extra = 0;
++
++  // 1. Each chunk's maximum by a serial bf16x2 max over its 4 pairs; vector v's two chunk maxima merged into
++  //    vec_max[v] = (chunk 2v, chunk 2v + 1); then the lane maximum as a 16-bit order key.
++  bf16x2_t vec_max[kNumVecs];
++  uint32_t lane_key;
++  {
++#pragma unroll
++    for (uint32_t i = 0; i < kNumVecs; ++i) {
++      auto lo = v[i][0], hi = v[i][4];
++#pragma unroll
++      for (uint32_t j = 1; j < 4; ++j) {
++        lo = __hmax2(lo, v[i][j + 0]);
++        hi = __hmax2(hi, v[i][j + 4]);
++      }
++      vec_max[i] = __hmax2(__lows2bfloat162(lo, hi), __highs2bfloat162(lo, hi));
++    }
++    auto m = vec_max[0];
++#pragma unroll
++    for (uint32_t i = 1; i < kNumVecs; ++i) {
++      m = __hmax2(m, vec_max[i]);
++    }
++    const auto lane_max = __hmax2(m, __lowhigh2highlow(m));  // both halves
++    lane_key = order16(bits32(lane_max) & 0xFFFFu);
++  }
++
++  // 2. T, a 16-bit order key that at least K lane keys (so K elements) reach. Each warp's largest lane key and its
++  //    bound (its kWarpBoundRank-th largest, by redux rounds over keys made distinct by the lane id) give a window
++  //    [smallest bound, largest key] that holds the CTA's K-th largest lane key; every lane key in the window counts
++  //    into kNumBins bins of 2^shift keys (red.add 1: same-address lanes merge in ATOMS.POPC.INC), and T is the lower
++  //    edge of the highest bin that K lane keys reach.
++  uint32_t T;
++  {
++    uint32_t lane_key_id = lane_key << 16 | lane_id;
++    uint32_t popped = warp::reduce_max(lane_key_id);
++    const uint32_t warp_max = popped >> 16;
++#pragma unroll
++    for (uint32_t r = 1; r < kWarpBoundRank; ++r) {
++      lane_key_id = lane_key_id == popped ? 0u : lane_key_id;
++      popped = warp::reduce_max(lane_key_id);
++    }
++    const uint32_t warp_bound = popped >> 16;
++    if (lane_id == 0) s_warp_max_bound[warp_id] = warp_max << 16 | warp_bound;
++    __syncthreads();
++    const uint32_t max_bound = s_warp_max_bound[lane_id < kNumWarps ? lane_id : 0];
++    const uint32_t window_hi = warp::reduce_max(max_bound >> 16);
++    const uint32_t window_lo = warp::reduce_min(max_bound & 0xFFFFu);
++    const uint32_t span = window_hi - window_lo;
++    uint32_t shift = span < kNumBins ? 0u : (32u - __clz(span)) - kBinBits;
++    shift += ((window_hi >> shift) - (window_lo >> shift)) >= kNumBins ? 1u : 0u;
++    const uint32_t bin_base = window_lo >> shift;
++    const bool in_window = lane_key >= window_lo;
++    if (in_window) atomicAdd(&s_cnt[(lane_key >> shift) - bin_base], 1u);
++    __syncthreads();
++    // lane l: the number of lane keys in bins >= l
++    const uint32_t at_or_above = warp::inclusive_sum<32, 32, 1>(s_cnt[lane_id], lane_id);
++    const uint32_t top_bin = 31 - __clz(__ballot_sync(0xFFFFFFFFu, at_or_above >= K));
++    T = top_bin == 0 ? window_lo : (bin_base + top_bin) << shift;
++  }
++  const auto thr2 = __bfloat162bfloat162(__ushort_as_bfloat16(static_cast<uint16_t>(unorder16(T))));
++
++  // 3a. List the chunks whose maximum reaches T: bit v / 16 + v of `active` for chunk 2v / 2v + 1.
++  {
++    uint32_t active = 0;
++#pragma unroll
++    for (uint32_t i = 0; i < kNumVecs; ++i) {
++      active |= __hge2_mask(vec_max[i], thr2) & (0x00010001u << i);
++    }
++    // One atomic per lane with a variable count: a literal 1 becomes a leader atomic plus a SHFL broadcast for any
++    // active mask; this stays a per-lane ATOMS.ADD unless the whole warp is active.
++    if (active != 0) {
++      /// NOTE: for out of bound write, always write to a padded area
++      uint32_t slot = min(atomicAdd(&s_num_chunks, __popc(active)), kCountCap);
++      const uint32_t lane_offset = warp_id * S::kElemsPerWarp + lane_id * 16;
++#pragma unroll
++      for (uint32_t c = 0; c < kNumChunks; ++c) {
++        const uint32_t bit = (active >> (c / 2 + (c % 2) * 16)) & 1u;
++        if (bit) s_chunk[slot] = lane_offset + (c / 2) * 512 + (c % 2) * 8;
++        slot += bit;
++      }
++    }
++  }
++  __syncthreads();
++  const uint32_t num_chunks = s_num_chunks;
++  const uint32_t num_listed = min(num_chunks, kCountCap);
++
++  // 3b. Thread t: chunk t's elements >= T as keys. The first takes slot t, the rest (rare) append past the chunks.
++  if (threadIdx.x < num_listed) {
++    const uint32_t offset = s_chunk[threadIdx.x];
++    AlignedVector<bf16x2_t, 4> chunk;  // 16 B
++    chunk.load(row_src + offset);
++    uint32_t pairs[4], ge[4];
++#pragma unroll
++    for (uint32_t i = 0; i < 4; ++i) {
++      pairs[i] = bits32(chunk[i]);
++      ge[i] = __hge2_mask(chunk[i], thr2);
++    }
++    // m: bit i = the low element of pair i is >= T, bit 16 + i = its high element (a merge tree of bit selects:
++    // each __hge2_mask word is all ones or zeros per half). Not 0: the chunk's maximum reaches T.
++    ge[0] = (ge[0] & ~0x00020002u) | (ge[1] & 0x00020002u);
++    ge[2] = (ge[2] & ~0x00080008u) | (ge[3] & 0x00080008u);
++    uint32_t m = ((ge[0] & ~0x000C000Cu) | (ge[2] & 0x000C000Cu)) & 0x000F000Fu;
++    const auto pop_key = [&] {
++      const uint32_t bit = 31 - __clz(m);
++      m ^= 1u << bit;
++      const uint32_t i = bit & 3u, hi = bit >> 4;
++      const uint32_t pair = (i & 2u) ? ((i & 1u) ? pairs[3] : pairs[2]) : ((i & 1u) ? pairs[1] : pairs[0]);
++      return element_key((pair >> (16 * hi)) & 0xFFFFu, offset + 2 * i + hi);
++    };
++    s_cand[threadIdx.x] = pop_key();
++    if (m != 0) {
++      uint32_t slot = num_listed + atomicAdd(&s_num_extra, __popc(m));
++      do {
++        const uint32_t key = pop_key();
++        if (slot < kCountCap) s_cand[slot] = key;
++        ++slot;
++      } while (m != 0);
++    }
++  }
++  __syncthreads();
++  // The secondary's CTAs may land on this SM now: nothing below reads the row through L1 again (but select_exact).
++  // K2 reads the GEMM's hp without a griddepcontrol.wait of its own: it relies on this trigger following the
++  // PDLWaitPrimary above in every thread.
++  PDLTriggerSecondary<kUsePDL>();
++  uint32_t n = num_chunks + s_num_extra;
++  // Uniform: the lists overflowed (n > kCountCap), or fewer than K candidates (a NaN T); one unsigned compare.
++  static_assert(kCountCap >= K);
++  if (n - K > kCountCap - K) {
++    [[unlikely]] select_exact<S, K>(row_src, s_cand, s_hist, s_select);
++    n = K;
++  }
++
++  // 4. Rank by counting. Half-warps: lanes l and l + 16 take the same key and half of the slots each (the zero
++  //    padding counts as keys <= this one, so rank = slots - the count of keys <= it, the key itself included).
++  static_assert(kNumWarps * 16 >= kCountCap);
++  if (warp_id * 16 >= n) return;
++  const uint32_t key = s_cand[warp_id * 16 + lane_id % 16];
++  const uint32_t half = n <= 32 ? 16u : n <= 64 ? 32u : 64u;  // slots per half-warp, 2 x half <= kCountCap
++  uint32_t le[8] = {};                                        // independent carry chains
++  const uint4* q = reinterpret_cast<const uint4*>(s_cand + (lane_id / 16) * half);
++  if (n <= 32) {
++#pragma unroll
++    for (uint32_t j = 0; j < 4; ++j) {
++      le[j] = ptx::count_le4(le[j], key, q[j]);
++    }
++  } else if (n <= 64) {
++#pragma unroll
++    for (uint32_t j = 0; j < 8; ++j) {
++      le[j] = ptx::count_le4(le[j], key, q[j]);
++    }
++  } else {
++#pragma unroll 1
++    for (uint32_t c = 0; c < half / 4; c += 8) {
++#pragma unroll
++      for (uint32_t j = 0; j < 8; ++j) {
++        le[j] = ptx::count_le4(le[j], key, q[c + j]);
++      }
++    }
++  }
++  uint32_t at_most = ((le[0] + le[1]) + (le[2] + le[3])) + ((le[4] + le[5]) + (le[6] + le[7]));
++  at_most += __shfl_xor_sync(0xFFFFFFFFu, at_most, 16);
++  const uint32_t rank = 2 * half - at_most;
++  if (lane_id < 16 && key != 0 && rank < K) {
++    ptx::multimem_store_relaxed(publish + rank, key_to_word(key));
++  }
++}
++
++}  // namespace device::dflash_local_topk
++
++template <uint32_t K, uint32_t kWidth, uint32_t kMinBlocks, bool kUsePDL>
++struct DFlashLocalTopKKernel {
++  static constexpr auto kernel = device::dflash_local_topk::local_topk_kernel<K, kWidth, kMinBlocks, kUsePDL>;
++
++  static void run(tvm::ffi::TensorView logits, host::distributed::PushPlaneRef plane) {
++    using namespace host;
++    using Shape = device::dflash_local_topk::LocalTopKShape<K, kWidth>;
++    const auto& push = *plane.get();
++    auto N = SymbolicSize{"num_rows"};
++    auto device_ = SymbolicDevice{};
++    device_.set_options<kDLCUDA>();
++    TensorMatcher({N, kWidth})  //
++        .with_strides({-1, 1})
++        .with_dtype<bf16_t>()
++        .with_device(device_)
++        .ensure_alignment(32)
++        .verify(logits);
++    const auto n = static_cast<uint32_t>(N.unwrap());
++    if (n == 0) return;
++    const auto world_size = push.world_size;
++    const auto slot_bytes = push.slot_bytes;
++    const auto required_bytes = static_cast<int64_t>(n) * K * 4;
++    CHECK_HOST(required_bytes <= slot_bytes) << required_bytes << " > " << slot_bytes;
++    CHECK_HOST(push.mc_workspace != nullptr) << "no multicast support";
++    const auto params = device::dflash_local_topk::LocalTopKParams{
++        .logits = static_cast<const bf16_t*>(logits.data_ptr()),
++        .logits_stride = logits.stride(0),
++        .publish_mc = push.mc_workspace + push.rank * slot_bytes,
++        .counter = push.counter,
++        .phase_stride = static_cast<uint32_t>(world_size * slot_bytes),
++    };
++    LaunchKernel(n, Shape::kNumThreads, device_.unwrap()).config({.use_pdl = kUsePDL})(kernel, params);
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/jit/csrc/speculative/dflash_select_walk.cuh b/python/sglang/kernels/jit/csrc/speculative/dflash_select_walk.cuh
+new file mode 100644
+index 000000000000..358a7fc8fbcc
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/speculative/dflash_select_walk.cuh
+@@ -0,0 +1,562 @@
++#pragma once
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/activation.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <sgl_kernel/distributed/communicator.cuh>
++#include <sgl_kernel/distributed/ptx.cuh>
++#include <sgl_kernel/ptx/async.cuh>
++#include <sgl_kernel/ptx/barrier.cuh>
++#include <sgl_kernel/ptx/mma.cuh>
++
++#include <dlpack/dlpack.h>
++#include <tvm/ffi/container/tensor.h>
++
++#include <cstdint>
++
++namespace sglang {
++
++namespace device::dflash_select_walk {
++
++namespace ptx {
++
++using device::activation::ptx::ex2_approx_ftz;
++using namespace device::ptx;
++
++}  // namespace ptx
++
++inline constexpr uint32_t kMaxGamma = 8;  // gamma = the cluster size, at most the portable limit
++
++template <uint32_t K>
++struct SelectWalkTrait {
++  static constexpr uint32_t R = 256;  // codebook row length
++  static constexpr uint32_t kNumWarps = 4;
++  static constexpr uint32_t kNumThreads = kNumWarps * 32;
++  static constexpr uint32_t kRowPitch = R + 8;   // bf16 per codebook row in smem: 528 B, conflict-free ldmatrix
++  static constexpr uint32_t kListPitch = K + 4;  // words per rank list in smem: conflict-free 16 B stores
++  // Lattice: m16n8k16 tiles, the R reduction split over the warps.
++  static constexpr uint32_t kNumMTiles = K / 16;
++  static constexpr uint32_t kNumNTiles = K / 8;
++  static constexpr uint32_t kKStepsPerWarp = R / 16 / kNumWarps;
++  // Row epilogue: kLanesPerRow threads per lattice row, kColsPerLane columns each.
++  static constexpr uint32_t kLanesPerRow = kNumThreads / K;
++  static constexpr uint32_t kColsPerLane = K / kLanesPerRow;
++  static_assert(K == 16 || K == 32);
++};
++
++template <uint32_t K, uint32_t kGamma>
++struct alignas(16) SelectWalkSmem {
++  using Trait = SelectWalkTrait<K>;
++  struct CodebookRows {
++    bf16_t pred[K][Trait::kRowPitch];  // A rows of the predecessors (lattice rows)
++    bf16_t succ[K][Trait::kRowPitch];  // B rows of the candidates (lattice columns)
++  };
++  // The partials reuse the rows' bytes (the rows are dead by then): K 32 needs 43 KB of static smem instead of 61 KB.
++  union {
++    CodebookRows rows;
++    float partial[Trait::kNumWarps][K][K + 4];  // each warp's k-split partial lattice, once the rows are read
++  };
++  static_assert(sizeof(float) * Trait::kNumWarps * K * (K + 4) <= sizeof(CodebookRows));
++  alignas(16) uint32_t lists[2][distributed::kMaxWorldSize][Trait::kListPitch];  // per merging warp, per rank
++  alignas(16) bf16x2_t hp[Trait::R / 2];
++  alignas(16) float q[K][K];
++  float unary[K];
++  int32_t cand_ids[K];
++  alignas(16) uint8_t maps[kGamma][K];  // every slot's map, sent by its CTA
++  alignas(16) uint8_t map[K];           // this slot's map
++  uint64_t bar;
++  float temperature, uniform;
++  bool greedy;
++};
++
++enum Role { WARP_MERGE_SUCC = 0, WARP_MERGE_PRED = 1, WARP_INPUTS = 2, WARP_BAR_INIT = 3 };
++
++SGL_DEVICE uint32_t unorder16(uint32_t key) {
++  return key ^ ((key & 0x8000u) ? 0x8000u : 0xFFFFu);
++}
++
++struct SelectWalkParams {
++  uint8_t* __restrict__ workspace;           // this rank's push workspace: [2][TP] slots of [Nmax][K] words
++  distributed::EpochCounter* counter;        // the plane's phase
++  const bf16_t* __restrict__ pred_codebook;  // A [V, R]
++  const bf16_t* __restrict__ succ_codebook;  // B [V, R]
++  const bf16_t* __restrict__ hp;             // [bs * gamma, R], row stride hp_stride
++  const int64_t* __restrict__ anchor_ids;    // [bs], element stride anchor_stride
++  const float* __restrict__ temperatures;    // [bs]
++  const bool* __restrict__ greedy_mask;      // [bs]
++  const float* __restrict__ uniforms;        // [bs, gamma]
++  int64_t* __restrict__ tokens;              // [bs, gamma]
++  int64_t* __restrict__ candidate_ids;       // [bs, gamma, K]
++  float* __restrict__ q;                     // [bs, gamma, K]
++  int64_t hp_stride;
++  int64_t anchor_stride;
++  float output_multiplier;
++  uint32_t tp_size;
++  uint32_t shard_width;
++  uint32_t slot_bytes;
++};
++
++// Rank `src`'s words of `row` in this rank's workspace, for `phase`.
++template <uint32_t K>
++SGL_DEVICE uint32_t* slot_row(const SelectWalkParams& p, uint32_t phase, uint32_t src, uint32_t row) {
++  return reinterpret_cast<uint32_t*>(assume_global(p.workspace) + (phase * p.tp_size + src) * p.slot_bytes) + row * K;
++}
++
++struct Candidate {
++  int32_t id;
++  uint32_t word;
++};
++
++// The smallest of words [kBegin, kEnd), as a tree of 3-input mins (VIMNMX3): depth log3(N).
++template <uint32_t kBegin, uint32_t kEnd, std::size_t M>
++SGL_DEVICE uint32_t min_words(const AlignedVector<uint32_t, 8> (&words)[M]) {
++  constexpr uint32_t N = kEnd - kBegin;
++  if constexpr (N == 1) {
++    return words[kBegin / 8][kBegin % 8];
++  } else if constexpr (N == 2) {
++    return min(min_words<kBegin, kBegin + 1>(words), min_words<kBegin + 1, kEnd>(words));
++  } else {
++    constexpr uint32_t a = kBegin + N / 3, b = a + (N - N / 3) / 2;
++    return min(min(min_words<kBegin, a>(words), min_words<a, b>(words)), min_words<b, kEnd>(words));
++  }
++}
++
++// One warp polls the TP sorted lists of `row` (lane r < TP: rank r's list), merges them into the global top K and
++// gathers the codebook row of each candidate as soon as it is picked: round t pops candidate t (warp max of the list
++// heads; the winner is uniform), round t + 1 reads its word, round t + 2 issues the warp's cp.async of its row into
++// `rows[t]`, so the gathers overlap the rounds still to come. Returns candidate c in lane c < K.
++template <uint32_t K>
++SGL_DEVICE Candidate merge_gather_row(
++    const SelectWalkParams& p,
++    uint32_t row,
++    uint32_t phase,
++    uint32_t (*lists)[SelectWalkTrait<K>::kListPitch],
++    const bf16_t* table,
++    bf16_t (*rows)[SelectWalkTrait<K>::kRowPitch]) {
++  using Trait = SelectWalkTrait<K>;
++  static_assert(distributed::kMaxWorldSize <= 32 && K <= 32);  // lane r polls rank r; lane c returns candidate c
++  const auto lane_id = threadIdx.x % 32;
++  const bool active = lane_id < p.tp_size;
++  const auto src = slot_row<K>(p, phase, active ? lane_id : 0, row);
++
++  AlignedVector<uint32_t, 8> list[K / 8];
++  do {
++#pragma unroll
++    for (uint32_t v = 0; v < K / 8; ++v) {
++      ptx::ld_relaxed_32B(list[v], src, v);
++    }
++  } while (!__all_sync(0xFFFFFFFFu, min_words<0, K>(list) != 0));
++
++  // Merge keys: the value, then the lower rank (ranks hold increasing id ranges). Distinct across lanes, and never 0
++  // in an active lane.
++  const auto rank_tag = 0xFFFFu - lane_id;
++  const auto merge_key = [rank_tag](uint32_t word) { return (word & 0xFFFF0000u) | rank_tag; };
++  // Each active lane holds the keys of its next three list entries and loads the fourth (refill) a round ahead.
++  uint32_t head = 0, next1 = 0, next2 = 0, refill = 0;
++  if (active) {
++#pragma unroll
++    for (uint32_t v = 0; v < K / 4; ++v) {  // 16 B stores: kListPitch keeps the rows 16 B aligned, not 32 B
++      AlignedVector<uint32_t, 4> quarter;
++#pragma unroll
++      for (uint32_t j = 0; j < 4; ++j) {
++        quarter[j] = list[v / 2][(v % 2) * 4 + j];
++      }
++      quarter.store(lists[lane_id], v);
++    }
++    head = merge_key(list[0][0]);
++    next1 = merge_key(list[0][1]);
++    next2 = merge_key(list[0][2]);
++    refill = merge_key(list[0][3]);
++  }
++  __syncwarp();  // round t + 1 reads the winner's word from another lane's list
++
++  uint32_t pos = 2;                // the list index of next2
++  uint32_t rank1 = 0, index1 = 0;  // candidate t - 1: its rank, its index in that rank's list
++  uint32_t rank2 = 0, word2 = 0;   // candidate t - 2: its rank and word
++  Candidate mine = {0, 0};         // lane c: candidate c
++#pragma unroll
++  for (uint32_t t = 0; t < K + 2; ++t) {
++    uint32_t word1 = 0;
++    if (t >= 1 && t <= K) word1 = lists[rank1][index1];
++    if (t >= 2) {
++      const auto c = t - 2;
++      const auto id = static_cast<int32_t>(rank2 * p.shard_width + (word2 & 0xFFFFu) - 1);  // position + 1
++      // One 16 B copy per lane.
++      static_assert(Trait::R == 32 * 8);
++      const auto offset = lane_id * 8;
++      ptx::cp_async_16B(&rows[c][offset], table + static_cast<int64_t>(id) * Trait::R + offset);
++      mine.id = lane_id == c ? id : mine.id;
++      mine.word = lane_id == c ? word2 : mine.word;
++    }
++    uint32_t rank0 = 0, index0 = 0;
++    if (t < K) {
++      const auto m = warp::reduce_max(head);
++      rank0 = 0xFFFFu - (m & 0xFFFFu);
++      index0 = warp::broadcast(pos - 2, rank0);
++      const bool hit = head == m;
++      head = hit ? next1 : head;
++      next1 = hit ? next2 : next1;
++      next2 = hit ? (pos + 1 < K ? refill : 0u) : next2;
++      pos += hit;
++      refill = active ? merge_key(lists[lane_id][min(pos + 1, K - 1)]) : 0u;
++    }
++    rank2 = rank1;
++    word2 = word1;
++    rank1 = rank0;
++    index1 = index0;
++  }
++  return mine;
++}
++
++template <uint32_t K, uint32_t kGamma, bool kUsePDL>
++__global__ __launch_bounds__(SelectWalkTrait<K>::kNumThreads)  //
++    void select_walk_kernel(const __grid_constant__ SelectWalkParams p) {
++  using Trait = SelectWalkTrait<K>;
++  constexpr uint32_t R = Trait::R;
++  static_assert(kGamma >= 1 && kGamma <= kMaxGamma);
++  static_assert(R == 32 * 8);  // a warp moves an hp or codebook row as one 16 B vector per lane
++  __shared__ SelectWalkSmem<K, kGamma> smem;
++
++  const auto lane_id = threadIdx.x % 32;
++  const auto warp_id = warp::reduce_max(threadIdx.x / 32);
++  const auto e = ptx::cluster_ctarank();  // the slot
++  const auto b = blockIdx.y;              // the request
++  const auto n = b * kGamma + e;          // the row
++
++  if (threadIdx.x == WARP_BAR_INIT * 32) {
++    ptx::mbar_init(&smem.bar, 1);
++    ptx::mbar_arrive_expect_tx(&smem.bar, kGamma * K);
++    ptx::fence_barrier_init();
++  }
++  ptx::bar_cluster_arrive_relaxed();
++
++  const auto phase = p.counter->load();
++  if (warp_id <= WARP_MERGE_PRED) {  // either pred/succ
++    if (warp_id == WARP_MERGE_PRED && e == 0) {
++      // Every predecessor row of slot 0 is the anchor's: one load, K shared-memory copies.
++      const auto anchor = p.anchor_ids[b * p.anchor_stride];
++      AlignedVector<bf16_t, 8> v;
++      v.load(p.pred_codebook + anchor * R, lane_id);
++#pragma unroll
++      for (uint32_t i = 0; i < K; ++i) {
++        v.store(smem.rows.pred[i], lane_id);
++      }
++    } else {
++      const bool succ = warp_id == WARP_MERGE_SUCC;
++      const auto mine = merge_gather_row<K>(
++          p,
++          succ ? n : n - 1,
++          phase,
++          succ ? smem.lists[0] : smem.lists[1],
++          succ ? p.succ_codebook : p.pred_codebook,
++          succ ? smem.rows.succ : smem.rows.pred);
++      if (succ && lane_id < K) {
++        smem.cand_ids[lane_id] = mine.id;
++        smem.unary[lane_id] = __uint_as_float(unorder16(mine.word >> 16) << 16) * p.output_multiplier;
++        p.candidate_ids[n * K + lane_id] = mine.id;
++      }
++      ptx::cp_async_wait_all();
++    }
++  } else if (warp_id == WARP_INPUTS) {
++    // The row's hp and the request's scalars, for every warp behind the __syncthreads below.
++    AlignedVector<bf16x2_t, 4> hp;
++    hp.load(p.hp + p.hp_stride * n, lane_id);
++    hp.store(smem.hp, lane_id);
++    smem.temperature = p.temperatures[b];
++    smem.greedy = p.greedy_mask[b];
++    smem.uniform = p.uniforms[n];
++  }
++  __syncthreads();
++
++  // score[i][c] = unary[c] + bf16(sum_r bf16(A[prev_i][r] * hp[r]) * B[c][r]), i on M, c on N; k split over warps.
++  {
++    float acc[Trait::kNumMTiles][Trait::kNumNTiles][4] = {};
++    const uint32_t t = lane_id % 4;
++#pragma unroll
++    for (uint32_t ks = 0; ks < Trait::kKStepsPerWarp; ++ks) {
++      const uint32_t kk = warp_id * Trait::kKStepsPerWarp + ks;
++      const auto h0 = smem.hp[kk * 8 + 0 + t];
++      const auto h1 = smem.hp[kk * 8 + 4 + t];
++      // B fragments, two n-tiles per ldmatrix: n-tile 2 nn in words 0-1, n-tile 2 nn + 1 in words 2-3.
++      AlignedVector<bf16x2_t, 4> bf[Trait::kNumNTiles / 2];
++#pragma unroll
++      for (uint32_t nn = 0; nn < Trait::kNumNTiles / 2; ++nn) {
++        const uint32_t mat = lane_id / 8;
++        const uint32_t row = nn * 16 + (mat / 2) * 8 + lane_id % 8;
++        ptx::ldmatrix_x4(&smem.rows.succ[row][kk * 16 + (mat % 2) * 8], bf[nn]);
++      }
++#pragma unroll
++      for (uint32_t mm = 0; mm < Trait::kNumMTiles; ++mm) {
++        AlignedVector<bf16x2_t, 4> af;
++        ptx::ldmatrix_x4(&smem.rows.pred[mm * 16 + lane_id % 16][kk * 16 + (lane_id / 16) * 8], af);
++        af[0] = __hmul2(af[0], h0);
++        af[1] = __hmul2(af[1], h0);
++        af[2] = __hmul2(af[2], h1);
++        af[3] = __hmul2(af[3], h1);
++#pragma unroll
++        for (uint32_t nt = 0; nt < Trait::kNumNTiles; ++nt) {
++          AlignedVector<bf16x2_t, 2> b;
++          b[0] = bf[nt / 2][(nt % 2) * 2];
++          b[1] = bf[nt / 2][(nt % 2) * 2 + 1];
++          ptx::mma_m16n8k16_bf16(acc[mm][nt], af, b);
++        }
++      }
++    }
++    const uint32_t g = lane_id / 4;
++    __syncthreads();  // every warp's ldmatrix reads of the rows are done before the partials overwrite them
++#pragma unroll
++    for (uint32_t mm = 0; mm < Trait::kNumMTiles; ++mm) {
++#pragma unroll
++      for (uint32_t nt = 0; nt < Trait::kNumNTiles; ++nt) {
++#pragma unroll
++        for (uint32_t h = 0; h < 2; ++h) {
++          AlignedVector<float, 2> pair;
++          pair[0] = acc[mm][nt][h * 2];
++          pair[1] = acc[mm][nt][h * 2 + 1];
++          pair.store(&smem.partial[warp_id][mm * 16 + h * 8 + g][nt * 8 + 2 * t]);
++        }
++      }
++    }
++  }
++  __syncthreads();
++
++  // Row epilogue: sum the k-split partials, round the dot to bf16, add the unary, then the walk's choice from this
++  // row (map) and the row's q. All four warps, kLanesPerRow lanes per row; lane h of a row takes the kColsPerLane
++  // columns starting at h * kColsPerLane.
++  {
++    constexpr uint32_t kLanesPerRow = Trait::kLanesPerRow;
++    constexpr uint32_t kColsPerLane = Trait::kColsPerLane;
++    const uint32_t row = threadIdx.x / kLanesPerRow;
++    const uint32_t h = threadIdx.x % kLanesPerRow;
++    const uint32_t c0 = h * kColsPerLane;
++    float v[kColsPerLane];
++    static_assert(Trait::kNumWarps == 4);
++#pragma unroll
++    for (uint32_t c = 0; c < kColsPerLane; ++c) {
++      const float x0 = smem.partial[0][row][c0 + c], x1 = smem.partial[1][row][c0 + c];
++      const float x2 = smem.partial[2][row][c0 + c], x3 = smem.partial[3][row][c0 + c];
++      v[c] = __bfloat162float(__float2bfloat16_rn((x0 + x1) + (x2 + x3))) + smem.unary[c0 + c];
++    }
++    uint32_t index;
++    if (smem.greedy) {
++      // First argmax, NaN first (torch.argmax): per lane the first NaN and the first max, then across the row's
++      // lanes; ties go to the lower column.
++      uint32_t nan_at = K, best_at = c0;
++      float best = v[0];
++#pragma unroll
++      for (uint32_t c = 0; c < kColsPerLane; ++c) {
++        nan_at = (v[c] != v[c] && nan_at == K) ? c0 + c : nan_at;
++        const bool take = v[c] > best;
++        best_at = take ? c0 + c : best_at;
++        best = take ? v[c] : best;
++      }
++#pragma unroll
++      for (uint32_t o = 1; o < kLanesPerRow; o *= 2) {
++        nan_at = min(nan_at, __shfl_xor_sync(0xFFFFFFFFu, nan_at, o));
++        const float ob = __shfl_xor_sync(0xFFFFFFFFu, best, o);
++        const uint32_t oa = __shfl_xor_sync(0xFFFFFFFFu, best_at, o);
++        const bool other_wins = ob > best || (ob == best && oa < best_at);
++        best = other_wins ? ob : best;
++        best_at = other_wins ? oa : best_at;
++      }
++      index = nan_at < K ? nan_at : best_at;
++#pragma unroll
++      for (uint32_t c = 0; c < kColsPerLane; ++c) {
++        v[c] = c0 + c == index ? 1.0f : 0.0f;
++      }
++    } else {
++      float mx = v[0];
++#pragma unroll
++      for (uint32_t c = 1; c < kColsPerLane; ++c) {
++        mx = fmaxf(mx, v[c]);
++      }
++      mx = warp::reduce_max<1, kLanesPerRow>(mx);
++      // exp(s / T - max(s / T)) as ex2((s - max s) * log2(e) / T): T > 0 keeps the argmax; each exponent may move
++      // by an ulp against the division form.
++      const float scale = 1.4426950408889634f / smem.temperature;
++      const float shift = mx * scale;
++      float sum[4] = {};
++#pragma unroll
++      for (uint32_t c = 0; c < kColsPerLane; ++c) {
++        v[c] = ptx::ex2_approx_ftz(fmaf(v[c], scale, -shift));
++        sum[c % 4] += v[c];
++      }
++      const auto mine = (sum[0] + sum[1]) + (sum[2] + sum[3]);
++      const auto incl = warp::inclusive_sum<kLanesPerRow>(mine, h);  // over the row's lanes, in column order
++      const auto total = warp::broadcast(incl, (lane_id / kLanesPerRow) * kLanesPerRow + kLanesPerRow - 1);
++      // Inverse CDF on the unnormalized running sum: u * total >= cumsum(e) instead of u >= cumsum(e / total).
++      const auto target = smem.uniform * total;
++      uint32_t count = 0;
++      float cdf = incl - mine;
++#pragma unroll
++      for (uint32_t c = 0; c < kColsPerLane; ++c) {
++        cdf += v[c];
++        count += target >= cdf;
++      }
++      count = warp::reduce_sum<1, kLanesPerRow>(count);
++      index = min(count, K - 1);
++      const auto inv_total = 1.0f / total;
++#pragma unroll
++      for (uint32_t c = 0; c < kColsPerLane; ++c) {
++        v[c] *= inv_total;
++      }
++    }
++#pragma unroll
++    for (uint32_t c = 0; c < kColsPerLane; ++c) {
++      smem.q[row][c0 + c] = v[c];
++    }
++    if (h == 0) smem.map[row] = static_cast<uint8_t>(index);
++  }
++  __syncthreads();
++  ptx::bar_cluster_wait_acquire();  // every peer's mbarrier is initialized past this point
++  // Warp 0 finishes the round: map exchange, walk, outputs, refill, commit.
++  if (warp_id != 0) return;
++
++  static_assert(kGamma * (K / 16) <= 32);
++  if (lane_id < kGamma * (K / 16)) {
++    const uint32_t peer = lane_id / (K / 16);
++    const uint32_t part = lane_id % (K / 16);
++    AlignedVector<uint8_t, 16> map_part;
++    map_part.load(smem.map, part);
++    ptx::st_async_16B(ptx::mapa_shared(&smem.maps[e][part * 16], peer), map_part, ptx::mapa_shared(&smem.bar, peer));
++  }
++  ptx::mbar_wait_parity_cluster(&smem.bar, 0);
++  // i_s = map_s[i_{s - 1}] from i_{-1} = 0 (the anchor); this slot's token is candidate i_e, its q row lattice row
++  // i_{e - 1}.
++  uint32_t prev = 0;
++  uint32_t idx = 0;
++#pragma unroll
++  for (uint32_t s = 0; s < kGamma; ++s) {
++    if (s <= e) {
++      prev = idx;
++      idx = smem.maps[s][prev];
++    }
++  }
++  if (lane_id < K) p.q[n * K + lane_id] = smem.q[prev][lane_id];
++  if (lane_id == 0) p.tokens[n] = smem.cand_ids[idx];
++  // Every peer read row n (CTA e + 1 merges it as its predecessors) before sending its map.
++  if (lane_id < p.tp_size) {
++    const auto row = slot_row<K>(p, phase, lane_id, n);
++    AlignedVector<uint32_t, 4> zero;
++    zero.fill(0);
++#pragma unroll
++    for (uint32_t v = 0; v < K / 4; ++v) {
++      zero.store(row, v);
++    }
++  }
++  // Every warp's read of the phase precedes the __syncthreads above, so this CTA's one commit may go now.
++  if (lane_id == 0) p.counter->commit(n, gridDim.y * kGamma);
++  PDLTriggerSecondary<kUsePDL>();
++}
++
++}  // namespace device::dflash_select_walk
++
++template <uint32_t K, uint32_t kGamma, bool kUsePDL>
++struct DFlashSelectWalkKernel {
++  static constexpr auto kernel = device::dflash_select_walk::select_walk_kernel<K, kGamma, kUsePDL>;
++
++  static void
++  run(host::distributed::PushPlaneRef plane,
++      tvm::ffi::TensorView pred_codebook,
++      tvm::ffi::TensorView succ_codebook,
++      tvm::ffi::TensorView hp,
++      tvm::ffi::TensorView anchor_ids,
++      tvm::ffi::TensorView temperatures,
++      tvm::ffi::TensorView greedy_mask,
++      tvm::ffi::TensorView uniforms,
++      tvm::ffi::TensorView tokens,
++      tvm::ffi::TensorView candidate_ids,
++      tvm::ffi::TensorView q,
++      float output_multiplier,
++      uint32_t shard_width) {
++    using namespace host;
++    using Trait = device::dflash_select_walk::SelectWalkTrait<K>;
++    auto BS = SymbolicSize{"batch_size"};
++    auto V = SymbolicSize{"vocab_size"};
++    auto device_ = SymbolicDevice{};
++    device_.set_options<kDLCUDA>();
++    TensorMatcher({V, Trait::R})  //
++        .with_dtype<bf16_t>()
++        .with_device(device_)
++        .ensure_alignment(16)
++        .verify(pred_codebook)
++        .verify(succ_codebook);
++    // hp may be a column view of the projection GEMM's output (row stride W + 256).
++    TensorMatcher({-1, Trait::R})  //
++        .with_strides({-1, 1})
++        .with_dtype<bf16_t>()
++        .with_device(device_)
++        .ensure_alignment(16)
++        .verify(hp);
++    // anchor_ids may be a column view of the draft block's token ids.
++    TensorMatcher({BS})  //
++        .with_strides({-1})
++        .with_dtype<int64_t>()
++        .with_device(device_)
++        .verify(anchor_ids);
++    TensorMatcher({BS})  //
++        .with_dtype<float>()
++        .with_device(device_)
++        .verify(temperatures);
++    TensorMatcher({BS})  //
++        .with_device(device_)
++        .verify(greedy_mask);
++    CHECK_HOST(greedy_mask.dtype().code == kDLBool && greedy_mask.dtype().bits == 8) << "greedy_mask must be bool";
++    TensorMatcher({BS, kGamma})  //
++        .with_dtype<float>()
++        .with_device(device_)
++        .verify(uniforms);
++    TensorMatcher({BS, kGamma})  //
++        .with_dtype<int64_t>()
++        .with_device(device_)
++        .verify(tokens);
++    TensorMatcher({BS, kGamma, K})  //
++        .with_dtype<int64_t>()
++        .with_device(device_)
++        .verify(candidate_ids);
++    TensorMatcher({BS, kGamma, K})  //
++        .with_dtype<float>()
++        .with_device(device_)
++        .verify(q);
++    const auto bs = static_cast<uint32_t>(BS.unwrap());
++    const auto& push = *plane.get();
++    const auto tp = push.world_size;
++    CHECK_HOST(tp <= device::distributed::kMaxWorldSize) << "select_walk: tp " << tp;
++    const auto required_bytes = static_cast<int64_t>(bs) * kGamma * K * 4;
++    CHECK_HOST(required_bytes <= push.slot_bytes) << required_bytes << " > " << push.slot_bytes;
++    CHECK_HOST(hp.size(0) == bs * kGamma) << "select_walk: hp rows " << hp.size(0);
++    CHECK_HOST(shard_width <= 0xFFFFu && static_cast<int64_t>(shard_width) * tp == V.unwrap())
++        << "select_walk: shard width " << shard_width << " x tp " << tp << " != vocab " << V.unwrap();
++    if (bs == 0) return;
++    const auto params = device::dflash_select_walk::SelectWalkParams{
++        .workspace = push.workspaces[push.rank],
++        .counter = push.counter,
++        .pred_codebook = static_cast<const bf16_t*>(pred_codebook.data_ptr()),
++        .succ_codebook = static_cast<const bf16_t*>(succ_codebook.data_ptr()),
++        .hp = static_cast<const bf16_t*>(hp.data_ptr()),
++        .anchor_ids = static_cast<const int64_t*>(anchor_ids.data_ptr()),
++        .temperatures = static_cast<const float*>(temperatures.data_ptr()),
++        .greedy_mask = static_cast<const bool*>(greedy_mask.data_ptr()),
++        .uniforms = static_cast<const float*>(uniforms.data_ptr()),
++        .tokens = static_cast<int64_t*>(tokens.data_ptr()),
++        .candidate_ids = static_cast<int64_t*>(candidate_ids.data_ptr()),
++        .q = static_cast<float*>(q.data_ptr()),
++        .hp_stride = hp.stride(0),
++        .anchor_stride = anchor_ids.stride(0),
++        .output_multiplier = output_multiplier,
++        .tp_size = tp,
++        .shard_width = shard_width,
++        .slot_bytes = static_cast<uint32_t>(push.slot_bytes),
++    };
++    LaunchKernel({kGamma, bs}, Trait::kNumThreads, device_.unwrap())
++        .config({.use_pdl = kUsePDL, .cluster_dim = {kGamma}})(kernel, params);
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/jit/include/sgl_kernel/distributed/ptx.cuh b/python/sglang/kernels/jit/include/sgl_kernel/distributed/ptx.cuh
+index 8fe38a62e1d1..b1796e0e747c 100644
+--- a/python/sglang/kernels/jit/include/sgl_kernel/distributed/ptx.cuh
++++ b/python/sglang/kernels/jit/include/sgl_kernel/distributed/ptx.cuh
+@@ -82,6 +82,23 @@ SGL_DEVICE void ld_relaxed_16B(V& x, const void* addr, int64_t vec_offset) {
+   x = *reinterpret_cast<const V*>(&val);
+ }
+ 
++/// `ld_relaxed_16B` at 32 B: one 256-bit load (`.v8` needs Blackwell).
++template <typename V>
++SGL_DEVICE void ld_relaxed_32B(V& x, const void* addr, int64_t vec_offset) {
++  static_assert(alignof(V) == 32 && sizeof(V) == 32);
++#if SGL_ARCH_BLACKWELL_OR_GREATER
++  addr = static_cast<const uint8_t*>(addr) + vec_offset * sizeof(V);
++  uint32_t val[8];
++  asm volatile(
++      "ld.relaxed.sys.global.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
++      : "=r"(val[0]), "=r"(val[1]), "=r"(val[2]), "=r"(val[3]), "=r"(val[4]), "=r"(val[5]), "=r"(val[6]), "=r"(val[7])
++      : "l"(addr));
++  x = *reinterpret_cast<const V*>(val);
++#else
++  assert(false && "32 B loads are only supported on Blackwell or later architecture");
++#endif
++}
++
+ template <typename V>
+ SGL_DEVICE void st_relaxed_16B(const V& x, void* addr, int64_t vec_offset) {
+   static_assert(alignof(V) == 16 && sizeof(V) == 16);
+@@ -326,6 +343,15 @@ SGL_DEVICE void ld_relaxed_16B(V& x, const void* addr, int64_t vec_offset) {
+   x = *reinterpret_cast<const V*>(&val);
+ }
+ 
++/// Two `ld_relaxed_16B` (no 256-bit load here).
++template <typename V>
++SGL_DEVICE void ld_relaxed_32B(V& x, const void* addr, int64_t vec_offset) {
++  static_assert(alignof(V) == 32 && sizeof(V) == 32);
++  const auto half = reinterpret_cast<details::u32x4_t*>(&x);
++  ld_relaxed_16B(half[0], addr, 2 * vec_offset);
++  ld_relaxed_16B(half[1], addr, 2 * vec_offset + 1);
++}
++
+ template <typename V>
+ SGL_DEVICE void st_relaxed_16B(const V& x, void* addr, int64_t vec_offset) {
+   static_assert(alignof(V) == 16 && sizeof(V) == 16);
+diff --git a/python/sglang/kernels/jit/include/sgl_kernel/ptx/async.cuh b/python/sglang/kernels/jit/include/sgl_kernel/ptx/async.cuh
+index b6ac48be6334..5e05fa17baa0 100644
+--- a/python/sglang/kernels/jit/include/sgl_kernel/ptx/async.cuh
++++ b/python/sglang/kernels/jit/include/sgl_kernel/ptx/async.cuh
+@@ -1,6 +1,5 @@
+-// Asynchronous copies: TMA (tensor and 1D bulk), cp.async, and the proxy fence that orders generic-proxy smem
+-// writes before async-proxy reads. Copies that complete on an mbarrier take it from ptx/barrier.cuh. The host side
+-// builds the TMA tensor maps (`host::tma`). CUDA only: a ROCm kernel must not include it.
++// Async copies (TMA, cp.async, st.async), the async-proxy fence, and host-side TMA tensor maps (`host::tma`).
++// CUDA only: a ROCm kernel must not include it.
+ 
+ #pragma once
+ 
+@@ -19,22 +18,19 @@ namespace sglang {
+ 
+ namespace device::ptx {
+ 
+-// ---- TMA (PTX ISA §9.7.9.25) -----------------------------------------------
++// ---- TMA (PTX ISA 9.7.9.25) ------------------------------------------------
+ 
+-/// Warms the cache line holding the tensor-map descriptor, so the first TMA does not pay the descriptor fetch on top
+-/// of the DRAM latency.
++/// Prefetches the tensor-map descriptor, so the first TMA does not pay its fetch.
+ SGL_DEVICE void prefetch_tensormap(const void* tmap) {
+   asm volatile("prefetch.tensormap [%0];" ::"l"(tmap) : "memory");
+ }
+ 
+-/// One 2D tile at coordinates (x = inner, y = outer) of `tmap` into `dst_smem`, completing on `bar`. The map's
+-/// globalDim is (inner, outer), dim 0 the stride-1 axis; swapped coordinates load a transposed tile with plausible
+-/// magnitudes and scrambled pairing.
+-SGL_DEVICE void
+-cp_async_bulk_tensor_2d(uint32_t dst_smem, const CUtensorMap* tmap, int32_t x, int32_t y, uint64_t* bar) {
++/// One 2D tile of `tmap` into `dst`, completing on `bar`. `x` is the stride-1 (innermost) coordinate.
++template <SmemAddress Addr, MBarAddress Bar>
++SGL_DEVICE void cp_async_bulk_tensor_2d(Addr dst, const CUtensorMap* tmap, int32_t x, int32_t y, Bar bar) {
+   asm volatile(
+-      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(
+-          dst_smem),
++      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"  //
++      ::"r"(to_shared(dst)),
+       "l"(tmap),
+       "r"(x),
+       "r"(y),
+@@ -42,12 +38,12 @@ cp_async_bulk_tensor_2d(uint32_t dst_smem, const CUtensorMap* tmap, int32_t x, i
+       : "memory");
+ }
+ 
+-/// One 3D tile at coordinates (x, y, z), innermost first, of `tmap` into `dst_smem`, completing on `bar`.
+-SGL_DEVICE void
+-cp_async_bulk_tensor_3d(uint32_t dst_smem, const CUtensorMap* tmap, int32_t x, int32_t y, int32_t z, uint64_t* bar) {
++/// One 3D tile at coordinates (x, y, z), innermost first, of `tmap` into `dst`, completing on `bar`.
++template <SmemAddress Addr, MBarAddress Bar>
++SGL_DEVICE void cp_async_bulk_tensor_3d(Addr dst, const CUtensorMap* tmap, int32_t x, int32_t y, int32_t z, Bar bar) {
+   asm volatile(
+-      "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];" ::
+-          "r"(dst_smem),
++      "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"  //
++      ::"r"(to_shared(dst)),
+       "l"(tmap),
+       "r"(x),
+       "r"(y),
+@@ -56,45 +52,97 @@ cp_async_bulk_tensor_3d(uint32_t dst_smem, const CUtensorMap* tmap, int32_t x, i
+       : "memory");
+ }
+ 
+-/// 1D bulk copy global -> shared, completing on `bar` (16-byte aligned, `bytes % 16 == 0`).
+-SGL_DEVICE void cp_async_bulk_g2s(void* dst, const void* src, uint32_t bytes, uint64_t* bar) {
++/// The same 2D tile with an L2 cache-policy hint (`policy` from `createpolicy_evict_first` or similar).
++template <SmemAddress Addr, MBarAddress Bar>
++SGL_DEVICE void
++cp_async_bulk_tensor_2d_hint(Addr dst, const CUtensorMap* tmap, int32_t x, int32_t y, Bar bar, uint64_t policy) {
+   asm volatile(
+-      "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(to_shared(dst)),
+-      "l"(src),
+-      "r"(bytes),
+-      "r"(to_shared(bar))
++      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
++      "[%0], [%1, {%2, %3}], [%4], %5;"  //
++      ::"r"(to_shared(dst)),
++      "l"(tmap),
++      "r"(x),
++      "r"(y),
++      "r"(to_shared(bar)),
++      "l"(policy)
+       : "memory");
+ }
+ 
++/// 1D bulk copy global -> shared, completing on `bar` (16-byte aligned, `bytes % 16 == 0`).
++template <SmemAddress Addr, MBarAddress Bar>
++SGL_DEVICE void cp_async_bulk_g2s(Addr dst, const void* src, uint32_t bytes, Bar bar) {
++  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"  //
++               ::"r"(to_shared(dst)),
++               "l"(src),
++               "r"(bytes),
++               "r"(to_shared(bar))
++               : "memory");
++}
++
+ /// Prefetch `bytes` (16-byte granular) of global memory into L2.
+ SGL_DEVICE void cp_async_bulk_prefetch_l2(const void* src, uint32_t bytes) {
+   asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"(bytes) : "memory");
+ }
+ 
+-// ---- cp.async (PTX ISA §9.7.9.24) ------------------------------------------
++// ---- cp.async (PTX ISA 9.7.9.24) -------------------------------------------
+ 
+ /// 16 B global -> shared, cached in L2 only (`.cg`): the usual choice for data read once per CTA.
+-SGL_DEVICE void cp_async_16B(uint32_t dst_smem, const void* src) {
+-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst_smem), "l"(src) : "memory");
++template <SmemAddress Addr>
++SGL_DEVICE void cp_async_16B(Addr dst, const void* src) {
++  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(to_shared(dst)), "l"(src) : "memory");
+ }
+ 
+ // `.ca` variants: cached in L1 too (the only form for 4 B and 8 B copies).
+-SGL_DEVICE void cp_async_ca_4B(uint32_t dst_smem, const void* src) {
+-  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(dst_smem), "l"(src) : "memory");
++template <SmemAddress Addr>
++SGL_DEVICE void cp_async_ca_4B(Addr dst, const void* src) {
++  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(to_shared(dst)), "l"(src) : "memory");
+ }
+-SGL_DEVICE void cp_async_ca_8B(uint32_t dst_smem, const void* src) {
+-  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(dst_smem), "l"(src) : "memory");
++template <SmemAddress Addr>
++SGL_DEVICE void cp_async_ca_8B(Addr dst, const void* src) {
++  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(to_shared(dst)), "l"(src) : "memory");
+ }
+-SGL_DEVICE void cp_async_ca_16B(uint32_t dst_smem, const void* src) {
+-  asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(dst_smem), "l"(src) : "memory");
++template <SmemAddress Addr>
++SGL_DEVICE void cp_async_ca_16B(Addr dst, const void* src) {
++  asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(to_shared(dst)), "l"(src) : "memory");
+ }
+ 
+-/// Arrives on `bar` once this thread's prior cp.async completed; the pending count is raised first, so the barrier's
+-/// expected arrivals do not change.
+-SGL_DEVICE void cp_async_mbarrier_arrive(uint64_t* bar) {
++/// `cp_async_16B` with an L2 cache-policy hint (`policy` from `createpolicy_evict_first` or similar).
++template <SmemAddress Addr>
++SGL_DEVICE void cp_async_16B_hint(Addr dst, const void* src, uint64_t policy) {
++  asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"  //
++               ::"r"(to_shared(dst)),
++               "l"(src),
++               "l"(policy)
++               : "memory");
++}
++
++/// Waits for all of this thread's prior cp.async copies (committed or not).
++SGL_DEVICE void cp_async_wait_all() {
++  asm volatile("cp.async.wait_all;" ::: "memory");
++}
++
++/// Arrives on `bar` once this thread's prior cp.async complete; without `.noinc` it does not count toward the
++/// expected arrivals.
++template <MBarAddress Bar>
++SGL_DEVICE void cp_async_mbarrier_arrive(Bar bar) {
+   asm volatile("cp.async.mbarrier.arrive.b64 [%0];" ::"r"(to_shared(bar)) : "memory");
+ }
+ 
++/// Arrives on `bar` once this thread's prior cp.async complete, counting as one of the expected arrivals (`.noinc`).
++template <MBarAddress Bar>
++SGL_DEVICE void cp_async_mbarrier_arrive_noinc(Bar bar) {
++  asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(to_shared(bar)) : "memory");
++}
++
++// ---- L2 cache policies (PTX ISA 9.7.9.17) ------------------------------------
++
++/// A policy for `.L2::cache_hint` operands: lines this access installs are evicted first (data read once).
++SGL_DEVICE uint64_t createpolicy_evict_first() {
++  uint64_t policy;
++  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
++  return policy;
++}
++
+ // ---- proxy fence -----------------------------------------------------------
+ 
+ /// Orders this thread's generic-proxy smem accesses before its later async-proxy (TMA / UMMA / tcgen05.cp) ones.
+@@ -102,6 +150,48 @@ SGL_DEVICE void fence_proxy_async_shared() {
+   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+ }
+ 
++// ---- st.async (PTX ISA 9.7.9.12) -------------------------------------------
++// Store into a (possibly remote) CTA's smem, completing on that CTA's mbarrier. `dst` and `bar` must be in the same
++// CTA: shared::cluster addresses from `mapa_shared`, or local smem pointers. `V` is any type of the stored size (copied
++// with memcpy, so it need not be trivially copyable, e.g. bf16x2 vectors).
++
++template <SmemAddress Addr, typename V, MBarAddress Bar>
++SGL_DEVICE void st_async_4B(Addr dst, const V& value, Bar bar) {
++  static_assert(sizeof(V) == 4);
++  uint32_t packed;
++  __builtin_memcpy(&packed, &value, sizeof(packed));
++  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%0], %1, [%2];"  //
++               ::"r"(to_shared(dst)),
++               "r"(packed),
++               "r"(to_shared(bar))
++               : "memory");
++}
++
++template <SmemAddress Addr, typename V, MBarAddress Bar>
++SGL_DEVICE void st_async_8B(Addr dst, const V& value, Bar bar) {
++  static_assert(sizeof(V) == 8);
++  uint64_t packed;
++  __builtin_memcpy(&packed, &value, sizeof(packed));
++  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.b64 [%0], %1, [%2];"  //
++               ::"r"(to_shared(dst)),
++               "l"(packed),
++               "r"(to_shared(bar))
++               : "memory");
++}
++
++template <SmemAddress Addr, typename V, MBarAddress Bar>
++SGL_DEVICE void st_async_16B(Addr dst, const V& value, Bar bar) {
++  static_assert(sizeof(V) == 16);
++  ulonglong2 packed;
++  __builtin_memcpy(&packed, &value, sizeof(packed));
++  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.b64 [%0], {%1, %2}, [%3];"  //
++               ::"r"(to_shared(dst)),
++               "l"(packed.x),
++               "l"(packed.y),
++               "r"(to_shared(bar))
++               : "memory");
++}
++
+ }  // namespace device::ptx
+ 
+ }  // namespace sglang
+diff --git a/python/sglang/kernels/jit/include/sgl_kernel/ptx/mma.cuh b/python/sglang/kernels/jit/include/sgl_kernel/ptx/mma.cuh
+new file mode 100644
+index 000000000000..810c5bfef5c1
+--- /dev/null
++++ b/python/sglang/kernels/jit/include/sgl_kernel/ptx/mma.cuh
+@@ -0,0 +1,42 @@
++// Warp-level matrix ops: ldmatrix and mma.sync (PTX ISA 9.7.14).
++
++#pragma once
++
++#include <sgl_kernel/utils.cuh>
++
++#include <sgl_kernel/ptx/barrier.cuh>
++#include <sgl_kernel/ptx/utils.cuh>
++
++#include <cstdint>
++
++namespace sglang::device::ptx {
++
++/// Four 8x8 b16 matrices from shared memory; lane i supplies the row address of row i % 8 of matrix i / 8, and
++/// receives in 32-bit word j of `value` its two elements of matrix j (row lane / 4, columns 2 (lane % 4), +1).
++/// `V` is any 16 B type, e.g. `uint32_t[4]` or `AlignedVector<bf16x2_t, 4>`.
++template <SmemAddress Addr, typename V>
++SGL_DEVICE void ldmatrix_x4(Addr addr, V& value) {
++  static_assert(sizeof(V) == 16);
++  uint32_t r[4];
++  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
++               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
++               : "r"(to_shared(addr)));
++  __builtin_memcpy(&value, r, sizeof(r));
++}
++
++/// d += a * b for one m16n8k16 tile, bf16 inputs (a row-major, b column-major), fp32 accumulators. `A` / `B` are any
++/// 16 B / 8 B types holding the fragments (four / two 32-bit words of bf16 pairs).
++template <typename A, typename B>
++SGL_DEVICE void mma_m16n8k16_bf16(float (&d)[4], const A& a, const B& b) {
++  static_assert(sizeof(A) == 16 && sizeof(B) == 8);
++  uint32_t ra[4], rb[2];
++  __builtin_memcpy(ra, &a, sizeof(ra));
++  __builtin_memcpy(rb, &b, sizeof(rb));
++  asm volatile(
++      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
++      "{%0, %1, %2, %3};"
++      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++      : "r"(ra[0]), "r"(ra[1]), "r"(ra[2]), "r"(ra[3]), "r"(rb[0]), "r"(rb[1]));
++}
++
++}  // namespace sglang::device::ptx
+diff --git a/python/sglang/kernels/jit/include/sgl_kernel/ptx/tcgen05.cuh b/python/sglang/kernels/jit/include/sgl_kernel/ptx/tcgen05.cuh
+index b87142a9f486..f1e17f60c6cf 100644
+--- a/python/sglang/kernels/jit/include/sgl_kernel/ptx/tcgen05.cuh
++++ b/python/sglang/kernels/jit/include/sgl_kernel/ptx/tcgen05.cuh
+@@ -251,6 +251,20 @@ struct TCGen05Common {
+   };
+   static_assert(sizeof(InstrDesc) == 4);
+ 
++  /// bf16 x bf16 (kind::f16, formats 1 = BF16), f32 accumulate, both K-major.
++  template <uint32_t M, uint32_t N>
++  SGL_DEVICE static InstrDesc make_instr_desc_bf16() {
++    static_assert(M == 64 || M == 128 || M == 256);
++    static_assert(N >= 8 && N <= 256 && N % (M == 64 ? 8 : 16) == 0);
++    InstrDesc desc{};
++    desc.c_format = 1;
++    desc.a_format = 1;
++    desc.b_format = 1;
++    desc.n_dim = N >> 3;
++    desc.m_dim = M >> 4;
++    return desc;
++  }
++
+   /// e4m3 x e4m3, f32 accumulate, both K-major, no scales.
+   template <uint32_t M, uint32_t N>
+   SGL_DEVICE static InstrDesc make_instr_desc_f8() {
+@@ -389,6 +403,22 @@ struct TCGen05 : TCGen05Common {
+         : "memory");
+   }
+ 
++  // ---- 16-bit MMA (kind::f16: f16 / bf16 inputs) ----------------------------
++
++  /// D [+]= A x B with A and B from smem; `idesc` from make_instr_desc_bf16.
++  SGL_DEVICE static void
++  mma_f16_ss(uint32_t taddr_d, uint64_t adesc, uint64_t bdesc, uint32_t idesc, uint32_t accumulate) {
++    asm volatile(
++        "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\t"
++        "tcgen05.mma.cta_group::%5.kind::f16 [%0], %1, %2, %3, p;\n\t}" ::"r"(taddr_d),
++        "l"(adesc),
++        "l"(bdesc),
++        "r"(idesc),
++        "r"(accumulate),
++        "n"(kCtaGroup)
++        : "memory");
++  }
++
+   /// A and B from smem.
+   SGL_DEVICE static void mma_mxf8_ss(
+       uint32_t taddr_d,
+diff --git a/python/sglang/kernels/ops/gemm/lmhead.py b/python/sglang/kernels/ops/gemm/lmhead.py
+new file mode 100644
+index 000000000000..f5561d86903d
+--- /dev/null
++++ b/python/sglang/kernels/ops/gemm/lmhead.py
+@@ -0,0 +1,177 @@
++"""lm_head shard GEMM for few rows of x on SM100: ``out[N, W] = x[N, K] @ w[W, K].T``, bf16 in, fp32 accumulation,
++bf16 out, for weights far larger than L2 (the DFlash2 draft lm_head shard, W = V / TP + 256).
++
++- ``lmhead_mma`` (N <= 16): mma.sync, FlashInfer's warp-split-K structure (csrc/gemm/lmhead_mma.cuh).
++- ``lmhead_umma`` (N <= 128): UMMA (tcgen05.mma), one whole weight tile per CTA, tile height chosen so the tiles fill
++  one wave (cuBLAS's structure; csrc/gemm/lmhead_umma.cuh).
++- ``lmhead_gemm``: the dispatch between them, cuBLAS above N = 128.
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING, Optional
++
++import torch
++
++from sglang.kernels.arch import current_arch
++from sglang.kernels.jit.utils import (
++    cache_once,
++    is_arch_support_pdl,
++    load_jit,
++    make_cpp_args,
++)
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++
++# mma.sync kernel: BLOCK_M = 16 weight rows x BLOCK_N = 8 / 16 rows of x per CTA, BLOCK_K = 256 per stage.
++_MMA_BLOCK_M, _MMA_BLOCK_K = 16, 256
++_CTA_RESERVED_SMEM = 1024  # shared memory the driver reserves per CTA on SM100
++
++
++def _get_mma_block_n(n: int) -> int:
++    assert 0 <= n <= 16, n
++    return 8 if n <= 8 else 16
++
++
++def _get_mma_ctas_per_sm(block_n: int, num_stages: int) -> int:
++    # sizeof(MMASmem): the stage ring, the epilogue partials, two mbarriers per stage.
++    smem = (
++        num_stages * (_MMA_BLOCK_M + block_n) * _MMA_BLOCK_K * 2
++        + 4 * block_n * (_MMA_BLOCK_M + 4) * 4
++        + 16 * num_stages
++    )
++    threads = (2 + 4 + block_n // 8) * 32
++    arch = current_arch()
++    return min(
++        arch.smem_per_sm // (smem + _CTA_RESERVED_SMEM),
++        arch.max_threads_per_sm // threads,
++    )
++
++
++@cache_once
++def _get_mma_num_stages(n: int, w_rows: int, hidden: int) -> int:
++    """The deepest ring (>= 2 stages) that keeps the whole grid resident in one wave; when no ring fits, the
++    deepest ring at 3 CTAs per SM (several waves, balanced by the block scheduler). A nearly empty last wave costs
++    about a CTA's whole duration (TP16 N = 16: 3 stages, 4 CTAs per SM, 1.08 waves: 29.9 us vs 24.9)."""
++    block_n = _get_mma_block_n(n)
++    ctas = w_rows // _MMA_BLOCK_M
++    num_sms = current_arch().num_sms
++    max_stages = hidden // _MMA_BLOCK_K
++    one_wave = [
++        s
++        for s in range(2, max_stages + 1)
++        if _get_mma_ctas_per_sm(block_n, s) * num_sms >= ctas
++    ]
++    if one_wave:
++        return max(one_wave)
++    return max(
++        s for s in range(2, max_stages + 1) if _get_mma_ctas_per_sm(block_n, s) >= 3
++    )
++
++
++@cache_once
++def _jit_mma_module(block_n: int, num_stages: int, hidden: int) -> Module:
++    args = make_cpp_args(block_n, num_stages, hidden, is_arch_support_pdl())
++    return load_jit(
++        "lmhead_mma",
++        *args,
++        cuda_files=["gemm/lmhead_mma.cuh"],
++        cuda_wrappers=[("run", f"sglang::LMHeadMMAKernel<{args}>::run")],
++        extra_cuda_cflags=["-O3"],
++    )
++
++
++def lmhead_mma(
++    x: torch.Tensor,
++    w: torch.Tensor,
++    *,
++    out: Optional[torch.Tensor] = None,
++    num_stages: Optional[int] = None,
++) -> torch.Tensor:
++    """N <= 16."""
++    n, hidden = x.shape
++    if num_stages is None:
++        num_stages = _get_mma_num_stages(n, w.shape[0], hidden)
++    if out is None:
++        out = x.new_empty((n, w.shape[0]))
++    _jit_mma_module(_get_mma_block_n(n), num_stages, hidden).run(x, w, out)
++    return out
++
++
++# UMMA kernel: BLOCK_M = 64 / 128 rows of x (UMMA M) x one whole tile of BLOCK_N weight rows (UMMA N) per CTA.
++_UMMA_BLOCK_K = 64
++
++
++def _get_umma_block_m(n: int) -> int:
++    assert 0 <= n <= 128, n
++    return 64 if n <= 64 else 128
++
++
++@cache_once
++def _get_umma_block_n(w_rows: int, block_m: int) -> int:
++    """The smallest legal UMMA N (a multiple of 8 for M = 64, of 16 otherwise) whose tile count fits one wave."""
++    num_sms = current_arch().num_sms
++    align = 8 if block_m == 64 else 16
++    return min(256, -(-(-(-w_rows // num_sms)) // align) * align)
++
++
++@cache_once
++def _get_umma_num_stages(block_m: int, block_n: int) -> int:
++    stage = (block_m + block_n) * _UMMA_BLOCK_K * 2
++    # 256 B covers the mbarriers and the TMEM address slot after the ring.
++    return min(16, (current_arch().smem_per_block_optin - 256) // stage)
++
++
++@cache_once
++def _jit_umma_module(block_m: int, block_n: int, num_stages: int) -> Module:
++    args = make_cpp_args(block_m, block_n, num_stages, is_arch_support_pdl())
++    return load_jit(
++        "lmhead_umma",
++        *args,
++        cuda_files=["gemm/lmhead_umma.cuh"],
++        cuda_wrappers=[("run", f"sglang::LMHeadUMMAKernel<{args}>::run")],
++        extra_cuda_cflags=["-O3"],
++    )
++
++
++def lmhead_umma(
++    x: torch.Tensor,
++    w: torch.Tensor,
++    *,
++    out: Optional[torch.Tensor] = None,
++    block_m: Optional[int] = None,
++    block_n: Optional[int] = None,
++    num_stages: Optional[int] = None,
++) -> torch.Tensor:
++    """N <= 128."""
++    n = x.shape[0]
++    if block_m is None:
++        block_m = _get_umma_block_m(n)
++    if block_n is None:
++        block_n = _get_umma_block_n(w.shape[0], block_m)
++    if num_stages is None:
++        num_stages = _get_umma_num_stages(block_m, block_n)
++    if out is None:
++        out = x.new_empty((n, w.shape[0]))
++    _jit_umma_module(block_m, block_n, num_stages).run(x, w, out)
++    return out
++
++
++def lmhead_gemm(
++    x: torch.Tensor,
++    w: torch.Tensor,
++    *,
++    out: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """``x[N, K] @ w[W, K].T``: mma.sync for N <= 16, UMMA for N <= 128 (measured on GB300 at TP8 / TP16 shards);
++    cuBLAS above N = 128 or for a shard too tall for one wave of 256-row tiles (TP4). Our kernels launch with PDL
++    where the arch supports it; cuBLAS decides for itself (its kernels carry the PDL launch attribute).
++    """
++    n, w_rows = x.shape[0], w.shape[0]
++    if n <= 16:
++        return lmhead_mma(x, w, out=out)
++    if n <= 128 and w_rows <= 256 * current_arch().num_sms:
++        return lmhead_umma(x, w, out=out)
++    return torch.matmul(x, w.T, out=out)
+diff --git a/python/sglang/kernels/ops/speculative/__init__.py b/python/sglang/kernels/ops/speculative/__init__.py
+index 121ae0323c9b..479fcc65c82a 100644
+--- a/python/sglang/kernels/ops/speculative/__init__.py
++++ b/python/sglang/kernels/ops/speculative/__init__.py
+@@ -129,4 +129,17 @@
+     )
+ )
+ 
++# SM100 only: multicast push-plane publish (K1), clusters and st.async (K2).
++for _fn in ("dflash_local_topk", "dflash_select_walk"):
++    register_kernel(
++        KernelSpec(
++            op=f"speculative.{_fn}",
++            backend=KernelBackend.JIT,
++            target=f"sglang.kernels.ops.speculative.dflash_select:{_fn}",
++            capabilities=frozenset(
++                {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 3))}
++            ),
++        )
++    )
++
+ __all__ = []
+diff --git a/python/sglang/kernels/ops/speculative/dflash_select.py b/python/sglang/kernels/ops/speculative/dflash_select.py
+new file mode 100644
+index 000000000000..ed189dd6ffbd
+--- /dev/null
++++ b/python/sglang/kernels/ops/speculative/dflash_select.py
+@@ -0,0 +1,226 @@
++"""DFlash2 draft selection after the lm_head projection (local top-K, cross-rank merge, lattice, walk).
++
++``dflash_local_topk`` (K1) publishes one rank's sorted top-K words of each logits row into the TP group's push plane
++(the producer half of a round); ``dflash_select_walk`` (K2) polls every rank's words, merges them, scores the candidate
++lattice, walks it and commits the round (protocol notes in ``csrc/speculative/dflash_select_walk.cuh``). The plane is
++the push plane of the TP group's shared symmetric workspace (``get_dflash_select_workspace_request``), with a multicast
++address. ``dflash_select_reference`` is the torch chain the kernels replace.
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING, Optional, Tuple
++
++import torch
++
++from sglang.kernels.arch import current_arch
++from sglang.kernels.jit.utils import (
++    cache_once,
++    is_arch_support_pdl,
++    load_jit,
++    make_cpp_args,
++)
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++    from sglang.kernels.ops.communication.all_reduce import PushPlane
++    from sglang.srt.distributed.device_communicators.symm_workspace import (
++        WorkspaceRequest,
++    )
++
++
++def _get_local_topk_min_blocks(num_rows: int) -> int:
++    """The fewest CTAs per SM that keep every row's CTA resident in one wave (a second wave costs 5-8 us after the
++    GEMM on GB300, measured in the lm_head GEMM -> K1 chain), at most 2: rows past 2 x the SM count take another wave
++    (not tuned). The kernel derives its warp count from the shard width and rejects unsupported widths."""
++    return min(max(-(-num_rows // _get_num_sms()), 1), 2)
++
++
++@cache_once
++def _get_num_sms() -> int:
++    return current_arch().num_sms
++
++
++def _check_arch() -> None:
++    if not current_arch().is_sm(10):
++        raise RuntimeError("dflash_select kernels require SM100 (B200 / B300 / GB300)")
++
++
++@cache_once
++def _jit_local_topk_module(k: int, width: int, min_blocks: int) -> Module:
++    _check_arch()
++    args = make_cpp_args(k, width, min_blocks, is_arch_support_pdl())
++    return load_jit(
++        "dflash_local_topk",
++        *args,
++        cuda_files=["speculative/dflash_local_topk.cuh"],
++        cuda_wrappers=[("run", f"sglang::DFlashLocalTopKKernel<{args}>::run")],
++    )
++
++
++@cache_once
++def _jit_select_walk_module(k: int, gamma: int) -> Module:
++    _check_arch()
++    args = make_cpp_args(k, gamma, is_arch_support_pdl())
++    return load_jit(
++        "dflash_select_walk",
++        *args,
++        cuda_files=["speculative/dflash_select_walk.cuh"],
++        cuda_wrappers=[("run", f"sglang::DFlashSelectWalkKernel<{args}>::run")],
++    )
++
++
++def get_dflash_select_workspace_request(max_rows: int, k: int) -> WorkspaceRequest:
++    """The push slot K1 and K2 need on the TP group's symmetric workspace (``request_group_workspace``)."""
++    from sglang.srt.distributed.device_communicators.symm_workspace import (
++        WorkspaceRequest,
++    )
++
++    # One u32 word per candidate.
++    return WorkspaceRequest(owner="dflash_select", push_slot_bytes=max_rows * k * 4)
++
++
++def dflash_local_topk(
++    logits: torch.Tensor,
++    plane: PushPlane,
++    k: int,
++    *,
++    _min_blocks: Optional[int] = None,
++) -> None:
++    """Publishes the top-k of each logits row [N, W] bf16 (this rank's shard) as int32 words (order16(value) << 16 |
++    position + 1), sorted (value desc, position asc), -0.0 counted as +0.0, into slot (phase, plane.rank) of every
++    rank's push workspace. Rows with more than 128 elements at or above the kernel's threshold (heavy ties) take a slow
++    exact path in the same kernel. Test hook: _min_blocks overrides the dispatched CTAs per SM."""
++    num_rows, width = logits.shape
++    min_blocks = _min_blocks or _get_local_topk_min_blocks(num_rows)
++    _jit_local_topk_module(k, width, min_blocks).run(logits, plane)
++
++
++def dflash_select_walk(
++    plane: PushPlane,
++    k: int,
++    pred_codebook: torch.Tensor,
++    succ_codebook: torch.Tensor,
++    hp: torch.Tensor,
++    anchor_ids: torch.Tensor,
++    temperatures: torch.Tensor,
++    greedy_mask: torch.Tensor,
++    uniforms: torch.Tensor,
++    output_multiplier: float,
++    out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
++) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Consumes the round every rank's K1 published on ``plane`` (and commits it). Returns tokens int64 [bs, gamma],
++    candidate_ids int64 [bs, gamma, K], q fp32 [bs, gamma, K]."""
++    bs, gamma = uniforms.shape
++    if out is None:
++        dev = uniforms.device
++        out = (
++            torch.empty((bs, gamma), dtype=torch.int64, device=dev),
++            torch.empty((bs, gamma, k), dtype=torch.int64, device=dev),
++            torch.empty((bs, gamma, k), dtype=torch.float32, device=dev),
++        )
++    tokens, candidate_ids, q = out
++    _jit_select_walk_module(k, gamma).run(
++        plane,
++        pred_codebook,
++        succ_codebook,
++        hp,
++        anchor_ids,
++        temperatures,
++        greedy_mask,
++        uniforms,
++        tokens,
++        candidate_ids,
++        q,
++        float(output_multiplier),
++        pred_codebook.shape[0] // plane.world_size,
++    )
++    return tokens, candidate_ids, q
++
++
++# ----------------------------------------------------------------------------------------------------------------
++# Reference
++
++
++def reference_candidates(
++    shards: list[torch.Tensor], k: int
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """Exact global top-K of the concatenated shards, ordered (value desc, id asc): ids int64, values fp32."""
++    full = torch.cat(shards, dim=-1).float()
++    full = torch.where(full == 0, torch.zeros_like(full), full)  # -0.0 == +0.0
++    vals, idx = torch.sort(full, dim=-1, descending=True, stable=True)
++    return idx[:, :k].contiguous(), vals[:, :k].contiguous()
++
++
++def reference_lattice(
++    pred_codebook: torch.Tensor,
++    succ_codebook: torch.Tensor,
++    candidate_ids: torch.Tensor,  # [bs, gamma, K]
++    unary: torch.Tensor,  # [bs, gamma, K] fp32
++    hp: torch.Tensor,  # [bs, gamma, R] bf16
++    anchor_ids: torch.Tensor,  # [bs]
++) -> torch.Tensor:
++    """score[b, e, i, c] = unary[b, e, c] + bf16(sum_r bf16(A[prev_i, r] * hp[r]) * B[c, r]), fp32 accumulation."""
++    bs, gamma, k = candidate_ids.shape
++    prev = torch.cat(
++        [anchor_ids[:, None, None].expand(-1, 1, k), candidate_ids[:, :-1]], dim=1
++    )
++    pred = (pred_codebook[prev] * hp[:, :, None]).float()  # bf16 products
++    succ = succ_codebook[candidate_ids].float()
++    dots = torch.einsum("blpr,blcr->blpc", pred.double(), succ.double()).float()
++    return unary[:, :, None] + dots.bfloat16().float()
++
++
++def reference_walk(
++    candidate_ids: torch.Tensor,
++    scores: torch.Tensor,
++    uniforms: torch.Tensor,
++    temperatures: torch.Tensor,
++    greedy_mask: torch.Tensor,
++) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """The walk of ``selector_walk_triton`` in torch: tokens, q rows and the path indices."""
++    bs, gamma, k = candidate_ids.shape
++    tokens = torch.empty((bs, gamma), dtype=torch.int64, device=scores.device)
++    q = torch.empty((bs, gamma, k), dtype=torch.float32, device=scores.device)
++    path = torch.empty((bs, gamma), dtype=torch.int64, device=scores.device)
++    prev = torch.zeros(bs, dtype=torch.int64, device=scores.device)
++    ar = torch.arange(bs, device=scores.device)
++    for e in range(gamma):
++        row = scores[ar, e, prev]  # [bs, K]
++        probs = torch.softmax(row / temperatures[:, None], dim=-1)
++        sampled = (uniforms[:, e : e + 1] >= probs.cumsum(-1)).sum(-1).clamp_max(k - 1)
++        greedy_idx = row.argmax(-1)
++        idx = torch.where(greedy_mask, greedy_idx, sampled)
++        q[:, e] = torch.where(
++            greedy_mask[:, None],
++            torch.nn.functional.one_hot(idx, k).float(),
++            probs,
++        )
++        tokens[:, e] = candidate_ids[ar, e, idx]
++        path[:, e] = idx
++        prev = idx
++    return tokens, q, path
++
++
++def dflash_select_reference(
++    shards: list[torch.Tensor],  # TP x [bs * gamma, W] bf16
++    pred_codebook: torch.Tensor,
++    succ_codebook: torch.Tensor,
++    hp: torch.Tensor,  # [bs * gamma, R] bf16
++    anchor_ids: torch.Tensor,
++    temperatures: torch.Tensor,
++    greedy_mask: torch.Tensor,
++    uniforms: torch.Tensor,
++    output_multiplier: float,
++    k: int,
++):
++    bs, gamma = uniforms.shape
++    ids, vals = reference_candidates(shards, k)
++    ids = ids.view(bs, gamma, k)
++    unary = (vals * output_multiplier).view(bs, gamma, k)
++    scores = reference_lattice(
++        pred_codebook, succ_codebook, ids, unary, hp.view(bs, gamma, -1), anchor_ids
++    )
++    tokens, q, path = reference_walk(ids, scores, uniforms, temperatures, greedy_mask)
++    return tokens, ids, q, scores, path
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 13bf0ee65e42..00be735f3529 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1988,6 +1988,9 @@ class Envs:
+     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
+     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
+     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
++    # Kill switch for the DFlash2 fused selection (speculative/dflash_fused_select.py),
++    # on by default wherever it is supported.
++    SGLANG_DISABLE_DFLASH2_FUSED_SELECT = EnvBool(False)
+     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
+     # startup to off where it does not fit.
+     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(False)
+diff --git a/python/sglang/srt/speculative/dflash_fused_select.py b/python/sglang/srt/speculative/dflash_fused_select.py
+new file mode 100644
+index 000000000000..c3d2167f16bc
+--- /dev/null
++++ b/python/sglang/srt/speculative/dflash_fused_select.py
+@@ -0,0 +1,264 @@
++"""DFlash2 fused selection: the target lm_head shard and the selector's hidden projection run as one GEMM
++(``sglang.kernels.ops.gemm.lmhead``), whose output feeds the local top-K and the cross-rank merge + lattice + walk
++(``sglang.kernels.ops.speculative.dflash_select``). This module holds the weight layout that needs and the conditions
++it runs under."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING, Optional, Tuple
++
++import torch
++from torch import nn
++
++from sglang.kernels.arch import current_arch
++from sglang.kernels.ops.gemm.lmhead import lmhead_gemm
++from sglang.kernels.ops.speculative.dflash_select import (
++    dflash_local_topk,
++    dflash_select_walk,
++    get_dflash_select_workspace_request,
++)
++from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
++from sglang.srt.distributed.device_communicators.symm_workspace import (
++    request_group_workspace,
++)
++from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
++from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
++from sglang.srt.runtime_context import get_exec, get_model
++
++if TYPE_CHECKING:
++    from sglang.kernels.ops.communication.all_reduce import PushPlane
++    from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
++    from sglang.srt.models.dflash import CandidateSelector
++    from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
++
++
++# Fixed by the select kernels (csrc/speculative/dflash_local_topk.cuh, dflash_select_walk.cuh).
++_TOP_KS = (16, 32)
++_SELECTOR_RANK = 256
++_MAX_GAMMA = 8
++_SHARD_WIDTH_ALIGN, _SHARD_WIDTH_MIN, _SHARD_WIDTH_MAX = 1024, 8192, 32768
++# The lm_head GEMM's k per stage (lmhead_mma.cuh BLOCK_K; the UMMA kernel needs 64).
++_HIDDEN_ALIGN = 256
++
++
++def _get_fused_select_blocker(
++    *,
++    lm_head: ParallelLMHead,
++    selector: CandidateSelector,
++    gamma: int,
++    final_logit_softcapping: Optional[float],
++) -> Optional[str]:
++    """Why the fused selection cannot run, or None when it can. Every input is the same on all TP ranks, so the
++    ranks agree: the kernels synchronize them every round, and a rank on another path would hang the rest."""
++    if not current_arch().is_sm(10):
++        return "requires SM100"
++    if not isinstance(lm_head, VocabParallelEmbedding):
++        # e.g. a head tied to a plain nn.Embedding (Gemma-4), replicated on every rank
++        return "requires a vocab-parallel lm_head"
++    if lm_head.tp_size < 2:
++        return "requires a vocab-sharded lm_head (TP >= 2)"
++    if lm_head.use_attn_tp_group:
++        return "dp attention is not supported"
++    if lm_head.weight.dtype != torch.bfloat16 or should_apply_lm_head_quant_method(
++        lm_head, lm_head.quant_method
++    ):
++        return "requires a dense bf16 lm_head"
++    if lm_head.num_embeddings_padded != lm_head.org_vocab_size:
++        return "requires a vocabulary without added or padding rows"
++    shard_width = lm_head.org_vocab_size // lm_head.tp_size
++    if not (
++        shard_width % _SHARD_WIDTH_ALIGN == 0
++        and _SHARD_WIDTH_MIN <= shard_width <= _SHARD_WIDTH_MAX
++    ):
++        return f"unsupported lm_head shard width {shard_width}"
++    if lm_head.weight.shape[1] % _HIDDEN_ALIGN != 0:
++        return f"unsupported hidden size {lm_head.weight.shape[1]}"
++    tables = (
++        selector.hidden_projection.weight,
++        selector.predecessor_codebook,
++        selector.successor_codebook,
++    )
++    if (
++        any(t.dtype != torch.bfloat16 for t in tables)
++        or tables[0].shape[0] != _SELECTOR_RANK
++    ):
++        return f"requires bf16 selector tables of rank {_SELECTOR_RANK}"
++    if selector.predecessor_codebook.shape[0] != lm_head.org_vocab_size:
++        return "the selector codebooks and the lm_head disagree on the vocabulary"
++    if selector.top_k not in _TOP_KS:
++        return f"unsupported selector top-k {selector.top_k}"
++    if get_model().weight_cache_mode != "off":
++        # IPC-shared weights are updated in place by their owner; a merged copy would go stale.
++        return "zero-copy IPC weight cache is not supported"
++    if gamma > _MAX_GAMMA:
++        return f"unsupported gamma {gamma}"
++    if final_logit_softcapping is not None:
++        return "final_logit_softcapping is not supported"
++    return None
++
++
++def _merge_lmhead_projection(
++    *,
++    target_model: nn.Module,
++    lm_head: ParallelLMHead,
++    projection: nn.Linear,
++    memory_saver_adapter: TorchMemorySaverAdapter,
++) -> torch.Tensor:
++    """Moves the lm_head shard [Vs, H] and the selector projection [R, H] into one [Vs + R, H] buffer and points both
++    parameters at their rows of it, so one GEMM computes the logits and the projection. Every parameter of the target
++    sharing the head's storage (a tied embedding) moves too, so the old storage is freed.
++
++    Must run after both models load and before the KV cache is sized (the copy needs one more shard for a moment)
++    and before any graph capture (graphs bake the head's address). The buffer lives in the memory saver's weights
++    region, like the parameters it replaces, so releasing the weights releases it too."""
++    head, proj = lm_head.weight, projection.weight
++    assert (
++        head.is_contiguous() and proj.is_contiguous() and head.shape[1] == proj.shape[1]
++    ), (head.shape, proj.shape)
++    num_head_rows = head.shape[0]
++    features = get_exec().features
++    with memory_saver_adapter.region(
++        GPU_MEMORY_TYPE_WEIGHTS,
++        # Back up if either model's weights are backed up: the buffer holds both.
++        enable_cpu_backup=features.enable_weights_cpu_backup
++        or features.enable_draft_weights_cpu_backup,
++    ):
++        merged = head.new_empty((num_head_rows + proj.shape[0], head.shape[1]))
++    merged[:num_head_rows].copy_(head)
++    merged[num_head_rows:].copy_(proj)
++    head_ptr = head.data_ptr()
++    aliases = [
++        p
++        for p in target_model.parameters()
++        if p.data_ptr() == head_ptr and p.shape == head.shape
++    ]
++    for param in aliases:
++        param.data = merged[:num_head_rows]
++    proj.data = merged[num_head_rows:]
++    return merged
++
++
++class FusedSelect:
++    """One worker's fused selection: lm_head + projection GEMM, local top-K (K1), merge + lattice + walk (K2).
++
++    K1 and K2 synchronize the TP ranks through the push plane every call, so every rank must make the same calls:
++    callers choose this path from inputs that are equal on all ranks (the batch size)."""
++
++    def __init__(
++        self,
++        *,
++        merged_weight: torch.Tensor,
++        shard_width: int,
++        plane: PushPlane,
++        selector: CandidateSelector,
++        output_multiplier: float,
++        max_rows: int,
++    ) -> None:
++        self.merged_weight = merged_weight  # [shard_width + R, H]: the lm_head shard, then the projection
++        self.shard_width = shard_width
++        self.plane = plane
++        self.selector = selector
++        self.output_multiplier = output_multiplier
++        self.max_rows = max_rows  # rows (bs x gamma) the push slot holds
++
++    def fits(self, num_rows: int) -> bool:
++        return num_rows <= self.max_rows
++
++    def __call__(
++        self,
++        *,
++        pred_hidden: torch.Tensor,
++        anchor_ids: torch.Tensor,
++        temperatures: torch.Tensor,
++        greedy_mask: torch.Tensor,
++        uniforms: torch.Tensor,
++        out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
++    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        """pred_hidden [bs, gamma, H] -> tokens int64 [bs, gamma], candidate_ids int64 [bs, gamma, K],
++        q fp32 [bs, gamma, K] (written into ``out`` when given)."""
++        bs, gamma, hidden = pred_hidden.shape
++        # [bs * gamma, shard_width + R]: the logits shard, then hp. pred_hidden drops the anchor of [bs, gamma + 1, H]:
++        # for gamma >= 2 the reshape is already a copy, for gamma 1 a view with row stride 2H the GEMM rejects.
++        logits_hp = lmhead_gemm(
++            pred_hidden.reshape(bs * gamma, hidden).contiguous(), self.merged_weight
++        )
++        dflash_local_topk(
++            logits_hp[:, : self.shard_width], self.plane, self.selector.top_k
++        )
++        return dflash_select_walk(
++            self.plane,
++            self.selector.top_k,
++            self.selector.predecessor_codebook,
++            self.selector.successor_codebook,
++            logits_hp[:, self.shard_width :],
++            anchor_ids,
++            temperatures,
++            greedy_mask,
++            uniforms,
++            self.output_multiplier,
++            out=out,
++        )
++
++
++def build_fused_select(
++    *,
++    target_model: nn.Module,
++    lm_head: ParallelLMHead,
++    selector: CandidateSelector,
++    gamma: int,
++    max_bs: int,
++    output_multiplier: float,
++    final_logit_softcapping: Optional[float],
++    memory_saver_adapter: TorchMemorySaverAdapter,
++) -> Tuple[Optional[FusedSelect], Optional[str]]:
++    """The fused selection, or (None, why not). Collective over the lm_head's TP group (the workspace request).
++
++    Merges the weights (``_merge_lmhead_projection``), so it carries the same placement constraint: after both
++    models load, before the KV cache is sized and before any graph capture."""
++    blocker = _get_fused_select_blocker(
++        lm_head=lm_head,
++        selector=selector,
++        gamma=gamma,
++        final_logit_softcapping=final_logit_softcapping,
++    )
++    if blocker is not None:
++        return None, blocker
++    if max_bs == 0:
++        return (
++            None,
++            "no decode CUDA graph batch sizes (the push slot is sized by the largest)",
++        )
++    max_rows = max_bs * gamma
++    if lm_head.tp_group is None:
++        return None, "No TP-group for LMHead"
++    lease = request_group_workspace(
++        lm_head.tp_group, get_dflash_select_workspace_request(max_rows, selector.top_k)
++    )
++    if lease is None or not lease.has_multicast:
++        return (
++            None,
++            "requires a symmetric workspace with multicast on the lm_head's TP group",
++        )
++    shard_width = lm_head.org_vocab_size // lm_head.tp_size
++    assert lm_head.shard_indices.org_vocab_start_index == lease.rank * shard_width, (
++        "shard order != group rank order"
++    )
++    merged = _merge_lmhead_projection(
++        target_model=target_model,
++        lm_head=lm_head,
++        projection=selector.hidden_projection,
++        memory_saver_adapter=memory_saver_adapter,
++    )
++    push_plane = lease.get_communicator().push
++    assert push_plane is not None
++    return (
++        FusedSelect(
++            merged_weight=merged,
++            shard_width=shard_width,
++            plane=push_plane,
++            selector=selector,
++            output_multiplier=output_multiplier,
++            max_rows=max_rows,
++        ),
++        None,
++    )
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index dfdc5cfc6c3f..53561c6ea9b5 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -26,6 +26,7 @@
+ from sglang.srt.configs.hybrid_arch import mambaish_config
+ from sglang.srt.configs.model_execution import draft_model_scope, in_draft_model_scope
+ from sglang.srt.environ import envs
++from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+ from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
+     bind_dflash_runtime,
+ )
+@@ -89,6 +90,7 @@
+     draft_kv_ring_is_paged,
+     draft_kv_ring_rows_per_req_from_config,
+ )
++from sglang.srt.speculative.dflash_fused_select import FusedSelect, build_fused_select
+ from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+ from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+ from sglang.srt.speculative.dflash_sparse_verify import (
+@@ -302,10 +304,14 @@ def _resolve_dflash_embedding_module(draft_model, target_model):
+     return target_model.get_input_embeddings()
+ 
+ 
+-@in_draft_model_scope
+-def _selector_lattice(draft_model, pred_hidden, anchor_token_ids):
++def _draft_rows(draft_model, block_hidden):
+     # Row 0 is the anchor, unless shift_label: then row i drafts token i + 1.
+-    pred_hidden = pred_hidden[:, :-1] if draft_model.shift_label else pred_hidden[:, 1:]
++    return block_hidden[:, :-1] if draft_model.shift_label else block_hidden[:, 1:]
++
++
++@in_draft_model_scope
++def _selector_lattice(draft_model, block_hidden, anchor_token_ids):
++    pred_hidden = _draft_rows(draft_model, block_hidden)
+     # Flattened to [N, H] and viewed back because the radix top-k kernel is 2D.
+     bs, num_pred = pred_hidden.shape[0], pred_hidden.shape[1]
+     candidate_ids, unary_logits = draft_model.compute_candidates(
+@@ -366,9 +372,11 @@ def __init__(
+         sampling_enabled: bool,
+         sampling_params_table: SamplingParamsTable,
+         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
++        fused_select: Optional[FusedSelect] = None,
+     ):
+         self.draft_model = draft_model
+         self.selector = draft_model.candidate_selector
++        self.fused_select = fused_select
+         self.block_size = int(block_size)
+         self.sampling_enabled = sampling_enabled
+         self.sampling_params_table = sampling_params_table
+@@ -411,6 +419,21 @@ def __call__(self, hidden_states, input_ids, req_pool_indices):
+             )
+         block_ids = input_ids.view(bs, self.block_size)
+         hs = hidden_states.view(bs, self.block_size, -1)
++        if self.fused_select is not None:
++            gamma = self.block_size - 1
++            self.fused_select(
++                pred_hidden=_draft_rows(self.draft_model, hs),
++                anchor_ids=block_ids[:, 0],
++                temperatures=self.temperatures[:bs],
++                greedy_mask=self.greedy_mask[:bs],
++                uniforms=self.uniforms[:bs].uniform_(),
++                out=(
++                    self.out[: bs * gamma].view(bs, gamma),
++                    self.candidate_out[:bs],
++                    self.q_out[:bs],
++                ),
++            )
++            return
+         candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
+         # In-graph philox draw: each replay advances the generator and redraws.
+         tokens, q_rows = self.selector.sample_path(
+@@ -890,6 +913,7 @@ def __init__(
+         if self._aux_overlap:
+             logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
+         self._init_verify_planner()
++        self._fused_select = self._maybe_build_fused_select()
+ 
+     def _init_verify_planner(self) -> None:
+         """Confidence-scheduled verify (SGLANG_RAGGED_VERIFY_MODE cap-accept or
+@@ -990,6 +1014,47 @@ def sparse_verify_ct(self) -> Optional[int]:
+         """Verify steps accepted on the top-k support; None when it cannot run."""
+         return None if self._sparse_verify is None else self._sparse_verify.verify_ct
+ 
++    def _maybe_build_fused_select(self) -> Optional[FusedSelect]:
++        """The fused selection (SM100), or None when it is off. Runs here: both models are loaded, and neither the
++        KV cache sizing nor any graph capture has happened yet (it merges the head's weights)."""
++        if self.selector is None or envs.SGLANG_DISABLE_DFLASH2_FUSED_SELECT.get():
++            return None
++        if megakernel_enabled():
++            # The megakernel was built on the target before this runs and may hold the head's
++            # weights, which the merge would move; it also brings its own draft selector head.
++            if self._target_tp_rank == 0:
++                logger.warning(
++                    "DFlash2 fused selection disabled: the NVIDIA megakernel serves DFLASH."
++                )
++            return None
++        if self._acceptance_estimator is not None:
++            # The confidence-scheduled verify scores each draft from the selector's lattice
++            # scores, which the fused kernels never write out.
++            if self._target_tp_rank == 0:
++                logger.warning(
++                    "DFlash2 fused selection disabled: SGLANG_RAGGED_VERIFY_MODE needs the selector scores."
++                )
++            return None
++        target_model = self._target_worker.model_runner.model
++        draft_config = self.draft_model.draft_config
++        fused_select, blocker = build_fused_select(
++            target_model=target_model,
++            lm_head=unwrap_lora_layer(target_model.lm_head),
++            selector=self.selector,
++            gamma=self.block_size - 1,
++            # Larger eager batches take the unfused path; the batch size is the same on every rank.
++            max_bs=max(get_exec().graph.cuda_graph_config.decode.bs, default=0),
++            output_multiplier=draft_config.output_multiplier,
++            final_logit_softcapping=draft_config.final_logit_softcapping,
++            memory_saver_adapter=self._target_worker.model_runner.memory_saver_adapter,
++        )
++        if self._target_tp_rank == 0:
++            if blocker is None:
++                logger.info("DFlash2 fused selection enabled.")
++            else:
++                logger.warning("DFlash2 fused selection disabled: %s.", blocker)
++        return fused_select
++
+     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
+         processors = [
+             module
+@@ -1382,6 +1447,7 @@ def _eager(reason):
+                 sampling_enabled=self._selector_sampling_enabled,
+                 sampling_params_table=sampling_params_table,
+                 acceptance_estimator=self._acceptance_estimator,
++                fused_select=self._fused_select,
+             )
+         if self.lilicorr is not None:
+             if not head_supported:
+@@ -2024,9 +2090,6 @@ def _propose_selector_block(
+         draft_hidden = draft_hidden.view(bs, int(self.block_size), -1)
+         num_pred = int(self.block_size) - 1
+ 
+-        candidate_ids, scores = _selector_lattice(
+-            draft_model, draft_hidden, anchor_token_ids
+-        )
+         device = draft_hidden.device
+         # Clamped like DSpark so greedy rows don't divide by zero.
+         temperatures = (
+@@ -2039,13 +2102,27 @@ def _propose_selector_block(
+             if not self._selector_sampling_enabled
+             else (sampling_info.top_ks <= 1).view(-1)
+         )
+-        tokens, q_rows = self.selector.sample_path(
+-            candidate_ids=candidate_ids,
+-            scores=scores,
+-            uniforms=torch.rand(bs, num_pred, dtype=torch.float32, device=device),
+-            temperatures=temperatures,
+-            greedy_mask=greedy_mask,
+-        )
++        uniforms = torch.rand(bs, num_pred, dtype=torch.float32, device=device)
++        # bs is the same on every rank, so all ranks take the same branch (the fused kernels sync them).
++        if self._fused_select is not None and self._fused_select.fits(bs * num_pred):
++            tokens, candidate_ids, q_rows = self._fused_select(
++                pred_hidden=_draft_rows(draft_model, draft_hidden),
++                anchor_ids=anchor_token_ids,
++                temperatures=temperatures,
++                greedy_mask=greedy_mask,
++                uniforms=uniforms,
++            )
++        else:
++            candidate_ids, scores = _selector_lattice(
++                draft_model, draft_hidden, anchor_token_ids
++            )
++            tokens, q_rows = self.selector.sample_path(
++                candidate_ids=candidate_ids,
++                scores=scores,
++                uniforms=uniforms,
++                temperatures=temperatures,
++                greedy_mask=greedy_mask,
++            )
+         if self._selector_sampling_enabled and not sampling_info.facts.all_greedy:
+             self._selector_sample = (candidate_ids, q_rows)
+         if self._acceptance_estimator is not None:
+diff --git a/test/registered/kernels/ops/speculative/test_dflash_select.py b/test/registered/kernels/ops/speculative/test_dflash_select.py
+new file mode 100644
+index 000000000000..0d9fc9f673af
+--- /dev/null
++++ b/test/registered/kernels/ops/speculative/test_dflash_select.py
+@@ -0,0 +1,498 @@
++"""DFlash2 draft selection on a real TP group: every rank's K1 publishes its top-K words into the group's push plane
++by multicast, every rank's K2 consumes the round (merge, lattice, walk) and commits it.
++
++Usage::
++
++    python test/registered/kernels/ops/speculative/test_dflash_select.py              # world sizes 2, 4, 8
++    python test/registered/kernels/ops/speculative/test_dflash_select.py --num-gpu 8  # one world size
++    # DFLASH_REAL_LOGITS=<bf16 [rows, 20480] logits shards> adds the real-row K1 cases.
++"""
++
++from __future__ import annotations
++
++import atexit
++import itertools
++import os
++
++import pytest
++import torch
++import torch.distributed as dist
++
++import sglang.srt.distributed.parallel_state as ps
++from sglang.kernels.jit.utils import cache_once
++from sglang.kernels.ops.speculative.dflash_select import (
++    dflash_local_topk,
++    dflash_select_reference,
++    dflash_select_walk,
++    get_dflash_select_workspace_request,
++    reference_candidates,
++)
++from sglang.srt.distributed.device_communicators.symm_workspace import (
++    request_symm_workspace,
++)
++from sglang.srt.runtime_context import get_parallel
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.kernels.utils import multigpu_pytest_main
++
++register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
++
++R = 256
++# The push slot holds the largest round a test publishes: 2 x SMs + 8 rows (the dispatch test), K 32.
++MAX_ROWS, MAX_K = 512, 32
++
++
++@cache_once
++def _lease():
++    """Per worker: the group of every rank and its symmetric workspace (None when it cannot host one)."""
++    local_rank = int(os.environ["LOCAL_RANK"])
++    world = int(os.environ["WORLD_SIZE"])
++    torch.cuda.set_device(local_rank)
++    dist.init_process_group(backend="gloo")
++    ps._WORLD = ps.init_world_group(
++        ranks=list(range(world)), local_rank=local_rank, backend="nccl"
++    )
++    get_parallel().override_permanently(world_group=ps._WORLD)
++    atexit.register(dist.destroy_process_group)
++    request = get_dflash_select_workspace_request(MAX_ROWS, MAX_K)
++    return request_symm_workspace(
++        ps._WORLD.cpu_group, torch.device("cuda", local_rank), request
++    )
++
++
++@pytest.fixture(scope="module")
++def ws():
++    lease = _lease()
++    if lease is None or not lease.has_multicast:
++        pytest.skip("the group has no symmetric workspace with a multicast address")
++    return lease
++
++
++def _plane(lease):
++    return lease.get_communicator().push
++
++
++def _settle():
++    """Every rank's kernels have completed, so every multicast store has landed (and nothing new is in flight)."""
++    torch.cuda.synchronize()
++    dist.barrier()
++
++
++def _local_slots(lease):
++    return lease.data.push_slots[lease.rank]  # [2 * world, slot_bytes] uint8
++
++
++def _phase(lease):
++    return (int(lease.control.epoch.item()) >> 32) & 1
++
++
++def _shard_width(world):
++    return 20480 if world <= 8 else 10240  # TP8 / TP16 production shards
++
++
++def _make_inputs(world, gamma, bs, k, seed, ties=False, greedy_frac=0.25):
++    """The same inputs on every rank (one seed), the vocab split into `world` shards of the production width."""
++    gen = torch.Generator(device="cuda").manual_seed(seed)
++    n = bs * gamma
++    w = _shard_width(world)
++    V = w * world
++    if ties:
++        # Ties at the top, inside and across shards: per row 48 ids at 4.0 over normal noise.
++        logits = torch.randn(n, V, device="cuda", generator=gen).to(torch.bfloat16)
++        ids = torch.rand(n, V, device="cuda", generator=gen).argsort(dim=-1)[:, :48]
++        logits.scatter_(1, ids, 4.0)
++    else:
++        logits = torch.randn(n, V, device="cuda", generator=gen).to(torch.bfloat16)
++    a = (torch.randn(V, R, device="cuda", generator=gen) * 0.5).bfloat16()
++    b = (torch.randn(V, R, device="cuda", generator=gen) * 0.5).bfloat16()
++    hp_values = torch.randn(n, R, device="cuda", generator=gen).bfloat16()
++    # The production layout: each rank's projection GEMM writes [logits shard | hp] rows of W + R columns.
++    fused = [
++        torch.cat([logits[:, r * w : (r + 1) * w], hp_values], dim=1)
++        for r in range(world)
++    ]
++    shards = [f[:, :w] for f in fused]
++    hp = fused[0][:, w:]
++    # A column of [bs, gamma + 1] block ids, strided as the serving path passes it.
++    anchor = torch.randint(0, V, (bs, gamma + 1), device="cuda", generator=gen)[:, 0]
++    temps = torch.rand(bs, device="cuda", generator=gen) * 1.5 + 0.1
++    greedy = torch.rand(bs, device="cuda", generator=gen) < greedy_frac
++    unif = torch.rand(bs, gamma, device="cuda", generator=gen)
++    return shards, a, b, hp, anchor, temps, greedy, unif
++
++
++def _run_kernels(lease, shards, a, b, hp, anchor, temps, greedy, unif, mult, k):
++    """One round: this rank publishes its shard, then consumes every rank's words and commits."""
++    plane = _plane(lease)
++    dflash_local_topk(shards[lease.rank], plane, k)
++    return dflash_select_walk(plane, k, a, b, hp, anchor, temps, greedy, unif, mult)
++
++
++def _round_state(lease, epoch_before, rounds):
++    """After `rounds` rounds, once every rank is done: this rank's slots are back to the empty marker and the phase
++    word advanced by one commit per round. Read before the next round may start; asserted by the caller."""
++    _settle()
++    clean = bool((_local_slots(lease) == 0).all())
++    committed = int(lease.control.epoch.item()) == epoch_before + (rounds << 32)
++    _settle()
++    return clean, committed
++
++
++def ref_vals_unary(cand, shards, mult, bs, gamma, k):
++    full = torch.cat(shards, dim=-1).float()
++    return (full.gather(-1, cand.view(bs * gamma, k)) * mult).view(bs, gamma, k)
++
++
++def _check(lease, gamma, bs, k, seed, ties=False):
++    mult = 0.75
++    inputs = _make_inputs(lease.world_size, gamma, bs, k, seed, ties=ties)
++    shards, a, b, hp, anchor, temps, greedy, unif = inputs
++    epoch = int(lease.control.epoch.item())
++    tokens, cand, q = _run_kernels(lease, *inputs, mult, k)
++    clean, committed = _round_state(lease, epoch, 1)
++
++    ref_tokens, ref_cand, ref_q, scores, ref_path = dflash_select_reference(
++        shards, a, b, hp, anchor, temps, greedy, unif, mult, k
++    )
++    # Exact global top-K, (value desc, id asc).
++    torch.testing.assert_close(cand, ref_cand, rtol=0, atol=0)
++    # The slots are back to the empty marker and the round committed (the phase flipped once).
++    assert clean and committed
++
++    # q along the kernel's own path, against the reference lattice.
++    path = (cand == tokens[:, :, None]).float().argmax(-1)
++    assert bool((cand.gather(-1, path[:, :, None])[:, :, 0] == tokens).all())
++    prev = torch.cat([torch.zeros_like(path[:, :1]), path[:, :-1]], dim=1)
++    rows = scores.gather(2, prev[:, :, None, None].expand(-1, -1, 1, k))[:, :, 0]
++    probs = torch.softmax(rows / temps[:, None, None], dim=-1)
++    exp_q = torch.where(
++        greedy[:, None, None], torch.nn.functional.one_hot(path, k).float(), probs
++    )
++    # Lattice entries are bf16(fp32 dot) in any accumulation order, so an entry may sit one bf16 ulp off the
++    # reference; a row shift of up to d moves its softmax by at most q * 2d / T. Scaling by 1/T and 1/sum instead
++    # of dividing adds up to an ulp of each scaled logit (2^-23 |row / T|) and of each probability.
++    unary = ref_vals_unary(ref_cand, shards, mult, bs, gamma, k)
++    dots = (rows - unary).abs().clamp_min(1e-30)
++    ulp = torch.exp2(torch.floor(torch.log2(dots)) - 7).amax(-1, keepdim=True)
++    scaled = (rows / temps[:, None, None]).abs().amax(-1, keepdim=True)
++    slack = 2 * ulp / temps[:, None, None] + 4 * scaled * 2.0**-23 + 2.0**-22
++    tol = exp_q * slack + 2e-6
++    assert bool(((q - exp_q).abs() <= tol).all()), float(
++        ((q - exp_q).abs() - tol).max()
++    )
++
++    # Tokens: every choice is the reference choice on the kernel's own row, except at a CDF boundary.
++    cdf = probs.cumsum(-1)
++    exp_idx = (unif[:, :, None] >= cdf).sum(-1).clamp_max(k - 1)
++    exp_idx = torch.where(greedy[:, None], rows.argmax(-1), exp_idx)
++    bad = exp_idx != path
++    if bool(bad.any()):
++        lo = cdf.gather(-1, torch.minimum(path, exp_idx)[:, :, None])[:, :, 0]
++        near = (unif - lo).abs() < 1e-5 + slack[:, :, 0]
++        assert bool((~bad | (near & ~greedy[:, None])).all()), (path[bad], exp_idx[bad])
++    match = (tokens == ref_tokens).float().mean().item()
++    return match
++
++
++@pytest.mark.parametrize(
++    "gamma,bs,k",
++    list(itertools.product([4, 7], [1, 8, 64], [16]))
++    + [(4, 8, 32), (7, 2, 32), (5, 8, 16), (5, 2, 32)]
++    + [(g, 8, 16) for g in (1, 2, 3, 6, 8)]
++    + [(1, 2, 32), (8, 2, 32)],
++)
++def test_select_matches_reference(ws, gamma, bs, k):
++    match = _check(ws, gamma, bs, k, seed=gamma * 100 + bs + k)
++    assert match > 0.98
++
++
++@pytest.mark.parametrize("k", [16, 32])
++def test_select_ties(ws, k):
++    _check(ws, 4, 8, k, seed=7, ties=True)
++
++
++def test_matches_main_candidate_set(ws):
++    from sglang.kernels.ops.sampling.topk import radix_topk
++
++    gamma, bs, k = 4, 8, 16
++    shards = _make_inputs(ws.world_size, gamma, bs, k, seed=3)[0]
++    w = shards[0].shape[1]
++    vals, ids = [], []
++    for r, s in enumerate(shards):
++        v, i = radix_topk(s.contiguous(), k)
++        vals.append(v.float())
++        ids.append(i.long() + r * w)
++    top_v, sel = torch.topk(torch.cat(vals, -1), k, dim=-1)
++    main_ids = torch.gather(torch.cat(ids, -1), -1, sel)
++    ref_ids, ref_vals = reference_candidates(shards, k + 1)
++    torch.testing.assert_close(top_v, ref_vals[:, :k], rtol=0, atol=0)
++    # Rows with a tie at the K-th value may pick other tied ids; compare the rest as sets.
++    clean = ref_vals[:, k - 1] != ref_vals[:, k]
++    same = (main_ids.sort(-1).values == ref_ids[:, :k].sort(-1).values).all(-1)
++    assert bool(same[clean].all()) and int(clean.sum()) > 0
++
++
++def test_deterministic_and_reusable(ws):
++    """Back-to-back rounds with no host synchronization in between: the plane's two halves alternate."""
++    gamma, bs, k = 7, 8, 16
++    inputs = _make_inputs(ws.world_size, gamma, bs, k, seed=11)
++    epoch = int(ws.control.epoch.item())
++    outs = [[x.clone() for x in _run_kernels(ws, *inputs, 1.0, k)] for _ in range(3)]
++    clean, committed = _round_state(ws, epoch, 3)
++    for o in outs[1:]:
++        for x, y in zip(outs[0], o):
++            assert torch.equal(x, y)
++    assert clean and committed
++
++
++@pytest.mark.parametrize("nan_ranks", ["one", "all"])
++def test_nan_row_completes(ws, nan_ranks):
++    """A NaN draft row (on one rank's shard, or on every shard as a NaN hidden state gives) still publishes K words,
++    so the round completes; the other requests keep the reference candidates."""
++    gamma, bs, k = 4, 8, 16
++    inputs = _make_inputs(ws.world_size, gamma, bs, k, seed=13)
++    shards = inputs[0]
++    bad_req = 3
++    for r in [0] if nan_ranks == "one" else range(ws.world_size):
++        shards[r][bad_req * gamma + 1] = float("nan")
++    epoch = int(ws.control.epoch.item())
++    cand = _run_kernels(ws, *inputs, 1.0, k)[1]
++    clean, committed = _round_state(ws, epoch, 1)
++    assert clean and committed
++    ref_ids = reference_candidates(shards, k)[0].view(bs, gamma, k)
++    good = torch.arange(bs, device=cand.device) != bad_req
++    torch.testing.assert_close(cand[good], ref_ids[good], rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("gamma,bs", [(4, 64), (7, 64)])
++def test_against_main_chain(ws, gamma, bs):
++    """Tokens and q against main's lattice (`_score_edges`, bf16 einsum) and Triton walk on the same candidates."""
++    from sglang.kernels.ops.speculative.dflash import selector_walk_triton
++    from sglang.srt.models.dflash import _score_edges
++
++    k, mult = 16, 0.75
++    inputs = _make_inputs(ws.world_size, gamma, bs, k, seed=bs + gamma, greedy_frac=0.0)
++    shards, a, b, hp, anchor, temps, greedy, unif = inputs
++    epoch = int(ws.control.epoch.item())
++    tokens, cand, q = _run_kernels(ws, *inputs, mult, k)
++    clean, committed = _round_state(ws, epoch, 1)
++    assert clean and committed
++    unary = ref_vals_unary(cand, shards, mult, bs, gamma, k)
++    scores = _score_edges(
++        predecessor_table=a,
++        successor_table=b,
++        candidate_ids=cand,
++        unary_logits=unary,
++        hidden=hp.view(bs, gamma, -1),
++        anchor_token_ids=anchor,
++        top_k=k,
++    )
++    main_tokens, main_q = selector_walk_triton(
++        candidate_ids=cand,
++        scores=scores,
++        uniforms=unif,
++        temperatures=temps,
++        greedy_mask=greedy,
++    )
++    # Compare up to the first slot where the paths split (a CDF-boundary choice), then stop that request.
++    same_prefix = (tokens == main_tokens).int().cumprod(1).bool()
++    rows = same_prefix.sum().item()
++    dq = (q - main_q).abs()[same_prefix]
++    mismatch = 1.0 - same_prefix[:, -1].float().mean().item()
++    print(
++        f"tp {ws.world_size} gamma {gamma} bs {bs}: requests with a different path {mismatch:.4f}, slots compared {rows}, max |dq| {dq.max().item():.3e}"
++    )
++    assert mismatch < 0.05
++    assert dq.max().item() < 1e-2
++
++
++# K1 shard widths (W = warps x 1024): the dispatched TP8 20 warps and TP16 10, and 8 warps (with 10, 4 redux rounds for
++# the K 32 warp bound, the most the kernel allows).
++_K1_WIDTHS = [20480, 10240, 8192]
++_K1_MIN_BLOCKS = [1, 2]
++
++
++def _k1_rows(kind, n, w, gen):
++    """Rows of width w in the production layout (a view of [n, w + 256]); w / 1024 warps x 32 lanes x 32 elements."""
++    nw = w // 1024
++    buf = torch.randn(n, w + 256, device="cuda", generator=gen).bfloat16()
++    x = buf[:, :w]
++    # 40 maxima at +0.0 / -0.0, one per lane over all warps (they tie), noise near -10
++    if kind == "signed_zero":
++        x.sub_(10.0)
++        lanes = [(wp, ln) for ln in range(32) for wp in range(nw)][:40]
++        for j, (wp, ln) in enumerate(lanes):
++            x[:, wp * 1024 + ln * 16] = -0.0 if j % 2 else 0.0
++    # equal spikes in tiny noise: ties at the K-th value across lanes and warps
++    elif kind == "spikes":
++        x.mul_(0.01)
++        x[:, ::997] = 4.0
++    # 70 equal maxima, one per lane: T is their value and n = 70 > 64 candidates
++    elif kind == "spikes70":
++        x.mul_(0.01).sub_(100.0)
++        lanes = [(wp, ln) for ln in range(32) for wp in range(nw)][:70]
++        for wp, ln in lanes:
++            x[:, wp * 1024 + ln * 16] = 10.0
++    # 20 chunks of 8 equal maxima over noise near -100: 20 chunks but 160 candidates
++    elif kind == "dense160":
++        x.mul_(0.01).sub_(100.0)
++        lanes = [(wp, ln) for ln in range(32) for wp in range(nw)][:20]
++        for wp, ln in lanes:
++            x[:, wp * 1024 + ln * 16 : wp * 1024 + ln * 16 + 8] = 10.0
++    # few distinct values, -0.0 mixed with +0.0: every chunk reaches T
++    elif kind == "ties":
++        x.copy_(
++            (torch.randint(0, 6, (n, w), device="cuda", generator=gen) - 3).bfloat16()
++        )
++        x[x == 0] = -0.0
++    # all-equal rows: +0.0 and -0.0, then a constant; the order is by position alone
++    elif kind == "equal":
++        x.zero_()
++        x[: n // 2, ::3] = -0.0
++        x[n // 2 :] = 1.5
++    elif kind == "real":
++        import os
++
++        path = os.environ.get("DFLASH_REAL_LOGITS")
++        if path is None:
++            pytest.skip(
++                "DFLASH_REAL_LOGITS (bf16 [rows, 20480] TP8 logits shards) not set"
++            )
++        real = torch.load(path).cuda()
++        rows = real if w == real.shape[1] else real.view(-1, w)
++        x.copy_(
++            rows[torch.randint(0, rows.shape[0], (n,), device="cuda", generator=gen)]
++        )
++    return x
++
++
++def _k1_round(lease, shards, k, min_blocks=None):
++    """Rank r publishes shards[r] (a K1-only round, nothing consumes it); returns every rank's words as this rank's
++    workspace holds them, then refills the empty marker on every rank."""
++    n = shards[0].shape[0]
++    dflash_local_topk(shards[lease.rank], _plane(lease), k, _min_blocks=min_blocks)
++    _settle()
++    slots = _local_slots(lease)
++    phase = _phase(lease)
++    words = [
++        slots[phase * lease.world_size + src, : n * k * 4]
++        .view(torch.int32)
++        .view(n, k)
++        .clone()
++        for src in range(lease.world_size)
++    ]
++    _settle()
++    slots.zero_()
++    _settle()
++    return words
++
++
++def _k1_ref_words(x, k):
++    bits = x.view(torch.int16).to(torch.int32) & 0xFFFF
++    bits = torch.where(bits == 0x8000, torch.zeros_like(bits), bits)
++    key = torch.where(bits & 0x8000 != 0, bits ^ 0xFFFF, bits ^ 0x8000).long()
++    pos = torch.arange(x.shape[1], device=x.device)
++    top = (key * 65536 + (65535 - pos)).topk(k, dim=-1).values
++    return ((top >> 16 << 16) | (65536 - (top & 65535))).to(torch.int32)  # position + 1
++
++
++@pytest.mark.parametrize("w", _K1_WIDTHS)
++@pytest.mark.parametrize("k", [32, 16])
++@pytest.mark.parametrize("min_blocks", _K1_MIN_BLOCKS)
++@pytest.mark.parametrize(
++    "kind",
++    [
++        "random",
++        "signed_zero",
++        "spikes",
++        "spikes70",
++        "dense160",
++        "ties",
++        "equal",
++        "real",
++    ],
++)
++def test_local_topk_tilings(ws, w, k, min_blocks, kind):
++    """Every K1 tiling publishes the reference words to every rank. spikes70 ranks 64 < n <= kCountCap candidates
++    (128 slots); dense160 overflows the candidate list, ties and equal the chunk list, so they take the exact
++    fallback."""
++    n = 48
++    shards = [
++        _k1_rows(
++            kind, n, w, torch.Generator(device="cuda").manual_seed(w + k + 1000 * src)
++        )
++        for src in range(ws.world_size)
++    ]
++    words = _k1_round(ws, shards, k, min_blocks)
++    for src, x in enumerate(shards):
++        assert torch.equal(words[src], _k1_ref_words(x, k)), f"rank {src}'s words"
++
++
++@pytest.mark.parametrize("k", [32, 16])
++def test_local_topk_nan_rows(ws, k):
++    """Rows with fewer than K candidates (a NaN threshold) take the exact path: an all-NaN row publishes the reference
++    words (NaN ranks highest, then by position), and every row with NaN elements still publishes K words."""
++    w, n = _shard_width(ws.world_size), 32
++    shards = []
++    for src in range(ws.world_size):
++        x = _k1_rows(
++            "random", n, w, torch.Generator(device="cuda").manual_seed(k + 1000 * src)
++        )
++        x[0:8] = float("nan")
++        x[8:16, ::8] = float("nan")  # one NaN per 16 B chunk
++        x[16:24, : 40 * 16] = float("nan")  # whole lanes
++        shards.append(x)
++    words = _k1_round(ws, shards, k)
++    exact = list(range(0, 8)) + list(range(24, n))
++    for src, x in enumerate(shards):
++        assert bool((words[src] != 0).all()), (
++            f"rank {src}: a row published fewer than K words"
++        )
++        assert torch.equal(words[src][exact], _k1_ref_words(x, k)[exact]), (
++            f"rank {src}'s words"
++        )
++
++
++@pytest.mark.parametrize("w", [20480, 10240])
++@pytest.mark.parametrize("sms_times", [0, 1, 2])
++def test_local_topk_dispatch(ws, w, sms_times):
++    """The dispatched tiling for row counts that need 1, 2 and (a second wave) 3 CTAs per SM."""
++    from sglang.kernels.arch import current_arch
++
++    k = 32
++    n = sms_times * current_arch().num_sms + 8
++    shards = [
++        _k1_rows(
++            "random", n, w, torch.Generator(device="cuda").manual_seed(n + 1000 * src)
++        )
++        for src in range(ws.world_size)
++    ]
++    words = _k1_round(ws, shards, k)
++    for src, x in enumerate(shards):
++        assert torch.equal(words[src], _k1_ref_words(x, k)), f"rank {src}'s words"
++
++
++def _precompile(world_sizes):
++    from sglang.kernels.jit.utils.compile.parallel import parallel_compile
++    from sglang.kernels.ops.speculative.dflash_select import (
++        _jit_local_topk_module,
++        _jit_select_walk_module,
++    )
++
++    builders = [
++        lambda k=k, w=w, mb=mb: _jit_local_topk_module(k, w, mb)
++        for w in _K1_WIDTHS
++        for k in (32, 16)
++        for mb in _K1_MIN_BLOCKS
++    ]
++    builders += [
++        lambda k=k, g=g: _jit_select_walk_module(k, g)
++        for k in (32, 16)
++        for g in range(1, 9)
++    ]
++    parallel_compile(builders)
++
++
++if __name__ == "__main__":
++    multigpu_pytest_main(
++        __name__, __file__, num_gpus=(2, 4, 8), pre_launch_fn=_precompile
++    )
+diff --git a/test/registered/unit/spec/test_dflash_logits.py b/test/registered/unit/spec/test_dflash_logits.py
+index 9789f94e92a5..41ccb72e1f85 100644
+--- a/test/registered/unit/spec/test_dflash_logits.py
++++ b/test/registered/unit/spec/test_dflash_logits.py
+@@ -85,6 +85,7 @@ def test_selector_prediction_rows_follow_shift_label(path, shift_label, position
+             _selector_sampling_enabled=False,
+             _selector_sample=None,
+             _acceptance_estimator=None,
++            _fused_select=None,
+         )
+         tokens = worker_mod.DFlashWorkerV2._propose_selector_block(
+             worker,
+@@ -584,6 +585,7 @@ def sample_path(**kwargs):
+         selector=selector,
+         block_size=2,
+         _selector_sampling_enabled=False,
++        _fused_select=None,
+         _selector_sample=None,
+         _acceptance_estimator=None,
+     )

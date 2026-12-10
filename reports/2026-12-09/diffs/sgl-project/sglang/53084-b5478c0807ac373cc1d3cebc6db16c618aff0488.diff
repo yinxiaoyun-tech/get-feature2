@@ -1,0 +1,371 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+index 59a7c37d5f60..ee289999d7f3 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+@@ -81,6 +81,37 @@ def _sparse_attn_kv_quant_kwargs() -> dict:
+     return {}
+ 
+ 
++@torch.no_grad()
++def prewarm_dsv4_aicpu(attn_backend, device) -> None:
++    """Initialize custom AiCPU after HCCL and before L3 Host memory registration."""
++    # A single-token metadata request does not read or write KV cache pages.
++    cu_q_cpu = torch.arange(2, dtype=torch.int32, device="cpu")
++    kv_len_cpu = torch.ones(1, dtype=torch.int32, device="cpu")
++    metadata = ForwardMetadata(
++        actual_seq_lengths_q_pa=cu_q_cpu.to(device),
++        actual_seq_lengths_q_pa_cpu=cu_q_cpu,
++        actual_seq_lengths_kv=kv_len_cpu.to(device),
++        seq_lens_cpu_int=kv_len_cpu,
++    )
++    metadata.ori_sparse_indices = None
++    metadata.ori_topk_length = None
++    metadata.ori_mask_mode = 4
++    metadata.ori_win_left = attn_backend._dsv4_sliding_window_size - 1
++    metadata.ori_win_right = 0
++    previous_metadata = attn_backend.forward_metadata
++    try:
++        attn_backend.forward_metadata = metadata
++        # Retain outputs until all C1/C4/C128 and indexer tasks have completed.
++        metadata.kernel_metadata = attn_backend._kernel_metadata_from_parts(
++            bs=1,
++            actual_seq_lengths_q_pa=metadata.actual_seq_lengths_q_pa,
++            actual_seq_lengths_kv=metadata.actual_seq_lengths_kv,
++        )
++        torch.npu.synchronize(device)
++    finally:
++        attn_backend.forward_metadata = previous_metadata
++
++
+ def _dspark_sparse_width(swa_window: int, block_size: int) -> int:
+     """128-aligned width of the DSpark sparse-index rows."""
+     return -(-(swa_window + block_size) // 128) * 128
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/c128_sidecar_component.py b/python/sglang/srt/hardware_backend/npu/dsv4/c128_sidecar_component.py
+index f5a974284aab..b4be913d4b50 100644
+--- a/python/sglang/srt/hardware_backend/npu/dsv4/c128_sidecar_component.py
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/c128_sidecar_component.py
+@@ -179,12 +179,10 @@ def _commit_prefetch(
+         insert_result: Optional[InsertResult] = None,
+         pool_storage_result: Optional[PoolTransferResult] = None,
+     ) -> None:
+-        """Publish the prefetched C128 pages onto the inserted leaf.
++        """Publish each prefetched C128 page at its block endpoint.
+ 
+         All-or-nothing on the block verdict so every TP rank ends with the same
+-        tree. The whole span lands on one node: the load-back and match paths
+-        both concatenate host values leaf->root, so keeping the span's pages
+-        together preserves their order.
++        tree.
+         """
+         if not transfers:
+             return
+@@ -205,25 +203,33 @@ def _commit_prefetch(
+             and insert_result.inserted_host_node is not None
+             else None
+         )
++        group_tokens = self._group_tokens()
++        start = self._node_depth(anchor)
+         if target is None or blocks_required == 0 or loaded_blocks < blocks_required:
+             cache_actions.append(
+                 FreeComponentHostSlot([host_indices], component_type=ct)
+             )
+             return
+-        cd = target.component_data[ct]
+-        if cd.host_value is None:
+-            # Publish the fetched slots on the node and refresh eviction state.
+-            cd.host_value = host_indices[: blocks_required * kernel_page_size].clone()
+-            host_lru = self.tree_core.host_lru_lists[ct]
+-            if cd.value is None and not host_lru.in_list(target):
+-                host_lru.insert_mru(target)
+-            self.tree_core._update_evictable_leaf_sets(target)
+-            if target.parent is not None:
+-                self.tree_core._update_evictable_leaf_sets(target.parent)
+-        else:
+-            cache_actions.append(
+-                FreeComponentHostSlot([host_indices], component_type=ct)
+-            )
++        # The staged pages still cover the original span, even when insert_host
++        # found that another request had already published part of its prefix.
++        duplicates = []
++        host_lru = self.tree_core.host_lru_lists[ct]
++        node = target
++        for block in range(blocks_required, 0, -1):
++            boundary = start + block * group_tokens
++            node = self._ensure_boundary_node(node, boundary, cache_actions)
++            page = host_indices[
++                (block - 1) * kernel_page_size : block * kernel_page_size
++            ]
++            cd = node.component_data[ct]
++            if cd.host_value is not None:
++                duplicates.append(page)
++                continue
++            cd.host_value = page.clone()
++            if cd.value is None and not host_lru.in_list(node):
++                host_lru.insert_mru(node)
++        if duplicates:
++            cache_actions.append(FreeComponentHostSlot(duplicates, component_type=ct))
+ 
+     def create_match_validator(
+         self, match_device_only: bool = False
+@@ -465,6 +471,14 @@ def apply_component_action(self, action: ComponentAction) -> None:
+             for page_ids in action.indices:
+                 self.allocator.release_c128_pages(page_ids)
+             return
++        if isinstance(action, FreeComponentHostSlot):
++            self.cache.cache_controller.append_host_mem_release(
++                extra_pools=[
++                    PoolTransfer(name=self.pool_name, host_indices=indices)
++                    for indices in action.host_indices
++                ]
++            )
++            return
+         raise AssertionError(
+             f"C128SidecarComponent: unhandled action {type(action).__name__}"
+         )
+@@ -490,18 +504,15 @@ def acquire_component_lock(self, node, result, lock_host=False):
+             # pin it anyway.
+             if cd.host_value is None and not self.tree_core.is_write_back:
+                 return result
++            result.set_lock_uuid(self.component_type, None, lock_host=True)
+             cd.host_lock_ref += 1
+             self.tree_core._update_evictable_leaf_sets(node)
+         return result
+ 
+     def release_component_lock(self, node, params, lock_host=False) -> None:
+-        if lock_host:
++        if lock_host and self.component_type in params.component_host_lock_uuids:
+             cd = node.component_data[self.component_type]
+-            if cd.host_lock_ref == 0:
+-                return
+-            # Mirror of `acquire`. write_back uses a pure counter.
+-            if cd.host_value is None and not self.tree_core.is_write_back:
+-                return
++            assert cd.host_lock_ref > 0
+             cd.host_lock_ref -= 1
+             self.tree_core._update_evictable_leaf_sets(node)
+ 
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index a58b39d88425..a9bf72bc8b0d 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -664,6 +664,8 @@ def __init__(
+         if (t := envs.SGLANG_TEST_STUCK_SCHEDULER_INIT.get()) > 0:
+             time.sleep(t)
+ 
++        self.maybe_init_hccl_dp_prewarm()
++
+         # Init cache and memory pool
+         self.init_kv_event_lora_names()
+         result = kv_cache_builder.build_kv_cache(
+@@ -727,7 +729,6 @@ def __init__(
+                     get_schedule().launches_before_result
+                 )
+         self.emit_metrics_constants()
+-        self.maybe_init_hccl_dp_prewarm()
+ 
+         if (c := self.tp_worker.model_runner.canary_manager) is not None:
+             c.attach_radix_cache(self.tree_cache)
+@@ -896,6 +897,16 @@ def maybe_init_hccl_dp_prewarm(self) -> None:
+             device_module=tp_group.device_module,
+         )
+         logger.info("HCCL DP prewarm done: rank=%s", rank)
++        if self.server_args.hicache_storage_backend == "mooncake":
++            from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
++                prewarm_dsv4_aicpu,
++            )
++
++            logger.info("DSV4 AiCPU prewarm start: rank=%s", rank)
++            prewarm_dsv4_aicpu(
++                self.tp_worker.model_runner.attn_backend, tp_group.device
++            )
++            logger.info("DSV4 AiCPU prewarm done: rank=%s", rank)
+ 
+     def init_zbal_on_npu(self):
+         if _is_npu:
+diff --git a/test/registered/unit/mem_cache/test_dsv4_hicache_l3.py b/test/registered/unit/mem_cache/test_dsv4_hicache_l3.py
+index 01be3a61472e..f238bb535670 100644
+--- a/test/registered/unit/mem_cache/test_dsv4_hicache_l3.py
++++ b/test/registered/unit/mem_cache/test_dsv4_hicache_l3.py
+@@ -21,6 +21,7 @@
+ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+     HybridCacheController,
+ )
++from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentHostSlot
+ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+ from sglang.srt.mem_cache.unified_cache.components import CacheTransferPhase, EvictLayer
+ from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+@@ -128,6 +129,95 @@ def test_prefetch_plan_contains_only_complete_pages(self):
+             self.component.prepare_prefetch(7, prefetch_tokens=4096).staging_tokens, 0
+         )
+ 
++    def test_staging_retries_after_eviction(self):
++        indices = torch.arange(32)
++        pool = self.component._c128_kv_pool_host
++        pool.alloc.side_effect = [None, indices]
++        self.assertIs(self.component.alloc_prefetch_staging(32), indices)
++        self.assertEqual([c.args for c in pool.alloc.call_args_list], [(32,), (32,)])
++        self.component.cache.evict_host.assert_called_once_with(32, C128)
++
++    def _two_page_prefetch_path(self):
++        first = self._node(start=16, end=32, slots=16)
++        target = self._node(start=32, end=48, slots=16)
++        target.parent = first
++        target.component_data[C128].host_value = torch.arange(16, 32)
++        self.component.tree_core.node_by_id.return_value = target
++        return first.parent, (first, target)
++
++    def test_commit_publishes_each_page_at_its_endpoint(self):
++        anchor, nodes = self._two_page_prefetch_path()
++        target = nodes[-1]
++        for node in nodes:
++            node.component_data[C128].host_value = None
++        indices = torch.arange(64, 96)
++        actions = []
++        self.component._commit_prefetch(
++            anchor,
++            [PoolTransfer(name=POOL, host_indices=indices)],
++            cache_actions=actions,
++            insert_result=SimpleNamespace(inserted_host_node=target.id),
++            # IO counts C128 objects, whereas the existence query counts FULL pages.
++            pool_storage_result=PoolTransferResult(32, {POOL: 2}),
++        )
++        self.component.tree_core.node_by_id.assert_called_once_with(target.id)
++        for node, page in zip(nodes, indices.split(16), strict=True):
++            published = node.component_data[C128].host_value
++            self.assertTrue(torch.equal(published, page))
++            self.assertNotEqual(published.data_ptr(), page.data_ptr())
++        self.assertEqual(actions, [])
++        self.assertCountEqual(
++            [id(call.args[0]) for call in self.lru.insert_mru.call_args_list],
++            [id(node) for node in nodes],
++        )
++
++    def test_commit_releases_unpublishable_slots_once(self):
++        for reason in ("partial", "no_result", "no_target", "duplicate"):
++            with self.subTest(reason=reason):
++                anchor, nodes = self._two_page_prefetch_path()
++                target = nodes[-1]
++                if reason != "duplicate":
++                    for node in nodes:
++                        node.component_data[C128].host_value = None
++                original = [node.component_data[C128].host_value for node in nodes]
++                indices = torch.arange(64, 96)
++                actions = []
++                self.component._commit_prefetch(
++                    anchor,
++                    [PoolTransfer(name=POOL, host_indices=indices)],
++                    cache_actions=actions,
++                    insert_result=(
++                        None
++                        if reason == "no_target"
++                        else SimpleNamespace(inserted_host_node=target.id)
++                    ),
++                    pool_storage_result=(
++                        None
++                        if reason == "no_result"
++                        else PoolTransferResult(
++                            32, {POOL: 1 if reason == "partial" else 2}
++                        )
++                    ),
++                )
++                self.assertEqual(len(actions), 1)
++                self.assertIsInstance(actions[0], FreeComponentHostSlot)
++                self.assertEqual(actions[0].component_type, C128)
++                controller = MagicMock()
++                self.component.cache.cache_controller = controller
++                self.component.apply_component_action(actions[0])
++                controller.append_host_mem_release.assert_called_once()
++                transfers = controller.append_host_mem_release.call_args.kwargs[
++                    "extra_pools"
++                ]
++                for transfer in transfers:
++                    self.assertEqual(transfer.name, POOL)
++                released = torch.cat([transfer.host_indices for transfer in transfers])
++                self.assertCountEqual(released.tolist(), indices.tolist())
++                for node, original_page in zip(nodes, original, strict=True):
++                    self.assertIs(node.component_data[C128].host_value, original_page)
++        self.lru.insert_mru.assert_not_called()
++        self.component.tree_core._update_evictable_leaf_sets.assert_not_called()
++
+ 
+ class TestC128HostEviction(CustomTestCase):
+     def setUp(self):
+diff --git a/test/registered/unit/npu/attention/test_npu_ascend_dsv4_backend.py b/test/registered/unit/npu/attention/test_npu_ascend_dsv4_backend.py
+index fe1a8eaa27ef..b115c2429096 100644
+--- a/test/registered/unit/npu/attention/test_npu_ascend_dsv4_backend.py
++++ b/test/registered/unit/npu/attention/test_npu_ascend_dsv4_backend.py
+@@ -28,6 +28,7 @@
+     _sparse_attn_kv_quant_kwargs,
+     _sparse_attn_ops,
+     _walsh_hadamard_matrix,
++    prewarm_dsv4_aicpu,
+ )
+ from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
+     dsv4_state_payloads,
+@@ -677,6 +678,66 @@ class TestSparseAttentionMetadata(CustomTestCase):
+         "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.is_npu_arch35"
+     )
+ 
++    def test_prewarm_initializes_all_metadata_and_preserves_live_state(self):
++        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
++        previous_metadata = object()
++        backend.forward_metadata = previous_metadata
++        backend._dsv4_sliding_window_size = 128
++        backend._dsv4_q_head_num = 64
++        backend._dsv4_kv_head_num = 1
++        backend._dsv4_head_dim = 512
++        backend._dsv4_has_c4 = True
++        backend._dsv4_has_c128 = True
++        backend._dsv4_index_topk = 512
++        backend._build_li_quant_metadata = MagicMock()
++
++        def check_synchronized_metadata(device):
++            self.assertEqual(device, "cpu")
++            self.assertEqual(
++                set(backend.forward_metadata.kernel_metadata),
++                {"c1a_metadata", "c4a_metadata", "c128a_metadata", "li_quant_metadata"},
++            )
++
++        synchronize = MagicMock(side_effect=check_synchronized_metadata)
++        with (
++            patch(self._ARCH35_PATCH_TARGET, return_value=False),
++            patch(_BACKEND_NPU_OPS) as ops,
++            patch.object(
++                torch, "npu", SimpleNamespace(synchronize=synchronize), create=True
++            ),
++        ):
++            prewarm_dsv4_aicpu(backend, "cpu")
++
++        calls = ops.sparse_flash_mla_metadata.call_args_list
++        self.assertEqual([call.kwargs["cmp_ratio"] for call in calls], [1, 4, 128])
++        for call in calls:
++            self.assertEqual(call.kwargs["batch_size"], 1)
++            self.assertEqual(call.kwargs["cu_seqlens_q_cpu"].tolist(), [0, 1])
++            self.assertEqual(call.kwargs["seqused_ori_kv_cpu"].tolist(), [1])
++        backend._build_li_quant_metadata.assert_called_once()
++        synchronize.assert_called_once_with("cpu")
++        self.assertIs(backend.forward_metadata, previous_metadata)
++
++    def test_prewarm_restores_live_state_on_failure(self):
++        for fail_during in ("build", "synchronize"):
++            with self.subTest(fail_during=fail_during):
++                previous_metadata = object()
++                build = MagicMock(return_value={})
++                synchronize = MagicMock()
++                failing_call = build if fail_during == "build" else synchronize
++                failing_call.side_effect = RuntimeError("prewarm failed")
++                backend = SimpleNamespace(
++                    forward_metadata=previous_metadata,
++                    _dsv4_sliding_window_size=128,
++                    _kernel_metadata_from_parts=build,
++                )
++                with patch.object(
++                    torch, "npu", SimpleNamespace(synchronize=synchronize), create=True
++                ):
++                    with self.assertRaisesRegex(RuntimeError, "prewarm failed"):
++                        prewarm_dsv4_aicpu(backend, "cpu")
++                self.assertIs(backend.forward_metadata, previous_metadata)
++
+     def test_device_metadata_receives_sequence_lengths(self):
+         cu_seqlens_q = torch.tensor([0, 2, 3], dtype=torch.int32)
+         seqused_kv = torch.tensor([8, 12], dtype=torch.int32)

@@ -1,0 +1,435 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 36d34579cfae..2a8ff9311da0 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -356,6 +356,10 @@ class Envs:
+     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
+     # and phases fall back to the original implementation.
+     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
++    # QSA decode / target verify on HIP: split-K sparse attention that reads the
++    # selected K/V in place from the pool, instead of packing every row's
++    # selection into scratch for a one-program-per-row kernel.
++    SGLANG_QSA_HIP_SPLITK_DECODE = EnvBool(True)
+     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
+     # (deterministic name, reused across restarts), whether prefill-sized
+     # gathers hint the page cache first, and an escape hatch for the device
+diff --git a/python/sglang/srt/layers/attention/qsa/sparse_attn.py b/python/sglang/srt/layers/attention/qsa/sparse_attn.py
+index 2c33383bc06c..ec6e4f6c06ac 100644
+--- a/python/sglang/srt/layers/attention/qsa/sparse_attn.py
++++ b/python/sglang/srt/layers/attention/qsa/sparse_attn.py
+@@ -487,6 +487,243 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
+     return out
+ 
+ 
++@triton.jit
++def _sparse_gqa_decode_split(
++    q,
++    k,
++    v,
++    req_to_token,
++    row_req,
++    indices,
++    seq_lens,
++    part_out,
++    part_lse,
++    scale,
++    topk,
++    sq_m,
++    sq_h,
++    sk_n,
++    sk_h,
++    sv_n,
++    sv_h,
++    sr_m,
++    si_m,
++    sp_m,
++    sp_h,
++    sp_s,
++    sl_m,
++    sl_h,
++    GROUP_SIZE: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    SPLIT_LEN: tl.constexpr,
++):
++    """One query row x one KV head group over one split of its selected tokens.
++
++    ``indices`` are logical positions of the row's request (-1 or past
++    ``seq_lens[row]`` is not attended); K/V are read in place from the pool
++    through ``req_to_token[row_req[row]]``. Writes the split's normalized
++    output and its log2-sum-exp for ``_sparse_gqa_decode_combine``."""
++    row = tl.program_id(0).to(tl.int64)
++    group = tl.program_id(1)
++    split = tl.program_id(2)
++    seq_len = tl.load(seq_lens + row)
++    req = tl.load(row_req + row).to(tl.int64)
++    offs_h = tl.arange(0, BLOCK_M)
++    offs_d = tl.arange(0, HEAD_DIM)
++    head_mask = offs_h < GROUP_SIZE
++    heads = group * GROUP_SIZE + offs_h
++    q_values = tl.load(
++        q + row * sq_m + heads[:, None] * sq_h + offs_d[None, :],
++        mask=head_mask[:, None],
++        other=0.0,
++    )
++    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
++    k_base = k + group * sk_h
++    v_base = v + group * sv_h
++    idx_row = indices + row * si_m
++    slot_row = req_to_token + req * sr_m
++    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
++    normalizer = tl.zeros([BLOCK_M], tl.float32)
++    accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
++    offs_n = tl.arange(0, BLOCK_N)
++    split_start = split * SPLIT_LEN
++    for start in range(0, SPLIT_LEN, BLOCK_N):
++        cols = split_start + start + offs_n
++        position = tl.load(idx_row + cols, mask=cols < topk, other=-1)
++        valid = (position >= 0) & (position < seq_len)
++        slot = tl.load(slot_row + position, mask=valid, other=0).to(tl.int64)
++        keys = tl.load(
++            k_base + slot[None, :] * sk_n + offs_d[:, None],
++            mask=valid[None, :],
++            other=0.0,
++        ).to(q_values.dtype)
++        values = tl.load(
++            v_base + slot[:, None] * sv_n + offs_d[None, :],
++            mask=valid[:, None],
++            other=0.0,
++        ).to(q_values.dtype)
++        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
++        next_max = tl.maximum(max_value, tl.max(scores, 1))
++        # A split can start with no visible token; keep exp2 away from -inf - -inf.
++        safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
++        alpha = tl.math.exp2(max_value - safe_max)
++        probabilities = tl.math.exp2(scores - safe_max[:, None])
++        accumulator = tl.dot(
++            probabilities.to(values.dtype), values, accumulator * alpha[:, None]
++        )
++        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
++        max_value = next_max
++    has_tokens = normalizer > 0
++    denom = tl.where(has_tokens, normalizer, 1.0)
++    lse = tl.where(has_tokens, max_value + tl.math.log2(denom), -float("inf"))
++    tl.store(
++        part_out + row * sp_m + heads[:, None] * sp_h + split * sp_s + offs_d[None, :],
++        accumulator / denom[:, None],
++        mask=head_mask[:, None],
++    )
++    tl.store(part_lse + row * sl_m + heads * sl_h + split, lse, mask=head_mask)
++
++
++@triton.jit
++def _sparse_gqa_decode_combine(
++    part_out,
++    part_lse,
++    out,
++    sp_m,
++    sp_h,
++    sp_s,
++    sl_m,
++    sl_h,
++    so_m,
++    so_h,
++    NUM_SPLITS: tl.constexpr,
++    BLOCK_S: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    head = tl.program_id(1)
++    offs_s = tl.arange(0, BLOCK_S)
++    offs_d = tl.arange(0, HEAD_DIM)
++    split_mask = offs_s < NUM_SPLITS
++    lse = tl.load(
++        part_lse + row * sl_m + head * sl_h + offs_s,
++        mask=split_mask,
++        other=-float("inf"),
++    )
++    top = tl.max(lse, 0)
++    weights = tl.math.exp2(lse - tl.where(top == -float("inf"), 0.0, top))
++    total = tl.sum(weights, 0)
++    partial = tl.load(
++        part_out + row * sp_m + head * sp_h + offs_s[:, None] * sp_s + offs_d[None, :],
++        mask=split_mask[:, None],
++        other=0.0,
++    )
++    result = tl.sum(partial * weights[:, None], 0) / tl.where(total > 0, total, 1.0)
++    tl.store(out + row * so_m + head * so_h + offs_d, result)
++
++
++# Programs one split-K decode launch aims for: enough to spread a few rows'
++# 2K-token selections over every CU without splitting below one key tile.
++_DECODE_SPLIT_TARGET_PROGRAMS = 512
++
++
++def sparse_gqa_decode_splitk_triton(
++    q,
++    k_cache,
++    v_cache,
++    req_to_token,
++    row_req_pool_indices,
++    indices,
++    seq_lens,
++    scale,
++    num_splits: Optional[int] = None,
++):
++    """Sparse GQA decode / verify over KV-pool slots, split over the selection.
++
++    Row ``r`` attends the logical positions ``indices[r]`` of request
++    ``row_req_pool_indices[r]`` that are ``>= 0`` and below ``seq_lens[r]``,
++    reading K/V in place (no packed copy). The row's selection is split into
++    ``num_splits`` chunks whose partial softmax results one combine pass merges,
++    so a handful of rows still occupy the whole GPU."""
++    rows, num_q_heads, head_dim = q.shape
++    num_kv_heads = k_cache.shape[1]
++    group_size = num_q_heads // num_kv_heads
++    topk = indices.shape[-1]
++    out = torch.empty_like(q)
++    if rows == 0:
++        return out
++    assert indices.ndim == 2 and indices.stride(-1) == 1
++    assert req_to_token.stride(-1) == 1
++    assert q.stride(-1) == 1 and k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
++    block_n = 64
++    num_tiles = triton.cdiv(topk, block_n)
++    if num_splits is None:
++        num_splits = triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
++    num_splits = max(1, min(num_splits, num_tiles))
++    tiles_per_split = triton.cdiv(num_tiles, num_splits)
++    num_splits = triton.cdiv(num_tiles, tiles_per_split)
++    part_out = torch.empty(
++        (rows, num_q_heads, num_splits, head_dim),
++        dtype=torch.float32,
++        device=q.device,
++    )
++    part_lse = torch.empty(
++        (rows, num_q_heads, num_splits), dtype=torch.float32, device=q.device
++    )
++    _sparse_gqa_decode_split[(rows, num_kv_heads, num_splits)](
++        q,
++        k_cache,
++        v_cache,
++        req_to_token,
++        row_req_pool_indices,
++        indices,
++        seq_lens,
++        part_out,
++        part_lse,
++        scale,
++        topk,
++        q.stride(0),
++        q.stride(1),
++        k_cache.stride(0),
++        k_cache.stride(1),
++        v_cache.stride(0),
++        v_cache.stride(1),
++        req_to_token.stride(0),
++        indices.stride(0),
++        part_out.stride(0),
++        part_out.stride(1),
++        part_out.stride(2),
++        part_lse.stride(0),
++        part_lse.stride(1),
++        GROUP_SIZE=group_size,
++        BLOCK_M=max(16, triton.next_power_of_2(group_size)),
++        BLOCK_N=block_n,
++        HEAD_DIM=head_dim,
++        SPLIT_LEN=tiles_per_split * block_n,
++        num_warps=4,
++        num_stages=1,
++    )
++    _sparse_gqa_decode_combine[(rows, num_q_heads)](
++        part_out,
++        part_lse,
++        out,
++        part_out.stride(0),
++        part_out.stride(1),
++        part_out.stride(2),
++        part_lse.stride(0),
++        part_lse.stride(1),
++        out.stride(0),
++        out.stride(1),
++        NUM_SPLITS=num_splits,
++        BLOCK_S=triton.next_power_of_2(num_splits),
++        HEAD_DIM=head_dim,
++        num_warps=4,
++    )
++    return out
++
++
+ @triton.jit
+ def _resolve_prefill_slots(
+     indices,
+@@ -878,6 +1115,7 @@ def qwen_sparse_fa3_page_table_triton(
+     "qwen_sparse_fa3_page_table_triton",
+     "qwen_sparse_valid_counts_triton",
+     "qwen_sparse_kv_extraction_compact_triton",
++    "sparse_gqa_decode_splitk_triton",
+     "sparse_gqa_fwd_interface_triton",
+     "sparse_gqa_fwd_interface_triton_ck",
+     "sparse_gqa_packed_decode_triton",
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index 271f9748c7b4..416fb8ba7739 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -17,6 +17,7 @@
+ import torch.nn.functional as F
+ 
+ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
++from sglang.srt.environ import envs
+ from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+ from sglang.srt.layers.attention.kv_shard_hooks import (
+     get_kv_shard_pool,
+@@ -41,6 +42,7 @@
+     qwen_sparse_fa3_page_table_triton,
+     qwen_sparse_kv_extraction_compact_triton,
+     qwen_sparse_valid_counts_triton,
++    sparse_gqa_decode_splitk_triton,
+     sparse_gqa_fwd_interface_triton,
+     sparse_gqa_fwd_interface_triton_ck,
+     sparse_gqa_packed_decode_triton,
+@@ -2377,6 +2379,24 @@ def _forward_paged_attention(
+                 topk_indices,
+             )
+ 
++        row_req_pool_indices = (
++            metadata.row_req_pool_indices
++            if metadata.row_req_pool_indices is not None
++            else forward_batch.req_pool_indices
++        )
++        if is_hip() and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get():
++            output = sparse_gqa_decode_splitk_triton(
++                q.contiguous(),
++                k_buffer,
++                v_buffer,
++                self.req_to_token_pool.req_to_token,
++                row_req_pool_indices,
++                topk_indices,
++                metadata.sequence_lengths,
++                layer.scaling,
++            )
++            return output.reshape(q.shape[0], -1)
++
+         fa3_decode = _resolve_fa3_sparse_decode()
+         if (
+             fa3_decode is not None
+@@ -2436,11 +2456,7 @@ def _forward_paged_attention(
+             k_buffer,
+             v_buffer,
+             self.req_to_token_pool.req_to_token,
+-            (
+-                metadata.row_req_pool_indices
+-                if metadata.row_req_pool_indices is not None
+-                else forward_batch.req_pool_indices
+-            ),
++            row_req_pool_indices,
+             topk_indices,
+             sequence_lens,
+             cu_seqlens_k,
+diff --git a/test/registered/kernels/ops/attention/qsa/test_qsa_hip_splitk_decode.py b/test/registered/kernels/ops/attention/qsa/test_qsa_hip_splitk_decode.py
+new file mode 100644
+index 000000000000..f4ef1adf5230
+--- /dev/null
++++ b/test/registered/kernels/ops/attention/qsa/test_qsa_hip_splitk_decode.py
+@@ -0,0 +1,100 @@
++"""HIP QSA split-K decode vs a torch sparse-GQA reference."""
++
++import unittest
++
++import torch
++
++from sglang.srt.layers.attention.qsa.sparse_attn import sparse_gqa_decode_splitk_triton
++from sglang.srt.utils import is_hip
++from sglang.test.ci.ci_register import register_amd_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
++
++
++def _torch_sparse_gqa_decode(
++    q, k_cache, v_cache, req_to_token, row_req_pool_indices, indices, seq_lens, scale
++):
++    """Eager sparse GQA: gather selected pool slots, then attention in fp32."""
++    rows, num_q_heads, head_dim = q.shape
++    num_kv_heads = k_cache.shape[1]
++    group = num_q_heads // num_kv_heads
++    out = torch.empty_like(q)
++    for r in range(rows):
++        req = int(row_req_pool_indices[r].item())
++        sl = int(seq_lens[r].item())
++        sel = indices[r]
++        valid = (sel >= 0) & (sel < sl)
++        pos = sel[valid].long()
++        if pos.numel() == 0:
++            out[r].zero_()
++            continue
++        slots = req_to_token[req, pos].long()
++        k = k_cache[slots].float()  # [S, kv, d]
++        v = v_cache[slots].float()
++        qr = q[r].float()  # [qh, d]
++        o_heads = []
++        for qh in range(num_q_heads):
++            kvh = qh // group
++            scores = (qr[qh] @ k[:, kvh, :].T) * scale
++            weights = torch.softmax(scores, dim=-1)
++            o_heads.append(weights @ v[:, kvh, :])
++        out[r] = torch.stack(o_heads, dim=0).to(q.dtype)
++    return out
++
++
++@unittest.skipUnless(is_hip() and torch.cuda.is_available(), "ROCm-only kernel")
++class TestQsaHipSplitkDecode(CustomTestCase):
++    def test_splitk_matches_torch_reference(self):
++        torch.manual_seed(7)
++        device = torch.device("cuda")
++        rows, num_q_heads, num_kv_heads, head_dim, topk, pool = 4, 8, 2, 128, 128, 512
++        scale = head_dim**-0.5
++        q = torch.randn(
++            rows, num_q_heads, head_dim, dtype=torch.bfloat16, device=device
++        )
++        k_cache = torch.randn(
++            pool, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device
++        )
++        v_cache = torch.randn(
++            pool, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device
++        )
++        req_to_token = torch.arange(pool, dtype=torch.int32, device=device).view(1, -1)
++        req_to_token = req_to_token.expand(2, -1).contiguous()
++        row_req = torch.zeros(rows, dtype=torch.int32, device=device)
++        row_req[rows // 2 :] = 1
++        seq_lens = torch.full((rows,), 256, dtype=torch.int32, device=device)
++        # Distinct contiguous windows so both kernels see the same selection.
++        indices = torch.stack(
++            [
++                torch.arange(i * 16, i * 16 + topk, dtype=torch.int32, device=device)
++                for i in range(rows)
++            ]
++        )
++        indices = indices.clamp(max=255)
++
++        got = sparse_gqa_decode_splitk_triton(
++            q,
++            k_cache,
++            v_cache,
++            req_to_token,
++            row_req,
++            indices,
++            seq_lens,
++            scale,
++        )
++        ref = _torch_sparse_gqa_decode(
++            q,
++            k_cache,
++            v_cache,
++            req_to_token,
++            row_req,
++            indices,
++            seq_lens,
++            scale,
++        )
++        torch.testing.assert_close(got.float(), ref.float(), rtol=2e-2, atol=2e-2)
++
++
++if __name__ == "__main__":
++    unittest.main()

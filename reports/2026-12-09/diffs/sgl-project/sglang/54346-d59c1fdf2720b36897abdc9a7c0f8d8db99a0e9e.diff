@@ -1,0 +1,537 @@
+diff --git a/docs/docs/references/environment_variables.mdx b/docs/docs/references/environment_variables.mdx
+index b2b193ccd586..8b9f54e961d6 100644
+--- a/docs/docs/references/environment_variables.mdx
++++ b/docs/docs/references/environment_variables.mdx
+@@ -1808,6 +1808,11 @@ SGLang supports various environment variables that can be used to configure its
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run shared-context beam attention (<code>SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1</code>) with the split-KV kernel, which splits each prompt across CTAs, instead of the default kernel.</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+     </tr>
++    <tr>
++      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_USE_BEAM_FAST_VOCAB_SELECTION</code></td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Beam search on a model without a trie: a faster selection of each step's candidates from the whole vocabulary. It normalizes each row's logits with the row logsumexp kernel and takes the per-row top-k in the logits' dtype, instead of <code>torch.logsumexp</code> and a top-k on an fp32 copy of the logits. Decode batches that hold only beam requests and run shared-context attention then return their logits in the LM head's dtype, without the fp32 copy (not with tensor parallelism or logit softcapping). Same candidates. A score can differ in its last fp32 bits, so beams with nearly equal scores may swap; which of several tokens with equal logits comes first is left to <code>torch.topk</code>. Set to <code>false</code> for the previous selection and the fp32 copy.</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
++    </tr>
+   </tbody>
+ </table>
+ 
+diff --git a/python/sglang/srt/beam_search/beam_decode_cuda_graph_runner.py b/python/sglang/srt/beam_search/beam_decode_cuda_graph_runner.py
+index 5d7940f94825..21333ef92be5 100644
+--- a/python/sglang/srt/beam_search/beam_decode_cuda_graph_runner.py
++++ b/python/sglang/srt/beam_search/beam_decode_cuda_graph_runner.py
+@@ -28,7 +28,10 @@
+ import torch
+ 
+ from sglang.srt.beam_search import shared_context_attention
+-from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
++from sglang.srt.beam_search.forward_inputs import (
++    BeamForwardInputs,
++    asks_logits_in_lm_head_dtype,
++)
+ from sglang.srt.beam_search.shared_context_attention import (
+     BeamAttentionBucket,
+     BeamAttentionMetadata,
+@@ -244,17 +247,20 @@ def load_replay_inputs(self, metadata: BeamAttentionMetadata) -> None:
+ 
+ 
+ class BeamGraphInputs:
+-    """The buffers the beam graphs read: one input per BeamForwardInputs field,
+-    None when no graph reads its field."""
++    """What the beam graphs are captured with: one buffer per BeamForwardInputs
++    tensor field, None when no graph reads its field, and whether the graphs
++    return their logits in the LM head's dtype."""
+ 
+     def __init__(
+         self,
+         *,
+         trie_levels_input: Optional[TrieLevelsInput],
+         shared_context_input: Optional[FixedWidthSharedContextInput],
++        logits_in_lm_head_dtype: bool,
+     ):
+         self.trie_levels_input = trie_levels_input
+         self.shared_context_input = shared_context_input
++        self._logits_in_lm_head_dtype = logits_in_lm_head_dtype
+ 
+     def _inputs_with_batch_values(self, beam: BeamForwardInputs):
+         return (
+@@ -282,6 +288,7 @@ def prepare_capture_inputs(self, graph_size: int) -> BeamForwardInputs:
+                 if self.shared_context_input is None
+                 else self.shared_context_input.prepare_capture_inputs(graph_size)
+             ),
++            logits_in_lm_head_dtype=self._logits_in_lm_head_dtype,
+         )
+ 
+     def can_replay(self, beam: BeamForwardInputs, *, graph_size: int) -> bool:
+@@ -328,6 +335,10 @@ def create(cls, model_runner: ModelRunner) -> Optional[BeamGraphInputs]:
+         return cls(
+             trie_levels_input=trie_levels_input,
+             shared_context_input=shared_context_input,
++            logits_in_lm_head_dtype=asks_logits_in_lm_head_dtype(
++                model_runner.model_config,
++                runs_shared_context_attention=shared_context_input is not None,
++            ),
+         )
+ 
+ 
+diff --git a/python/sglang/srt/beam_search/coordinator.py b/python/sglang/srt/beam_search/coordinator.py
+index f6c37d1efbea..8cf4baaf2688 100644
+--- a/python/sglang/srt/beam_search/coordinator.py
++++ b/python/sglang/srt/beam_search/coordinator.py
+@@ -58,6 +58,7 @@
+ from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.dp_attention import is_dp_attention_enabled
++from sglang.srt.layers.logprob_processor import compute_row_log_normalizer
+ from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
+ from sglang.srt.managers.req import Req
+ from sglang.srt.managers.req_types import (
+@@ -87,19 +88,33 @@
+ logger = logging.getLogger(__name__)
+ 
+ 
+-def _rows_topk_logprobs(pieces: Sequence[torch.Tensor], num_candidates: int):
++def _rows_topk_logprobs(
++    pieces: Sequence[torch.Tensor],
++    num_candidates: int,
++    *,
++    use_row_logsumexp_kernel: bool,
++):
++    """Each row's top candidates and their log-probabilities.
++    use_row_logsumexp_kernel normalizes with the row logsumexp kernel and takes
++    the top-k in the logits' dtype, so only the selected values become fp32."""
+     # One logsumexp per piece: it is not batch-invariant on CUDA, and folding
+     # pieces shifts the leader's lse by an ulp, flipping near-equal beams.
+     vals, toks = [], []
+     for piece in pieces:
+         if piece.shape[0] == 0:
+             continue
+-        x = piece.float()
+-        # lse instead of a full [rows, vocab] log_softmax; topk order on raw
+-        # logits is identical under the monotone shift.
+-        lse = torch.logsumexp(x, dim=-1, keepdim=True)
+-        v, t = torch.topk(x, num_candidates, dim=-1)
+-        vals.append(v - lse)
++        if use_row_logsumexp_kernel:
++            # One program per row, so a row's normalizer does not depend on its piece.
++            row_max, row_log_sum = compute_row_log_normalizer(piece)
++            v, t = torch.topk(piece, num_candidates, dim=-1)
++            vals.append((v.float() - row_max[:, None]) - row_log_sum[:, None])
++        else:
++            x = piece.float()
++            # lse instead of a full [rows, vocab] log_softmax; topk order on raw
++            # logits is identical under the monotone shift.
++            lse = torch.logsumexp(x, dim=-1, keepdim=True)
++            v, t = torch.topk(x, num_candidates, dim=-1)
++            vals.append(v - lse)
+         toks.append(t)
+     return torch.cat(vals), torch.cat(toks)
+ 
+@@ -118,8 +133,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
+     # Live (non-retired) groups; the O(1) gate for the per-forward relay hook.
+     _num_live_groups: int = 0
+     _trie_selection_graph_cache: Optional[TrieSelectionGraphCache] = None
++    # Read from SGLANG_USE_BEAM_FAST_VOCAB_SELECTION in __post_init__.
++    _use_fast_vocab_selection: bool = False
+ 
+     def __post_init__(self) -> None:
++        self._use_fast_vocab_selection = envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
+         config = get_beam_trie_config(self.model_config)
+         if config is not None:
+             self.trie_constraint = BeamTrieConstraint.load(
+@@ -550,7 +568,11 @@ def group_topk_logprobs(
+         normalizers=None,
+     ):
+         if self.trie_constraint is None:
+-            return _rows_topk_logprobs(pieces, group.num_candidates)
++            return _rows_topk_logprobs(
++                pieces,
++                group.num_candidates,
++                use_row_logsumexp_kernel=self._use_fast_vocab_selection,
++            )
+         # Admission pins max_new_tokens to num_codebooks, and launch-complete
+         # groups leave the batch, so selection depth is always a valid codebook.
+         assert group.num_generated < self.trie_constraint.config.num_codebooks
+diff --git a/python/sglang/srt/beam_search/forward_inputs.py b/python/sglang/srt/beam_search/forward_inputs.py
+index 1e037c2ee9f4..94970d990f3a 100644
+--- a/python/sglang/srt/beam_search/forward_inputs.py
++++ b/python/sglang/srt/beam_search/forward_inputs.py
+@@ -21,10 +21,13 @@
+ import torch
+ 
+ from sglang.srt.beam_search import shared_context_attention
++from sglang.srt.beam_search.trie_config import get_beam_trie_config
+ from sglang.srt.beam_search.trie_output_head import build_trie_row_levels
++from sglang.srt.environ import envs
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.beam_search.shared_context_attention import BeamAttentionMetadata
++    from sglang.srt.configs.model_config import ModelConfig
+     from sglang.srt.managers.schedule_batch import ScheduleBatch
+     from sglang.srt.model_executor.model_runner import ModelRunner
+ 
+@@ -35,6 +38,22 @@ class BeamForwardInputs:
+     trie_levels: Optional[torch.Tensor] = None
+     # Shared-context attention metadata for all-beam decode batches.
+     attention_metadata: Optional[BeamAttentionMetadata] = None
++    # Ask for the logits as the LM head wrote them, without an fp32 copy; the
++    # LogitsProcessor decides whether it can.
++    logits_in_lm_head_dtype: bool = False
++
++
++def asks_logits_in_lm_head_dtype(
++    model_config: ModelConfig, *, runs_shared_context_attention: bool
++) -> bool:
++    """Whether a beam forward asks for its logits in the LM head's dtype: only a
++    batch of beam requests runs shared-context attention, so no sampler reads its
++    logits, and the selection of a model without a trie reads them in any dtype."""
++    return (
++        runs_shared_context_attention
++        and envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
++        and get_beam_trie_config(model_config) is None
++    )
+ 
+ 
+ def build_beam_forward_inputs(
+@@ -44,4 +63,11 @@ def build_beam_forward_inputs(
+     attention_metadata = shared_context_attention.build_metadata(batch, model_runner)
+     if trie_levels is None and attention_metadata is None:
+         return None
+-    return BeamForwardInputs(trie_levels, attention_metadata)
++    return BeamForwardInputs(
++        trie_levels=trie_levels,
++        attention_metadata=attention_metadata,
++        logits_in_lm_head_dtype=asks_logits_in_lm_head_dtype(
++            model_runner.model_config,
++            runs_shared_context_attention=attention_metadata is not None,
++        ),
++    )
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 61c0fb4aa634..18b72750729e 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -799,6 +799,9 @@ class Envs:
+     SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION = EnvBool(False)
+     # Run shared-context attention with the split-KV kernel (prompt split across CTAs).
+     SGLANG_USE_BEAM_SHARED_CONTEXT_SPLIT_KV = EnvBool(False)
++    # Beam search without a trie: select with the row logsumexp kernel, on the LM
++    # head's logits instead of an fp32 copy. False restores torch.logsumexp on fp32.
++    SGLANG_USE_BEAM_FAST_VOCAB_SELECTION = EnvBool(True)
+     # Replay the trie beam selection step as a CUDA graph.
+     SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)
+     # Replay decode batches made only of beam requests as CUDA graphs.
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index 3e6d36121270..a4e5b50309ba 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -424,6 +424,9 @@ class LogitsMetadata:
+     # Whether this batch is prefill-only (no token generation needed)
+     is_prefill_only: bool = False
+     beam_trie_levels: Optional[torch.Tensor] = None
++    # The only reader of these logits takes them in the LM head's dtype: skip the
++    # fp32 copy where the processor can.
++    logits_in_lm_head_dtype: bool = False
+ 
+     # Carried from ForwardBatch so logits pruning can reconstruct the SP gather.
+     attn_tp_sequence_sharded: bool = False
+@@ -494,6 +497,10 @@ def from_forward_batch(cls, forward_batch: ForwardBatch):
+             beam_trie_levels=(
+                 None if forward_batch.beam is None else forward_batch.beam.trie_levels
+             ),
++            logits_in_lm_head_dtype=(
++                forward_batch.beam is not None
++                and forward_batch.beam.logits_in_lm_head_dtype
++            ),
+             global_num_tokens_gpu=forward_batch.global_num_tokens_gpu,
+             dp_local_start_pos=forward_batch.dp_local_start_pos,
+             dp_local_num_tokens=forward_batch.dp_local_num_tokens,
+@@ -897,13 +904,13 @@ def _get_shard_logits(
+         lm_head: VocabParallelEmbedding,
+         logits_metadata: LogitsMetadata,
+     ) -> torch.Tensor:
+-        out = self._borrow_shard_logits_buffer(
++        out = self._borrow_logits_buffer_storage(
+             hidden_states, lm_head, logits_metadata.next_token_logits_buffer
+         )
+         logits = self._compute_lm_head(hidden_states, lm_head, out=out)
+         return apply_logit_scale(logits, self.logit_scale)
+ 
+-    def _borrow_shard_logits_buffer(
++    def _borrow_logits_buffer_storage(
+         self,
+         hidden_states: torch.Tensor,
+         lm_head: VocabParallelEmbedding,
+@@ -1255,6 +1262,12 @@ def _get_logits(
+             if use_logits_buffer and not self.do_tensor_parallel_all_gather
+             else None
+         )
++        keeps_lm_head_dtype = (
++            logits_metadata.logits_in_lm_head_dtype
++            # Softcapping writes fp32; the tensor-parallel gather is not supported.
++            and not self.final_logit_softcapping
++            and not self.do_tensor_parallel_all_gather
++        )
+         logits = None
+         if (
+             self.verify_lm_head is not None
+@@ -1263,6 +1276,10 @@ def _get_logits(
+         ):
+             logits = self.verify_lm_head(hidden_states)
+         if logits is None:
++            if keeps_lm_head_dtype:
++                logits_buffer = self._borrow_logits_buffer_storage(
++                    hidden_states=hidden_states, lm_head=lm_head, backing=logits_buffer
++                )
+             with get_forward().scoped(lora_batch_layout=lora_batch_layout):
+                 logits = self._compute_lm_head(
+                     hidden_states, lm_head, embedding_bias, out=logits_buffer
+@@ -1324,6 +1341,9 @@ def _get_logits(
+                 "dp_logits_scatter_returned", logits_shape=tuple(logits.shape)
+             )
+ 
++        if keeps_lm_head_dtype:
++            return logits[:, : self.vocab_size]
++
+         fuse_cast_softcap = (
+             self.final_logit_softcapping
+             and logits.is_cuda
+diff --git a/test/registered/unit/beam_search/test_beam_decode_cuda_graph_runner.py b/test/registered/unit/beam_search/test_beam_decode_cuda_graph_runner.py
+index 6f44f24bf400..76ce7c0550c9 100644
+--- a/test/registered/unit/beam_search/test_beam_decode_cuda_graph_runner.py
++++ b/test/registered/unit/beam_search/test_beam_decode_cuda_graph_runner.py
+@@ -46,6 +46,7 @@ def _inputs(max_rows, *, trie_head=True) -> BeamGraphInputs:
+         shared_context_input=FixedWidthSharedContextInput(
+             max_rows=max_rows, device="cpu", config=CONFIG
+         ),
++        logits_in_lm_head_dtype=False,
+     )
+ 
+ 
+diff --git a/test/registered/unit/beam_search/test_fast_vocab_selection.py b/test/registered/unit/beam_search/test_fast_vocab_selection.py
+new file mode 100644
+index 000000000000..3ebb62994157
+--- /dev/null
++++ b/test/registered/unit/beam_search/test_fast_vocab_selection.py
+@@ -0,0 +1,44 @@
++"""The fast selection of beam candidates from whole-vocabulary logits."""
++
++import unittest
++
++import torch
++
++from sglang.srt.beam_search.coordinator import _rows_topk_logprobs
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
++
++
++@unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
++class TestFastVocabSelection(CustomTestCase):
++    def test_same_candidates_as_the_default_path(self):
++        """The row logsumexp kernel on CUDA, and its torch fallback elsewhere, plus
++        the top-k in the stored dtype must give the default path's candidates and
++        log-probabilities."""
++        rng = torch.Generator().manual_seed(0)
++        for device in ("cuda", "cpu"):
++            for dtype in (torch.float32, torch.bfloat16):
++                logits = (torch.randn(9, 5000, generator=rng) * 3.0).to(device, dtype)
++                pieces = [logits[:1], logits[1:]]
++                with self.subTest(device=device, dtype=dtype):
++                    ref_logprobs, ref_tokens = _rows_topk_logprobs(
++                        pieces, 16, use_row_logsumexp_kernel=False
++                    )
++                    logprobs, tokens = _rows_topk_logprobs(
++                        pieces, 16, use_row_logsumexp_kernel=True
++                    )
++                    torch.testing.assert_close(
++                        logprobs, ref_logprobs, rtol=0, atol=1e-5
++                    )
++                    # bfloat16 rows repeat values, and tied tokens may come in
++                    # another order: compare the logits the chosen tokens point at.
++                    chosen = logits.float().gather(1, tokens)
++                    ref_chosen = logits.float().gather(1, ref_tokens)
++                    self.assertTrue(torch.equal(chosen, ref_chosen))
++                    self.assertTrue(all(len(set(row)) == 16 for row in tokens.tolist()))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/beam_search/test_launch_half_sync_free.py b/test/registered/unit/beam_search/test_launch_half_sync_free.py
+index 309a10be6011..98167406d700 100644
+--- a/test/registered/unit/beam_search/test_launch_half_sync_free.py
++++ b/test/registered/unit/beam_search/test_launch_half_sync_free.py
+@@ -9,6 +9,7 @@
+ from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
+ from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
+ from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
++from sglang.srt.environ import envs
+ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+ from sglang.srt.managers.req import ReqKvInfo
+ from sglang.srt.model_executor.forward_mode import ForwardMode
+@@ -67,22 +68,26 @@ def stash(self, rows, payload):
+         self.tokens[rows] = payload.bonus_tokens
+ 
+ 
+-def _setup():
++def _setup(with_trie=True):
+     def full(*shape):
+         return torch.ones(shape, dtype=torch.bool, device="cuda")
+ 
+-    trie = BeamTrieConstraint(
+-        config=TrieOutputHeadConfig(
+-            tensor_path="",
+-            token_start=TOKEN_START,
+-            codebook_size=CODEBOOK,
+-            num_codebooks=3,
+-        ),
+-        root_mask=full(CODEBOOK),
+-        level1_masks=full(CODEBOOK, CODEBOOK),
+-        level2_masks=full(CODEBOOK * CODEBOOK, CODEBOOK),
+-        level2_sparse=None,
+-        level_cardinalities=(CODEBOOK, CODEBOOK * CODEBOOK, CODEBOOK**3),
++    trie = (
++        None
++        if not with_trie
++        else BeamTrieConstraint(
++            config=TrieOutputHeadConfig(
++                tensor_path="",
++                token_start=TOKEN_START,
++                codebook_size=CODEBOOK,
++                num_codebooks=3,
++            ),
++            root_mask=full(CODEBOOK),
++            level1_masks=full(CODEBOOK, CODEBOOK),
++            level2_masks=full(CODEBOOK * CODEBOOK, CODEBOOK),
++            level2_sparse=None,
++            level_cardinalities=(CODEBOOK, CODEBOOK * CODEBOOK, CODEBOOK**3),
++        )
+     )
+     pool = _ReqToTokenPool()
+     coordinator = BeamCoordinator(
+@@ -101,7 +106,10 @@ def full(*shape):
+         group = BeamGroup(
+             beam_width=BEAM, max_new_tokens=3, device="cuda", device_history=True
+         )
+-        group.trie_prefix_codes = torch.empty((1, 0), dtype=torch.int64, device="cuda")
++        if with_trie:
++            group.trie_prefix_codes = torch.empty(
++                (1, 0), dtype=torch.int64, device="cuda"
++            )
+         group.prompt_len = PROMPT_LEN
+         req = _Req(
+             beam_group=group,
+@@ -131,7 +139,7 @@ def _forward(mode, rows, width, with_normalizer):
+     return output, forward_batch
+ 
+ 
+-def _run_request_steps(coordinator, reqs):
++def _run_request_steps(coordinator, reqs, with_trie=True):
+     batch = SimpleNamespace(beam_tail=None, forward_mode=ForwardMode.EXTEND, reqs=reqs)
+     output, forward_batch = _forward(ForwardMode.EXTEND, NUM_GROUPS, VOCAB, False)
+     capture_pre_sample_logits(batch, forward_batch, output)
+@@ -154,8 +162,12 @@ def _run_request_steps(coordinator, reqs):
+             reqs=reqs,
+             forward_iter=tick,
+         )
++        # The trie head hands the selection codebook logits and their normalizer.
+         output, forward_batch = _forward(
+-            ForwardMode.DECODE, NUM_GROUPS * BEAM, CODEBOOK, True
++            ForwardMode.DECODE,
++            NUM_GROUPS * BEAM,
++            CODEBOOK if with_trie else VOCAB,
++            with_trie,
+         )
+         capture_pre_sample_logits(batch, forward_batch, output)
+         coordinator.select_and_relay_decode(batch, output)
+@@ -178,6 +190,26 @@ def test_beam_launch_half_never_syncs_the_host(self):
+             self.assertEqual(group.num_generated, 3)
+             self.assertEqual(len(group._pending_steps), 3)
+ 
++    def test_selection_without_a_trie_never_syncs_the_host(self):
++        """Selection from whole-vocabulary logits issues no host sync, on the
++        default path and with the fast selection."""
++        for use_fast_selection in (False, True):
++            with self.subTest(use_fast_selection=use_fast_selection):
++                with envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.override(
++                    use_fast_selection
++                ):
++                    # The first call compiles the kernel.
++                    _run_request_steps(*_setup(with_trie=False), with_trie=False)
++                    torch.cuda.synchronize()
++                    coordinator, reqs = _setup(with_trie=False)
++                torch.cuda.set_sync_debug_mode("error")
++                try:
++                    _run_request_steps(coordinator, reqs, with_trie=False)
++                finally:
++                    torch.cuda.set_sync_debug_mode("default")
++                for req in reqs:
++                    self.assertEqual(req.beam_group.num_generated, 3)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/registered/unit/layers/test_logits_in_lm_head_dtype.py b/test/registered/unit/layers/test_logits_in_lm_head_dtype.py
+new file mode 100644
+index 000000000000..fc6de56675e8
+--- /dev/null
++++ b/test/registered/unit/layers/test_logits_in_lm_head_dtype.py
+@@ -0,0 +1,60 @@
++"""Decode logits returned in the LM head's dtype, without the fp32 copy."""
++
++import unittest
++from types import SimpleNamespace
++
++import torch
++
++from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
++from sglang.srt.model_executor.forward_mode import ForwardMode
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.test_utils import CustomTestCase, published_topology
++
++register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
++
++# The LM head has more rows than the vocabulary, as when its rows are padded.
++ROWS, HIDDEN, VOCAB, LM_HEAD_ROWS = 3, 8, 37, 40
++
++
++def _decode_logits(*, in_lm_head_dtype):
++    """The logits of one LM head, and the graph buffer the forward was given."""
++    generator = torch.Generator().manual_seed(0)
++    hidden_states = torch.randn((ROWS, HIDDEN), generator=generator).to(
++        device="cuda", dtype=torch.bfloat16
++    )
++    lm_head = torch.nn.Linear(HIDDEN, LM_HEAD_ROWS, bias=False).requires_grad_(False)
++    lm_head.weight.copy_(torch.randn((LM_HEAD_ROWS, HIDDEN), generator=generator))
++    lm_head.to(device="cuda", dtype=torch.bfloat16)
++    graph_buffer = torch.empty((ROWS, VOCAB), dtype=torch.float32, device="cuda")
++    config = SimpleNamespace(vocab_size=VOCAB, final_logit_softcapping=None)
++    with published_topology():
++        output = LogitsProcessor(config)(
++            torch.zeros(ROWS, dtype=torch.int64, device="cuda"),
++            hidden_states,
++            lm_head,
++            LogitsMetadata(
++                forward_mode=ForwardMode.DECODE,
++                next_token_logits_buffer=graph_buffer,
++                logits_in_lm_head_dtype=in_lm_head_dtype,
++            ),
++        )
++    return output.next_token_logits, graph_buffer
++
++
++@unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
++class TestLogitsInLmHeadDtype(CustomTestCase):
++    def test_same_values_as_the_fp32_copy(self):
++        """The reader must not depend on whether the forward copied the logits to fp32."""
++        fp32_copy, _ = _decode_logits(in_lm_head_dtype=False)
++        logits, graph_buffer = _decode_logits(in_lm_head_dtype=True)
++        self.assertEqual(logits.dtype, torch.bfloat16)
++        self.assertTrue(torch.equal(logits.float(), fp32_copy))
++        # Every graph size writes into the one buffer instead of keeping its own logits.
++        self.assertEqual(
++            logits.untyped_storage().data_ptr(),
++            graph_buffer.untyped_storage().data_ptr(),
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()

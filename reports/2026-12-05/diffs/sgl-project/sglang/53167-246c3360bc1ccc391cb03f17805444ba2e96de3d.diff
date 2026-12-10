@@ -1,0 +1,1121 @@
+diff --git a/python/sglang/kernels/ops/attention/__init__.py b/python/sglang/kernels/ops/attention/__init__.py
+index ed05c5c4d086..13fe554ab27e 100644
+--- a/python/sglang/kernels/ops/attention/__init__.py
++++ b/python/sglang/kernels/ops/attention/__init__.py
+@@ -210,6 +210,7 @@ def qwen38_qsa_sm121_varlen(
+     ("dsa.transform_index", "prepare_trtllm_nope_sparse_metadata"),
+     ("dsa.transform_index", "transform_index_page_table_dcp"),
+     ("dsa.cp_split", "dsa_cp_interleave_q_seqs"),
++    ("dsa.shard_q_layout", "swap_leading_dims"),
+ ]:
+     register_kernel(
+         KernelSpec(
+diff --git a/python/sglang/kernels/ops/attention/dsa/shard_q_layout.py b/python/sglang/kernels/ops/attention/dsa/shard_q_layout.py
+new file mode 100644
+index 000000000000..9b1c8f889918
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/dsa/shard_q_layout.py
+@@ -0,0 +1,44 @@
++"""Row-block <-> head-group re-layout around the DSA prefill shard-Q all-to-alls.
++
++Both directions swap the first two dims of a [A, B, L] tensor whose last dim is
++contiguous; torch's copy of the transposed view runs ~1.4 TB/s on these shapes
++(fp8 rows are not vectorized), this one moves each L-run with wide loads.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _swap_leading_dims_kernel(src, dst, A, B, L, BLOCK: tl.constexpr):
++    pid = tl.program_id(0).to(tl.int64)
++    a = pid // B
++    b = pid % B
++    src_row = src + pid * L
++    dst_row = dst + (b * A + a) * L
++    offs = tl.arange(0, BLOCK)
++    for start in range(0, L, BLOCK):
++        mask = start + offs < L
++        tl.store(
++            dst_row + start + offs,
++            tl.load(src_row + start + offs, mask=mask),
++            mask=mask,
++        )
++
++
++def swap_leading_dims(src: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
++    """out[b, a] = src[a, b] for contiguous src [A, B, ...] and out [B, A, ...]."""
++    assert src.is_contiguous() and out.is_contiguous()
++    a, b = src.shape[0], src.shape[1]
++    assert out.shape[0] == b and out.shape[1] == a and out.shape[2:] == src.shape[2:]
++    if src.numel() == 0:
++        return out
++    # Byte view: the copy is dtype-agnostic and fp8 rows get 16-byte accesses.
++    src_bytes = src.view(torch.uint8).view(a * b, -1)
++    out_bytes = out.view(torch.uint8).view(a * b, -1)
++    row = src_bytes.shape[1]
++    _swap_leading_dims_kernel[(a * b,)](
++        src_bytes, out_bytes, a, b, row, BLOCK=4096, num_warps=8
++    )
++    return out
+diff --git a/python/sglang/kernels/ops/communication/__init__.py b/python/sglang/kernels/ops/communication/__init__.py
+index 5d6edd5d4b99..ba3279e90251 100644
+--- a/python/sglang/kernels/ops/communication/__init__.py
++++ b/python/sglang/kernels/ops/communication/__init__.py
+@@ -115,6 +115,18 @@
+     )
+ del _bk
+ 
++# DSA prefill ShardQ exchange: peer pushes into symmetric-memory buffers.
++for _fn in ("push_rows_to_peers", "push_cols_to_peers"):
++    register_kernel(
++        KernelSpec(
++            op=f"communication.{_fn}",
++            backend=KernelBackend.TRITON,
++            target=f"sglang.kernels.ops.communication.shard_q_push:{_fn}",
++            capabilities=CUDA_ONLY,
++        )
++    )
++del _fn
++
+ # Blackwell sequence-parallel GEMM collectives (tcgen05 CuTeDSL kernels).
+ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
+     register_kernel(
+diff --git a/python/sglang/kernels/ops/communication/shard_q_push.py b/python/sglang/kernels/ops/communication/shard_q_push.py
+new file mode 100644
+index 000000000000..3ea5b843c5f0
+--- /dev/null
++++ b/python/sglang/kernels/ops/communication/shard_q_push.py
+@@ -0,0 +1,108 @@
++"""Peer-memory pushes for the DSA prefill shard-Q exchange.
++
++Every rank writes straight into its peers' symmetric buffers in the layout the
++receiver reads, so the exchange needs no all-to-all and no re-layout copy.
++Rank ``s`` owns rows ``[bounds[s], bounds[s + 1])`` of the batch:
++``push_rows_to_peers`` sends each owner its rows of a local head-sharded
++``[rows, W]`` tensor at column ``dst_col``; ``push_cols_to_peers`` sends column
++block ``j`` of this rank's ``[count, world * W]`` rows back to rank ``j`` at row
++``row0``. Widths are in 4-byte words.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++_BLOCK = 1024
++
++
++@triton.jit
++def _push_rows_kernel(
++    src,
++    peer_ptrs,
++    bounds,
++    width,
++    dst_stride,
++    dst_col,
++    BLOCK: tl.constexpr,
++):
++    i = tl.program_id(0).to(tl.int64)
++    peer = tl.program_id(1)
++    col = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
++    lo = tl.load(bounds + peer).to(tl.int64)
++    hi = tl.load(bounds + peer + 1).to(tl.int64)
++    row = lo + i
++    mask = (row < hi) & (col < width)
++    dst = tl.load(peer_ptrs + peer).to(tl.pointer_type(tl.int32))
++    vals = tl.load(src + row * width + col, mask=mask)
++    tl.store(dst + i * dst_stride + dst_col + col, vals, mask=mask)
++
++
++@triton.jit
++def _push_cols_kernel(
++    src,
++    peer_ptrs,
++    row0,
++    width,
++    world,
++    BLOCK: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    i = (pid // world).to(tl.int64)
++    peer = pid % world
++    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
++    mask = col < width
++    dst = tl.load(peer_ptrs + peer).to(tl.pointer_type(tl.int32))
++    vals = tl.load(src + i * world * width + peer * width + col, mask=mask)
++    tl.store(dst + (row0 + i) * width + col, vals, mask=mask)
++
++
++def _words(x: torch.Tensor) -> torch.Tensor:
++    assert x.is_contiguous() and (x.numel() * x.element_size()) % 4 == 0
++    return x.view(torch.uint8).view(torch.int32)
++
++
++def push_rows_to_peers(
++    src: torch.Tensor,
++    peer_ptrs: torch.Tensor,
++    bounds: torch.Tensor,
++    *,
++    max_count: int,
++    dst_stride_bytes: int,
++    dst_col_bytes: int,
++) -> None:
++    """Rank ``s`` gets ``src[bounds[s]:bounds[s + 1]]`` (``[rows, ...]``,
++    contiguous) at rows ``[0, count)`` of its buffer, ``dst_col_bytes`` into
++    each row of ``dst_stride_bytes``. ``peer_ptrs`` int64 and ``bounds`` int32
++    are device tensors of ``world`` and ``world + 1`` entries."""
++    if max_count == 0 or src.shape[0] == 0:
++        return
++    row_bytes = src[0].numel() * src.element_size()
++    assert row_bytes % 4 == 0 and dst_stride_bytes % 4 == 0 and dst_col_bytes % 4 == 0
++    width = row_bytes // 4
++    world = peer_ptrs.shape[0]
++    grid = (max_count, world, triton.cdiv(width, _BLOCK))
++    _push_rows_kernel[grid](
++        _words(src),
++        peer_ptrs,
++        bounds,
++        width,
++        dst_stride_bytes // 4,
++        dst_col_bytes // 4,
++        BLOCK=_BLOCK,
++    )
++
++
++def push_cols_to_peers(
++    src: torch.Tensor, peer_ptrs: torch.Tensor, *, row0: int
++) -> None:
++    """Rank ``j`` gets column block ``j`` of ``src`` (``[count, world, ...]``,
++    contiguous) at rows ``[row0, row0 + count)`` of its buffer."""
++    count, world = src.shape[0], src.shape[1]
++    if count == 0:
++        return
++    col_bytes = src[0, 0].numel() * src.element_size()
++    assert col_bytes % 4 == 0
++    width = col_bytes // 4
++    grid = (count * world, triton.cdiv(width, _BLOCK))
++    _push_cols_kernel[grid](_words(src), peer_ptrs, row0, width, world, BLOCK=_BLOCK)
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+index 49937bcaebe1..23cf4377c4e6 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+@@ -58,6 +58,7 @@
+     hadamard_preserved,
+     is_dsa_enable_prefill_cp,
+     is_graph_dsa_split_op_surface,
++    kv_balanced_row_bounds,
+     resolve_fp8_mqa_logits_fn,
+     resolve_fp8_paged_mqa_logits_fn,
+     resolve_num_sms,
+@@ -195,6 +196,7 @@ class _IndexerTpSplit(NamedTuple):
+     row_lo: int
+     row_hi: int
+     rows_per_rank: List[int]
++    gather: bool = True  # False: rows stay local (backend ShardQ)
+ 
+ 
+ if _is_cuda or _is_hip:
+@@ -2028,7 +2030,11 @@ def _get_topk_ragged(
+                 )
+         else:
+             tp_split = self._indexer_tp_split(
+-                forward_batch=forward_batch, q_offset=q_offset
++                forward_batch=forward_batch,
++                q_offset=q_offset,
++                shard_q_bounds=getattr(
++                    getattr(metadata, "attn_metadata", None), "shard_q_bounds", None
++                ),
+             )
+             if tp_split is None:
+                 row_lo, row_hi = 0, q_offset
+@@ -2110,7 +2116,7 @@ def _get_topk_ragged(
+             )
+ 
+         dst, dst_base = topk_dst, 0
+-        if tp_split is not None:
++        if tp_split is not None and tp_split.gather:
+             if _use_aiter_gfx95:
+                 gather_buf, dst = dsa_indexer_hip.tp_split_topk_rows(
+                     tp_split, row_hi - row_lo, self.index_topk, device
+@@ -2196,11 +2202,11 @@ def _get_topk_ragged(
+             dcp_all_gather_rows_(topk_dst, row_per, row_slot)
+             if topk_dst is not topk_result:
+                 topk_result[:q_offset] = topk_dst[:q_offset]
+-        if tp_split is not None and _use_aiter_gfx95:
++        if tp_split is not None and tp_split.gather and _use_aiter_gfx95:
+             dsa_indexer_hip.tp_split_gather_topk(
+                 tp_split, gather_buf, topk_result[:q_offset]
+             )
+-        elif tp_split is not None:
++        elif tp_split is not None and tp_split.gather:
+             # Rank order == row order, so the gather rebuilds rows [0, q_offset).
+             tp_split.group.all_gatherv(
+                 dst, sizes=tp_split.rows_per_rank, output=topk_result[:q_offset]
+@@ -2269,14 +2275,26 @@ def _dcp_gather_index_k(
+         return k_fp8.contiguous(), k_scale.contiguous()
+ 
+     def _indexer_tp_split(
+-        self, forward_batch: ForwardBatch, q_offset: int
++        self,
++        forward_batch: ForwardBatch,
++        q_offset: int,
++        shard_q_bounds: Optional[List[int]] = None,
+     ) -> Optional[_IndexerTpSplit]:
+         # Every input is identical across the group, so all ranks take the same
+         # branch and the all-gather cannot diverge.
+-        if not (_is_cuda or _is_gfx95_supported) or self.tp_split_min_rows is None:
+-            return None
+         if self.dsa_enable_prefill_cp or is_cp_active(forward_batch):
+             return None
++        if shard_q_bounds is not None:
++            # The backend's ShardQ attends this rank's rows only: score the same
++            # rows and keep the top-k local, with no gather.
++            group = get_parallel().attn_tp_group
++            rank = group.rank_in_group
++            sizes = [hi - lo for lo, hi in zip(shard_q_bounds, shard_q_bounds[1:])]
++            return _IndexerTpSplit(
++                group, shard_q_bounds[rank], shard_q_bounds[rank + 1], sizes, False
++            )
++        if not (_is_cuda or _is_gfx95_supported) or self.tp_split_min_rows is None:
++            return None
+         # gfx950 breakable-graph replay keeps the capture mode on while this runs eagerly.
+         if (get_is_capture_mode() and not _is_gfx95_supported) or (
+             torch.cuda.is_current_stream_capturing()
+@@ -2296,11 +2314,11 @@ def _indexer_tp_split(
+             )
+         ):
+             return None
+-        bounds = self._indexer_tp_split_bounds(
+-            seq_lens_cpu=forward_batch.seq_lens_cpu,
+-            extend_lens=forward_batch.extend_seq_lens_cpu,
+-            q_offset=q_offset,
+-            tp=tp,
++        bounds = kv_balanced_row_bounds(
++            forward_batch.seq_lens_cpu,
++            forward_batch.extend_seq_lens_cpu,
++            q_offset,
++            tp,
+         )
+         rank = group.rank_in_group
+         print_info_once(
+@@ -2310,33 +2328,6 @@ def _indexer_tp_split(
+         sizes = [hi - lo for lo, hi in zip(bounds[:-1], bounds[1:])]
+         return _IndexerTpSplit(group, bounds[rank], bounds[rank + 1], sizes)
+ 
+-    @staticmethod
+-    def _indexer_tp_split_bounds(
+-        seq_lens_cpu: torch.Tensor, extend_lens: List[int], q_offset: int, tp: int
+-    ) -> List[int]:
+-        # Contiguous row bounds 0 = b_0 < ... < b_tp = q_offset, balanced by each
+-        # row's KV length (what logits and top-k cost scales with); host-only math.
+-        seq = seq_lens_cpu.to(torch.int64)
+-        if (
+-            len(extend_lens) == seq.numel()
+-            and sum(extend_lens) == q_offset
+-            and min(extend_lens) >= 0
+-        ):
+-            ext = torch.tensor(extend_lens, dtype=torch.int64)
+-            row_req_start = torch.repeat_interleave(torch.cumsum(ext, 0) - ext, ext)
+-            row_pos = torch.arange(q_offset, dtype=torch.int64) - row_req_start
+-            row_kv = torch.repeat_interleave(seq - ext, ext) + row_pos + 1
+-            cum = torch.cumsum(row_kv.clamp_(min=1), 0)
+-            targets = cum[-1] * torch.arange(1, tp, dtype=torch.int64) // tp
+-            cuts = torch.searchsorted(cum, targets, right=True).tolist()
+-        else:
+-            cuts = [q_offset * r // tp for r in range(1, tp)]
+-        bounds = [0]
+-        for r, cut in enumerate(cuts, start=1):
+-            bounds.append(min(max(cut, bounds[-1] + 1), q_offset - (tp - r)))
+-        bounds.append(q_offset)
+-        return bounds
+-
+     def _forward_cuda_k_only(
+         self,
+         x: torch.Tensor,
+diff --git a/python/sglang/srt/layers/attention/dsa/utils.py b/python/sglang/srt/layers/attention/dsa/utils.py
+index c146a0f0e585..92f608c4feaf 100644
+--- a/python/sglang/srt/layers/attention/dsa/utils.py
++++ b/python/sglang/srt/layers/attention/dsa/utils.py
+@@ -159,6 +159,65 @@ def hadamard_preserved(indexer) -> bool:
+     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+ 
+ 
++def _extend_row_kv(
++    seq_lens_cpu: torch.Tensor, extend_lens: list[int], num_rows: int
++) -> Optional[torch.Tensor]:
++    """Each extend row's KV length (int64, >= 1), or None when the request
++    lengths do not describe ``num_rows`` rows."""
++    seq = seq_lens_cpu.to(torch.int64)
++    if not (
++        len(extend_lens) == seq.numel()
++        and sum(extend_lens) == num_rows
++        and min(extend_lens) >= 0
++    ):
++        return None
++    ext = torch.tensor(extend_lens, dtype=torch.int64)
++    row_req_start = torch.repeat_interleave(torch.cumsum(ext, 0) - ext, ext)
++    row_pos = torch.arange(num_rows, dtype=torch.int64) - row_req_start
++    row_kv = torch.repeat_interleave(seq - ext, ext) + row_pos + 1
++    return row_kv.clamp_(min=1)
++
++
++def kv_balanced_row_bounds(
++    seq_lens_cpu: torch.Tensor, extend_lens: list[int], num_rows: int, parts: int
++) -> list[int]:
++    """Contiguous row bounds 0 = b_0 < ... < b_parts = num_rows of an extend
++    batch, balanced by each row's KV length (what the indexer logits and top-k
++    cost scale with); host-only math."""
++    row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, num_rows)
++    if row_kv is not None:
++        cum = torch.cumsum(row_kv, 0)
++        targets = cum[-1] * torch.arange(1, parts, dtype=torch.int64) // parts
++        cuts = torch.searchsorted(cum, targets, right=True).tolist()
++    else:
++        cuts = [num_rows * r // parts for r in range(1, parts)]
++    bounds = [0]
++    for r, cut in enumerate(cuts, start=1):
++        bounds.append(min(max(cut, bounds[-1] + 1), num_rows - (parts - r)))
++    bounds.append(num_rows)
++    return bounds
++
++
++def sparse_attention_balanced(
++    bounds: list[int],
++    seq_lens_cpu: torch.Tensor,
++    extend_lens: list[int],
++    top_k: int,
++    tolerance: float = 1.1,
++) -> bool:
++    """Whether row ``bounds`` split the sparse attention within ``tolerance`` x
++    the even share. A row costs about top_k + min(KV length, top_k): a fixed
++    per-row part near top_k keys (measured on SM107) plus its selected keys."""
++    row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, bounds[-1])
++    if row_kv is None:
++        return False
++    cum = torch.cat(
++        [row_kv.new_zeros(1), torch.cumsum(row_kv.clamp_(max=top_k) + top_k, 0)]
++    )
++    block = torch.diff(cum[torch.tensor(bounds, dtype=torch.int64)])
++    return block.max().item() * (len(bounds) - 1) <= tolerance * cum[-1].item()
++
++
+ def compute_dsa_seqlens(original_seq_lens, dsa_index_topk: int, index_kpool: int = 1):
+     if index_kpool <= 1:
+         return original_seq_lens.clamp(max=dsa_index_topk)
+diff --git a/python/sglang/srt/layers/attention/dsa_backend.py b/python/sglang/srt/layers/attention/dsa_backend.py
+index 38eaf72bf68c..977e8dc418ad 100644
+--- a/python/sglang/srt/layers/attention/dsa_backend.py
++++ b/python/sglang/srt/layers/attention/dsa_backend.py
+@@ -4,6 +4,7 @@
+ from dataclasses import dataclass
+ from typing import (
+     TYPE_CHECKING,
++    Any,
+     Dict,
+     List,
+     Literal,
+@@ -42,6 +43,7 @@
+     gather_dequant_requant_fp8_paged_dsa,
+ )
+ from sglang.kernels.ops.attention.dsa.metadata import gather_physical_token_table
++from sglang.kernels.ops.attention.dsa.shard_q_layout import swap_leading_dims
+ from sglang.kernels.ops.attention.dsa.transform_index import (
+     prepare_trtllm_nope_sparse_metadata,
+     transform_index_page_table_decode,
+@@ -109,10 +111,12 @@
+     dsa_cache_seqlens_may_be_padded,
+     dsa_use_prefill_cp,
+     is_dsa_enable_prefill_cp,
++    kv_balanced_row_bounds,
+     pad_dsa_cache_seqlens,
+     resolve_num_sms,
+     resolve_paged_mqa_logits_metadata_fn,
+     should_use_dsa_fused_topk,
++    sparse_attention_balanced,
+ )
+ from sglang.srt.layers.attention.kv_shard_hooks import (
+     get_kv_shard_pool,
+@@ -123,6 +127,7 @@
+     make_persistent_multi_ctas_kv_counter_buffer,
+     trtllm_padded_heads,
+ )
++from sglang.srt.layers.communication.shard_q_exchange import get_shard_q_exchange
+ from sglang.srt.layers.cp.base import get_cp_strategy
+ from sglang.srt.layers.cp.utils import (
+     cp_live_store_rows,
+@@ -473,6 +478,10 @@ class DSAMetadata:
+     # ROCm DCP prefill: this batch attends the all-gathered prefix in
+     # attn_dcp_metadata.dcp_kv_buffer; resolved once in init_forward_metadata.
+     dcp_gathered_prefill: bool = False
++    # Prefill ShardQ row bounds shared with the indexer (host list and device
++    # int32), or None when the batch stays replicated across the group.
++    shard_q_bounds: Optional[List[int]] = None
++    shard_q_bounds_gpu: Optional[torch.Tensor] = None
+ 
+     # k_start and k_end in kv cache for each token.
+     indexer_k_start_end: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+@@ -540,6 +549,11 @@ def uses_raw_fp8_dsa_kv_layout(backend: Optional[str]) -> bool:
+     return backend in ("trtllm", "prims_ts")
+ 
+ 
++# A full-KV prims_ts prefill below this many rows keeps every row on every rank:
++# the q / output all-to-alls cost more than the replicated top-k reads.
++# Measured break-even on SM107 DCP8, 12 heads per rank, top-k 2048.
++_PRIMS_TS_SHARD_Q_MIN_ROWS = 2048
++
+ # Largest head count the kernel has been measured at. Above it BLOCK_H=64/128
+ # makes the [BLOCK_H, 512] fp32 accumulator spill or miss SM120's smem budget.
+ _TRITON_SPARSE_MLA_MAX_HEADS = 32
+@@ -812,6 +826,7 @@ class DeepseekSparseAttnBackend(
+     extend_dummy_seqs_capped_by_req_pool: bool = True
+     # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
+     dsa_fp4_index_k: bool = False
++    _prims_ts_prefill_shard_q: bool = False
+     # Decode/verify/draft graph replay rebuilds metadata from static buffers
+     # (page-table width) and never reads seq_lens_cpu / seq_lens_sum; opt out of
+     # the D2H sync. The eager fallback derives lengths from GPU seq_lens, and the
+@@ -1030,6 +1045,29 @@ def __init__(
+                     max_rows=max_rows,
+                     width=_padded_sparse_top_k(self.dsa_index_topk),
+                 )
++        # ShardQ splits a full-KV prefill by rows over the ranks that hold the
++        # other heads of the same rows: the DCP group, which gathers the KV
++        # first, or without DCP the attention-TP group (MLA KV is replicated).
++        self._shard_q_world = (
++            self.attn_dcp_size
++            if self.attn_dcp_size > 1
++            else get_parallel().attn_tp_size
++        )
++        self._prims_ts_prefill_shard_q = (
++            self._prims_ts is not None
++            and self.dsa_prefill_impl == "prims_ts"
++            and self._shard_q_world > 1
++            and not is_dsa_enable_prefill_cp()
++        )
++        self._shard_q_even_bounds: dict[int, torch.Tensor] = {}
++        if self._prims_ts_prefill_shard_q:
++            self._prims_ts.prepare(
++                heads=self.local_num_q_heads * self._shard_q_world,
++                max_rows=_prims_ts_prefill_max_rows(
++                    model_runner.model_config.context_len
++                ),
++                width=_padded_sparse_top_k(self.dsa_index_topk),
++            )
+         self._trtllm_q_pad_graph: Optional[torch.Tensor] = None
+         self.flashmla_kv_num_q_heads_prefill = _flashmla_kv_padded_heads(
+             self.local_num_q_heads
+@@ -2019,6 +2057,7 @@ def init_forward_metadata(self, forward_batch: ForwardBatch):
+             dsa_cu_seqlens_k=dsa_cu_seqlens_k,
+             dsa_seqlens_expanded=seqlens_expanded,
+             dsa_extend_seq_lens_list=extend_seq_lens_cpu,
++            **self._prefill_shard_q_bounds(forward_batch, extend_seq_lens_cpu),
+             real_page_table=self._transform_table_1_to_real(page_table),
+             dsa_max_seqlen_q=1,
+             topk_indices_offset=topk_indices_offset,
+@@ -5153,6 +5192,10 @@ def _forward_trtllm(
+                 partial=replicated_dcp or dcp_partial,
+                 clamp_lengths=not dcp_partial,
+                 row_plan=row_plan,
++                shard_q=is_prefill
++                and forward_batch.forward_mode.is_extend_without_speculative()
++                and not is_cp_active(forward_batch)
++                and not torch.cuda.is_current_stream_capturing(),
+             )
+ 
+         multi_ctas_kv_counter_buffer = self._multi_ctas_kv_counter_for(batch_size)
+@@ -5236,6 +5279,7 @@ def _forward_prims_ts(
+         partial: bool,
+         clamp_lengths: bool,
+         row_plan: _RowPlan,
++        shard_q: bool = False,
+     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+         assert self._prims_ts is not None
+         if k_scale != 1.0:
+@@ -5254,6 +5298,33 @@ def _forward_prims_ts(
+             # Decode passes the full KV length; only the first top-k width
+             # slots of a row hold its selected keys.
+             lengths = torch.clamp(lengths, max=page_table_1.shape[1])
++        shard_q = shard_q and not partial and self._prims_ts_prefill_shard_q
++        live = 0
++        if shard_q:
++            live = (
++                metadata.shard_q_bounds[-1]
++                if metadata.shard_q_bounds is not None
++                else min(metadata.dsa_seqlens_expanded.shape[0], rows)
++            )
++        if (
++            live >= _PRIMS_TS_SHARD_Q_MIN_ROWS
++            # Without DCP only the peer-push exchange pays; over NCCL all-to-all
++            # the row split is slower than the replicated prefill.
++            and (
++                self.attn_dcp_size > 1
++                or get_shard_q_exchange(self._shard_q_group()[0]) is not None
++            )
++        ):
++            return self._forward_prims_ts_shard_q(
++                q_all=q_all,
++                kv_cache=kv_cache,
++                indices=page_table_1,
++                lengths=lengths,
++                layer=layer,
++                k_scale=k_scale,
++                metadata=metadata,
++                live=live,
++            )
+         out, lse = self._prims_ts.forward(
+             q=q_all,
+             kv_cache=kv_cache,
+@@ -5271,6 +5342,205 @@ def _forward_prims_ts(
+             )
+         return out, lse
+ 
++    def _shard_q_group(self) -> tuple[Any, int]:
++        """The head-sharded group ShardQ splits rows over, and this rank in it."""
++        if self.attn_dcp_size > 1:
++            return get_parallel().dcp_group.device_group, self.attn_dcp_rank
++        return get_parallel().attn_tp_group.device_group, get_parallel().attn_tp_rank
++
++    def _prefill_shard_q_bounds(
++        self, forward_batch: ForwardBatch, extend_lens: List[int]
++    ) -> dict:
++        """DSAMetadata's ShardQ bounds for an eager prefill: KV-balanced rows
++        the indexer scores locally, so its top-k is never gathered. Empty when
++        the batch stays replicated or the group has no symmetric memory."""
++        if (
++            not self._prims_ts_prefill_shard_q
++            or self.use_mha
++            or not forward_batch.forward_mode.is_extend_without_speculative()
++            or is_cp_active(forward_batch)
++            or forward_batch.seq_lens_cpu is None
++            or sum(extend_lens) < _PRIMS_TS_SHARD_Q_MIN_ROWS
++            or envs.SGLANG_DSA_TOPK_BROADCAST.get()
++            or torch.cuda.is_current_stream_capturing()
++            # The MTP seed export reads each request's last row on every rank.
++            or getattr(forward_batch.spec_info, "dsa_seed_topk_capture", None)
++            is not None
++        ):
++            return {}
++        group, rank = self._shard_q_group()
++        # The indexer reads the bounds by attention-TP rank and then skips its
++        # top-k gather, so every attention-TP rank must take them or none.
++        if (
++            self._shard_q_world != get_parallel().attn_tp_size
++            or rank != get_parallel().attn_tp_rank
++            or get_shard_q_exchange(group) is None
++        ):
++            return {}
++        bounds = kv_balanced_row_bounds(
++            forward_batch.seq_lens_cpu,
++            extend_lens,
++            sum(extend_lens),
++            self._shard_q_world,
++        )
++        if not sparse_attention_balanced(
++            bounds, forward_batch.seq_lens_cpu, extend_lens, self.dsa_index_topk
++        ):
++            return {}
++        return {
++            "shard_q_bounds": bounds,
++            "shard_q_bounds_gpu": torch.tensor(
++                bounds, dtype=torch.int32, device=self.device
++            ),
++        }
++
++    def _forward_prims_ts_shard_q(
++        self,
++        *,
++        q_all: torch.Tensor,
++        kv_cache: torch.Tensor,
++        indices: torch.Tensor,
++        lengths: torch.Tensor,
++        layer: RadixAttention,
++        k_scale: float,
++        metadata: DSAMetadata,
++        live: int,
++    ) -> torch.Tensor:
++        """Full-KV prefill split by rows instead of heads: rank r of the
++        head-sharded group attends its row block with all world*H heads. The
++        kernel is bound by reading each row's top-k KV, which every rank
++        otherwise reads in full. q_all [rows, H, 576] E4M3 with this rank's
++        heads; returns [rows, H, 512]. Only the first ``live`` rows are split;
++        DP / MLP-sync padding rows after them come back as zeros."""
++        world = self._shard_q_world
++        group, rank = self._shard_q_group()
++        rows = q_all.shape[0]
++        assert live <= rows, (live, rows)
++        out = self._forward_prims_ts_shard_q_live(
++            q_all[:live],
++            kv_cache,
++            indices[:live],
++            lengths[:live],
++            layer,
++            k_scale,
++            metadata,
++            world,
++            group,
++            rank,
++        )
++        if live < rows:
++            out = torch.cat([out, out.new_zeros((rows - live, *out.shape[1:]))])
++        return out
++
++    def _forward_prims_ts_shard_q_live(
++        self,
++        q_all,
++        kv_cache,
++        indices,
++        lengths,
++        layer,
++        k_scale,
++        metadata,
++        world,
++        group,
++        rank,
++    ) -> torch.Tensor:
++        rows = q_all.shape[0]
++        exchange = get_shard_q_exchange(group)
++        if exchange is None:
++            return self._forward_prims_ts_shard_q_nccl(
++                q_all, indices, lengths, kv_cache, layer, k_scale, group, rank
++            )
++        if metadata.shard_q_bounds is not None:
++            bounds, bounds_gpu = metadata.shard_q_bounds, metadata.shard_q_bounds_gpu
++            assert bounds[-1] == rows, (bounds[-1], rows)
++        else:
++            per = -(-rows // world)
++            bounds = [min(r * per, rows) for r in range(world + 1)]
++            bounds_gpu = self._shard_q_even_bounds.get(rows)
++            if bounds_gpu is None:
++                bounds_gpu = torch.tensor(bounds, dtype=torch.int32, device=self.device)
++                self._shard_q_even_bounds[rows] = bounds_gpu
++        lo, hi = bounds[rank], bounds[rank + 1]
++        q_rows = exchange.exchange_q(
++            q_all,
++            bounds_gpu,
++            max_count=max(b - a for a, b in zip(bounds, bounds[1:])),
++            count=hi - lo,
++        )
++        out, _ = self._prims_ts.forward(
++            q=q_rows,
++            kv_cache=kv_cache,
++            indices=indices[lo:hi],
++            lengths=lengths[lo:hi],
++            sm_scale=layer.scaling,
++            kv_scale=k_scale,
++        )
++        return exchange.exchange_out(out, row0=lo, rows=rows)
++
++    def _forward_prims_ts_shard_q_nccl(
++        self, q_all, indices, lengths, kv_cache, layer, k_scale, group, rank
++    ) -> torch.Tensor:
++        """ShardQ without symmetric memory: even row blocks by all-to-all."""
++        world = self._shard_q_world
++        rows = q_all.shape[0]
++        per = -(-rows // world)
++        q_rows = self._shard_q_scatter_nccl(q_all, group, world, per)
++        start, stop = min(rank * per, rows), min((rank + 1) * per, rows)
++        idx, lens = indices[start:stop], lengths[start:stop]
++        if stop - start < per:
++            # Padding rows select no keys: zero output, never read back.
++            idx = torch.cat(
++                [idx, idx.new_full((per - (stop - start), idx.shape[1]), -1)]
++            )
++            lens = torch.cat([lens, lens.new_zeros(per - (stop - start))])
++        out, _ = self._prims_ts.forward(
++            q=q_rows,
++            kv_cache=kv_cache,
++            indices=idx,
++            lengths=lens,
++            sm_scale=layer.scaling,
++            kv_scale=k_scale,
++        )
++        return self._shard_q_gather_nccl(out, group, world, rows)
++
++    @staticmethod
++    def _shard_q_scatter_nccl(
++        q_all: torch.Tensor, group, world: int, per: int
++    ) -> torch.Tensor:
++        """[rows, H, D] head-sharded q -> [per, world * H, D] row block, by
++        all-to-all and a re-layout (no symmetric memory)."""
++        rows, heads, head_dim = q_all.shape
++        q_send = q_all.contiguous()
++        if per * world != rows:
++            q_send = torch.cat(
++                [q_send, q_send.new_zeros(per * world - rows, heads, head_dim)]
++            )
++        # Row block s goes to rank s; block r of the result holds rank r's heads.
++        q_recv = torch.empty_like(q_send)
++        torch.distributed.all_to_all_single(
++            q_recv.view(torch.uint8), q_send.view(torch.uint8), group=group
++        )
++        return swap_leading_dims(
++            q_recv.view(world, per, heads, head_dim),
++            q_recv.new_empty((per, world, heads, head_dim)),
++        ).view(per, world * heads, head_dim)
++
++    @staticmethod
++    def _shard_q_gather_nccl(
++        out: torch.Tensor, group, world: int, rows: int
++    ) -> torch.Tensor:
++        """[per, world * H, Dv] row block -> this rank's heads of every row."""
++        per, all_heads, v_dim = out.shape
++        heads = all_heads // world
++        out_send = swap_leading_dims(
++            out.view(per, world, heads, v_dim),
++            out.new_empty((world, per, heads, v_dim)),
++        )
++        out_recv = torch.empty_like(out_send)
++        torch.distributed.all_to_all_single(out_recv, out_send, group=group)
++        return out_recv.view(per * world, heads, v_dim)[:rows]
++
+     def _trtllm_q_fp8(
+         self,
+         q_nope: torch.Tensor,
+diff --git a/python/sglang/srt/layers/communication/shard_q_exchange.py b/python/sglang/srt/layers/communication/shard_q_exchange.py
+new file mode 100644
+index 000000000000..7bb7bb89ea47
+--- /dev/null
++++ b/python/sglang/srt/layers/communication/shard_q_exchange.py
+@@ -0,0 +1,115 @@
++"""Symmetric-memory workspace for the DSA prefill shard-Q exchange.
++
++One workspace per head-sharded group: a q buffer that receives every rank's
++heads of this rank's row block, and an output buffer that receives this rank's
++heads of every row. Peers push straight into them (kernels/ops/communication/
++shard_q_push.py); a barrier before a push keeps a peer from overwriting rows
++its owner still reads, and one after it publishes the writes.
++"""
++
++from __future__ import annotations
++
++from typing import Optional
++
++import torch
++import torch.distributed as dist
++import torch.distributed._symmetric_memory as symm_mem
++
++from sglang.kernels.ops.communication.shard_q_push import (
++    push_cols_to_peers,
++    push_rows_to_peers,
++)
++
++
++class ShardQExchange:
++    def __init__(self, group: dist.ProcessGroup) -> None:
++        self.group = group
++        self.world = dist.get_world_size(group)
++        self.rank = dist.get_rank(group)
++        self._buffers: dict[str, tuple[torch.Tensor, object, torch.Tensor]] = {}
++
++    def _buffer(self, name: str, nbytes: int, device: torch.device):
++        """Symmetric byte buffer ``name`` of at least ``nbytes``, with its
++        handle and every rank's base address. Growing it is collective."""
++        entry = self._buffers.get(name)
++        if entry is None or entry[0].numel() < nbytes:
++            if entry is not None:
++                entry[1].barrier(channel=0)
++                torch.cuda.current_stream().synchronize()
++            storage = symm_mem.empty(nbytes, dtype=torch.uint8, device=device)
++            handle = symm_mem.rendezvous(storage, self.group)
++            ptrs = torch.tensor(handle.buffer_ptrs, dtype=torch.int64, device=device)
++            entry = (storage, handle, ptrs)
++            self._buffers[name] = entry
++        return entry
++
++    def exchange_q(
++        self, q: torch.Tensor, bounds: torch.Tensor, *, max_count: int, count: int
++    ) -> torch.Tensor:
++        """``[rows, H, D]`` head-sharded q -> this rank's ``count`` rows of
++        ``bounds`` (device int32, ``world + 1``) with every rank's heads,
++        ``[count, world * H, D]`` (a view of the buffer)."""
++        _, heads, dim = q.shape
++        row_bytes = heads * dim * q.element_size()
++        storage, handle, ptrs = self._buffer(
++            "q", max(max_count, 1) * self.world * row_bytes, q.device
++        )
++        handle.barrier(channel=0)
++        push_rows_to_peers(
++            q.contiguous(),
++            ptrs,
++            bounds,
++            max_count=max_count,
++            dst_stride_bytes=self.world * row_bytes,
++            dst_col_bytes=self.rank * row_bytes,
++        )
++        handle.barrier(channel=0)
++        return (
++            storage[: count * self.world * row_bytes]
++            .view(q.dtype)
++            .view(count, self.world * heads, dim)
++        )
++
++    def exchange_out(self, out: torch.Tensor, *, row0: int, rows: int) -> torch.Tensor:
++        """This rank's ``[count, world * H, Dv]`` rows, starting at batch row
++        ``row0`` -> its heads of every row, ``[rows, H, Dv]`` (a view of the
++        buffer, valid until the next call)."""
++        count, all_heads, dim = out.shape
++        heads = all_heads // self.world
++        row_bytes = heads * dim * out.element_size()
++        storage, handle, ptrs = self._buffer("out", rows * row_bytes, out.device)
++        handle.barrier(channel=0)
++        push_cols_to_peers(out.view(count, self.world, heads, dim), ptrs, row0=row0)
++        handle.barrier(channel=0)
++        return storage[: rows * row_bytes].view(out.dtype).view(rows, heads, dim)
++
++
++_exchanges: dict[tuple[int, str], Optional[ShardQExchange]] = {}
++
++
++def get_shard_q_exchange(group: dist.ProcessGroup) -> Optional[ShardQExchange]:
++    """The group's exchange, or None without symmetric memory (NCCL fallback)."""
++    key = (id(group), getattr(group, "group_name", ""))
++    if key not in _exchanges:
++        try:
++            probe = symm_mem.empty(16, dtype=torch.uint8, device="cuda")
++        except Exception:
++            probe = None
++        # rendezvous is collective: enter it only if every rank allocated.
++        ok = torch.tensor([probe is not None], dtype=torch.int32, device="cuda")
++        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
++        exchange = None
++        if ok.item():
++            try:
++                symm_mem.rendezvous(probe, group)
++                rdv_ok = 1
++            except Exception:
++                rdv_ok = 0
++            # Agree across the group so an asymmetric rendezvous failure cannot
++            # split ranks between symmetric-memory and NCCL fallback.
++            ok.fill_(rdv_ok)
++            dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
++            if ok.item():
++                exchange = ShardQExchange(group)
++        _exchanges[key] = exchange
++    return _exchanges[key]
+diff --git a/test/registered/kernels/ops/attention/test_dsa_shard_q_layout.py b/test/registered/kernels/ops/attention/test_dsa_shard_q_layout.py
+new file mode 100644
+index 000000000000..396e625722ef
+--- /dev/null
++++ b/test/registered/kernels/ops/attention/test_dsa_shard_q_layout.py
+@@ -0,0 +1,31 @@
++import sys
++
++import pytest
++import torch
++
++from sglang.kernels.ops.attention.dsa.shard_q_layout import swap_leading_dims
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-large")
++
++
++# Shard-Q q (E4M3, 576-wide) and output (bf16, 512-wide) layouts; 12 heads is
++# Kimi-K3.1 at DCP8. The 4x3x5 fp32 case leaves a row shorter than one block.
++@pytest.mark.parametrize(
++    "shape,dtype",
++    [
++        ((8, 37, 12, 576), torch.float8_e4m3fn),
++        ((37, 8, 12, 512), torch.bfloat16),
++        ((4, 3, 5), torch.float32),
++    ],
++)
++def test_swap_leading_dims_matches_transpose(shape, dtype):
++    src = torch.randn(shape, device="cuda").to(dtype)
++    out = torch.empty((shape[1], shape[0], *shape[2:]), device="cuda", dtype=dtype)
++    swap_leading_dims(src, out)
++    ref = src.transpose(0, 1).contiguous()
++    assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8))
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v", "-s"]))
+diff --git a/test/registered/kernels/ops/communication/test_shard_q_exchange.py b/test/registered/kernels/ops/communication/test_shard_q_exchange.py
+new file mode 100644
+index 000000000000..cbdb0a137f72
+--- /dev/null
++++ b/test/registered/kernels/ops/communication/test_shard_q_exchange.py
+@@ -0,0 +1,117 @@
++"""Multi-GPU test of the DSA prefill ShardQ exchange (shard_q_push +
++ShardQExchange): every rank holds its heads of all q rows and gets back every
++rank's heads of its own row block, then pushes its attention output back so
++each rank holds its heads of all rows. Both directions must be byte-identical
++to a reference built from all-gathers, for even and KV-balanced (uneven) row
++bounds, batches with fewer rows than ranks, and buffer growth.
++
++Usage::
++
++    python test/registered/kernels/ops/communication/test_shard_q_exchange.py   # relaunches under torchrun
++    python test/registered/kernels/ops/communication/test_shard_q_exchange.py --num-gpu 4
++"""
++
++from __future__ import annotations
++
++import atexit
++import os
++
++import pytest
++import torch
++import torch.distributed as dist
++
++from sglang.kernels.jit.utils import cache_once
++from sglang.srt.layers.attention.dsa.utils import kv_balanced_row_bounds
++from sglang.srt.layers.communication.shard_q_exchange import (
++    ShardQExchange,
++    get_shard_q_exchange,
++)
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.kernels.utils import multigpu_pytest_main
++
++register_cuda_ci(est_time=90, stage="extra-b", runner_config="8-gpu-h200")
++
++HEADS = 12  # Kimi-K3.1 MLA heads per rank at TP8
++Q_DIM = 576  # fp8 nope + rope
++V_DIM = 512
++
++
++@cache_once
++def _setup() -> ShardQExchange:
++    local_rank = int(os.environ["LOCAL_RANK"])
++    torch.cuda.set_device(local_rank)
++    dist.init_process_group(backend="nccl", device_id=torch.device("cuda", local_rank))
++    atexit.register(dist.destroy_process_group)
++    exchange = get_shard_q_exchange(dist.group.WORLD)
++    assert exchange is not None, "symmetric memory unavailable"
++    return exchange
++
++
++def _all_gather(x: torch.Tensor) -> torch.Tensor:
++    world = dist.get_world_size()
++    out = x.new_empty((world, *x.shape))
++    dist.all_gather_into_tensor(
++        out.view(torch.uint8).view(world, -1), x.view(torch.uint8).view(-1)
++    )
++    return out
++
++
++def _check(exchange: ShardQExchange, bounds: list[int], seed: int) -> None:
++    world, rank = exchange.world, exchange.rank
++    rows = bounds[-1]
++    lo, hi = bounds[rank], bounds[rank + 1]
++    counts = [b - a for a, b in zip(bounds, bounds[1:])]
++    g = torch.Generator(device="cuda").manual_seed(seed * 131 + rank)
++    bounds_gpu = torch.tensor(bounds, dtype=torch.int32, device="cuda")
++
++    q = torch.randn(rows, HEADS, Q_DIM, device="cuda", generator=g)
++    q = q.to(torch.float8_e4m3fn)
++    got_q = exchange.exchange_q(q, bounds_gpu, max_count=max(counts), count=hi - lo)
++    want_q = (
++        _all_gather(q)[:, lo:hi].transpose(0, 1).reshape(hi - lo, world * HEADS, Q_DIM)
++    )
++    assert torch.equal(got_q.view(torch.uint8), want_q.view(torch.uint8))
++
++    out = torch.randn(hi - lo, world * HEADS, V_DIM, device="cuda", generator=g)
++    out = out.to(torch.bfloat16)
++    padded = out.new_zeros(max(counts), world * HEADS, V_DIM)
++    padded[: hi - lo] = out
++    owners = _all_gather(padded)
++    want_o = torch.cat(
++        [owners[s, :c, rank * HEADS : (rank + 1) * HEADS] for s, c in enumerate(counts)]
++    )
++    got_o = exchange.exchange_out(out, row0=lo, rows=rows)
++    assert torch.equal(got_o.view(torch.uint8), want_o.view(torch.uint8))
++
++
++@pytest.mark.parametrize("rows", [3, 7, 2048, 12345])
++def test_even_bounds(rows):
++    exchange = _setup()
++    per = -(-rows // exchange.world)
++    bounds = [min(r * per, rows) for r in range(exchange.world + 1)]
++    _check(exchange, bounds, seed=rows)
++
++
++@pytest.mark.parametrize("rows", [2048, 12345])
++def test_kv_balanced_bounds(rows):
++    """A long prefix extend next to a fresh request, as the indexer and the
++    backend cut it: row blocks differ in size by a lot."""
++    exchange = _setup()
++    ext = [rows // 3, rows - rows // 3]
++    seq = torch.tensor([ext[0] + 60000, ext[1]])
++    bounds = kv_balanced_row_bounds(seq, ext, rows, exchange.world)
++    assert len(set(b - a for a, b in zip(bounds, bounds[1:]))) > 1
++    _check(exchange, bounds, seed=rows + 1)
++
++
++def test_repeated_calls_after_growth():
++    """Back-to-back exchanges reuse the buffers; a larger batch grows them."""
++    exchange = _setup()
++    for rows in (512, 16384, 1024, 16384):
++        per = -(-rows // exchange.world)
++        bounds = [min(r * per, rows) for r in range(exchange.world + 1)]
++        _check(exchange, bounds, seed=rows + 2)
++
++
++if __name__ == "__main__":
++    multigpu_pytest_main(__name__, __file__, num_gpus=[2, 4, 8])
+diff --git a/test/registered/unit/layers/attention/test_dsa_shard_q_bounds.py b/test/registered/unit/layers/attention/test_dsa_shard_q_bounds.py
+new file mode 100644
+index 000000000000..3137a9d37a37
+--- /dev/null
++++ b/test/registered/unit/layers/attention/test_dsa_shard_q_bounds.py
+@@ -0,0 +1,59 @@
++import unittest
++
++import torch
++
++from sglang.srt.layers.attention.dsa.utils import (
++    kv_balanced_row_bounds,
++    sparse_attention_balanced,
++)
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cpu_ci(est_time=5, suite="base-a-test-cpu")
++
++TOP_K, WORLD = 2048, 8
++
++
++def _bounds_balanced(seq_lens, extend_lens):
++    seq = torch.tensor(seq_lens)
++    rows = sum(extend_lens)
++    bounds = kv_balanced_row_bounds(seq, extend_lens, rows, WORLD)
++    return bounds, sparse_attention_balanced(bounds, seq, extend_lens, TOP_K)
++
++
++class TestDsaShardQBounds(CustomTestCase):
++    def test_cold_prefill_is_not_shared(self):
++        for rows in (2048, 4096, 16384):
++            with self.subTest(rows=rows):
++                bounds, ok = _bounds_balanced([rows], [rows])
++                self.assertGreater(bounds[1], 2 * rows // WORLD)
++                self.assertFalse(ok)
++
++    def test_short_prefix_is_not_shared(self):
++        _, ok = _bounds_balanced([8192 + 16384], [16384])
++        self.assertFalse(ok)
++
++    def test_long_prefix_is_shared(self):
++        _, ok = _bounds_balanced([114688 + 16384], [16384])
++        self.assertTrue(ok)
++
++    def test_even_bounds_on_capped_rows(self):
++        seq = torch.tensor([200000])
++        bounds = [r * 2048 for r in range(WORLD + 1)]
++        self.assertTrue(sparse_attention_balanced(bounds, seq, [16384], TOP_K))
++
++    def test_unknown_lengths_are_not_shared(self):
++        bounds = [r * 2048 for r in range(WORLD + 1)]
++        self.assertFalse(
++            sparse_attention_balanced(bounds, torch.tensor([16384]), [100], TOP_K)
++        )
++
++    def test_empty_leading_block_is_not_balanced(self):
++        bounds = [0, 0, 2048, 4096, 6144, 8192, 10240, 12288, 16384]
++        self.assertFalse(
++            sparse_attention_balanced(bounds, torch.tensor([200000]), [16384], TOP_K)
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()

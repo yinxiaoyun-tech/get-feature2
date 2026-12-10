@@ -1,0 +1,707 @@
+diff --git a/python/sglang/kernels/ops/attention/dsv4/opus_v41_attention_hip.py b/python/sglang/kernels/ops/attention/dsv4/opus_v41_attention_hip.py
+new file mode 100644
+index 000000000000..8f2f20b54749
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/dsv4/opus_v41_attention_hip.py
+@@ -0,0 +1,224 @@
++"""gfx950 sparse attention over token-interleaved V4.1 caches (KVLayout.V41_NEW / V41_FP4_NEW)
++with aiter's opus ``mla_sparse_prefill_v41``: MXFP8 q, QK on scaled FP8 MFMA, the compressed
++cache as its prefix source and the SWA cache as its extend source, each addressed by CSR row
++lists built from the backend's per-token index lists and lengths."""
++
++import functools
++from typing import Optional, Tuple
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
++from sglang.kernels.ops.attention.dsv4.q_rope_quant_hip import rope_fp8_grid_quantize
++from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import fp8_grid_quantize
++
++# up to this many query tokens every CSR program sums the preceding lengths itself
++_CSR_INLINE_MAX_TOKENS = 4096
++# past that, a scan kernel writes each row's offset inside its block of rows and the block
++# totals; a CSR program adds the totals of the preceding blocks
++_CSR_BLOCK_ROWS = 256
++_CSR_NUM_WARPS = 4
++
++
++@triton.jit
++def _csr_block_scan_kernel(
++    lengths_ptr, local_ptr, sums_ptr, n, WIDTH: tl.constexpr, BLOCK: tl.constexpr
++):
++    """Per block of rows: the exclusive prefix of the clamped lengths inside it, and its total."""
++    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    v = tl.load(lengths_ptr + offs, mask=offs < n, other=0)
++    v = tl.minimum(tl.maximum(v, 0), WIDTH)
++    inc = tl.cumsum(v, axis=0)
++    tl.store(local_ptr + offs, inc - v, mask=offs < n)
++    tl.store(sums_ptr + tl.program_id(0), tl.sum(v))
++
++
++@triton.jit
++def _dense_to_csr_kernel(
++    indices_ptr,
++    lengths_ptr,
++    local_starts_ptr,
++    block_sums_ptr,
++    out_indices_ptr,
++    out_indptr_ptr,
++    n,
++    INDEX_STRIDE,
++    WIDTH: tl.constexpr,
++    BLOCK_W: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    INLINE_STARTS: tl.constexpr,
++    BLOCK_ROWS: tl.constexpr,
++    BLOCKS_POW2: tl.constexpr,
++):
++    """Row t: its first min(lengths[t], WIDTH) entries to out_indices[start:], negative
++    entries (pad rows) clamped to row 0; out_indptr[t + 1] = start + that count."""
++    t = tl.program_id(0)
++    if INLINE_STARTS:
++        offs_n = tl.arange(0, BLOCK_N)
++        prev = tl.load(lengths_ptr + offs_n, mask=offs_n < t, other=0)
++        start = tl.sum(tl.minimum(tl.maximum(prev, 0), WIDTH))
++    else:
++        b = t // BLOCK_ROWS
++        offs_b = tl.arange(0, BLOCKS_POW2)
++        start = tl.sum(tl.load(block_sums_ptr + offs_b, mask=offs_b < b, other=0))
++        start += tl.load(local_starts_ptr + t)
++    length = tl.minimum(tl.maximum(tl.load(lengths_ptr + t), 0), WIDTH)
++    for c in tl.static_range(0, WIDTH, BLOCK_W):
++        offs = c + tl.arange(0, BLOCK_W)
++        m = offs < length
++        idx = tl.load(
++            indices_ptr + t.to(tl.int64) * INDEX_STRIDE + offs, mask=m, other=0
++        )
++        tl.store(out_indices_ptr + start + offs, tl.maximum(idx, 0), mask=m)
++    tl.store(out_indptr_ptr + t + 1, start + length)
++    if t == 0:
++        tl.store(out_indptr_ptr, 0)
++
++
++def dense_to_csr(
++    indices: torch.Tensor, lengths: torch.Tensor
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """indices [n, W] int32 and lengths [n] -> (CSR row lists [n * W] int32, indptr [n + 1]
++    int32). The row-list buffer keeps its capacity size, which only feeds the kernel's
++    split-K choice; rows past indptr[n] are not read."""
++    n, width = indices.shape
++    assert indices.dtype == torch.int32 and indices.stride(1) == 1
++    lengths = lengths.reshape(-1)
++    assert lengths.shape[0] == n
++    lengths = lengths.to(torch.int32).contiguous()
++    out_indices = torch.empty(
++        max(n * width, 1), dtype=torch.int32, device=indices.device
++    )
++    indptr = torch.empty(n + 1, dtype=torch.int32, device=indices.device)
++    if n == 0:
++        indptr.zero_()
++        return out_indices, indptr
++    inline = n <= _CSR_INLINE_MAX_TOKENS
++    blocks = triton.cdiv(n, _CSR_BLOCK_ROWS)
++    if inline:
++        local_starts = block_sums = lengths
++    else:
++        local_starts = torch.empty(n, dtype=torch.int32, device=indices.device)
++        block_sums = torch.empty(blocks, dtype=torch.int32, device=indices.device)
++        _csr_block_scan_kernel[(blocks,)](
++            lengths, local_starts, block_sums, n, WIDTH=width, BLOCK=_CSR_BLOCK_ROWS
++        )
++    _dense_to_csr_kernel[(n,)](
++        indices,
++        lengths,
++        local_starts,
++        block_sums,
++        out_indices,
++        indptr,
++        n,
++        indices.stride(0),
++        WIDTH=width,
++        BLOCK_W=min(512, triton.next_power_of_2(width)),
++        BLOCK_N=triton.next_power_of_2(n) if inline else 1,
++        INLINE_STARTS=inline,
++        BLOCK_ROWS=_CSR_BLOCK_ROWS,
++        BLOCKS_POW2=1 if inline else triton.next_power_of_2(blocks),
++        num_warps=_CSR_NUM_WARPS,
++    )
++    return out_indices, indptr
++
++
++def _rows(cache: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
++    """A [pages, page_size, 1, bytes] interleaved cache as its (values, scales) row views,
++    slot s at row s: fp8 [rows, 512] + ue8m0 [rows, 16], or e2m1 pairs [rows, 256] (uint8)
++    + e4m3 [rows, 32] (uint8)."""
++    bpt = cache.shape[-1]
++    if bpt == KVLayout.V41_NEW.bytes_per_token:
++        data = KVLayout.V41_NEW.data_bytes
++    elif bpt == KVLayout.V41_FP4_NEW.bytes_per_token:
++        data = KVLayout.V41_FP4_NEW.data_bytes
++    else:
++        raise ValueError(f"not a V4.1 interleaved cache row: {bpt} bytes")
++    pages, page_size = cache.shape[0], cache.shape[1]
++    raw = cache.view(torch.uint8)
++    assert raw.stride(0) == page_size * bpt and raw.stride(1) == bpt, (
++        "an interleaved V4.1 page must hold its rows back to back"
++    )
++    rows = raw.as_strided((pages * page_size, bpt), (bpt, 1))
++    values = rows[:, :data]
++    if bpt == KVLayout.V41_NEW.bytes_per_token:
++        values = values.view(torch.float8_e4m3fn)
++    return values, rows[:, data:]
++
++
++@functools.cache
++def aiter_mla_sparse_prefill_v41():
++    """aiter's opus ``mla_sparse_prefill_v41`` (aiter #6675 and later); raises ImportError
++    on an older aiter."""
++    from aiter.ops.mla_sparse_prefill import mla_sparse_prefill_v41
++
++    return mla_sparse_prefill_v41
++
++
++def opus_v41_sparse_attention(
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    indices: torch.Tensor,
++    topk_length: torch.Tensor,
++    attn_sink: Optional[torch.Tensor],
++    softmax_scale: float,
++    extra_k_cache: Optional[torch.Tensor] = None,
++    extra_indices: Optional[torch.Tensor] = None,
++    extra_topk_length: Optional[torch.Tensor] = None,
++    csr_cache: Optional[dict] = None,
++    q_rope_freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
++) -> torch.Tensor:
++    """q [n, h, 512] bf16 over the first topk_length[t] slots of indices[t] in the SWA
++    cache, then those of extra_indices[t] in the compressed cache; returns [n, h, 512] bf16.
++    csr_cache (one forward's dict) keeps the SWA lists' CSR, which every layer shares.
++    q_rope_freqs=(freqs_real, positions): q's rope tail is not yet rotated; the q quant does it."""
++    mla_sparse_prefill_v41 = aiter_mla_sparse_prefill_v41()
++
++    n, h, d = q.shape
++    assert d == 512 and q.dtype == torch.bfloat16
++    if n == 0:
++        return torch.empty_like(q)
++    if q_rope_freqs is not None:
++        q8, q_scale = rope_fp8_grid_quantize(q, *q_rope_freqs)
++    else:
++        q8, q_scale = fp8_grid_quantize(q.reshape(n * h, d))
++    q8 = q8.view(n, h, d)
++    q_scale = q_scale.view(n, h, d // 32)
++    swa_values, swa_scales = _rows(k_cache)
++    key = (
++        "opus_swa_csr",
++        indices.data_ptr(),
++        tuple(indices.shape),
++        topk_length.data_ptr(),
++    )
++    swa_csr = csr_cache.get(key) if csr_cache is not None else None
++    if swa_csr is None:
++        swa_csr = dense_to_csr(indices.reshape(n, -1), topk_length)
++        if csr_cache is not None:
++            csr_cache[key] = swa_csr
++    swa_idx, swa_ptr = swa_csr
++    if extra_k_cache is not None:
++        prefix_values, prefix_scales = _rows(extra_k_cache)
++        prefix_idx, prefix_ptr = dense_to_csr(
++            extra_indices.reshape(n, -1), extra_topk_length
++        )
++    else:
++        prefix_values, prefix_scales = swa_values, swa_scales
++        prefix_idx = swa_idx[:1]
++        prefix_ptr = torch.zeros(n + 1, dtype=torch.int32, device=q.device)
++    return mla_sparse_prefill_v41(
++        q8,
++        q_scale,
++        prefix_values,
++        prefix_scales,
++        prefix_idx,
++        prefix_ptr,
++        swa_values,
++        swa_scales,
++        swa_idx,
++        swa_ptr,
++        attn_sink.float().contiguous() if attn_sink is not None else None,
++        softmax_scale,
++    )
+diff --git a/python/sglang/kernels/ops/attention/dsv4/q_rope_quant_hip.py b/python/sglang/kernels/ops/attention/dsv4/q_rope_quant_hip.py
+new file mode 100644
+index 000000000000..2c0acd33191a
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/dsv4/q_rope_quant_hip.py
+@@ -0,0 +1,167 @@
++"""gfx950 query RoPE fused into the query's MXFP8 quant for the V4.1 sparse attention: q is read
++once instead of roped in place by the K store launch and then re-read by fp8_grid_quantize.
++
++The RoPE is bit-equal to the K launch's in-place query rope (``main_norm_rope.cuh``, kRopeQ):
++interleaved pairs on the trailing ``ROPE`` dims, the sine products rounded, then one fma with the
++cosine, the result rounded to bf16. The quant is ``fp8_grid_quant`` on that bf16 head."""
++
++from typing import Tuple
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import fp8_grid_quant
++
++D = 512
++GROUPS = D // 32
++
++
++@triton.jit
++def _rope_tail(q_ptr, freqs_ptr, pos, offs_tail, rmask, stride_f, ROPE: tl.constexpr):
++    """The rope tail [BLOCK_M, ROPE] of each row rotated (kRopeQ order), as fp32 on the bf16 grid."""
++    x = tl.load(q_ptr + offs_tail, mask=rmask[:, None], other=0.0).to(tl.float32)
++    re, im = tl.split(tl.reshape(x, (x.shape[0], ROPE // 2, 2)))
++    f = tl.load(
++        freqs_ptr + pos[:, None] * stride_f + tl.arange(0, ROPE)[None, :],
++        mask=rmask[:, None],
++        other=0.0,
++    )
++    cos, sin = tl.split(tl.reshape(f, (x.shape[0], ROPE // 2, 2)))
++    out_re = tl.fma(re, cos, -(im * sin)).to(tl.bfloat16).to(tl.float32)
++    out_im = tl.fma(im, cos, re * sin).to(tl.bfloat16).to(tl.float32)
++    return tl.reshape(tl.join(out_re, out_im), (x.shape[0], ROPE))
++
++
++@triton.jit
++def _q_rope_quant_kernel(
++    q_ptr,
++    freqs_ptr,
++    pos_ptr,
++    q8_ptr,
++    scale_ptr,
++    rows,
++    num_heads,
++    stride_qt,
++    stride_qh,
++    stride_f,
++    D: tl.constexpr,
++    ROPE: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    ROPE_ONLY: tl.constexpr,
++):
++    """Program: BLOCK_M (token, head) rows. The whole row is quantized as is and stored up to the
++    rope tail; the tail is reloaded, rotated, quantized (its own two-plus groups) and stored.
++    ROPE_ONLY: the rotated tail goes back into q as bf16."""
++    r = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
++    rmask = r < rows
++    t = r // num_heads
++    base = t.to(tl.int64) * stride_qt + (r % num_heads).to(tl.int64) * stride_qh
++    pos = tl.load(pos_ptr + t, mask=rmask, other=0).to(tl.int64)
++    tcol = (D - ROPE) + tl.arange(0, ROPE)
++    offs_tail = base[:, None] + tcol[None, :]
++    y = _rope_tail(q_ptr, freqs_ptr, pos, offs_tail, rmask, stride_f, ROPE)
++    if ROPE_ONLY:
++        tl.store(q_ptr + offs_tail, y.to(tl.bfloat16), mask=rmask[:, None])
++    else:
++        r64 = r.to(tl.int64)
++        col = tl.arange(0, D)
++        x = tl.load(
++            q_ptr + base[:, None] + col[None, :], mask=rmask[:, None], other=0.0
++        )
++        q8, e8 = fp8_grid_quant(tl.reshape(x.to(tl.float32), (BLOCK_M * (D // 32), 32)))
++        head_cols = (col < D - ROPE)[None, :]
++        tl.store(
++            q8_ptr + r64[:, None] * D + col[None, :],
++            tl.reshape(q8, (BLOCK_M, D)),
++            mask=rmask[:, None] & head_cols,
++        )
++        g = tl.arange(0, D // 32)
++        tl.store(
++            scale_ptr + r64[:, None] * (D // 32) + g[None, :],
++            tl.reshape(e8, (BLOCK_M, D // 32)).to(tl.uint8),
++            mask=rmask[:, None] & (g < (D - ROPE) // 32)[None, :],
++        )
++        tq8, te8 = fp8_grid_quant(tl.reshape(y, (BLOCK_M * (ROPE // 32), 32)))
++        tl.store(
++            q8_ptr + r64[:, None] * D + tcol[None, :],
++            tl.reshape(tq8, (BLOCK_M, ROPE)),
++            mask=rmask[:, None],
++        )
++        tg = (D - ROPE) // 32 + tl.arange(0, ROPE // 32)
++        tl.store(
++            scale_ptr + r64[:, None] * (D // 32) + tg[None, :],
++            tl.reshape(te8, (BLOCK_M, ROPE // 32)).to(tl.uint8),
++            mask=rmask[:, None],
++        )
++
++
++def _check(q, freqs_real, positions):
++    n, h, d = q.shape
++    assert d == D and q.dtype == torch.bfloat16 and q.stride(2) == 1, (q.shape, q.dtype)
++    assert freqs_real.dtype == torch.float32 and freqs_real.stride(-1) == 1
++    rope = freqs_real.shape[-1]
++    assert rope % 32 == 0 and rope <= d, rope
++    assert positions.shape[0] >= n, (positions.shape, n)
++    return n, h, rope
++
++
++def rope_fp8_grid_quantize(
++    q: torch.Tensor,
++    freqs_real: torch.Tensor,
++    positions: torch.Tensor,
++    block_m: int = 64,
++    num_warps: int = 8,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """q [n, h, 512] bf16 with its trailing rope dims not yet rotated, freqs_real [max_pos, rope]
++    fp32 (cos / sin interleaved), positions [n] -> fp8_grid_quantize(rope(q).reshape(n * h, 512)):
++    (e4m3 [n * h, 512], ue8m0 [n * h, 16] uint8). q is left as it was."""
++    n, h, rope = _check(q, freqs_real, positions)
++    q8 = torch.empty((n * h, D), dtype=torch.float8_e4m3fn, device=q.device)
++    scale = torch.empty((n * h, GROUPS), dtype=torch.uint8, device=q.device)
++    if n:
++        _q_rope_quant_kernel[(triton.cdiv(n * h, block_m),)](
++            q,
++            freqs_real,
++            positions,
++            q8,
++            scale,
++            n * h,
++            h,
++            q.stride(0),
++            q.stride(1),
++            freqs_real.stride(0),
++            D=D,
++            ROPE=rope,
++            BLOCK_M=block_m,
++            ROPE_ONLY=False,
++            num_warps=num_warps,
++        )
++    return q8, scale
++
++
++def rope_q_inplace(
++    q: torch.Tensor, freqs_real: torch.Tensor, positions: torch.Tensor
++) -> torch.Tensor:
++    """Rotate q's trailing rope dims in place, bit-equal to the K store launch's query rope."""
++    n, h, rope = _check(q, freqs_real, positions)
++    if n:
++        block_m = 64
++        _q_rope_quant_kernel[(triton.cdiv(n * h, block_m),)](
++            q,
++            freqs_real,
++            positions,
++            q,
++            q,
++            n * h,
++            h,
++            q.stride(0),
++            q.stride(1),
++            freqs_real.stride(0),
++            D=D,
++            ROPE=rope,
++            BLOCK_M=block_m,
++            ROPE_ONLY=True,
++            num_warps=4,
++        )
++    return q
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index f26f4e5c3da1..b78b7d930420 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -2394,6 +2394,10 @@ class Envs:
+     # Debug: also score each OPUS prefill chunk with the FlyDSL kernel and log the max difference
+     # (of the row max) and NaN count inside the rows' windows; the top-k still takes OPUS's logits.
+     SGLANG_DEBUG_FP4_INDEXER_OPUS = EnvBool(False)
++    # V4.1 interleaved aiter_sparse attention, from MIN_TOKENS rows: the query RoPE moves from
++    # the K store launch into the attention's q MXFP8 quant (q read once); bit-equal.
++    SGLANG_HIP_DSV41_Q_ROPE_QUANT = EnvBool(False)
++    SGLANG_HIP_DSV41_Q_ROPE_QUANT_MIN_TOKENS = EnvInt(4096)
+     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
+     # 64-slot page), so a candidate consumer layer scores only its published blocks.
+     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
+diff --git a/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py b/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py
+index be8969f093d8..3efe15783535 100644
+--- a/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py
++++ b/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py
+@@ -56,6 +56,7 @@
+     combined_to_csr,
+     opus_sparse_prefill,
+ )
++from sglang.kernels.ops.attention.dsv4.q_rope_quant_hip import rope_q_inplace
+ from sglang.kernels.ops.attention.dsv4.swapab_gluon_hip import swapab_attention
+ from sglang.kernels.plugin_kernels.amd.spec import StepMetadata
+ from sglang.srt.environ import envs
+@@ -101,6 +102,7 @@
+     _apply_inverse_rope,
+     flash_mla_with_kvcache_entrypoint,
+     hip_attn_kv_splits,
++    hip_kv_layout_interleaved,
+     resolve_hip_flashmla_backend,
+ )
+ from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
+@@ -3318,10 +3320,13 @@ def _forward_attention(
+         k_rope: Optional[torch.Tensor] = None,
+         inv_rope: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+         wo_a_quant_freqs: Optional[torch.Tensor] = None,
++        q_rope_freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+         **_,
+     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+         """inv_rope=(freqs_real, positions) has the kernel apply the inverse RoPE
+-        to the last freqs_real.shape[-1] dims of every output head."""
++        to the last freqs_real.shape[-1] dims of every output head. q_rope_freqs, the same
++        pair: q arrives unroped; the V4.1 interleaved aiter_sparse route ropes it inside its
++        q quant, any other route ropes it in place first."""
+         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
+             return q.new_empty(q.shape[0], q.shape[1], layer.v_head_dim)
+ 
+@@ -3338,6 +3343,16 @@ def _forward_attention(
+             is_unified_kv_triton,
+         )
+ 
++        if q_rope_freqs is not None and not (
++            not is_unified_kv_triton()
++            and isinstance(core_attn_metadata, DSV4AttnMetadata)
++            and not self._opus_prefill_applies(q, forward_batch, compress_ratio)
++            and resolve_hip_flashmla_backend() == "aiter_sparse"
++            and hip_kv_layout_interleaved()
++        ):
++            rope_q_inplace(q, *q_rope_freqs)
++            q_rope_freqs = None
++
+         if is_unified_kv_triton():
+             o = self._forward_unified_kv(
+                 q=q,
+@@ -3441,6 +3456,7 @@ def _forward_attention(
+             backend = resolve_hip_flashmla_backend()
+             if (
+                 backend == "aiter_sparse"
++                and q_rope_freqs is None
+                 and 0 < q.shape[0] <= SWAPAB_MAX_BATCH
+                 and q.shape[1:] == (1, SWAPAB_NUM_HEADS, SWAPAB_HEAD_DIM)
+                 and q.dtype == torch.bfloat16
+@@ -3500,6 +3516,14 @@ def _forward_attention(
+             )
+             if inv_rope is not None:
+                 input_dict["inv_rope"] = inv_rope
++            if q_rope_freqs is not None:
++                input_dict["q_rope_freqs"] = q_rope_freqs
++            if backend == "aiter_sparse" and hip_kv_layout_interleaved():
++                if core_attn_metadata._aiter_sparse_masked_indices is None:
++                    core_attn_metadata._aiter_sparse_masked_indices = {}
++                input_dict["csr_cache"] = (
++                    core_attn_metadata._aiter_sparse_masked_indices
++                )
+             o = flash_mla_with_kvcache_entrypoint(**input_dict, backend=backend)[0]
+ 
+             o = o.squeeze(1)
+diff --git a/python/sglang/srt/layers/attention/hip_flash_mla.py b/python/sglang/srt/layers/attention/hip_flash_mla.py
+index 990e5e5061e8..78580d7e7e5b 100644
+--- a/python/sglang/srt/layers/attention/hip_flash_mla.py
++++ b/python/sglang/srt/layers/attention/hip_flash_mla.py
+@@ -49,6 +49,12 @@ def _uniform_indptr(num_tokens: int, width: int, device: str) -> torch.Tensor:
+     return indptr
+ 
+ 
++def hip_kv_layout_interleaved() -> bool:
++    """Whether the HIP DeepSeek-V4 caches use the token-interleaved V4.1 layouts
++    (SGLANG_DSV4_KV_LAYOUT=v41_new), which only the opus attention reads."""
++    return is_hip() and envs.SGLANG_DSV4_KV_LAYOUT.get().lower() == "v41_new"
++
++
+ def aiter_sparse_decode_fwd(
+     q: torch.Tensor,
+     k_cache: torch.Tensor,
+@@ -60,11 +66,39 @@ def aiter_sparse_decode_fwd(
+     inv_rope: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+     topk_length: Optional[torch.Tensor] = None,
+     extra_topk_length: Optional[torch.Tensor] = None,
++    csr_cache: Optional[dict] = None,
++    q_rope_freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+     **_,
+ ):
+     """aiter's gfx950 gluon sparse decode kernel (pa_decode_sparse) behind the
+     flash_mla_with_kvcache shapes. Only -1 entries are skipped, so callers fold
+-    topk_length into the index lists; inv_rope folds the model's inverse RoPE into the output."""
++    topk_length into the index lists; inv_rope folds the model's inverse RoPE into the output.
++    q_rope_freqs (interleaved layouts only): q is unroped and gets its RoPE in the q quant."""
++    if hip_kv_layout_interleaved():
++        from sglang.kernels.ops.attention.dsv4.opus_v41_attention_hip import (
++            opus_v41_sparse_attention,
++        )
++
++        b, s, h, d = q.shape
++        out = opus_v41_sparse_attention(
++            q.reshape(b * s, h, d),
++            k_cache,
++            indices,
++            topk_length,
++            attn_sink,
++            softmax_scale,
++            extra_k_cache=extra_k_cache,
++            extra_indices=extra_indices_in_kvcache,
++            extra_topk_length=(
++                extra_topk_length if extra_k_cache is not None else None
++            ),
++            csr_cache=csr_cache,
++            q_rope_freqs=q_rope_freqs,
++        )
++        if inv_rope is not None:
++            _apply_inverse_rope(out, inv_rope)
++        return out.view(b, s, h, d), None
++    assert q_rope_freqs is None, "only the interleaved route ropes q in its quant"
+     if k_cache.shape[-1] in (
+         KVLayout.V41.bytes_per_token,
+         KVLayout.V41_FP4.bytes_per_token,
+diff --git a/python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py b/python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py
+index 81251bc69ddb..114debe550a8 100644
+--- a/python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py
++++ b/python/sglang/srt/mem_cache/deepseek_v4_memory_pool.py
+@@ -242,11 +242,19 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
+         )
+         if mode == "auto" and not supported:
+             return KVLayout.V4, None
+-        if not supported or mode == "v41_new":
++        if not supported:
+             raise ValueError(
+-                "V4.1 KV layouts on HIP require gfx950 with aiter_sparse attention, "
+-                "which reads the block-split v41 layout"
++                "V4.1 KV layouts on HIP require gfx950 with aiter_sparse attention"
+             )
++        if mode == "v41_new":
++            # read only by aiter's opus mla_sparse_prefill_v41 (opus_v41_attention_hip)
++            from sglang.kernels.ops.attention.dsv4.opus_v41_attention_hip import (
++                aiter_mla_sparse_prefill_v41,
++            )
++
++            aiter_mla_sparse_prefill_v41()
++
++            return KVLayout.V41_NEW, option
+         return KVLayout.V41, option
+     if mode == "auto" and not is_sm100:
+         return KVLayout.V4, None
+diff --git a/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_hip.py b/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_hip.py
+index cbd34efcde2b..9fa060b5878a 100644
+--- a/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_hip.py
++++ b/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_hip.py
+@@ -14,6 +14,7 @@
+ from sglang.srt.layers import mori_gemm_ar
+ from sglang.srt.layers.attention.hip_flash_mla import (
+     hip_attention_needs_head_pad,
++    hip_kv_layout_interleaved,
+     resolve_hip_flashmla_backend,
+ )
+ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+@@ -117,6 +118,22 @@ def wq_b_unroped(attn, q) -> torch.Tensor:
+     return q.view(-1, attn.n_local_heads, attn.head_dim)
+ 
+ 
++def rope_q_in_attention(num_tokens: int, forward_batch) -> bool:
++    """Whether the query RoPE the K store launch would apply moves into the attention's q
++    MXFP8 quant instead (SGLANG_HIP_DSV41_Q_ROPE_QUANT): the V4.1 interleaved aiter_sparse
++    route, which takes q_rope_freqs, from MIN_TOKENS rows (below that the K launch ropes q
++    for free). The breakable-graph extend op takes no extra arguments."""
++    return (
++        envs.SGLANG_HIP_DSV41_Q_ROPE_QUANT.get()
++        and num_tokens >= envs.SGLANG_HIP_DSV41_Q_ROPE_QUANT_MIN_TOKENS.get()
++        and hip_kv_layout_interleaved()
++        and resolve_hip_flashmla_backend() == "aiter_sparse"
++        and not (
++            forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
++        )
++    )
++
++
+ def compute_q_b(
+     attn,
+     q_lora: torch.Tensor,
+@@ -125,18 +142,23 @@ def compute_q_b(
+     q_out: Optional[torch.Tensor],
+     unified: bool,
+     use_cp: bool,
++    forward_batch,
+ ):
+     """attn._compute_q_b(q_for_wqb, positions, q_out) as (q, the q_lora the indexer reads,
+-    whether the K norm-rope-store launch ropes q). The indexer takes the fused operand:
+-    its wq_b would re-round onto the same grid."""
++    whether the K norm-rope-store launch ropes q, the (freqs_real, positions) the attention
++    ropes q with when neither did). The indexer takes the fused operand: its wq_b would
++    re-round onto the same grid."""
+     fuse_q_rope = _is_gfx95_supported and fuses_q_rope_into_k_store(
+         attn, q_out, unified=unified, use_cp=use_cp
+     )
+-    if fuse_q_rope:
+-        q = wq_b_unroped(attn, q_for_wqb)
+-    else:
+-        q = attn._compute_q_b(q_for_wqb, positions, q_out)
+-    return q, q_for_wqb, fuse_q_rope
++    if not fuse_q_rope:
++        return attn._compute_q_b(q_for_wqb, positions, q_out), q_for_wqb, False, None
++    q = wq_b_unroped(attn, q_for_wqb)
++    # the mega attention kernel reads q directly, not through the backend
++    if not attn.use_mega_attention and rope_q_in_attention(q.shape[0], forward_batch):
++        freqs = (torch.view_as_real(attn.freqs_cis).flatten(-2), positions)
++        return q, q_for_wqb, False, freqs
++    return q, q_for_wqb, True, None
+ 
+ 
+ def skip_head_pad(attn) -> bool:
+diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
+index bd8681d0c19d..198ea4b50d61 100644
+--- a/python/sglang/srt/models/deepseek_v4.py
++++ b/python/sglang/srt/models/deepseek_v4.py
+@@ -2593,8 +2593,15 @@ def _forward_prepare(
+         else:
+             q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+             if _is_hip:
+-                q, q_lora, fuse_q_rope = _hip.compute_q_b(
+-                    self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
++                q, q_lora, fuse_q_rope, self._hip_q_rope_freqs = _hip.compute_q_b(
++                    self,
++                    q_lora,
++                    q_for_wqb,
++                    positions,
++                    q_out,
++                    unified,
++                    use_cp,
++                    forward_batch,
+                 )
+             else:
+                 q = self._compute_q_b(q_for_wqb, positions, q_out)
+@@ -2914,6 +2921,7 @@ def forward(
+                 q_out = q_padded[:, tp_slice, :]
+         attn_sink = self._local_attn_sink(kernel_num_heads)
+ 
++        q_rope_freqs = None
+         if enable_multi_stream:
+             # Multi-stream path always fuses cache write into the K kernel,
+             # so the bf16 KV intermediate is gone.
+@@ -2956,6 +2964,7 @@ def forward(
+             )
+             kv = None
+         else:
++            self._hip_q_rope_freqs = None
+             q, kv = self._forward_prepare(
+                 x,
+                 positions,
+@@ -2967,6 +2976,8 @@ def forward(
+                 k_nope_out=k_nope,
+                 k_rope_out=k_rope,
+             )
++            # set by _forward_prepare when q comes back unroped for the attention to rope
++            q_rope_freqs, self._hip_q_rope_freqs = self._hip_q_rope_freqs, None
+ 
+         if unified_fp8_prefill and is_cp_active(forward_batch):
+             # kv is the packed noPE half the fused prefill store left on the kv slot.
+@@ -3032,6 +3043,7 @@ def forward(
+             attn_q = q_padded if q_padded is not None else q
+             save_kv_cache = False
+             if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
++                assert q_rope_freqs is None, "the breakable-graph op takes a roped q"
+                 o = attn_q.new_empty(
+                     (*attn_q.shape[:-1], self.attn_mqa.v_head_dim),
+                     # TRT-LLM returns BF16 even with FP8 queries.
+@@ -3067,6 +3079,7 @@ def forward(
+                     save_kv_cache=save_kv_cache,
+                     # HIP only, for the same reason as rope_kwargs above
+                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
++                    **({} if q_rope_freqs is None else {"q_rope_freqs": q_rope_freqs}),
+                 )
+             o = o[:, tp_slice, :]
+         o = self._project_wo_a(

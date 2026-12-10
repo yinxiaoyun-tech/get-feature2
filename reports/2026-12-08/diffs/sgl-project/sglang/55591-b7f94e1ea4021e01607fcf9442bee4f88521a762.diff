@@ -1,0 +1,187 @@
+diff --git a/python/sglang/kernels/ops/diffusion/modulate/k6_spatial_affine_triton.py b/python/sglang/kernels/ops/diffusion/modulate/k6_spatial_affine_triton.py
+new file mode 100644
+index 000000000000..caff92ea12c8
+--- /dev/null
++++ b/python/sglang/kernels/ops/diffusion/modulate/k6_spatial_affine_triton.py
+@@ -0,0 +1,67 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Apply one channels-last projected field to a contiguous Kandinsky 6 SR residual."""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _spatial_affine_kernel(
++    x,
++    field,
++    channels: tl.constexpr,
++    positions,
++    ADD: tl.constexpr,
++    BLOCK_C: tl.constexpr,
++    BLOCK_S: tl.constexpr,
++):
++    c = tl.program_id(1).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
++    s = tl.program_id(0).to(tl.int64) * BLOCK_S + tl.arange(0, BLOCK_S)
++    field_mask = (s[:, None] < positions) & (c[None, :] < channels)
++    spatial = tl.load(field + s[:, None] * channels + c[None, :], field_mask, other=0)
++    offset = c[:, None] * positions + s[None, :]
++    mask = (c[:, None] < channels) & (s[None, :] < positions)
++    value = tl.load(x + offset, mask, other=0).to(tl.float32)
++    operand = tl.trans(spatial).to(tl.float32)
++    if ADD:
++        value = value + operand
++    else:
++        value = value * operand
++    tl.store(x + offset, value.to(tl.bfloat16), mask)
++
++
++def spatial_affine_(x: torch.Tensor, field: torch.Tensor, *, add: bool) -> None:
++    # The tiled kernel uses plain addresses. Delegate tensor views and aliases
++    # with additional ATen semantics to the original in-place operation.
++    eligible = (
++        not torch.compiler.is_compiling()
++        and x.ndim == 5
++        and x.shape[0] == 1
++        and x.dtype == field.dtype == torch.bfloat16
++        and x.is_cuda
++        and x.device == field.device
++        and x.shape == field.shape
++        and x.numel() > 0
++        and x.is_contiguous()
++        and field.is_contiguous(memory_format=torch.channels_last_3d)
++        and not field.is_contiguous()
++        and not x.is_neg()
++        and not field.is_neg()
++        and not (torch.is_grad_enabled() and (x.requires_grad or field.requires_grad))
++    )
++    # Both views are dense, have the same dtype/shape and may start at nonzero offsets.
++    if not eligible or abs(x.data_ptr() - field.data_ptr()) < x.nbytes:
++        if add:
++            x.add_(field)
++        else:
++            x.mul_(field)
++        return
++    channels = x.shape[1]
++    positions = x.numel() // channels
++    grid = (triton.cdiv(positions, 32), triton.cdiv(channels, 32))
++    _spatial_affine_kernel[grid](
++        x, field, channels, positions, ADD=add, BLOCK_C=32, BLOCK_S=32
++    )
++    # Match ATen mutation tracking for tensors allocated outside inference mode.
++    torch.autograd.graph.increment_version(x)
+diff --git a/python/sglang/multimodal_gen/runtime/models/vaes/kandinsky6_sr_vae.py b/python/sglang/multimodal_gen/runtime/models/vaes/kandinsky6_sr_vae.py
+index f7db7368c3ba..33962d75eed2 100644
+--- a/python/sglang/multimodal_gen/runtime/models/vaes/kandinsky6_sr_vae.py
++++ b/python/sglang/multimodal_gen/runtime/models/vaes/kandinsky6_sr_vae.py
+@@ -280,6 +280,15 @@ def forward(
+         else:
+             zq = _chunked_interpolate_nearest(zq, (frames, height, width))
+         norm_f = self.norm_layer(f)
++        if _can_tile_spatial_modulation(norm_f):
++            from sglang.kernels.ops.diffusion.modulate.k6_spatial_affine_triton import (
++                spatial_affine_,
++            )
++
++            # Consume each projection before allocating the next full-size field.
++            spatial_affine_(norm_f, self.conv_y(zq), add=False)
++            spatial_affine_(norm_f, self.conv_b(zq), add=True)
++            return norm_f
+         norm_f.mul_(self.conv_y(zq))
+         norm_f.add_(self.conv_b(zq))
+         return norm_f
+@@ -367,6 +376,25 @@ def forward(self, x: torch.Tensor, cache: _SegmentCache) -> torch.Tensor:
+         return self.linear(x)
+ 
+ 
++def _can_tile_spatial_modulation(residual: torch.Tensor) -> bool:
++    if (
++        not residual.is_cuda
++        or torch.compiler.is_compiling()
++        or torch.is_grad_enabled()
++        or residual.dtype != torch.bfloat16
++        or residual.shape[0] != 1
++        or not residual.is_contiguous()
++        or residual.numel() == 0
++    ):
++        return False
++    from sglang.kernels.arch import current_arch
++
++    return current_arch().is_sm(10, 0) and (
++        not torch.distributed.is_initialized()
++        or torch.distributed.get_world_size() == 1
++    )
++
++
+ def _level_module(**children: nn.Module) -> nn.Module:
+     module = nn.Module()
+     for name, child in children.items():
+diff --git a/python/sglang/multimodal_gen/test/unit/test_kandinsky6_sr_spatial_modulation.py b/python/sglang/multimodal_gen/test/unit/test_kandinsky6_sr_spatial_modulation.py
+new file mode 100644
+index 000000000000..a1a5a8c34180
+--- /dev/null
++++ b/python/sglang/multimodal_gen/test/unit/test_kandinsky6_sr_spatial_modulation.py
+@@ -0,0 +1,62 @@
++import pytest
++import torch
++
++
++@pytest.fixture
++def spatial_affine():
++    if not torch.cuda.is_available():
++        pytest.skip("requires an NVIDIA GPU")
++    from sglang.kernels.arch import current_arch
++
++    if not current_arch().is_sm(10, 0):
++        pytest.skip("requires SM100")
++    from sglang.kernels.ops.diffusion.modulate.k6_spatial_affine_triton import (
++        spatial_affine_,
++    )
++
++    return spatial_affine_
++
++
++@pytest.mark.parametrize("channels,shape", [(16, (3, 11, 7)), (65, (2, 32, 33))])
++def test_kandinsky6_spatial_affine(spatial_affine, channels, shape):
++    options = dict(device="cuda", dtype=torch.bfloat16)
++    dims = (1, channels, *shape)
++    x = torch.randn(dims, **options)
++    scale = torch.randn(dims, **options).contiguous(
++        memory_format=torch.channels_last_3d
++    )
++    shift = torch.randn_like(scale)
++    base = x.clone()
++    address = x.data_ptr()
++    version = x._version
++    with torch.inference_mode():
++        spatial_affine(x, scale, add=False)
++        assert torch.equal(x.view(torch.int16), base.mul_(scale).view(torch.int16))
++        spatial_affine(x, shift, add=True)
++        assert torch.equal(x.view(torch.int16), base.add_(shift).view(torch.int16))
++        # Same-layout input takes the original operation.
++        contiguous = shift.contiguous()
++        spatial_affine(x, contiguous, add=True)
++        assert torch.equal(x.view(torch.int16), base.add_(contiguous).view(torch.int16))
++    assert x._version == version + 3
++    assert x.data_ptr() == address and x.is_contiguous()
++
++
++@pytest.mark.parametrize("add", [False, True])
++def test_kandinsky6_spatial_affine_tensor_views(spatial_affine, add):
++    shape = (1, 8, 2, 3, 4)
++    opts = dict(device="cuda", dtype=torch.bfloat16)
++    x = torch.randn(shape, **opts)
++    field = torch.randn(shape, **opts).contiguous(memory_format=torch.channels_last_3d)
++    logical_field = torch._neg_view(field)
++    expected = x.clone()
++    if add:
++        expected.add_(logical_field)
++    else:
++        expected.mul_(logical_field)
++    spatial_affine(x, logical_field, add=add)
++    assert torch.equal(x.view(torch.int16), expected.view(torch.int16))
++
++    overlap = x.view(1, 2, 3, 4, 8).permute(0, 4, 1, 2, 3)
++    with pytest.raises(RuntimeError, match="single memory location|overlap"):
++        spatial_affine(x, overlap, add=add)

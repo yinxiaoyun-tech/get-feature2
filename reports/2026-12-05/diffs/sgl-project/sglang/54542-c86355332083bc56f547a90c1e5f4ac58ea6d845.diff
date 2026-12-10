@@ -1,0 +1,1044 @@
+diff --git a/python/sglang/kernels/jit/csrc/kimi_k3/attn_res/fused_tma.cuh b/python/sglang/kernels/jit/csrc/kimi_k3/attn_res/fused_tma.cuh
+index 23c7bc1cdfb7..fee12259ae31 100644
+--- a/python/sglang/kernels/jit/csrc/kimi_k3/attn_res/fused_tma.cuh
++++ b/python/sglang/kernels/jit/csrc/kimi_k3/attn_res/fused_tma.cuh
+@@ -786,4 +786,479 @@ struct AttnResFusedTmaKernel {
+   }
+ };
+ 
++// ---------------------------------------------------------------------------
++// Cluster-per-token fused Lamport AR + residual + attention-residual + RMSNorm.
++// One 16B vector (8 bf16) per thread across a cluster of kClusterSize CTAs,
++// ~256 B smem and ~48 regs/thread so the finish kernel co-resides on the same
++// SMs as the push kernel via PDL.
++// ---------------------------------------------------------------------------
++
++// Threads per CTA of the cluster finish kernel: one 16 B vector each, a row split over kClusterSize CTAs.
++template <int64_t kDim, uint32_t kClusterSize>
++inline constexpr uint32_t kLamportClusterThreads =
++    host::div_ceil(host::div_ceil(static_cast<uint32_t>(kDim / 8), kClusterSize), device::kWarpThreads) *
++    device::kWarpThreads;
++
++template <uint32_t kWorldSize>
++struct AttnResLamportParams {
++  const bf16_t* __restrict__ input;
++  const bf16_t* __restrict__ residual;
++  bf16_t* __restrict__ prefix_out;
++  const bf16_t* __restrict__ bank;
++  const bf16_t* __restrict__ cw;
++  const bf16_t* __restrict__ ow;
++  bf16_t* __restrict__ out;
++  int64_t stride_bm;
++  float eps;
++  uint32_t rank;
++  uint32_t num_tokens;
++  uint32_t half_vecs;
++  device::distributed::PushWorkSpace<kWorldSize> ws;
++};
++
++template <int64_t kDim, uint32_t kWorldSize, bool kTwoShot, bool kMcPush>
++__global__ __launch_bounds__(128) void attn_res_lamport_push_kernel(
++    const __grid_constant__ AttnResLamportParams<kWorldSize> params) {
++  using namespace device;
++  constexpr uint32_t kVecElems = 16 / sizeof(bf16_t);
++  constexpr uint32_t kRowVecs = kDim / kVecElems;
++  using vec_t = AlignedVector<bf16x2_t, kVecElems / 2>;
++  using Lamport = distributed::LamportTrait<bf16_t, kVecElems, /*kAtom=*/4>;
++  PDLWaitPrimary<true>();
++  PDLTriggerSecondary<true>();
++  const distributed::PushEpoch<kWorldSize> epoch{params.ws};
++  const auto r = params.rank;
++  const auto total = params.num_tokens * kRowVecs;
++  if constexpr (!kTwoShot) {
++    if constexpr (kMcPush) {
++      auto* const mc_ptr = params.ws.mc_workspace + epoch.slot_offset(r);
++      for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
++        vec_t vec;
++        vec.load(params.input, i);
++        Lamport::clear_pos_zero(vec.data());
++        ptx::st_multimem_16B(vec, mc_ptr, i);
++      }
++    } else {
++      void* push_ptrs[kWorldSize];
++#pragma unroll
++      for (uint32_t d = 0; d < kWorldSize; ++d) {
++        push_ptrs[d] = epoch.slot_ptr(d, r);
++      }
++      for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
++        vec_t vec;
++        vec.load(params.input, i);
++        Lamport::clear_pos_zero(vec.data());
++#pragma unroll
++        for (uint32_t d = 0; d < kWorldSize; ++d) {
++          ptx::st_relaxed_16B(vec, push_ptrs[d], i);
++        }
++      }
++    }
++  } else {
++    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x) {
++      const auto token = i / kRowVecs;
++      const auto owner = token % kWorldSize;
++      if (owner == r) continue;
++      const auto col = i - token * kRowVecs;
++      vec_t vec;
++      vec.load(params.input, i);
++      Lamport::clear_pos_zero(vec.data());
++      ptx::st_relaxed_16B(vec, epoch.slot_ptr(owner, r), (token / kWorldSize) * kRowVecs + col);
++    }
++  }
++}
++
++template <uint32_t kClusterSize, uint32_t kNumWarps, uint32_t kCount>
++SGL_DEVICE void
++cluster_reduce_sum(const float (&vals)[kCount], float (&warp_tmp)[kNumWarps][kCount], float* cta_arr, float* out_arr) {
++  const auto tx = threadIdx.x;
++  const auto warp_id = tx / device::kWarpThreads;
++  const auto lane_id = tx % device::kWarpThreads;
++#pragma unroll
++  for (uint32_t k = 0; k < kCount; ++k) {
++    const float wsum = device::warp::reduce_sum(vals[k]);
++    if (lane_id == 0) warp_tmp[warp_id][k] = wsum;
++  }
++  __syncthreads();
++  if (tx < kCount) {
++    float s = 0.f;
++#pragma unroll
++    for (uint32_t w = 0; w < kNumWarps; ++w) {
++      s += warp_tmp[w][tx];
++    }
++    (kClusterSize > 1 ? cta_arr : out_arr)[tx] = s;
++  }
++  if constexpr (kClusterSize > 1) {
++    device::ptx::bar_cluster_sync();
++    if (tx < kCount) {
++      float total = 0.f;
++#pragma unroll
++      for (uint32_t c = 0; c < kClusterSize; ++c) {
++        float v;
++        asm volatile("ld.shared::cluster.f32 %0, [%1];" : "=f"(v) : "r"(device::ptx::mapa_shared(&cta_arr[tx], c)));
++        total += v;
++      }
++      out_arr[tx] = total;
++    }
++  }
++  __syncthreads();
++}
++
++template <int64_t kDim, uint32_t kNvb, uint32_t kClusterSize, uint32_t kWorldSize, bool kTwoShot, bool kMcBcast>
++__global__ __launch_bounds__(kLamportClusterThreads<kDim, kClusterSize>) void attn_res_fused_lamport_cluster_kernel(
++    const __grid_constant__ AttnResLamportParams<kWorldSize> params) {
++  using namespace device;
++  constexpr uint32_t kVecElems = 16 / sizeof(bf16_t);
++  constexpr uint32_t kRowVecs = kDim / kVecElems;
++  constexpr uint32_t kBlockVecs = host::div_ceil(kRowVecs, kClusterSize);
++  constexpr uint32_t kNumWarps = kLamportClusterThreads<kDim, kClusterSize> / kWarpThreads;
++  constexpr uint32_t kFan = kWorldSize > 1 ? kWorldSize - 1 : 1;
++  constexpr float kScale = 1.f / static_cast<float>(kDim);
++  using vec_t = AlignedVector<bf16x2_t, kVecElems / 2>;
++  using Lamport = distributed::LamportTrait<bf16_t, kVecElems, /*kAtom=*/4>;
++
++  __shared__ float warp_bank[kNumWarps][2 * kNvb];
++  __shared__ float cta_bank[2 * kNvb];
++  __shared__ float cl_bank[2 * kNvb];
++  __shared__ float warp_pr[kNumWarps][2];
++  __shared__ float cta_pr[2];
++  __shared__ float cl_pr[2];
++  __shared__ float warp_ssq[kNumWarps][1];
++  __shared__ float cta_ssq[1];
++  __shared__ float cl_ssq[1];
++
++  // Safe to read the epoch before PDLWaitPrimary (despite the general rule on
++  // EpochCounter in communicator.cuh): the push kernel waits at PDLWaitPrimary
++  // before triggering us, so any prior epoch.commit() has already finished.
++  const distributed::PushEpoch<kWorldSize> epoch{params.ws};
++  const auto r = params.rank;
++  const auto cluster_id = blockIdx.x / kClusterSize;
++  const auto cta_rank = blockIdx.x % kClusterSize;
++  const auto n_own = (params.num_tokens + kWorldSize - 1 - r) / kWorldSize;
++  uint32_t token = cluster_id;
++  // Owner clusters take the lowest block indices so they are dispatched before
++  // non-owner clusters that poll for their broadcast.
++  if constexpr (kTwoShot) {
++    if (cluster_id < n_own) {
++      token = r + cluster_id * kWorldSize;
++    } else {
++      const auto j = cluster_id - n_own;
++      const auto q = j / kFan;
++      const auto rem = j - q * kFan;
++      token = q * kWorldSize + rem + (rem >= r ? 1 : 0);
++    }
++  }
++
++  const auto vid = cta_rank * kBlockVecs + threadIdx.x;
++  const bool valid = (threadIdx.x < kBlockVecs) && (vid < kRowVecs);
++  const auto owner = token % kWorldSize;
++  const auto row_base = (token / kWorldSize) * kRowVecs;
++  const auto global_vid = token * kRowVecs + vid;
++  const auto poll_base = epoch.slot_ptr(r);
++  const auto slot_vecs = params.ws.slot_bytes / static_cast<uint32_t>(sizeof(vec_t));
++  vec_t pos_zero_vec;
++  Lamport::fill_pos_zero(pos_zero_vec.data());
++
++  auto finish_lamport = [&](vec_t& prefix_v) {
++    if (!valid) return;
++    vec_t sum;
++    if constexpr (!kTwoShot) {
++      vec_t parts[kWorldSize];
++      bool pending;
++      do {
++        pending = false;
++#pragma unroll
++        for (uint32_t i = 0; i < kWorldSize; ++i) {
++          ptx::ld_relaxed_16B(parts[i], poll_base, i * slot_vecs + global_vid);
++        }
++#pragma unroll
++        for (uint32_t i = 0; i < kWorldSize; ++i) {
++          pending |= Lamport::has_pos_zero(parts[i].data());
++        }
++      } while (pending);
++      sum = device::reduce_vec(parts);
++#pragma unroll
++      for (uint32_t i = 0; i < kWorldSize; ++i) {
++        ptx::st_global_16B(pos_zero_vec, poll_base, i * slot_vecs + global_vid);
++      }
++    } else if (owner == r) {
++      vec_t parts[kWorldSize];
++      vec_t local_vec;
++      local_vec.load(params.input, global_vid);
++      bool pending;
++      do {
++        pending = false;
++#pragma unroll
++        for (uint32_t i = 0; i < kWorldSize; ++i) {
++          if (i != r) ptx::ld_relaxed_16B(parts[i], poll_base, i * slot_vecs + row_base + vid);
++        }
++#pragma unroll
++        for (uint32_t i = 0; i < kWorldSize; ++i) {
++          if (i != r) pending |= Lamport::has_pos_zero(parts[i].data());
++        }
++      } while (pending);
++#pragma unroll
++      for (uint32_t i = 0; i < kWorldSize; ++i) {
++        if (i == r) parts[i] = local_vec;
++      }
++      sum = device::reduce_vec(parts);
++      Lamport::clear_pos_zero(sum.data());
++      if constexpr (kMcBcast) {
++        ptx::st_multimem_16B(sum, params.ws.mc_workspace + epoch.slot_offset(r), params.half_vecs + row_base + vid);
++      } else {
++#pragma unroll
++        for (uint32_t i = 0; i < kWorldSize; ++i) {
++          if (i != r) ptx::st_relaxed_16B(sum, epoch.slot_ptr(i, r), params.half_vecs + row_base + vid);
++        }
++      }
++#pragma unroll
++      for (uint32_t i = 0; i < kWorldSize; ++i) {
++        if (i != r) ptx::st_global_16B(pos_zero_vec, poll_base, i * slot_vecs + row_base + vid);
++      }
++    } else {
++      auto* const src = epoch.slot_ptr(r, owner);
++      do {
++        ptx::ld_relaxed_16B(sum, src, params.half_vecs + row_base + vid);
++      } while (Lamport::has_pos_zero(sum.data()));
++      ptx::st_global_16B(pos_zero_vec, src, params.half_vecs + row_base + vid);
++    }
++    if (params.residual != nullptr) {
++      vec_t res;
++      res.load(params.residual, global_vid);
++#pragma unroll
++      for (uint32_t k = 0; k < kVecElems / 2; ++k) {
++        sum[k] = cast<bf16x2_t>(math::add_f32x2(cast<float2>(sum[k]), cast<float2>(res[k])));
++      }
++    }
++    sum.store(params.prefix_out, global_vid);
++    prefix_v = sum;
++  };
++
++  // 1. In 2-shot mode, owner CTAs immediately reduce & multicast-broadcast.
++  vec_t prefix_v;
++  if constexpr (kTwoShot) {
++    if (owner == r) finish_lamport(prefix_v);
++  }
++
++  // 2. Load cw, ow, and all bank rows into registers, score bank rows (overlapped behind NVLink).
++  float2 cw2[kVecElems / 2] = {};
++  float2 ow2[kVecElems / 2] = {};
++  if (valid) {
++    vec_t cw_v, ow_v;
++    cw_v.load(params.cw, vid);
++    ow_v.load(params.ow, vid);
++#pragma unroll
++    for (uint32_t j = 0; j < kVecElems / 2; ++j) {
++      cw2[j] = cast<float2>(cw_v[j]);
++      ow2[j] = cast<float2>(ow_v[j]);
++    }
++  }
++
++  // Sum of squares and dot with cw over this thread's vector.
++  const auto score = [&](const vec_t& v, float& ssq, float& dot) {
++    float2 ssq2 = make_float2(0.f, 0.f);
++    float2 dot2 = make_float2(0.f, 0.f);
++#pragma unroll
++    for (uint32_t j = 0; j < kVecElems / 2; ++j) {
++      const auto f = cast<float2>(v[j]);
++      ssq2 = math::fma_f32x2(f, f, ssq2);
++      dot2 = math::fma_f32x2(f, cw2[j], dot2);
++    }
++    ssq = ssq2.x + ssq2.y;
++    dot = dot2.x + dot2.y;
++  };
++
++  vec_t bank_v[kNvb];
++  float bank_stats[2 * kNvb] = {};
++  if (valid) {
++    const auto* const bank_tok = params.bank + static_cast<int64_t>(token) * params.stride_bm;
++#pragma unroll
++    for (uint32_t b = 0; b < kNvb; ++b) {
++      bank_v[b].load(bank_tok + static_cast<int64_t>(b) * kDim, vid);
++      score(bank_v[b], bank_stats[b], bank_stats[kNvb + b]);
++    }
++  }
++  cluster_reduce_sum<kClusterSize, kNumWarps, 2 * kNvb>(bank_stats, warp_bank, cta_bank, cl_bank);
++
++  float logit[kNvb];
++  float run_max = -FLT_MAX;
++#pragma unroll
++  for (uint32_t b = 0; b < kNvb; ++b) {
++    logit[b] = cl_bank[kNvb + b] * rsqrtf(cl_bank[b] * kScale + params.eps);
++    run_max = fmaxf(run_max, logit[b]);
++  }
++  float run_sum = 0.f;
++  float2 acc[kVecElems / 2] = {};
++#pragma unroll
++  for (uint32_t b = 0; b < kNvb; ++b) {
++    const float w = exp2f((logit[b] - run_max) * math::log2e);
++    run_sum += w;
++    if (valid) {
++      const float2 w2 = make_float2(w, w);
++#pragma unroll
++      for (uint32_t j = 0; j < kVecElems / 2; ++j) {
++        acc[j] = math::fma_f32x2(w2, cast<float2>(bank_v[b][j]), acc[j]);
++      }
++    }
++  }
++
++  // 3. Poll Lamport AR for non-owners (or all CTAs in 1-shot) straight into prefix_v.
++  if constexpr (!kTwoShot) {
++    finish_lamport(prefix_v);
++  } else if (owner != r) {
++    finish_lamport(prefix_v);
++  }
++
++  // 4. Score prefix_v, fold into softmax accumulator, and run fused output RMSNorm.
++  float pr_stats[2] = {0.f, 0.f};
++  if (valid) score(prefix_v, pr_stats[0], pr_stats[1]);
++  cluster_reduce_sum<kClusterSize, kNumWarps, 2>(pr_stats, warp_pr, cta_pr, cl_pr);
++
++  const float pr_logit = cl_pr[1] * rsqrtf(cl_pr[0] * kScale + params.eps);
++  const float new_max = fmaxf(run_max, pr_logit);
++  const float corr = exp2f((run_max - new_max) * math::log2e);
++  const float pr_w = exp2f((pr_logit - new_max) * math::log2e);
++  run_sum = run_sum * corr + pr_w;
++
++  float ssq_arr[1] = {0.f};
++  if (valid) {
++    const float2 corr2 = make_float2(corr, corr);
++    const float2 pr_w2 = make_float2(pr_w, pr_w);
++    float2 ssq2 = make_float2(0.f, 0.f);
++#pragma unroll
++    for (uint32_t j = 0; j < kVecElems / 2; ++j) {
++      acc[j] = math::fma_f32x2(pr_w2, cast<float2>(prefix_v[j]), math::mul_f32x2(acc[j], corr2));
++      ssq2 = math::fma_f32x2(acc[j], acc[j], ssq2);
++    }
++    ssq_arr[0] = ssq2.x + ssq2.y;
++  }
++  cluster_reduce_sum<kClusterSize, kNumWarps, 1>(ssq_arr, warp_ssq, cta_ssq, cl_ssq);
++  if constexpr (kClusterSize > 1) {
++    // Arrive now (before out store + self-gather clear) to overlap cluster teardown.
++    ptx::bar_cluster_arrive_relaxed();
++  }
++
++  if (valid) {
++    const float inv_sum = 1.f / run_sum;
++    const float scale = inv_sum * rsqrtf(cl_ssq[0] * inv_sum * inv_sum * kScale + params.eps);
++    const float2 scale2 = make_float2(scale, scale);
++    vec_t out_vec;
++#pragma unroll
++    for (uint32_t j = 0; j < kVecElems / 2; ++j) {
++      out_vec[j] = cast<bf16x2_t>(math::mul_f32x2(math::mul_f32x2(acc[j], scale2), ow2[j]));
++    }
++    out_vec.store(params.out, global_vid);
++
++    if constexpr (kTwoShot && kMcBcast) {
++      if (owner == r) {
++        vec_t got;
++        do {
++          ptx::ld_relaxed_16B(got, poll_base, r * slot_vecs + params.half_vecs + row_base + vid);
++        } while (Lamport::has_pos_zero(got.data()));
++        ptx::st_global_16B(pos_zero_vec, poll_base, r * slot_vecs + params.half_vecs + row_base + vid);
++      }
++    }
++  }
++
++  if constexpr (kClusterSize > 1) {
++    ptx::bar_cluster_wait_acquire();
++  }
++  PDLWaitPrimary<true>();
++  PDLTriggerSecondary<true>();
++  __syncthreads();
++  epoch.commit();
++}
++
++template <int64_t kDim, uint32_t kMaxBankRows, uint32_t kClusterSize, uint32_t kWorldSize, bool kTwoShot>
++struct AttnResFusedLamportKernel {
++  using KernelFn = void (*)(const AttnResLamportParams<kWorldSize>);
++  static constexpr uint32_t kNumThreads = kLamportClusterThreads<kDim, kClusterSize>;
++
++  template <bool kMc, std::size_t... I>
++  static constexpr auto make_table(std::index_sequence<I...>) {
++    return std::array<KernelFn, kMaxBankRows + 1>{
++        nullptr, attn_res_fused_lamport_cluster_kernel<kDim, I + 1, kClusterSize, kWorldSize, kTwoShot, kMc>...};
++  }
++  // Multicast only changes the 2-shot finish and the 1-shot push, and needs 8+ ranks.
++  static constexpr bool kMcFinish = kWorldSize >= 8 && kTwoShot;
++  static constexpr bool kMcPush = kWorldSize >= 8 && !kTwoShot;
++  static constexpr auto kTableMc = make_table<kMcFinish>(std::make_index_sequence<kMaxBankRows>{});
++  static constexpr auto kTableUc = make_table<false>(std::make_index_sequence<kMaxBankRows>{});
++
++  static void
++  run(CommunicatorRef ref,
++      const tvm::ffi::TensorView input,
++      std::optional<tvm::ffi::TensorView> residual,
++      const tvm::ffi::TensorView prefix_out,
++      const tvm::ffi::TensorView bank,
++      const tvm::ffi::TensorView cw,
++      const tvm::ffi::TensorView ow,
++      const tvm::ffi::TensorView out,
++      int64_t nvb,
++      double eps) {
++    using namespace host;
++    const auto& push = ref.get()->get_push_obj();
++    RuntimeCheck(push.world_size == kWorldSize, "fused lamport: world_size mismatch");
++
++    auto T_ = SymbolicSize{"num_tokens"};
++    auto NB_ = SymbolicSize{"num_bank_slots"};
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++
++    TensorMatcher({T_, kDim})
++        .with_dtype<bf16_t>()
++        .with_device(device)
++        .ensure_alignment(16)
++        .verify(input)
++        .verify(prefix_out)
++        .verify(out);
++    if (residual.has_value()) {
++      TensorMatcher({T_, kDim}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(residual.value());
++    }
++    TensorMatcher({T_, NB_, kDim}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(bank);
++    TensorMatcher({kDim}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(cw).verify(ow);
++
++    const auto num_tokens = static_cast<int64_t>(T_.unwrap());
++    const auto NB = static_cast<int64_t>(NB_.unwrap());
++    RuntimeCheck(1 <= nvb && nvb <= kMaxBankRows && nvb <= NB, "fused lamport: invalid nvb=", nvb, " NB=", NB);
++    if (num_tokens == 0) return;
++
++    constexpr uint32_t kRowVecs = kDim / 8;
++    const auto half_vecs = div_ceil(static_cast<uint32_t>(num_tokens), kWorldSize) * kRowVecs;
++    const int64_t need_bytes = kTwoShot ? int64_t{2} * half_vecs * 16 : num_tokens * kDim * sizeof(bf16_t);
++    const auto ws = push.get_workspace<kWorldSize>(need_bytes);
++    const bool multicast = kWorldSize >= 8 && ws.mc_workspace != nullptr;
++
++    const auto params = AttnResLamportParams<kWorldSize>{
++        .input = static_cast<const bf16_t*>(input.data_ptr()),
++        .residual = residual.has_value() ? static_cast<const bf16_t*>(residual.value().data_ptr()) : nullptr,
++        .prefix_out = static_cast<bf16_t*>(prefix_out.data_ptr()),
++        .bank = static_cast<const bf16_t*>(bank.data_ptr()),
++        .cw = static_cast<const bf16_t*>(cw.data_ptr()),
++        .ow = static_cast<const bf16_t*>(ow.data_ptr()),
++        .out = static_cast<bf16_t*>(out.data_ptr()),
++        .stride_bm = NB * kDim,
++        .eps = static_cast<float>(eps),
++        .rank = push.rank,
++        .num_tokens = static_cast<uint32_t>(num_tokens),
++        .half_vecs = half_vecs,
++        .ws = ws,
++    };
++
++    const auto push_kernel = multicast ? attn_res_lamport_push_kernel<kDim, kWorldSize, kTwoShot, kMcPush>
++                                       : attn_res_lamport_push_kernel<kDim, kWorldSize, kTwoShot, false>;
++    const auto push_blocks =
++        std::min(push.default_blocks, div_ceil(static_cast<uint32_t>(num_tokens) * kRowVecs, 128u));
++    LaunchKernel(push_blocks, 128u, device.unwrap()).enable_pdl(true)(push_kernel, params);
++
++    const auto finish_kernel = multicast ? kTableMc[nvb] : kTableUc[nvb];
++    if constexpr (kClusterSize > 1) {
++      LaunchKernel(num_tokens * kClusterSize, kNumThreads, device.unwrap())
++          .config({.use_pdl = true, .cluster_dim = dim3(kClusterSize, 1, 1)})(finish_kernel, params);
++    } else {
++      LaunchKernel(num_tokens, kNumThreads, device.unwrap()).enable_pdl(true)(finish_kernel, params);
++    }
++  }
++};
++
+ }  // namespace sglang
+diff --git a/python/sglang/kernels/ops/attention/attn_res.py b/python/sglang/kernels/ops/attention/attn_res.py
+index 4eceaf31f488..9f8f46ec8635 100644
+--- a/python/sglang/kernels/ops/attention/attn_res.py
++++ b/python/sglang/kernels/ops/attention/attn_res.py
+@@ -20,6 +20,15 @@ def _make_name(*args):
+     return "kimi_k3_attn_res_" + "_".join(str(a) for a in args)
+ 
+ 
++def _require_sm100(op_name: str) -> None:
++    cuda = current_arch().cuda
++    major, minor = cuda.capability if cuda is not None else (0, 0)
++    if major < 10 or major == 12:
++        raise RuntimeError(
++            f"{op_name} requires SM100+ excluding SM12x; SM{major}{minor} is unsupported"
++        )
++
++
+ @cache_once
+ def _jit_fused_tma_module(
+     chunk_rows: int, occupancy: int, consumer_regs: int
+@@ -28,13 +37,7 @@ def _jit_fused_tma_module(
+     bulk copies into chunk slots; chunk_rows / occupancy / consumer_regs are
+     tuning knobs). The smem ring is frozen at 2 chunk slots and PDL is always
+     on: the kernel targets SM100+ except SM12x."""
+-    cuda = current_arch().cuda
+-    major, minor = cuda.capability if cuda is not None else (0, 0)
+-    if major < 10 or major == 12:
+-        raise RuntimeError(
+-            "attn_res_fused_tma requires SM100+ excluding SM12x; "
+-            f"SM{major}{minor} is unsupported"
+-        )
++    _require_sm100("attn_res_fused_tma")
+     args = make_cpp_args(
+         _DIM,
+         _MAX_BANK_ROWS,
+@@ -55,6 +58,30 @@ def _jit_fused_tma_module(
+     )
+ 
+ 
++@cache_once
++def _jit_fused_lamport_module(
++    world_size: int,
++    two_shot: bool,
++    cluster_size: int,
++) -> Module:
++    """Compile and cache the cluster-per-token Lamport-AR + attn_res + RMSNorm kernel."""
++    _require_sm100("attn_res_fused_lamport")
++    args = make_cpp_args(
++        _DIM,
++        _MAX_BANK_ROWS,
++        cluster_size,
++        world_size,
++        two_shot,
++    )
++    return load_jit(
++        _make_name("fused_lamport"),
++        *args,
++        cuda_files=["kimi_k3/attn_res/fused_tma.cuh"],
++        cuda_wrappers=[("run", f"AttnResFusedLamportKernel<{args}>::run")],
++        extra_cuda_cflags=["-O3", "--use_fast_math"],
++    )
++
++
+ # Benchmarked-best (chunk_rows, occupancy, consumer_regs) per nvb
+ # (GB200/GB300-class, H=7168). nvb=1 is latency-bound per token, so 2 CTAs/SM
+ # (occupancy=2, which excludes setmaxnreg: 4*Nc + 2*Np > 512) wins large T by
+diff --git a/python/sglang/kernels/ops/communication/__init__.py b/python/sglang/kernels/ops/communication/__init__.py
+index 5d6edd5d4b99..1fdf576df895 100644
+--- a/python/sglang/kernels/ops/communication/__init__.py
++++ b/python/sglang/kernels/ops/communication/__init__.py
+@@ -64,6 +64,7 @@
+     ("sp_collective", "all_gather_direct"),
+     ("attn_res_collective", "attn_res_fused_pull_rs"),
+     ("attn_res_collective", "attn_res_fused_direct_ag"),
++    ("attn_res_collective", "attn_res_fused_lamport"),
+     ("gemm_ag", "gather_add3"),
+ ]:
+     register_kernel(
+diff --git a/python/sglang/kernels/ops/communication/attn_res_collective.py b/python/sglang/kernels/ops/communication/attn_res_collective.py
+index 503a9c2b6196..4692adbfef23 100644
+--- a/python/sglang/kernels/ops/communication/attn_res_collective.py
++++ b/python/sglang/kernels/ops/communication/attn_res_collective.py
+@@ -1,5 +1,6 @@
+-"""Kimi-K3 attention-residual aggregation fused with an NVLS pull reduce-scatter
+-or a direct multicast all-gather (the collective variants of attn_res_fused_tma)."""
++"""Kimi-K3 attention-residual aggregation fused with an NVLS pull reduce-scatter,
++a direct multicast all-gather or a Lamport all-reduce (the collective variants
++of attn_res_fused_tma)."""
+ 
+ from __future__ import annotations
+ 
+@@ -7,7 +8,11 @@
+ 
+ import torch
+ 
+-from sglang.kernels.ops.attention.attn_res import _jit_fused_tma_module, _tuning
++from sglang.kernels.ops.attention.attn_res import (
++    _jit_fused_lamport_module,
++    _jit_fused_tma_module,
++    _tuning,
++)
+ from sglang.kernels.ops.communication.comm_registry import CommRegistry
+ from sglang.srt.utils.custom_op import register_custom_op
+ 
+@@ -15,6 +20,10 @@
+     from sglang.kernels.ops.communication.all_reduce import Communicator
+ 
+ _COMMS = CommRegistry("attn_res_collective")
++# attn_res_fused_lamport dispatch cutoffs (H=7168 bf16, 2x4 MNNVL):
++# 1-shot up to 16 rows else 2-shot; 4-CTA cluster per row up to 80 rows else 1 CTA.
++LAMPORT_ONE_SHOT_MAX_TOKENS = 16
++LAMPORT_CLUSTER4_MAX_TOKENS = 80
+ 
+ 
+ def register_comm(provider: Callable[[], Communicator], *, world_size: int) -> None:
+@@ -166,3 +175,69 @@ def attn_res_fused_pull_rs(
+         *_tuning(nvb, prefix_out.shape[0]),
+     )
+     return out, prefix_out
++
++
++@register_custom_op(mutates_args=["out", "prefix_out"])
++def _attn_res_fused_lamport_op(
++    world_size: int,
++    input: torch.Tensor,
++    residual: torch.Tensor | None,
++    bank: torch.Tensor,
++    cw: torch.Tensor,
++    ow: torch.Tensor,
++    out: torch.Tensor,
++    prefix_out: torch.Tensor,
++    nvb: int,
++    eps: float,
++    two_shot: bool,
++    cluster_size: int,
++) -> None:
++    _jit_fused_lamport_module(world_size, two_shot, cluster_size).run(
++        _COMMS.get(world_size),
++        input,
++        residual,
++        prefix_out,
++        bank,
++        cw,
++        ow,
++        out,
++        nvb,
++        eps,
++    )
++
++
++def attn_res_fused_lamport(
++    world_size: int,
++    input: torch.Tensor,
++    residual: torch.Tensor | None,
++    bank: torch.Tensor,
++    cw: torch.Tensor,
++    ow: torch.Tensor,
++    out: torch.Tensor,
++    prefix_out: torch.Tensor,
++    nvb: int,
++    eps: float,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Fused Lamport all-reduce + residual + attention-residual aggregation.
++
++    `input` is the TP-partial o_proj output on every row. Every rank writes
++    `prefix_out = allreduce(input) [+ residual]` and the aggregated, normalized
++    `out` for all rows. A row spans a 4-CTA cluster up to
++    ``LAMPORT_CLUSTER4_MAX_TOKENS`` rows, and 1 CTA above that.
++    """
++    num_tokens = input.shape[0]
++    _attn_res_fused_lamport_op(
++        world_size,
++        input,
++        residual,
++        bank,
++        cw,
++        ow,
++        out,
++        prefix_out,
++        nvb,
++        eps,
++        num_tokens > LAMPORT_ONE_SHOT_MAX_TOKENS,
++        4 if num_tokens <= LAMPORT_CLUSTER4_MAX_TOKENS else 1,
++    )
++    return out, prefix_out
+diff --git a/python/sglang/srt/layers/attn_residual.py b/python/sglang/srt/layers/attn_residual.py
+index 60ff92a97304..f104992300ae 100644
+--- a/python/sglang/srt/layers/attn_residual.py
++++ b/python/sglang/srt/layers/attn_residual.py
+@@ -569,6 +569,37 @@ def forward(
+             self.write(prefix, rows)
+         return normed, prefix
+ 
++    def forward_all_reduce(
++        self,
++        hidden_states: torch.Tensor,
++        prefix_sum: Optional[torch.Tensor],
++        score_proj: ReplicatedLinear,
++        score_norm: RMSNorm,
++        out_norm: RMSNorm,
++    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
++        """Fuse o_proj's TP all-reduce, the pending prefix add and aggregation
++        over every row (no bank write)."""
++        if self.written_on_slice:
++            raise RuntimeError(
++                "a read of every row after a write of this rank's slice of "
++                "them would aggregate stale snapshots"
++            )
++        nvb = self.num_valid_blocks
++        if nvb == 0 or self.block_residual.shape[0] != hidden_states.shape[0]:
++            return None
++        assert score_norm.variance_epsilon == out_norm.variance_epsilon
++        from sglang.srt.layers.communication import k3_ar_fusion
++
++        return k3_ar_fusion.attn_res_all_reduce(
++            hidden_states,
++            prefix_sum,
++            self.block_residual,
++            get_cw(score_proj, score_norm, dtype=torch.bfloat16),
++            out_norm.weight,
++            nvb,
++            score_norm.variance_epsilon,
++        )
++
+     def forward_sp_all_gather(
+         self,
+         hidden_states: torch.Tensor,
+diff --git a/python/sglang/srt/layers/communication/k3_ar_fusion.py b/python/sglang/srt/layers/communication/k3_ar_fusion.py
+index 627218e42c67..c5d66770c5fd 100644
+--- a/python/sglang/srt/layers/communication/k3_ar_fusion.py
++++ b/python/sglang/srt/layers/communication/k3_ar_fusion.py
+@@ -18,14 +18,19 @@
+ from __future__ import annotations
+ 
+ import logging
+-from typing import TYPE_CHECKING, List, Literal, NamedTuple, Optional, overload
++from typing import TYPE_CHECKING, List, Literal, NamedTuple, Optional, Tuple, overload
+ 
+ import torch
+ 
+ import sglang.srt.runtime_context as ctx
+ from sglang.kernels.arch import current_arch
+ from sglang.kernels.jit.utils import cache_once
+-from sglang.kernels.ops.communication import fused_all_reduce, kimi_k3_comm, nvlink_comm
++from sglang.kernels.ops.communication import (
++    attn_res_collective,
++    fused_all_reduce,
++    kimi_k3_comm,
++    nvlink_comm,
++)
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.communication import ar_fusion
+ from sglang.srt.utils.custom_op import register_custom_op
+@@ -350,6 +355,109 @@ def all_reduce_low_sm(
+     return x
+ 
+ 
++# Largest batches where the fused Lamport attn-res read beats CARv2 + attn_res_fused_tma
++# (H=7168 bf16, 2x4 MNNVL); with nvb >= 8 it loses above 256 rows.
++_ATTN_RES_LAMPORT_MAX_TOKENS = 512
++_ATTN_RES_LAMPORT_NVB8_MAX_TOKENS = 256
++
++
++@cache_once
++def _attn_res_lamport_lease() -> Optional[WorkspaceLease]:
++    """The TP workspace the fused Lamport attn-res read pushes through, on SM107
++    only; registers it with the attn-res collectives."""
++    if envs.SGLANG_K3_AR_FUSION.is_set() and not envs.SGLANG_K3_AR_FUSION.get():
++        return None
++    from sglang.srt.distributed.device_communicators.symm_workspace import (
++        V2_PUSH_SLOT,
++        WorkspaceRequest,
++        request_group_workspace,
++    )
++
++    parallel = ctx.get_parallel()
++    if not current_arch().is_sm(10, 7) or parallel.tp_size <= 1:
++        return None
++    lease = request_group_workspace(
++        parallel.tp_group,
++        WorkspaceRequest(owner="k3_attn_res_lamport", push_slot_bytes=V2_PUSH_SLOT),
++    )
++    if lease is not None:
++        attn_res_collective.register_comm(
++            lease.get_communicator, world_size=lease.world_size
++        )
++        logger.info(
++            "K3 attn-res Lamport all-reduce fusion enabled (TP%d)",
++            lease.world_size,
++        )
++    return lease
++
++
++def attn_res_lamport_enabled() -> bool:
++    return _attn_res_lamport_lease() is not None
++
++
++def attn_res_all_reduce(
++    x: torch.Tensor,
++    residual: Optional[torch.Tensor],
++    bank: torch.Tensor,
++    cw: torch.Tensor,
++    ow: torch.Tensor,
++    nvb: int,
++    eps: float,
++) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
++    """``prefix = allreduce(x) [+ residual]`` and its attn-res read over
++    ``bank`` in one Lamport push + finish; returns (normed, prefix), or None
++    when the batch is not one the fused kernels take."""
++    from sglang.kernels.ops.attention import attn_res
++
++    lease = _attn_res_lamport_lease()
++    if lease is None:
++        return None
++    dim = attn_res._DIM
++    if (
++        x.dtype != torch.bfloat16
++        or not x.is_contiguous()
++        or x.ndim != 2
++        or x.shape[1] != dim
++        or bank.dtype != torch.bfloat16
++        or not bank.is_contiguous()
++        or bank.ndim != 3
++        or bank.shape[0] != x.shape[0]
++        or bank.shape[2] != dim
++        or cw.dtype != torch.bfloat16
++        or not cw.is_contiguous()
++        or cw.shape != (dim,)
++        or ow.dtype != torch.bfloat16
++        or not ow.is_contiguous()
++        or ow.shape != (dim,)
++        or (
++            residual is not None
++            and (
++                residual.dtype != torch.bfloat16
++                or not residual.is_contiguous()
++                or residual.shape != x.shape
++            )
++        )
++    ):
++        return None
++    num_tokens, world_size = x.shape[0], lease.world_size
++    # 1-shot stages every row, 2-shot two halves of this rank's rows.
++    if num_tokens <= attn_res_collective.LAMPORT_ONE_SHOT_MAX_TOKENS:
++        staged_rows = num_tokens
++    else:
++        staged_rows = 2 * -(-num_tokens // world_size)
++    if (
++        not 0 < num_tokens <= _ATTN_RES_LAMPORT_MAX_TOKENS
++        or not 1 <= nvb <= min(attn_res._MAX_BANK_ROWS, bank.shape[1])
++        or (nvb >= 8 and num_tokens > _ATTN_RES_LAMPORT_NVB8_MAX_TOKENS)
++        or staged_rows * x.shape[1] * x.element_size() > lease.request.push_slot_bytes
++    ):
++        return None
++    normed, prefix = torch.empty_like(x), torch.empty_like(x)
++    return attn_res_collective.attn_res_fused_lamport(
++        world_size, x, residual, bank, cw, ow, normed, prefix, nvb, eps
++    )
++
++
+ @overload
+ def _rows(t: Literal[None]) -> Literal[None]: ...
+ 
+diff --git a/python/sglang/srt/layers/layer_boundary/residual/attn_bank.py b/python/sglang/srt/layers/layer_boundary/residual/attn_bank.py
+index 6c4dc016e87e..628196584033 100644
+--- a/python/sglang/srt/layers/layer_boundary/residual/attn_bank.py
++++ b/python/sglang/srt/layers/layer_boundary/residual/attn_bank.py
+@@ -108,6 +108,9 @@ class AttnBankState:
+     # A read on this rank's attention-TP slice first tries the bank's kernels
+     # that also run the collective around it.
+     fuses_slice_collectives: bool = False
++    # The FFN read on every row first tries the bank's kernel that also runs
++    # the attention output's all-reduce.
++    fuses_all_reduce: bool = False
+     # The bank stays on each rank's attention-TP slice across layers;
+     # otherwise every rank writes every row and the attention reads them all.
+     reads_slices: bool = False
+@@ -159,6 +162,17 @@ def update_and_read_ffn_input(self, contribution, residual, norm):
+             write=False,
+         )
+ 
++    def all_reduce_and_read_ffn_input(
++        self, hidden_states, residual, forward_batch, norm
++    ):
++        return self.bank.require().forward_all_reduce(
++            hidden_states,
++            residual,
++            self.ffn_score_proj,
++            self.ffn_score_norm,
++            norm,
++        )
++
+     def reduce_scatter_and_read_ffn_input(
+         self, hidden_states, residual, forward_batch, norm
+     ):
+@@ -291,6 +305,11 @@ def completing_fusions(self) -> Tuple[ReadoutFusion, ...]:
+         state = self.state
+         if _is_gfx95 and state.ffn_row_shard is not None:
+             return (attn_bank_hip.row_sharded_ffn_read(state), *state.ffn_input_fusions)
++        if state.fuses_all_reduce:
++            reads = ReadoutFusion(
++                SumGroup.ATTN_TP, state.all_reduce_and_read_ffn_input, reads=True
++            )
++            return (reads, *state.ffn_input_fusions)
+         if not state.fuses_slice_collectives:
+             return state.ffn_input_fusions
+         reads = ReadoutFusion(
+diff --git a/python/sglang/srt/models/kimi_k3.py b/python/sglang/srt/models/kimi_k3.py
+index 7fcc86bf9c36..bca61fd6f982 100644
+--- a/python/sglang/srt/models/kimi_k3.py
++++ b/python/sglang/srt/models/kimi_k3.py
+@@ -3103,6 +3103,18 @@ def _fuses_attn_all_reduce(config: KimiLinearConfig) -> bool:
+     )
+ 
+ 
++def _fuses_attn_res_all_reduce(config: KimiLinearConfig) -> bool:
++    """Whether the attention-residual bank's FFN read takes o_proj's
++    all-reduce into its fused Lamport kernel."""
++    attn_tp_size = get_parallel().attn_tp_size
++    return (
++        attn_tp_size > 1
++        and attn_tp_size == get_parallel().tp_size
++        and config.hidden_size == 7168
++        and k3_ar_fusion.attn_res_lamport_enabled()
++    )
++
++
+ def _carries_bank_slices(config: KimiLinearConfig) -> bool:
+     """Whether consecutive SP-MoE layers keep the stream and the
+     attention-residual bank on each rank's attention-TP shard of the rows
+@@ -3355,6 +3367,9 @@ def _declare_stages(self, config, layer_idx, attn_bank):
+                 fuses_slice_collectives=self._sp_moe
+                 and sp_collective
+                 and envs.SGLANG_K3_SP_ATTN_RES.get(),
++                fuses_all_reduce=not self._sp_moe
++                and not sp_collective
++                and _fuses_attn_res_all_reduce(config),
+                 reads_slices=_carries_bank_slices(config),
+                 **row,
+             ).residual_ops()
+diff --git a/test/registered/kernels/ops/communication/test_collectives.py b/test/registered/kernels/ops/communication/test_collectives.py
+index d3d152270a3c..f53deea9135b 100644
+--- a/test/registered/kernels/ops/communication/test_collectives.py
++++ b/test/registered/kernels/ops/communication/test_collectives.py
+@@ -62,8 +62,12 @@ def _device():
+ 
+ 
+ def _require_sm100():
+-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (10, 0):
+-        pytest.skip("Kimi K3 collectives require SM100+")
++    if (
++        not torch.cuda.is_available()
++        or torch.cuda.get_device_capability() < (10, 0)
++        or torch.cuda.get_device_capability()[0] == 12
++    ):
++        pytest.skip("Kimi K3 collectives require SM100+ (excluding SM12x)")
+ 
+ 
+ @cache_once
+@@ -379,13 +383,99 @@ def test_attention_residual_direct_all_gather():
+     assert handle is not None
+ 
+ 
++@pytest.mark.parametrize(
++    "num_tokens,num_bank_rows,with_residual",
++    [
++        (1, 1, True),
++        (16, 3, False),
++        (17, 4, True),
++        (80, 8, True),
++        (81, 3, False),
++    ],
++)
++@torch.inference_mode()
++def test_attention_residual_lamport_all_reduce(
++    num_tokens, num_bank_rows, with_residual
++):
++    _require_sm100()
++    comm = _init_comm()
++    local = torch.Generator(device="cuda").manual_seed(60 + dist.get_rank())
++    shared = torch.Generator(device="cuda").manual_seed(60)
++    shape = (num_tokens, _HIDDEN_SIZE)
++    residual = (
++        torch.randn(shape, generator=shared, device=_device(), dtype=torch.bfloat16)
++        if with_residual
++        else None
++    )
++    # Allocate NB=8 slots (matching production) so nvb < NB exercises stride_bm.
++    bank = torch.randn(
++        (num_tokens, attn_res._MAX_BANK_ROWS, _HIDDEN_SIZE),
++        generator=shared,
++        device=_device(),
++        dtype=torch.bfloat16,
++    )
++    combine_weight = torch.linspace(
++        -0.01, 0.01, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
++    )
++    output_weight = torch.linspace(
++        1.25, 0.75, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
++    )
++    _, nccl_group = _init_world()
++    out = torch.empty(shape, device=_device(), dtype=torch.bfloat16)
++    prefix = torch.empty(shape, device=_device(), dtype=torch.bfloat16)
++    out_ref = torch.empty_like(out)
++    # Three calls with fresh inputs and NaN-poisoned outputs cover both push
++    # epochs, slot reuse, and missing Lamport clears.
++    for _ in range(3):
++        x = torch.randn(shape, generator=local, device=_device(), dtype=torch.bfloat16)
++        summed = x.float()
++        dist.all_reduce(summed, group=nccl_group)
++        prefix_ref = (
++            (summed.bfloat16().float() + residual.float()).bfloat16()
++            if residual is not None
++            else summed.bfloat16()
++        )
++        attn_res.attn_res_fused_tma(
++            prefix_ref,
++            bank,
++            combine_weight,
++            output_weight,
++            out_ref,
++            num_bank_rows,
++            1e-6,
++        )
++        out.fill_(float("nan"))
++        prefix.fill_(float("nan"))
++        attn_res_collective.attn_res_fused_lamport(
++            comm.world_size,
++            x,
++            residual,
++            bank,
++            combine_weight,
++            output_weight,
++            out,
++            prefix,
++            num_bank_rows,
++            1e-6,
++        )
++        torch.cuda.synchronize()
++        torch.testing.assert_close(prefix, prefix_ref)
++        torch.testing.assert_close(out, out_ref, rtol=2e-2, atol=3e-2)
++
++
+ def _precompile(num_gpus):
++    cap = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
++    has_sm100 = cap >= (10, 0) and cap[0] != 12
+     for world_size in num_gpus:
+         nvlink_comm._jit_push_module(torch.bfloat16, world_size)
+         sp_collective._jit_module(world_size)
+         if world_size in gemm_ag.WORLD_SIZES:
+             gemm_ag._jit_module(world_size)
+-    attn_res._jit_fused_tma_module(4, 1, 200)
++        if has_sm100:
++            for two_shot, cluster_size in ((False, 4), (True, 4), (True, 1)):
++                attn_res._jit_fused_lamport_module(world_size, two_shot, cluster_size)
++    if has_sm100:
++        attn_res._jit_fused_tma_module(4, 1, 200)
+ 
+ 
+ if __name__ == "__main__":
