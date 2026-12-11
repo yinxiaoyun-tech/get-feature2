@@ -668,11 +668,19 @@ function showDetail(record) {
   appendPrAnalysis(body, row);
   const adaptationRecord = element("details", "", "adaptation-record");
   adaptationRecord.append(element("summary", "适配记录"));
-  const steps = textValues(row.adaptation_record);
+  const entries = textValues(row.adaptation_record);
+  const steps = entries.filter((entry) => !entry.startsWith("[状态刷新] "));
   if (steps.length) {
     const list = element("ol");
     list.append(...steps.map((step) => element("li", step)));
     adaptationRecord.append(element("p", "[计划]"), list);
+  }
+  for (const entry of entries) {
+    if (!entry.startsWith("[状态刷新] ")) continue;
+    adaptationRecord.append(element("p", entry));
+    const event = array(row.status_history).find((item) =>
+      item?.review_snapshot && entry.startsWith(`[状态刷新] ${item.at} `));
+    if (event) appendEvidence(adaptationRecord, event.evidence);
   }
   body.append(adaptationRecord);
   $("detail").showModal();

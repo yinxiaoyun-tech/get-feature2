@@ -105,6 +105,21 @@ def score_pr(row):
     return priority
 
 
+def rank_priorities(priorities):
+    """Rank existing scores without reassessing historical performance or difficulty."""
+    eligible = sorted((p for p in priorities if p["state"] == "eligible"), key=lambda p: -p["score"])
+    rank = 1
+    for _, group in groupby(eligible, key=lambda p: p["score"]):
+        tie_count = 0
+        for priority in group:
+            priority["rank"] = rank
+            tie_count += 1
+        rank += tie_count
+
+    counts = Counter(p["state"] for p in priorities)
+    return {state: counts[state] for state in ("eligible", "pending", "excluded")}
+
+
 def score_analysis(analysis):
     if analysis.get("pr_applicability_schema", {}).get("version") != 2:
         raise ValueError("priority scoring requires PR applicability schema version 2")
@@ -120,16 +135,6 @@ def score_analysis(analysis):
         row["adaptation_priority"] = priority
         priorities.append(priority)
 
-    eligible = sorted((p for p in priorities if p["state"] == "eligible"), key=lambda p: -p["score"])
-    rank = 1
-    for _, group in groupby(eligible, key=lambda p: p["score"]):
-        tie_count = 0
-        for priority in group:
-            priority["rank"] = rank
-            tie_count += 1
-        rank += tie_count
-
-    counts = Counter(p["state"] for p in priorities)
     analysis["adaptation_priority_schema"] = {
         "version": 4,
         "max_score": 10,
@@ -146,7 +151,7 @@ def score_analysis(analysis):
             {"max_total_parameters_b": ceiling, "points": points} for ceiling, points in SMALL_MODEL_TIERS
         ],
         "performance_points": PERFORMANCE_POINTS,
-        "counts": {state: counts[state] for state in ("eligible", "pending", "excluded")},
+        "counts": rank_priorities(priorities),
     }
     analysis["performance_score_schema"] = PERFORMANCE_SCORE_SCHEMA
 

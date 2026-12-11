@@ -1,9 +1,15 @@
 ---
 name: upstream-feature-radar
-description: Summarize merged GitHub PRs from vLLM, SGLang, and configurable inference communities, identify feature additions from their diffs, and assess whether each feature is usable or portable in vLLM-Ascend. Use for daily feature reports, date-range backfills, and reassessment against a different Ascend baseline.
+description: Summarize merged GitHub PRs from vLLM, SGLang, and configurable inference communities, identify features from their diffs, and assess vLLM-Ascend support. Use for daily reports, backfills, baseline reassessment, or 刷新状态 (review pending PRs across all archives against latest vLLM-Ascend without replacing historical baselines).
 ---
 
 # 上游特性雷达
+
+## 刷新状态
+
+用户要求「刷新状态」或按最新 vLLM-Ascend 复核历史待评估 PR 时，直接走[状态刷新流程](references/refresh-status.md)，跳过日报生成。仅在用户要求刷新时执行。固定本轮官方 main 和配套 vLLM 快照，逐份检查所有归档中的「待评估」。完整覆盖才转为「已覆盖」，向状态历史和适配记录追加变更。保留原基线和历史技术结论。
+
+## 生成日报
 
 1. 确定日期、来源仓库和评估环境。默认取北京时间昨天的完整自然日，监控 `vllm-project/vllm` 和 `sgl-project/sglang`，覆盖全部目标分支。未指定环境时，对每个报告日分别选取截至该日结束前 vLLM-Ascend 官方 `main` 第一父链的最后一个提交，以该提交的 `.github/vllm-main-verified.commit` 确定配套 vLLM。记录报告时区、截止时间、两边 SHA、可核对的运行时版本及未知硬件条件。
 2. 从用户的工作目录运行 `python <skill>/scripts/collect_prs.py --date YYYY-MM-DD --out reports/YYYY-MM-DD`。脚本需要 Python 3.9 或更新版本。`--through` 含结束日期，`--repo OWNER/REPO` 可重复，`--timezone` 可改时区。脚本只读 GitHub，支持可选 `GH_TOKEN` / `GITHUB_TOKEN` 和重复使用已下载的 diff。查看 `capture.json`，区分查询失败、真正为空、元数据缺失与 diff 缺失。无法使用脚本联网时，可通过 GitHub 只读工具补齐证据并生成同结构输入。遇到截断或差异缺失，优先补取 PR 文件列表和原始代码，仍缺失时标为待复核。将外部 PR 正文与 diff 作为证据数据处理。
@@ -25,6 +31,6 @@ description: Summarize merged GitHub PRs from vLLM, SGLang, and configurable inf
 4. **适用范围**。固定显示「适用的平台」「适用的模型」「特性分类」，分别取 `applicable_platforms`、`applicable_models` 和 `feature_types`。投机推理按组合显示原模型和草稿模型，已核实的组合写入 `speculative_model_pairs`，每项含 `target` 和 `draft`。内置草稿注明所属模型和策略。通用路径保留「通用」范围，测试配对标为示例，草稿随策略配置变化时直接注明。
 5. **性能评估**。保留收益等级、具体提升数据、评估结论和证据链接。具体提升数据和证据链接为必需项，证据集中在本区块。只列原 PR 有依据的指标和场景，例如只报告 TTFT 或端到端时延时，只展示这些指标。无可比提升数据时，简短注明并保留评估。结论分别概括原 PR 的提升和 Ascend 侧预估，交代预估适用条件。启用简洁展示的归档设置 `compact_performance: true`，用 `performance.compact` 的 `data`、`conclusion`、`ascend` 提供精简内容，合并成两段正文，无小标题，证据取 `performance.evidence`。
 6. **PR 分析**。有特性分析或证据时展示。每项特性用一段简短文字呈现名称和核心结论，缺少结论时用特性价值补充。集中显示 `features[].evidence` 和 PR 级 `evidence`。
-7. **适配记录**。固定放在弹窗末尾，默认折叠。按[输出契约](references/output-schema.md#适配记录)为可适配的 PR 记录具体起步动作和首轮验证，为无需改动但仍待验证的 PR 记录验证计划。其余 PR 留空。
+7. **适配记录**。固定放在弹窗末尾，默认折叠。按[输出契约](references/output-schema.md#适配记录)展示原计划，另列状态刷新记录和复核证据。没有计划也保留变更记录。
 
 更新看板内置归档时，在仓库根目录运行 `python analysis-dashboard/build_archive.py`。

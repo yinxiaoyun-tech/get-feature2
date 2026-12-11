@@ -15,6 +15,16 @@
 
 每份日报默认使用统计日结束前官方 vLLM-Ascend `main` 上的最后一个提交。配套 vLLM SHA 从同一个 Ascend 提交的 `.github/vllm-main-verified.commit` 读取。补跑历史日期时重建当日快照，日期区间按日评估。若报告用于具体部署，也可以指定目标 tag 或 commit、配套 vLLM 版本、Ascend 芯片、CANN、PyTorch 和 torch_npu。
 
+## 刷新状态
+
+```text
+用 $upstream-feature-radar 刷新状态，复核所有报告中待评估的 PR。
+```
+
+刷新时统一使用官方 vLLM-Ascend 最新 `main` 和该提交指定的配套 vLLM。逐项核实原 PR 的完整能力是否已经能在 Ascend 路径上使用。完整覆盖的条目改为「已覆盖」，在看板「适配记录」中追加时间、状态变化、复核快照、原因和证据。部分覆盖或证据不足时保留「待评估」。
+
+这项操作保留各日报的原基线、适配等级和技术评估。只想查看候选变化时，在请求中加上「仅预览，不写入」。日常生成日报不会自动触发刷新。详见[刷新流程](../.agents/skills/upstream-feature-radar/references/refresh-status.md)。
+
 ## 采集与分类
 
 采集脚本把本地自然日转换为 UTC 时间窗口，分页查询已合入 PR，并补充目标分支、合入 SHA 和代码 diff。条目按仓库和 PR 编号去重。当搜索结果超限或 GitHub 标记结果不完整时，脚本拆分时间区间重新查询。

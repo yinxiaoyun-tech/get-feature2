@@ -26,6 +26,8 @@
 
 仅升级配套 vLLM 即可获得能力的变更可评为「无需适配」。工作流的「已覆盖」仍需确认指定目标基线实际包含改动或等价能力，并记录证据和适用范围。
 
+[刷新状态](refresh-status.md)只处理「待评估 → 已覆盖」。将本次最新快照的完整 `ascend_main_sha`、`paired_vllm_sha` 写入新增历史项的 `review_snapshot`，证据固定到本次提交，并同步追加 `adaptation_record`。历史报告的 `baseline`、`paired_vllm_contains_merge_commit` 和原适配评估继续描述报告当日的情况。
+
 ## 初始状态与持续更新
 
 对新条目或尚无管理进度的条目，按以下顺序确定初始状态。
