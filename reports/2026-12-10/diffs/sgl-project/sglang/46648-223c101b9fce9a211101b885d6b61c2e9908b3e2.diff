@@ -1,0 +1,1156 @@
+diff --git a/python/sglang/kernels/ops/attention/__init__.py b/python/sglang/kernels/ops/attention/__init__.py
+index ed05c5c4d086..777f80185e4a 100644
+--- a/python/sglang/kernels/ops/attention/__init__.py
++++ b/python/sglang/kernels/ops/attention/__init__.py
+@@ -289,6 +289,18 @@ def qwen38_qsa_sm121_varlen(
+         KernelBackend.FLYDSL,
+         CapabilityRequirement.HIP,
+     ),
++    (
++        "dflash_draft_swa_verify",
++        "draft_swa_verify_fwd",
++        KernelBackend.TRITON,
++        CapabilityRequirement.HIP,
++    ),
++    (
++        "dflash_draft_verify_metadata",
++        "fill_draft_verify_metadata",
++        KernelBackend.TRITON,
++        CapabilityRequirement.HIP,
++    ),
+ ]:
+     register_kernel(
+         KernelSpec(
+diff --git a/python/sglang/kernels/ops/attention/dflash_draft_swa_verify.py b/python/sglang/kernels/ops/attention/dflash_draft_swa_verify.py
+new file mode 100644
+index 000000000000..6eec64f34ae2
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/dflash_draft_swa_verify.py
+@@ -0,0 +1,418 @@
++"""Split-KV, GQA-packed sliding-window attention for the DFlash draft block.
++
++All q heads sharing a KV head are packed into one tile, and the window is split
++across programs whose partials are merged with a log-sum-exp combine (which
++also runs the causal block-block part). Masking matches ``extend_attention_fwd``
++with ``SLIDING_WINDOW_SIZE = W`` and ``IS_CAUSAL``: query row l of a request
++with P window keys sees prefix key n iff ``P + l <= n + W``, block key j iff
++``j <= l`` and ``l <= j + W``. Results equal it up to fp32 summation order.
++"""
++
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.srt.utils import is_gfx1250_supported, is_hip
++
++_IS_HIP = is_hip()
++# gfx1250 keeps softmax weights in fp32 for P.V in extend_attention_fwd; this
++# kernel's P.V is bf16, so that arch stays on the extend kernel.
++_IS_GFX1250 = _IS_HIP and is_gfx1250_supported()
++_AMD_KW = {"waves_per_eu": 2, "matrix_instr_nonkdim": 16} if _IS_HIP else {}
++
++
++@triton.jit
++def _draft_swa_stage1(
++    Q,  # [T, Hq, D] (strided)
++    K_Ext,  # [T, Hkv, D] (strided) block keys
++    V_Ext,
++    stride_kt,
++    stride_kht,
++    stride_vt,
++    stride_vht,
++    K_Buffer,  # [slots, Hkv, D]
++    V_Buffer,  # [slots, Hkv, Dv]
++    qo_indptr,
++    kv_indptr,
++    kv_indices,
++    Att_Out,  # [BS, Hq, N_SPLITS, L_PAD, Dv] fp32
++    Att_Lse,  # [BS, Hq, N_SPLITS, L_PAD] fp32
++    sm_scale,
++    stride_qt,
++    stride_qh,
++    stride_kbs,
++    stride_kh,
++    stride_vbs,
++    stride_vh,
++    stride_ob,
++    stride_oh,
++    stride_os,
++    stride_ol,
++    stride_lb,
++    stride_lh,
++    stride_ls,
++    SLIDING_WINDOW: tl.constexpr,
++    G: tl.constexpr,
++    L_PAD: tl.constexpr,
++    N_SPLITS: tl.constexpr,
++    D: tl.constexpr,
++    DV: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    LB: tl.constexpr,
++):
++    b = tl.program_id(0)
++    kvh = tl.program_id(1)
++    s = tl.program_id(2)
++    R: tl.constexpr = G * L_PAD
++
++    offs_r = tl.arange(0, R)
++    row_l = offs_r % L_PAD
++    row_h = kvh * G + offs_r // L_PAD
++    offs_d = tl.arange(0, D)
++    offs_dv = tl.arange(0, DV)
++
++    q_start = tl.load(qo_indptr + b)
++    l_ext = tl.load(qo_indptr + b + 1) - q_start
++    mask_r = row_l < l_ext
++    kv_start = tl.load(kv_indptr + b)
++    P = tl.load(kv_indptr + b + 1) - kv_start
++
++    n_start = 0
++    if SLIDING_WINDOW > 0:
++        # Keys below P - W are invisible to every row (row 0 sees n >= P - W),
++        # so only the last min(P, W) keys are split across programs.
++        n_start = tl.maximum(P - SLIDING_WINDOW, 0)
++    per_split = tl.cdiv(tl.cdiv(P - n_start, N_SPLITS), BLOCK_N) * BLOCK_N
++    n_lo = n_start + per_split * s
++    n_hi = tl.minimum(n_lo + per_split, P)
++
++    m_i = tl.zeros([R], dtype=tl.float32) - float("inf")
++    l_i = tl.zeros([R], dtype=tl.float32)
++    acc = tl.zeros([R, DV], dtype=tl.float32)
++
++    if s == N_SPLITS:
++        # Extra split: causal block-block attention (keys = the L block tokens).
++        q = tl.load(
++            Q
++            + (q_start + row_l)[:, None] * stride_qt
++            + row_h[:, None] * stride_qh
++            + offs_d[None, :],
++            mask=mask_r[:, None],
++            other=0.0,
++        )
++        offs_j = tl.arange(0, LB)
++        mask_j = offs_j < l_ext
++        ke = tl.load(
++            K_Ext
++            + (q_start + offs_j)[None, :] * stride_kt
++            + kvh * stride_kht
++            + offs_d[:, None],
++            mask=mask_j[None, :],
++            other=0.0,
++        )
++        qk = tl.dot(q, ke.to(q.dtype)) * sm_scale  # [R, L_PAD]
++        vis = mask_r[:, None] & mask_j[None, :] & (offs_j[None, :] <= row_l[:, None])
++        if SLIDING_WINDOW > 0:
++            vis = vis & (row_l[:, None] <= offs_j[None, :] + SLIDING_WINDOW)
++        qk = tl.where(vis, qk, float("-inf"))
++        ve = tl.load(
++            V_Ext
++            + (q_start + offs_j)[:, None] * stride_vt
++            + kvh * stride_vht
++            + offs_dv[None, :],
++            mask=mask_j[:, None],
++            other=0.0,
++        )
++        m_i = tl.max(qk, 1)
++        m_safe = tl.where(m_i == float("-inf"), 0.0, m_i)
++        p = tl.exp(qk - m_safe[:, None])
++        l_i = tl.sum(p, 1)
++        acc = tl.dot(p.to(ve.dtype), ve)
++    elif n_hi > n_lo:
++        q = tl.load(
++            Q
++            + (q_start + row_l)[:, None] * stride_qt
++            + row_h[:, None] * stride_qh
++            + offs_d[None, :],
++            mask=mask_r[:, None],
++            other=0.0,
++        )
++        q = q.to(K_Buffer.dtype.element_ty)
++        for start_n in tl.range(n_lo, n_hi, BLOCK_N):
++            offs_n = start_n + tl.arange(0, BLOCK_N)
++            mask_n = offs_n < n_hi
++            loc = tl.load(kv_indices + kv_start + offs_n, mask=mask_n, other=0)
++            k = tl.load(
++                K_Buffer
++                + loc[None, :] * stride_kbs
++                + kvh * stride_kh
++                + offs_d[:, None],
++                mask=mask_n[None, :],
++                other=0.0,
++            )
++            qk = tl.dot(q, k) * sm_scale  # [R, BLOCK_N]
++            vis = mask_n[None, :] & mask_r[:, None]
++            if SLIDING_WINDOW > 0:
++                vis = vis & ((P + row_l)[:, None] <= offs_n[None, :] + SLIDING_WINDOW)
++            qk = tl.where(vis, qk, float("-inf"))
++            v = tl.load(
++                V_Buffer
++                + loc[:, None] * stride_vbs
++                + kvh * stride_vh
++                + offs_dv[None, :],
++                mask=mask_n[:, None],
++                other=0.0,
++            )
++            m_new = tl.maximum(m_i, tl.max(qk, 1))
++            m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
++            alpha = tl.exp(m_i - m_safe)
++            p = tl.exp(qk - m_safe[:, None])
++            l_i = l_i * alpha + tl.sum(p, 1)
++            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
++            m_i = m_new
++
++    has = l_i > 0.0
++    out = acc / tl.where(has, l_i, 1.0)[:, None]
++    lse = tl.where(has, m_i + tl.log(tl.where(has, l_i, 1.0)), float("-inf"))
++    tl.store(
++        Att_Out
++        + b * stride_ob
++        + row_h[:, None] * stride_oh
++        + s * stride_os
++        + row_l[:, None] * stride_ol
++        + offs_dv[None, :],
++        out,
++        mask=mask_r[:, None],
++    )
++    tl.store(
++        Att_Lse + b * stride_lb + row_h * stride_lh + s * stride_ls + row_l,
++        lse,
++        mask=mask_r,
++    )
++
++
++@triton.jit
++def _draft_swa_stage2(
++    Att_Out,
++    Att_Lse,
++    O,
++    qo_indptr,
++    stride_ob,
++    stride_oh,
++    stride_os,
++    stride_ol,
++    stride_lb,
++    stride_lh,
++    stride_ls,
++    stride_ot,
++    stride_oh_out,
++    L_PAD: tl.constexpr,
++    NS: tl.constexpr,  # N_SPLITS + 1 (last = block-block part)
++    NS_PAD: tl.constexpr,
++    DV: tl.constexpr,
++):
++    b = tl.program_id(0)
++    h = tl.program_id(1)
++    offs_l = tl.arange(0, L_PAD)
++    offs_s = tl.arange(0, NS_PAD)
++    offs_dv = tl.arange(0, DV)
++    q_start = tl.load(qo_indptr + b)
++    l_ext = tl.load(qo_indptr + b + 1) - q_start
++    mask_l = offs_l < l_ext
++    lse = tl.load(
++        Att_Lse
++        + b * stride_lb
++        + h * stride_lh
++        + offs_s[:, None] * stride_ls
++        + offs_l[None, :],
++        mask=(offs_s[:, None] < NS) & mask_l[None, :],
++        other=float("-inf"),
++    )
++    m = tl.max(lse, 0)
++    m_safe = tl.where(m == float("-inf"), 0.0, m)
++    den = tl.sum(tl.exp(lse - m_safe[None, :]), 0)
++    o = tl.zeros([L_PAD, DV], dtype=tl.float32)
++    base_lse = Att_Lse + b * stride_lb + h * stride_lh + offs_l
++    base_ao = (
++        Att_Out
++        + b * stride_ob
++        + h * stride_oh
++        + offs_l[:, None] * stride_ol
++        + offs_dv[None, :]
++    )
++    for si in range(NS):
++        lse_s = tl.load(base_lse + si * stride_ls, mask=mask_l, other=float("-inf"))
++        w_s = tl.exp(lse_s - m_safe)
++        ao_s = tl.load(
++            base_ao + si * stride_os,
++            mask=mask_l[:, None] & (lse_s > float("-inf"))[:, None],
++            other=0.0,
++        )
++        o += ao_s * w_s[:, None]
++    o = o / tl.where(den > 0, den, 1.0)[:, None]
++    tl.store(
++        O
++        + (q_start + offs_l)[:, None] * stride_ot
++        + h * stride_oh_out
++        + offs_dv[None, :],
++        o.to(O.dtype.element_ty),
++        mask=mask_l[:, None],
++    )
++
++
++# Rows of the GQA-packed tile (G q heads x L_PAD block tokens): tl.arange needs
++# a power of two and tl.dot at least 16; 128 bounds the per-program tile.
++_MIN_ROWS, _MAX_ROWS = 16, 128
++
++
++def can_handle(
++    q,
++    k,
++    v,
++    k_buffer,
++    v_buffer,
++    qo_indptr,
++    max_len_extend,
++    *,
++    causal,
++    sinks,
++    logit_cap,
++    xai_temperature_len,
++    score_mod,
++) -> bool:
++    if _IS_GFX1250:
++        return False
++    if not causal or sinks is not None or score_mod is not None:
++        return False
++    if logit_cap and logit_cap > 0:
++        return False
++    if xai_temperature_len is not None and xai_temperature_len > 0:
++        return False
++    if q.dim() != 3 or k.dim() != 3 or v.dim() != 3:
++        return False
++    hq, hkv, d, dv = q.shape[1], k.shape[1], q.shape[2], v.shape[2]
++    if hkv == 0 or hq % hkv:
++        return False
++    if k.shape[2] != d or k_buffer.shape[2] != d or v_buffer.shape[2] != dv:
++        return False
++    if k_buffer.shape[1] != hkv or v_buffer.shape[1] != hkv:
++        return False
++    if d not in (64, 128, 256) or dv not in (64, 128, 256):
++        return False
++    if q.stride(-1) != 1 or k.stride(-1) != 1 or v.stride(-1) != 1:
++        return False
++    if k_buffer.stride(-1) != 1 or v_buffer.stride(-1) != 1:
++        return False
++    if k_buffer.dtype not in (torch.bfloat16, torch.float16):
++        return False
++    try:
++        mle = int(max_len_extend)
++    except (TypeError, ValueError):
++        return False
++    bs = qo_indptr.shape[0] - 1
++    if bs < 1 or mle < 1 or mle > 16 or q.shape[0] != bs * mle:
++        return False
++    rows = hq // hkv * triton.next_power_of_2(mle)
++    return _MIN_ROWS <= rows <= _MAX_ROWS and rows & (rows - 1) == 0
++
++
++def draft_swa_verify_fwd(
++    q,
++    k,
++    v,
++    o,
++    k_buffer,
++    v_buffer,
++    qo_indptr,
++    kv_indptr,
++    kv_indices,
++    max_len_extend,
++    sm_scale,
++    sliding_window_size,
++    n_splits=None,
++    block_n=64,
++    num_warps=4,
++):
++    """q: [T, Hq, D]; k/v: [T, Hkv, D] (may be strided column slices);
++    o: [T, Hq, Dv] output. kv_indptr/kv_indices describe the (window) prefix.
++    """
++    bs = qo_indptr.shape[0] - 1
++    hq, hkv, d, dv = q.shape[1], k.shape[1], q.shape[2], v.shape[2]
++    g = hq // hkv
++    l_pad = triton.next_power_of_2(int(max_len_extend))
++    if n_splits is None:
++        n_splits = 16 if bs <= 8 else 8
++    att_lse = torch.empty(
++        (bs, hq, n_splits + 1, l_pad), dtype=torch.float32, device=q.device
++    )
++    att_out = att_lse.new_empty((*att_lse.shape, dv))
++    sw = (
++        int(sliding_window_size)
++        if sliding_window_size and sliding_window_size > 0
++        else 0
++    )
++    _draft_swa_stage1[(bs, hkv, n_splits + 1)](
++        q,
++        k,
++        v,
++        k.stride(0),
++        k.stride(1),
++        v.stride(0),
++        v.stride(1),
++        k_buffer,
++        v_buffer,
++        qo_indptr,
++        kv_indptr,
++        kv_indices,
++        att_out,
++        att_lse,
++        sm_scale,
++        q.stride(0),
++        q.stride(1),
++        k_buffer.stride(0),
++        k_buffer.stride(1),
++        v_buffer.stride(0),
++        v_buffer.stride(1),
++        att_out.stride(0),
++        att_out.stride(1),
++        att_out.stride(2),
++        att_out.stride(3),
++        att_lse.stride(0),
++        att_lse.stride(1),
++        att_lse.stride(2),
++        SLIDING_WINDOW=sw,
++        G=g,
++        L_PAD=l_pad,
++        N_SPLITS=n_splits,
++        D=d,
++        DV=dv,
++        BLOCK_N=block_n,
++        LB=max(16, l_pad),
++        num_warps=num_warps,
++        num_stages=1,
++        **_AMD_KW,
++    )
++    _draft_swa_stage2[(bs, hq)](
++        att_out,
++        att_lse,
++        o,
++        qo_indptr,
++        att_out.stride(0),
++        att_out.stride(1),
++        att_out.stride(2),
++        att_out.stride(3),
++        att_lse.stride(0),
++        att_lse.stride(1),
++        att_lse.stride(2),
++        o.stride(0),
++        o.stride(1),
++        L_PAD=l_pad,
++        NS=n_splits + 1,
++        NS_PAD=triton.next_power_of_2(n_splits + 1),
++        DV=dv,
++        num_warps=2,
++        num_stages=1,
++    )
++    return o
+diff --git a/python/sglang/kernels/ops/attention/dflash_draft_verify_metadata.py b/python/sglang/kernels/ops/attention/dflash_draft_verify_metadata.py
+new file mode 100644
+index 000000000000..fa79160cbd5a
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/dflash_draft_verify_metadata.py
+@@ -0,0 +1,119 @@
++"""One-launch TARGET_VERIFY metadata fill for the DFlash draft (Triton backend).
++
++Outputs:
++  qo_indptr[0..bs]         = b * L
++  kv_indptr[0..bs]         = cumsum(seq_lens)
++  kv_indices[kv_indptr[b] + i] = req_to_token[rpi[b], i],          i < seq[b]
++  window_kv_indptr[0..bs]  = cumsum(min(seq, W))
++  window_kv_offsets[b]     = seq[b] - min(seq[b], W)
++  window_kv_indices[w_indptr[b] + i] = req_to_token[rpi[b], off[b] + i]
++  mask_indptr[0..bs]       = cumsum(L * (seq + L))
++"""
++
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _draft_verify_meta_kernel(
++    seq_lens_ptr,
++    rpi_ptr,
++    r2t_ptr,
++    stride_r2t,
++    qo_indptr_ptr,
++    kv_indptr_ptr,
++    kv_indices_ptr,
++    w_indptr_ptr,
++    w_indices_ptr,
++    w_offsets_ptr,
++    mask_indptr_ptr,
++    bs,
++    L,
++    W,
++    HAS_WINDOW: tl.constexpr,
++    BLOCK_BS: tl.constexpr,
++    BLOCK: tl.constexpr,
++    NCHUNK: tl.constexpr,
++):
++    b = tl.program_id(0)
++    c = tl.program_id(1)
++    offs_bs = tl.arange(0, BLOCK_BS)
++    seqs = tl.load(seq_lens_ptr + offs_bs, mask=offs_bs < bs, other=0).to(tl.int64)
++    before = offs_bs < b
++    seq_b = tl.load(seq_lens_ptr + b).to(tl.int64)
++    kv_start = tl.sum(tl.where(before, seqs, 0), 0)
++    if HAS_WINDOW:
++        wls = tl.minimum(seqs, W)
++        w_start = tl.sum(tl.where(before, wls, 0), 0)
++        wl_b = tl.minimum(seq_b, W)
++        off_b = seq_b - wl_b
++    if c == 0:
++        if b == 0:
++            tl.store(qo_indptr_ptr, 0)
++            tl.store(kv_indptr_ptr, 0)
++            tl.store(mask_indptr_ptr, 0)
++            if HAS_WINDOW:
++                tl.store(w_indptr_ptr, 0)
++        tl.store(qo_indptr_ptr + b + 1, (b + 1) * L)
++        tl.store(kv_indptr_ptr + b + 1, (kv_start + seq_b).to(tl.int32))
++        incl = offs_bs <= b
++        mlen = tl.sum(tl.where(incl, L * (seqs + L), 0), 0)
++        tl.store(mask_indptr_ptr + b + 1, mlen)
++        if HAS_WINDOW:
++            tl.store(w_indptr_ptr + b + 1, (w_start + wl_b).to(tl.int32))
++            tl.store(w_offsets_ptr + b, off_b.to(tl.int32))
++    row = tl.load(rpi_ptr + b).to(tl.int64) * stride_r2t
++    for start in range(c * BLOCK, seq_b, NCHUNK * BLOCK):
++        i = start + tl.arange(0, BLOCK)
++        m = i < seq_b
++        tok = tl.load(r2t_ptr + row + i, mask=m, other=0)
++        tl.store(kv_indices_ptr + kv_start + i, tok.to(tl.int64), mask=m)
++    if HAS_WINDOW:
++        for start in range(c * BLOCK, wl_b, NCHUNK * BLOCK):
++            i = start + tl.arange(0, BLOCK)
++            m = i < wl_b
++            tok = tl.load(r2t_ptr + row + off_b + i, mask=m, other=0)
++            tl.store(w_indices_ptr + w_start + i, tok.to(tl.int64), mask=m)
++
++
++def fill_draft_verify_metadata(
++    *,
++    bs,
++    seq_lens,
++    req_pool_indices,
++    req_to_token,
++    num_tokens_per_req,
++    qo_indptr,
++    kv_indptr,
++    kv_indices,
++    mask_indptr,
++    window_size=None,
++    window_kv_indptr=None,
++    window_kv_indices=None,
++    window_kv_offsets=None,
++):
++    has_window = window_size is not None and window_size > 0
++    BLOCK_BS = max(16, triton.next_power_of_2(bs))
++    NCHUNK = 4
++    dummy = kv_indptr
++    _draft_verify_meta_kernel[(bs, NCHUNK)](
++        seq_lens,
++        req_pool_indices,
++        req_to_token,
++        req_to_token.stride(0),
++        qo_indptr,
++        kv_indptr,
++        kv_indices,
++        window_kv_indptr if has_window else dummy,
++        window_kv_indices if has_window else kv_indices,
++        window_kv_offsets if has_window else dummy,
++        mask_indptr,
++        bs,
++        int(num_tokens_per_req),
++        int(window_size) if has_window else 0,
++        HAS_WINDOW=has_window,
++        BLOCK_BS=BLOCK_BS,
++        BLOCK=1024,
++        NCHUNK=NCHUNK,
++        num_warps=4,
++    )
+diff --git a/python/sglang/srt/layers/attention/triton_backend.py b/python/sglang/srt/layers/attention/triton_backend.py
+index 439f142fc1f8..20348b0b297d 100644
+--- a/python/sglang/srt/layers/attention/triton_backend.py
++++ b/python/sglang/srt/layers/attention/triton_backend.py
+@@ -39,6 +39,7 @@
+     get_dcp_lens,
+ )
+ from sglang.srt.layers.radix_attention import AttentionType
++from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+ from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+ from sglang.srt.model_executor.cuda_graph_config import (
+@@ -305,6 +306,13 @@ def __init__(
+             self.use_mla,
+             self.use_verify_splitkv,
+         )
++        # ROCm DFlash draft block (TARGET_VERIFY on the draft runner): split-KV
++        # SWA verify kernel + one-launch verify metadata.
++        self._use_dflash_draft_verify = (
++            _is_hip
++            and model_runner.is_draft_worker
++            and model_runner.spec_algorithm.is_dflash()
++        )
+         # gfx1151 verify attention reads full-space slot ids straight from req_to_token
+         self.use_verify_gfx115 = (
+             use_gfx115_kernels()
+@@ -837,6 +845,49 @@ def _update_target_verify_buffers(
+     ):
+         """Fill all cuda-graph buffers for target_verify mode."""
+         num_tokens_per_req = self._target_verify_num_tokens_per_req(spec_info)
++        windows = self.window_lengths
++        if (
++            self._use_dflash_draft_verify
++            and not self.verify_reads_window_kv_only
++            and (spec_info is None or spec_info.custom_mask is None)
++            and not self.runner_ids.reads_are_translated
++            and not isinstance(self.token_to_kv_pool, BaseSWAKVPool)
++            and set(windows) <= {IdSpaceKind.FULL.value}
++            and self.dcp_size == 1
++            and seq_lens.shape[0] == bs
++            and bs <= 1024
++        ):
++            from sglang.kernels.ops.attention.dflash_draft_verify_metadata import (
++                fill_draft_verify_metadata,
++            )
++
++            name = IdSpaceKind.FULL.value
++            swa = name in windows
++            fill_draft_verify_metadata(
++                bs=bs,
++                seq_lens=seq_lens,
++                req_pool_indices=req_pool_indices,
++                req_to_token=self.req_to_token,
++                num_tokens_per_req=num_tokens_per_req,
++                qo_indptr=self.qo_indptr,
++                kv_indptr=self.kv_indptr,
++                kv_indices=self.cuda_graph_kv_indices,
++                mask_indptr=self.mask_indptr,
++                window_size=windows[name] if swa else None,
++                window_kv_indptr=self.window_kv_indptr[name] if swa else None,
++                window_kv_indices=(
++                    self.cuda_graph_window_kv_indices[name] if swa else None
++                ),
++                window_kv_offsets=(
++                    self.cuda_graph_window_kv_offsets[name] if swa else None
++                ),
++            )
++            return (
++                self.qo_indptr[: bs + 1],
++                self.kv_indptr[: bs + 1],
++                None,
++                self.mask_indptr[: bs + 1],
++            )
+         qo_indptr = self.qo_indptr[: bs + 1]
+         qo_indptr[: bs + 1] = torch.arange(
+             0,
+@@ -2062,6 +2113,56 @@ def forward_extend(
+             k_descale = 1.0
+             v_descale = 1.0
+ 
++        # ROCm DFlash draft block (TARGET_VERIFY on the draft runner): split-KV
++        # GQA-packed sliding-window kernel; reads the strided q/k/v directly.
++        if (
++            self._use_dflash_draft_verify
++            and k is not None
++            and v is not None
++            and score_mod is None
++            and aux_tensors is None
++            and k_descale == 1.0
++            and v_descale == 1.0
++            and self.forward_metadata.custom_mask is None
++            and forward_batch.forward_mode.is_target_verify()
++        ):
++            from sglang.kernels.ops.attention import dflash_draft_swa_verify as _dsv
++
++            q3 = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
++            k3 = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
++            v3 = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
++            k_buf = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
++            v_buf = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
++            if _dsv.can_handle(
++                q3,
++                k3,
++                v3,
++                k_buf,
++                v_buf,
++                self.forward_metadata.qo_indptr,
++                self.forward_metadata.max_extend_len,
++                causal=causal,
++                sinks=sinks,
++                logit_cap=logits_soft_cap,
++                xai_temperature_len=layer.xai_temperature_len,
++                score_mod=score_mod,
++            ):
++                _dsv.draft_swa_verify_fwd(
++                    q3,
++                    k3,
++                    v3,
++                    o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
++                    k_buf,
++                    v_buf,
++                    self.forward_metadata.qo_indptr,
++                    kv_indptr,
++                    kv_indices,
++                    self.forward_metadata.max_extend_len,
++                    layer.scaling,
++                    sliding_window_size,
++                )
++                return o
++
+         if (
+             self.use_verify_gfx115
+             and forward_batch.forward_mode.is_target_verify()
+diff --git a/test/registered/kernels/benchmark/attention/bench_dflash_draft_swa_verify.py b/test/registered/kernels/benchmark/attention/bench_dflash_draft_swa_verify.py
+new file mode 100644
+index 000000000000..09cecdb67828
+--- /dev/null
++++ b/test/registered/kernels/benchmark/attention/bench_dflash_draft_swa_verify.py
+@@ -0,0 +1,97 @@
++"""Benchmark: DFlash draft TARGET_VERIFY sliding-window attention.
++
++``draft_swa_verify_fwd`` (split-KV, GQA-packed) vs ``extend_attention_fwd``,
++the Triton backend path it replaces, on the window rail (P = min(seq, W)),
++plus the one-launch ``fill_draft_verify_metadata`` on its own.
++"""
++
++import torch
++
++from sglang.kernels.jit.benchmark import marker
++from sglang.kernels.ops.attention.dflash_draft_swa_verify import draft_swa_verify_fwd
++from sglang.kernels.ops.attention.dflash_draft_verify_metadata import (
++    fill_draft_verify_metadata,
++)
++from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=60, stage="base-a-jit-kernel-benchmark", runner_config="amd")
++
++HQ, HKV, D, L, WINDOW, PAGE = 4, 1, 128, 8, 4096, 64
++
++
++def _inputs(batch, seq):
++    t, p = batch * L, min(seq, WINDOW)
++    qkv = torch.randn(t, (HQ + 2 * HKV) * D, device="cuda", dtype=torch.bfloat16)
++    q, k, v = qkv.split([HQ * D, HKV * D, HKV * D], dim=-1)
++    slots = batch * p
++    kbuf = torch.randn(slots, HKV, D, device="cuda", dtype=torch.bfloat16)
++    vbuf = torch.randn_like(kbuf)
++    kv_indptr = torch.arange(0, (batch + 1) * p, p, dtype=torch.int32, device="cuda")
++    kv_indices = torch.randperm(slots, device="cuda")
++    qo_indptr = torch.arange(0, (batch + 1) * L, L, dtype=torch.int32, device="cuda")
++    o = torch.empty(t, HQ, D, device="cuda", dtype=torch.bfloat16)
++    q, k, v = q.view(t, HQ, D), k.view(t, HKV, D), v.view(t, HKV, D)
++    return q, k, v, o, kbuf, vbuf, qo_indptr, kv_indptr, kv_indices
++
++
++def _draft(q, k, v, o, kbuf, vbuf, qo, kvp, kvi):
++    return draft_swa_verify_fwd(
++        q, k, v, o, kbuf, vbuf, qo, kvp, kvi, L, D**-0.5, WINDOW
++    )  # fmt: skip
++
++
++def _extend(q, k, v, o, kbuf, vbuf, qo, kvp, kvi):
++    extend_attention_fwd(
++        q, k.contiguous(), v.contiguous(), o, kbuf, vbuf, qo, kvp, kvi, None,
++        True, None, L, 1.0, 1.0, D**-0.5, sliding_window_size=WINDOW,
++        page_size=PAGE,
++    )  # fmt: skip
++    return o
++
++
++@marker.parametrize("seq", [512, 1024, 4096], [4096])
++@marker.parametrize("batch", [1, 8, 32, 128], [1, 32])
++@marker.benchmark("impl", ["draft", "extend"], gate=["draft"])
++def benchmark(seq: int, batch: int, impl: str):
++    fn = _draft if impl == "draft" else _extend
++    args = _inputs(batch, seq)
++    # Read-only q/k/v and the KV pool are cloned against L2 reuse; o is written.
++    return marker.do_bench(fn, input_args=args, graph_clone_args=(0, 1, 2, 4, 5))
++
++
++@marker.parametrize("seq", [1024, 4096, 90000], [4096])
++@marker.parametrize("batch", [1, 8, 32, 128], [1, 32])
++@marker.benchmark("impl", ["fused"])
++def benchmark_metadata(seq: int, batch: int, impl: str):
++    seq_lens = torch.full((batch,), seq, dtype=torch.int32, device="cuda")
++    rpi = torch.randperm(batch, device="cuda")
++    r2t = torch.randint(0, 10**6, (batch, seq), dtype=torch.int32, device="cuda")
++    i64 = dict(dtype=torch.int64, device="cuda")
++    i32 = dict(dtype=torch.int32, device="cuda")
++    kwargs = dict(
++        bs=batch,
++        seq_lens=seq_lens,
++        req_pool_indices=rpi,
++        req_to_token=r2t,
++        num_tokens_per_req=L,
++        qo_indptr=torch.empty(batch + 1, **i64),
++        kv_indptr=torch.empty(batch + 1, **i32),
++        kv_indices=torch.empty(batch * seq, **i64),
++        mask_indptr=torch.empty(batch + 1, **i64),
++        window_size=WINDOW,
++        window_kv_indptr=torch.empty(batch + 1, **i32),
++        window_kv_indices=torch.empty(batch * min(seq, WINDOW), **i64),
++        window_kv_offsets=torch.empty(batch, **i32),
++    )
++    return marker.do_bench(
++        fill_draft_verify_metadata,
++        input_kwargs=kwargs,
++        graph_clone_kwargs=("seq_lens", "req_pool_indices", "req_to_token"),
++        memory_output=None,
++    )
++
++
++if __name__ == "__main__":
++    benchmark.run()
++    benchmark_metadata.run()
+diff --git a/test/registered/kernels/ops/attention/test_dflash_draft_swa_verify.py b/test/registered/kernels/ops/attention/test_dflash_draft_swa_verify.py
+new file mode 100644
+index 000000000000..875d7dc2205f
+--- /dev/null
++++ b/test/registered/kernels/ops/attention/test_dflash_draft_swa_verify.py
+@@ -0,0 +1,181 @@
++"""DFlash draft sliding-window verify attention.
++
++``draft_swa_verify_fwd`` reads the new draft K/V in place and splits long
++windows across programs. It must match an fp32 torch reference for every tile
++shape ``can_handle`` accepts, with and without a window, both on the window
++rail (P <= W) and on a full prefix (P > W, where only the last W keys are
++split), and must match ``extend_attention_fwd``, the path it replaces.
++"""
++
++import unittest
++
++import torch
++
++from sglang.kernels.ops.attention.dflash_draft_swa_verify import (
++    can_handle,
++    draft_swa_verify_fwd,
++)
++from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
++from sglang.test.ci.ci_register import register_amd_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd-mi35x")
++
++WINDOW, PAGE = 4096, 64
++TOL = 2e-2
++# (hq, hkv, d, dv, L): G = hq / hkv and R = G * next_pow2(L) span 16..128.
++SHAPES = [
++    (4, 1, 128, 128, 8),
++    (8, 2, 128, 128, 8),
++    (2, 1, 64, 64, 16),
++    (16, 1, 256, 256, 1),
++    (8, 1, 256, 128, 5),
++    (16, 2, 128, 128, 16),
++    (16, 1, 256, 256, 8),
++]
++SEQS = [1, 100, WINDOW - 1, WINDOW, WINDOW + 1, 3 * WINDOW + 77]
++BATCHES = [
++    [4096],
++    [90000],
++    [100],
++    [4100],
++    [5000, 64, 4096],
++    [9000] * 4,
++    [3000, 9000, 4096, 4095, 1, 70000, 4097, 20000],
++    [6000] * 16,
++]
++
++
++def _case(seqs, hq, hkv, d, dv, l, window, full_prefix):
++    """Strided q/k/v slices of one qkv projection, a KV pool and the prefix
++    rail: the last min(seq, W) keys, or every key when ``full_prefix``."""
++    bs, t = len(seqs), len(seqs) * l
++    qkv = torch.randn(t, hq * d + hkv * (d + dv), device="cuda", dtype=torch.bfloat16)
++    q, k, v = qkv.split([hq * d, hkv * d, hkv * dv], dim=-1)
++    prefix = [s if full_prefix or window <= 0 else min(s, window) for s in seqs]
++    slots = sum(prefix) + 1
++    kbuf = torch.randn(slots, hkv, d, device="cuda", dtype=torch.bfloat16)
++    vbuf = torch.randn(slots, hkv, dv, device="cuda", dtype=torch.bfloat16)
++    kv_indptr = torch.zeros(bs + 1, dtype=torch.int32, device="cuda")
++    kv_indptr[1:] = torch.cumsum(torch.tensor(prefix, device="cuda"), 0)
++    kv_indices = torch.randperm(slots, device="cuda")[: sum(prefix)]
++    qo_indptr = torch.arange(0, (bs + 1) * l, l, dtype=torch.int32, device="cuda")
++    return dict(
++        q=q.view(t, hq, d),
++        k=k.view(t, hkv, d),
++        v=v.view(t, hkv, dv),
++        k_buffer=kbuf,
++        v_buffer=vbuf,
++        qo_indptr=qo_indptr,
++        kv_indptr=kv_indptr,
++        kv_indices=kv_indices,
++    )
++
++
++def _torch_ref(c, window, sm_scale):
++    """Row l of a request with P prefix keys sees prefix key n iff
++    P + l <= n + W and block key j iff j <= l and l <= j + W (index P + j)."""
++    q, k, v = c["q"], c["k"], c["v"]
++    g = q.shape[1] // k.shape[1]
++    out = torch.empty(*q.shape[:2], v.shape[-1], device="cuda")
++    qo, kvp = c["qo_indptr"].tolist(), c["kv_indptr"].tolist()
++    for b in range(len(qo) - 1):
++        loc = c["kv_indices"][kvp[b] : kvp[b + 1]]
++        rows = slice(qo[b], qo[b + 1])
++        keys = torch.cat([c["k_buffer"][loc], k[rows]]).float()
++        vals = torch.cat([c["v_buffer"][loc], v[rows]]).float()
++        p, l = loc.numel(), rows.stop - rows.start
++        row = torch.arange(l, device="cuda")[:, None]
++        col = torch.arange(p + l, device="cuda")[None, :]
++        vis = col <= p + row
++        if window > 0:
++            vis &= p + row <= col + window
++        scores = torch.einsum(
++            "lhd,nhd->hln", q[rows].float(), keys.repeat_interleave(g, 1)
++        )
++        probs = (scores * sm_scale).masked_fill(~vis, float("-inf")).softmax(-1)
++        out[rows] = torch.einsum("hln,nhd->lhd", probs, vals.repeat_interleave(g, 1))
++    return out
++
++
++def _accepts(c, l):
++    return can_handle(
++        c["q"], c["k"], c["v"], c["k_buffer"], c["v_buffer"], c["qo_indptr"], l,
++        causal=True, sinks=None, logit_cap=0.0, xai_temperature_len=-1,
++        score_mod=None,
++    )  # fmt: skip
++
++
++def _fused(c, l, window, n_splits=None):
++    o = c["q"].new_empty(*c["q"].shape[:2], c["v"].shape[-1])
++    draft_swa_verify_fwd(
++        c["q"], c["k"], c["v"], o, c["k_buffer"], c["v_buffer"], c["qo_indptr"],
++        c["kv_indptr"], c["kv_indices"], l, c["q"].shape[-1] ** -0.5, window,
++        n_splits=n_splits,
++    )  # fmt: skip
++    return o.float()
++
++
++class TestDFlashDraftSwaVerify(CustomTestCase):
++    @classmethod
++    def setUpClass(cls):
++        torch.manual_seed(0)
++
++    def _check(self, out, ref, msg):
++        self.assertLess((out - ref).abs().max().item(), TOL, msg)
++
++    def test_matches_torch_reference(self):
++        for hq, hkv, d, dv, l in SHAPES:
++            for window, full_prefix in ((WINDOW, False), (WINDOW, True), (0, True)):
++                msg = (hq, hkv, d, dv, l, window, full_prefix)
++                c = _case(SEQS, hq, hkv, d, dv, l, window, full_prefix)
++                self.assertTrue(_accepts(c, l), msg)
++                ref = _torch_ref(c, window, d**-0.5)
++                self._check(_fused(c, l, window), ref, msg)
++
++    def test_full_prefix_split_matches_window_rail(self):
++        # P > W: only the last W keys are split, so every split count over the
++        # full prefix must give the rail's output.
++        seqs = [WINDOW + 1, 2 * WINDOW + 63, 9000, 70000]
++        torch.manual_seed(1)
++        full = _case(seqs, 4, 1, 128, 128, 8, WINDOW, True)
++        ref = _torch_ref(full, WINDOW, 128**-0.5)
++        for n_splits in (1, 3, 8, 16, 64):
++            self._check(_fused(full, 8, WINDOW, n_splits), ref, n_splits)
++
++    def test_matches_extend_attention(self):
++        hq, hkv, d, l = 4, 1, 128, 8
++        for seqs in BATCHES:
++            c = _case(seqs, hq, hkv, d, d, l, WINDOW, False)
++            self.assertTrue(_accepts(c, l))
++            ref = torch.empty_like(c["q"])
++            extend_attention_fwd(
++                c["q"], c["k"].contiguous(), c["v"].contiguous(), ref,
++                c["k_buffer"], c["v_buffer"], c["qo_indptr"], c["kv_indptr"],
++                c["kv_indices"], None, True, None, l, 1.0, 1.0, d**-0.5,
++                sliding_window_size=WINDOW, page_size=PAGE,
++            )  # fmt: skip
++            out = _fused(c, l, WINDOW)
++            self._check(out, ref.float(), seqs[:4])
++            for n_splits in (8, 32):
++                self._check(_fused(c, l, WINDOW, n_splits), out, (seqs[:4], n_splits))
++
++    def test_window_smaller_than_block(self):
++        # W < L: late block rows lose early block keys, as in extend_attention_fwd.
++        hq, hkv, d, l = 4, 1, 128, 8
++        for window in (1, 4, 7):
++            c = _case([1, 5, 100, 4097], hq, hkv, d, d, l, window, False)
++            self.assertTrue(_accepts(c, l), window)
++            self._check(_fused(c, l, window), _torch_ref(c, window, d**-0.5), window)
++            ref = torch.empty_like(c["q"])
++            extend_attention_fwd(
++                c["q"], c["k"].contiguous(), c["v"].contiguous(), ref,
++                c["k_buffer"], c["v_buffer"], c["qo_indptr"], c["kv_indptr"],
++                c["kv_indices"], None, True, None, l, 1.0, 1.0, d**-0.5,
++                sliding_window_size=window, page_size=PAGE,
++            )  # fmt: skip
++            self._check(_fused(c, l, window), ref.float(), ("extend", window))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/kernels/ops/attention/test_dflash_draft_verify_metadata.py b/test/registered/kernels/ops/attention/test_dflash_draft_verify_metadata.py
+new file mode 100644
+index 000000000000..51f2eb66928f
+--- /dev/null
++++ b/test/registered/kernels/ops/attention/test_dflash_draft_verify_metadata.py
+@@ -0,0 +1,71 @@
++"""``fill_draft_verify_metadata``: one-launch DFlash draft verify attention
++metadata against the per-request reference."""
++
++import unittest
++
++import torch
++
++from sglang.kernels.ops.attention.dflash_draft_verify_metadata import (
++    fill_draft_verify_metadata,
++)
++from sglang.test.ci.ci_register import register_amd_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
++
++DEV = "cuda"
++L = 8  # tokens per verify step
++
++
++class TestDFlashDraftVerifyMetadata(CustomTestCase):
++    def test_matches_reference(self):
++        torch.manual_seed(0)
++        r2t = torch.randint(0, 10**6, (70, 9000), device=DEV, dtype=torch.int32)
++
++        def filled(n, dtype):
++            return torch.full((n,), -7, dtype=dtype, device=DEV)
++
++        def cumsum0(x):
++            out = torch.zeros(x.numel() + 1, dtype=torch.int64, device=DEV)
++            out[1:] = torch.cumsum(x, 0)
++            return out
++
++        for bs in (1, 2, 5, 8, 16, 64):
++            for window in (4096, 0):
++                seq = torch.randint(1, 8900, (bs,), device=DEV, dtype=torch.int32)
++                seq[0] = 4160 if bs > 1 else 4100
++                rpi = torch.randperm(70, device=DEV)[:bs]
++                qo, mip = filled(bs + 2, torch.int64), filled(bs + 2, torch.int64)
++                kvp, wp = filled(bs + 2, torch.int32), filled(bs + 2, torch.int32)
++                kvi, wi = filled(bs * 9000, torch.int64), filled(bs * 9000, torch.int64)
++                wo = filled(bs + 1, torch.int32)
++                fill_draft_verify_metadata(
++                    bs=bs, seq_lens=seq, req_pool_indices=rpi, req_to_token=r2t,
++                    num_tokens_per_req=L, qo_indptr=qo, kv_indptr=kvp,
++                    kv_indices=kvi, mask_indptr=mip, window_size=window or None,
++                    window_kv_indptr=wp, window_kv_indices=wi, window_kv_offsets=wo,
++                )  # fmt: skip
++                s64 = seq.long()
++                ref_kvi = torch.cat([r2t[rpi[b], : seq[b]].long() for b in range(bs)])
++                self.assertTrue(
++                    torch.equal(
++                        qo[: bs + 1], torch.arange(0, (bs + 1) * L, L, device=DEV)
++                    )
++                )
++                self.assertTrue(torch.equal(kvp[: bs + 1].long(), cumsum0(s64)))
++                self.assertTrue(torch.equal(kvi[: ref_kvi.numel()], ref_kvi))
++                self.assertEqual(int(kvi[ref_kvi.numel()]), -7)
++                self.assertTrue(torch.equal(mip[: bs + 1], cumsum0(L * (s64 + L))))
++                if window:
++                    wl = torch.clamp(s64, max=window)
++                    off = s64 - wl
++                    ref_wi = torch.cat(
++                        [r2t[rpi[b], off[b] : off[b] + wl[b]].long() for b in range(bs)]
++                    )
++                    self.assertTrue(torch.equal(wp[: bs + 1].long(), cumsum0(wl)))
++                    self.assertTrue(torch.equal(wo[:bs].long(), off))
++                    self.assertTrue(torch.equal(wi[: ref_wi.numel()], ref_wi))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/kernels/test_dflash_draft_swa_verify_can_handle.py b/test/registered/unit/kernels/test_dflash_draft_swa_verify_can_handle.py
+new file mode 100644
+index 000000000000..a02b86bf3180
+--- /dev/null
++++ b/test/registered/unit/kernels/test_dflash_draft_swa_verify_can_handle.py
+@@ -0,0 +1,58 @@
++"""``can_handle`` of the DFlash draft SWA verify kernel accepts only tiles the
++kernel compiles: R = (hq / hkv) * next_pow2(L) rows must be a power of two in
++[16, 128] (tl.arange / tl.dot), so other shapes fall back instead of failing
++at JIT time."""
++
++import unittest
++from unittest import mock
++
++import torch
++
++from sglang.kernels.ops.attention import dflash_draft_swa_verify
++from sglang.kernels.ops.attention.dflash_draft_swa_verify import can_handle
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cpu_ci(est_time=5, suite="base-a-test-cpu")
++
++
++def _accepts(hq, hkv, l, d=128, bs=2):
++    def t(*shape):
++        return torch.empty(*shape, dtype=torch.bfloat16, device="meta")
++
++    return can_handle(
++        t(bs * l, hq, d), t(bs * l, hkv, d), t(bs * l, hkv, d), t(64, hkv, d),
++        t(64, hkv, d), torch.empty(bs + 1, device="meta"), l, causal=True,
++        sinks=None, logit_cap=0.0, xai_temperature_len=-1, score_mod=None,
++    )  # fmt: skip
++
++
++class TestDFlashDraftSwaVerifyCanHandle(CustomTestCase):
++    def test_accepts_power_of_two_tiles(self):
++        for hq, hkv, l in [
++            (4, 1, 8),  # R = 32
++            (16, 1, 1),  # R = 16
++            (2, 1, 16),  # R = 32
++            (8, 1, 5),  # L padded to 8: R = 64
++            (32, 4, 16),  # R = 128
++        ]:
++            self.assertTrue(_accepts(hq, hkv, l), (hq, hkv, l))
++
++    def test_rejects_tiles_the_kernel_cannot_compile(self):
++        for hq, hkv, l in [
++            (3, 1, 8),  # G = 3: R = 24
++            (12, 2, 8),  # G = 6: R = 48
++            (1, 1, 8),  # R = 8 < 16
++            (4, 1, 2),  # R = 8 < 16
++            (16, 1, 16),  # R = 256 > 128
++            (4, 1, 17),  # L > 16
++        ]:
++            self.assertFalse(_accepts(hq, hkv, l), (hq, hkv, l))
++
++    def test_gfx1250_stays_on_extend_kernel(self):
++        with mock.patch.object(dflash_draft_swa_verify, "_IS_GFX1250", True):
++            self.assertFalse(_accepts(4, 1, 8))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/layers/attention/test_triton_verify_metadata.py b/test/registered/unit/layers/attention/test_triton_verify_metadata.py
+index 0d827e4577f7..13e6fc8762b2 100644
+--- a/test/registered/unit/layers/attention/test_triton_verify_metadata.py
++++ b/test/registered/unit/layers/attention/test_triton_verify_metadata.py
+@@ -85,6 +85,7 @@ def _make_backend(batch_size, capture_width=7):
+     backend.verify_reads_window_kv_only = False
+     backend.use_sliding_window_kv_pool = False
+     backend._verify_mask = None
++    backend._use_dflash_draft_verify = False
+     return backend
+ 
+ 
+@@ -172,6 +173,7 @@ def _make_extend_backend(batch_size, *, deterministic, backend_cls=TritonAttnBac
+     backend.allow_bidirectional_attention_in_extend = False
+     backend.page_size = 1
+     backend.use_sliding_window_kv_pool = False
++    backend._use_dflash_draft_verify = False
+     backend.window_write_sub_pools = ()
+     layer_kv = SimpleNamespace(
+         key=lambda: torch.zeros((1, 1, 4)), value=lambda: torch.zeros((1, 1, 4))
