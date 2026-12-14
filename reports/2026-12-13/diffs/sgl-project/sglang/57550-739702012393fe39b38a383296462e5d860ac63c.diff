@@ -1,0 +1,3831 @@
+diff --git a/python/sglang/kernels/ops/layernorm/ergo_norm_residual.py b/python/sglang/kernels/ops/layernorm/ergo_norm_residual.py
+new file mode 100644
+index 00000000..5261d468
+--- /dev/null
++++ b/python/sglang/kernels/ops/layernorm/ergo_norm_residual.py
+@@ -0,0 +1,41 @@
++# SPDX-License-Identifier: Apache-2.0
++import torch
++import triton
++import triton.language as tl
++
++
++# x * rsqrt(mean(x^2) + eps) * weight matches F.rms_norm rounding order.
++@triton.jit
++def _ergo_norm_residual_norm_kernel(
++    ro, no, bp, rp, bw, bc, rc, nw, eps: tl.constexpr, H: tl.constexpr, B: tl.constexpr
++):
++    row, o = tl.program_id(0).to(tl.int64) * H, tl.arange(0, B)
++    m = o < H
++    br = tl.load(bp + row + o, mask=m, other=0.0).to(tl.float32)
++    bwv = tl.load(bw + o, mask=m, other=0.0)
++    bn = br * tl.rsqrt(tl.sum(br * br, axis=0) / H + eps) * bwv
++    bcv = tl.load(bc + o, mask=m, other=0.0)
++    rcv = tl.load(rc + o, mask=m, other=0.0)
++    res = bcv * bn + rcv * tl.load(rp + row + o, mask=m, other=0.0)
++    tl.store(ro + row + o, res, mask=m)
++    nwv = tl.load(nw + o, mask=m, other=0.0)
++    nxt = res * tl.rsqrt(tl.sum(res * res, axis=0) / H + eps) * nwv
++    tl.store(no + row + o, nxt, mask=m)
++
++
++def ergo_norm_residual_norm(branch, residual, bw, bc, rc, nw, *, eps: float):
++    if branch.shape != residual.shape or branch.dim() != 2:
++        raise ValueError(f"2D shape mismatch: {branch.shape}/{residual.shape}")
++    w = (bw, bc, rc, nw)
++    fp32 = (residual, *w)
++    if any(t.dtype != torch.float32 for t in fp32):
++        raise ValueError(f"residual/norm/coeff must be fp32: {[t.dtype for t in fp32]}")
++    nr, h = branch.shape
++    if any(t.shape != (h,) for t in w):
++        raise ValueError(f"norm weights/coefficients must be [{h}]")
++    r_out, n_in = torch.empty_like(residual), torch.empty_like(branch)
++    bh = triton.next_power_of_2(h)
++    nw_ = max(min(triton.next_power_of_2(triton.cdiv(h, 256)), 32), 4)
++    args = (r_out, n_in, branch.contiguous(), residual.contiguous(), *w)
++    _ergo_norm_residual_norm_kernel[(nr,)](*args, eps, h, bh, num_warps=nw_)
++    return r_out, n_in
+diff --git a/python/sglang/kernels/ops/moe/ep_moe_kernels.py b/python/sglang/kernels/ops/moe/ep_moe_kernels.py
+index 84b04526..f8df6d3f 100644
+--- a/python/sglang/kernels/ops/moe/ep_moe_kernels.py
++++ b/python/sglang/kernels/ops/moe/ep_moe_kernels.py
+@@ -787,6 +787,197 @@ def silu_and_mul_masked_fwd(
+     return output
+ 
+ 
++@triton.jit
++def _relu2_masked_kernel(
++    inp, s0, s1, masked_m, n, BLOCK_N: tl.constexpr, NUM_STAGE: tl.constexpr
++):
++    eid, tid, bid = tl.program_id(2), tl.program_id(1), tl.program_id(0)
++    ntok, step = tl.load(masked_m + eid), tl.num_programs(1)
++    offs = bid * BLOCK_N + tl.arange(0, BLOCK_N)
++    mask = offs < n
++    base = inp + eid * tl.cast(s0, tl.int64) + offs
++    s1 = tl.cast(s1, tl.int64)
++    for t in tl.range(tid, ntok, step, num_stages=NUM_STAGE):
++        x = tl.maximum(tl.load(base + t * s1, mask=mask, other=0.0).to(tl.float32), 0.0)
++        tl.store(base + t * s1, (x * x).to(inp.dtype.element_ty), mask=mask)
++
++
++def relu2_masked_fwd_(input: torch.Tensor, masked_m: torch.Tensor) -> torch.Tensor:
++    assert input.is_contiguous() and input.dtype == torch.bfloat16
++    assert input.ndim == 3 and input.shape[0] == masked_m.shape[0]
++    n = input.shape[-1]
++    grid = (triton.cdiv(n, 128), 64 if len(masked_m) < 4 else 32, len(masked_m))
++    _relu2_masked_kernel[grid](
++        input, input.stride(0), input.stride(1), masked_m, n, 128, 4, num_warps=4
++    )
++    return input
++
++
++_FP8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
++
++
++@triton.jit
++def _fp8_quant_expert_rows_kernel(
++    inp,
++    s_in0,
++    s_in1,
++    out,
++    s_out0,
++    s_out1,
++    sc_ptr,
++    s_sc0,
++    s_sc1,
++    s_sc2,
++    masked_m,
++    n,
++    fp8_max,
++    GS: tl.constexpr,
++    BN: tl.constexpr,
++    NS: tl.constexpr,
++    UE8M0: tl.constexpr,
++):
++    eid, tid, hb = tl.program_id(2), tl.program_id(1), tl.program_id(0)
++    ntok, step = tl.load(masked_m + eid), tl.num_programs(1)
++    NG: tl.constexpr = BN // GS
++    offs = hb * BN + tl.arange(0, BN)
++    mask = offs < n
++    in_base = inp + eid * tl.cast(s_in0, tl.int64) + offs
++    out_base = out + eid * tl.cast(s_out0, tl.int64) + offs
++    s_in1, s_out1 = tl.cast(s_in1, tl.int64), tl.cast(s_out1, tl.int64)
++    sc_col = hb * (NG // 4 if UE8M0 else NG)
++    sc_base = sc_ptr + eid * tl.cast(s_sc0, tl.int64) + sc_col * s_sc2
++    for t in tl.range(tid, ntok, step, num_stages=NS):
++        r = tl.load(in_base + t * s_in1, mask=mask, other=0.0).to(tl.float32)
++        x = tl.maximum(r, 0.0)
++        x_2d = tl.reshape((x * x).to(tl.bfloat16).to(tl.float32), (NG, GS))
++        amax = tl.maximum(tl.max(tl.abs(x_2d), axis=1), 1e-10)
++        if UE8M0:
++            bits = (amax * tl.div_rn(1.0, fp8_max)).to(tl.int32, bitcast=True)
++            exp = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
++            mul = ((254 - exp) << 23).to(tl.float32, bitcast=True)
++        else:
++            b = (tl.div_rn(fp8_max, amax).to(tl.int32, bitcast=True) >> 23) << 23
++            mul = b.to(tl.float32, bitcast=True)
++        q = tl.reshape(
++            tl.clamp(x_2d * tl.reshape(mul, (NG, 1)), -fp8_max, fp8_max), (BN,)
++        )
++        tl.store(out_base + t * s_out1, q.to(out.dtype.element_ty), mask=mask)
++        sc_row = sc_base + t * s_sc1
++        if UE8M0:
++            w = tl.reshape(exp, (NG // 4, 4)) << (tl.arange(0, 4)[None, :] * 8)
++            tl.store(sc_row + tl.arange(0, NG // 4) * s_sc2, tl.sum(w, axis=1))
++        else:
++            tl.store(sc_row + tl.arange(0, NG) * s_sc2, tl.div_rn(1.0, mul))
++
++
++def relu2_masked_post_quant(x, *, masked_m, group_size, scale_tma_aligned, scale_ue8m0):
++    from sglang.kernels.ops.quantization import fp8_kernel as _fk
++
++    assert x.ndim == 3 and x.is_contiguous() and x.shape[2] % group_size == 0
++    ne, m, n = x.shape
++    out = torch.empty_like(x, dtype=torch.float8_e4m3fn)
++    mk_kw = {"group_size": group_size, "column_major_scales": scale_tma_aligned}
++    mk_kw |= {"scale_tma_aligned": scale_tma_aligned, "scale_ue8m0": scale_ue8m0}
++    out_sc = _fk.create_per_token_group_quant_fp8_output_scale(
++        x_shape=x.shape, device=x.device, **mk_kw
++    )
++    if m == 0 or ne == 0:
++        return out, out_sc
++    gpb = max(1, 512 // group_size)
++    while gpb > 1 and (n // group_size) % gpb:
++        gpb //= 2
++    if scale_ue8m0 and gpb % 4:
++        raise ValueError(f"packed UE8M0 scales need N % {4 * group_size} == 0")
++    bn = group_size * gpb
++    bpe = min(triton.cdiv(m, 8), 1024) if ne == 1 else (64 if ne < 4 else 32)
++    args = (x, *x.stride()[:2], out, *out.stride()[:2], out_sc, *out_sc.stride())
++    kargs = (*args, masked_m, n, _FP8_E4M3_MAX, group_size, bn, 2, scale_ue8m0)
++    grid = (triton.cdiv(n, bn), min(bpe, m), ne)
++    _fp8_quant_expert_rows_kernel[grid](*kargs, num_warps=4)
++    return out, out_sc
++
++
++@triton.jit
++def _expert_rms_norm_inplace_kernel(
++    out, ids, scales, eps, H: tl.constexpr, N_EXP: tl.constexpr, BLOCK_H: tl.constexpr
++):
++    route, cols = tl.program_id(0).to(tl.int64), tl.arange(0, BLOCK_H)
++    cmask, exp = cols < H, tl.load(ids + route)
++    local = (exp >= 0) & (exp < N_EXP)
++    mask = cmask & local
++    x = tl.load(out + route * H + cols, mask=mask, other=0.0).to(tl.float32)
++    rstd = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
++    s = tl.load(scales + exp * H + cols, mask=mask, other=0.0).to(tl.float32)
++    # Rounded to bf16 on store before fp32 route weighting in the next kernel.
++    tl.store(out + route * H + cols, tl.where(local, x * rstd * s, 0.0), mask=cmask)
++
++
++@triton.jit
++def _weighted_route_sum_kernel(
++    inp, weights, out, H: tl.constexpr, TOPK: tl.constexpr, BLOCK_H: tl.constexpr
++):
++    tok, cols = tl.program_id(0).to(tl.int64), tl.arange(0, BLOCK_H)
++    cmask, acc = cols < H, tl.zeros((BLOCK_H,), dtype=tl.float32)
++    for slot in range(TOPK):
++        r = tok * TOPK + slot
++        v = tl.load(inp + r * H + cols, mask=cmask, other=0.0).to(tl.float32)
++        acc += v * tl.load(weights + r).to(tl.float32)
++    tl.store(out + tok * H + cols, acc, mask=cmask)
++
++
++def expert_rmsnorm_weighted_sum(eo, ids, rw, sc, eps: float) -> torch.Tensor:
++    nt, topk, h = eo.shape
++    assert ids.shape == (nt, topk) == rw.shape and sc.ndim == 2 and sc.shape[1] == h
++    assert eo.is_contiguous()
++    out = torch.empty((nt, h), dtype=eo.dtype, device=eo.device)
++    if nt == 0:
++        return out
++    bh = triton.next_power_of_2(h)
++    nw, ids, sc = 16 if bh >= 4096 else 8, ids.contiguous(), sc.contiguous()
++    a1 = (eo, ids, sc, eps, h, sc.shape[0], bh)
++    _expert_rms_norm_inplace_kernel[(nt * topk,)](*a1, num_warps=nw)
++    _weighted_route_sum_kernel[(nt,)](
++        eo, rw.contiguous(), out, h, topk, bh, num_warps=nw
++    )
++    return out
++
++
++@triton.jit
++def _expert_rms_norm_masked_inplace_kernel(
++    o, e, sc, w, sm, eps, cap, H: tl.constexpr, A: tl.constexpr, BH: tl.constexpr
++):
++    tp, tps, exp = tl.program_id(0), tl.num_programs(0), tl.program_id(1)
++    prev = tl.load(e + exp - 1, mask=exp > 0, other=0).to(tl.int32)
++    row0 = tl.cdiv(prev, A) * A
++    ntok = tl.maximum(0, tl.minimum(tl.load(e + exp).to(tl.int32) - row0, cap))
++    row0, sm, cols = row0.to(tl.int64), tl.cast(sm, tl.int64), tl.arange(0, BH)
++    mask, base = cols < H, o + row0 * sm
++    s = tl.load(sc + exp * H + cols, mask=mask, other=0.0).to(tl.float32)
++    for tok in tl.range(tp, ntok, tps):
++        offs = base + tok * sm + cols
++        v = tl.load(offs, mask=mask, other=0.0).to(tl.float32)
++        n = (v * tl.rsqrt(tl.sum(v * v, axis=0) / H + eps) * s).to(tl.bfloat16)
++        rw = tl.load(w + row0 + tok).to(tl.float32)
++        tl.store(offs, n.to(tl.float32) * rw, mask=mask)
++
++
++def expert_rmsnorm_masked_inplace(
++    eo, ee, sc, eps, *, alignment, token_programs, route_weights
++):
++    cap, h, ne, rw = *eo.shape, ee.shape[0], route_weights
++    assert eo.dtype == torch.bfloat16 and eo.is_contiguous()
++    if alignment < 1 or ee.ndim != 1 or not ee.is_contiguous():
++        raise ValueError("expert ends must be contiguous; alignment must be >= 1")
++    assert sc.shape == (ne, h) and sc.dtype == torch.float32 and sc.is_contiguous()
++    assert rw.shape == (cap,) and rw.dtype == torch.float32 and rw.is_contiguous()
++    if cap == 0:
++        return eo
++    bh, nw = triton.next_power_of_2(h), 16 if h > 2048 else 8
++    a2 = (eo, ee, sc, rw, eo.stride(0), eps, cap, h, alignment, bh)
++    _expert_rms_norm_masked_inplace_kernel[(token_programs, ne)](*a2, num_warps=nw)
++    return eo
++
++
+ @triton.jit
+ def silu_mul_dynamic_scale_triton_kernel_for_cutlass_moe(
+     input_ptr,
+diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
+index 4eea6947..259b1a16 100644
+--- a/python/sglang/srt/arg_groups/fields/exec_.py
++++ b/python/sglang/srt/arg_groups/fields/exec_.py
+@@ -327,6 +327,7 @@ class ExecKernel(msgspec.Struct):
+         Arg(
+             help="Choose the backend for grammar-guided decoding.",
+             choices=GRAMMAR_BACKEND_CHOICES,
++            resolvable=True,
+         ),
+     ] = None
+     fp8_gemm_runner_backend: A[
+diff --git a/python/sglang/srt/arg_groups/fields/serving.py b/python/sglang/srt/arg_groups/fields/serving.py
+index c4ed7705..bd0ee977 100644
+--- a/python/sglang/srt/arg_groups/fields/serving.py
++++ b/python/sglang/srt/arg_groups/fields/serving.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import argparse
+ import json
+ from typing import (
+     Any,
+@@ -19,6 +20,12 @@ from sglang.srt.arg_groups.arg_utils import (
+ )
+ 
+ 
++def _parse_strict_thinking(value: str) -> bool:
++    if value.lower() not in ("true", "false"):
++        raise argparse.ArgumentTypeError(f"Expected true or false, got {value!r}")
++    return value.lower() == "true"
++
++
+ class Serving(msgspec.Struct):
+     """Namespace ``serving``."""
+ 
+@@ -200,7 +207,7 @@ class Serving(msgspec.Struct):
+         bool,
+         "Return sampled output token ids on the response-level sglext extension for every chat completion request, as if return_output_ids_in_sglext were set on the request.",
+     ] = False
+-    reasoning_parser: Optional[str] = None
++    reasoning_parser: A[Optional[str], Arg(no_cli=True, resolvable=True)] = None
+     default_chat_template_kwargs: A[
+         Optional[Dict[str, Any]],
+         Arg(
+@@ -209,6 +216,7 @@ class Serving(msgspec.Struct):
+             "expects (e.g. enable_thinking, thinking, reasoning_effort). Per-request "
+             "chat_template_kwargs takes precedence.",
+             type_parser=json.loads,
++            resolvable=True,
+         ),
+     ] = None
+     strip_thinking_cache: A[
+@@ -216,10 +224,16 @@ class Serving(msgspec.Struct):
+         "Skip caching reasoning-model output (thinking + answer) in the radix tree on finish; keep only the prompt prefix. Opt-in: changes cache contents.",
+     ] = False
+     enable_strict_thinking: A[
+-        bool,
+-        "Enable strict token filtering during the thinking phase. Blocks model-specific excluded tokens (e.g., tool call markers) during reasoning. Requires a grammar backend that supports token filtering.",
+-    ] = False
+-    tool_call_parser: Optional[str] = None
++        Optional[bool],
++        Arg(
++            help="Enable strict token filtering during the thinking phase. Blocks model-specific excluded tokens (e.g., tool call markers) during reasoning. Requires a grammar backend that supports token filtering. Enabled by default for Ergo tokenizers with CONTROL tokens; pass false to disable.",
++            action="store",
++            action_kwargs={"nargs": "?", "const": True, "type": _parse_strict_thinking},
++            resolvable=True,
++            fallback=False,
++        ),
++    ] = None
++    tool_call_parser: A[Optional[str], Arg(no_cli=True, resolvable=True)] = None
+     tool_server: A[
+         Optional[str],
+         "Either 'demo' or a comma-separated list of tool server urls to use for the model. If not specified, no tool server will be used.",
+diff --git a/python/sglang/srt/arg_groups/model_overrides/__init__.py b/python/sglang/srt/arg_groups/model_overrides/__init__.py
+index a6e8a90d..f7de97c0 100644
+--- a/python/sglang/srt/arg_groups/model_overrides/__init__.py
++++ b/python/sglang/srt/arg_groups/model_overrides/__init__.py
+@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.model_overrides import cohere2_moe  # noqa: F401
+ from sglang.srt.arg_groups.model_overrides import deepseek_v2  # noqa: F401
+ from sglang.srt.arg_groups.model_overrides import deepseek_v4  # noqa: F401
+ from sglang.srt.arg_groups.model_overrides import embedding_gemma2  # noqa: F401
++from sglang.srt.arg_groups.model_overrides import ergo  # noqa: F401
+ from sglang.srt.arg_groups.model_overrides import ernie45_vl  # noqa: F401
+ from sglang.srt.arg_groups.model_overrides import ernie55  # noqa: F401
+ from sglang.srt.arg_groups.model_overrides import exaone  # noqa: F401
+diff --git a/python/sglang/srt/arg_groups/model_overrides/ergo.py b/python/sglang/srt/arg_groups/model_overrides/ergo.py
+new file mode 100644
+index 00000000..0f2e6bf1
+--- /dev/null
++++ b/python/sglang/srt/arg_groups/model_overrides/ergo.py
+@@ -0,0 +1,54 @@
++from typing import Any
++
++from sglang.srt.arg_groups.model_override_base import (
++    _register_for,
++    register_dspark_dp_a2a_backends,
++    resolving_view,
++)
++from sglang.srt.configs.quant_utils import get_quantization_config
++from sglang.srt.hf_transformers.tokenizer import get_tokenizer
++from sglang.srt.runtime_context import get_platform
++
++register_dspark_dp_a2a_backends("ErgoForCausalLM", ("none", "deepep_v2"))
++
++
++@_register_for("ErgoForCausalLM")
++def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
++    cfg, overrides = resolving_view(server_args), {}
++    for k in ("reasoning_parser", "tool_call_parser"):
++        if getattr(cfg, k) is None:
++            overrides[k] = "ergo"
++    dk = cfg.default_chat_template_kwargs or {}
++    if "thinking" not in dk:
++        overrides["default_chat_template_kwargs"] = {"thinking": True, **dk}
++    if cfg.grammar_backend is None:
++        overrides["grammar_backend"] = "xgrammar"
++    if (
++        server_args.enable_strict_thinking is None
++        and not cfg.skip_tokenizer_init
++        and cfg.grammar_backend in (None, "xgrammar")
++    ):
++        tkw = {"tokenizer_mode": cfg.tokenizer_mode, "revision": cfg.revision}
++        tkw |= {"trust_remote_code": cfg.trust_remote_code}
++        tkw |= {"tokenizer_backend": cfg.tokenizer_backend}
++        tok = get_tokenizer(cfg.tokenizer_path or cfg.model_path, **tkw)
++        has_cp = getattr(tok, "control_protocol", None) is not None
++        overrides["enable_strict_thinking"] = has_cp
++    quant = cfg.quantization or get_quantization_config(hf_config)
++    if cfg.moe_runner_backend == "auto":
++        overrides["moe_runner_backend"] = "deep_gemm"
++    if quant == "mxfp4" and not get_platform().is_sm100:
++        raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
++    if cfg.ep_size > 1:
++        if cfg.moe_a2a_backend == "none":
++            overrides["moe_a2a_backend"] = "deepep_v2"
++        elif cfg.moe_a2a_backend != "deepep_v2":
++            msg = f"Ergo EP>1 requires deepep_v2; got {cfg.moe_a2a_backend!r}."
++            raise ValueError(msg)
++    if not cfg._speculative_draft_quantization_explicitly_set:
++        overrides["speculative_draft_model_quantization"] = None
++    # Draft context-projection values exceed FP8 E4M3 range; keep draft KV in BF16.
++    alg = (cfg.speculative_algorithm or "").upper()
++    if alg == "DSPARK" and cfg.speculative_draft_kv_cache_dtype in (None, "auto"):
++        overrides["speculative_draft_kv_cache_dtype"] = "bf16"
++    return overrides
+diff --git a/python/sglang/srt/arg_groups/moe_hook.py b/python/sglang/srt/arg_groups/moe_hook.py
+index c783f2db..96a932a5 100644
+--- a/python/sglang/srt/arg_groups/moe_hook.py
++++ b/python/sglang/srt/arg_groups/moe_hook.py
+@@ -713,7 +713,7 @@ def handle_a2a_moe(server_args: Any):
+ 
+ 
+ def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
+-    """Reject an explicit or inherited DeepEP v2 draft backend."""
++    """Reject DeepEP v2 drafts except Ergo's validated dense DSpark draft."""
+     view = resolved_view(server_args)
+     draft_backend = view.speculative_moe_a2a_backend
+     if draft_backend is None and view.speculative_algorithm:
+@@ -723,6 +723,22 @@ def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
+         if not algorithm.is_ngram():
+             draft_backend = view.moe_a2a_backend
+     if draft_backend == "deepep_v2":
++        arch = model_config_of(server_args).hf_config.architectures
++        if view.speculative_algorithm == "DSPARK" and arch == ["ErgoForCausalLM"]:
++            from sglang.srt.hf_transformers import get_config
++
++            d = get_config(
++                view.speculative_draft_model_path,
++                trust_remote_code=view.trust_remote_code,
++                revision=view.speculative_draft_model_revision,
++            )
++            ef = ("num_experts", "num_local_experts", "n_routed_experts")
++            if (
++                getattr(d, "architectures", None) == ["DSparkDraftModel"]
++                and getattr(d, "model_type", None) == "qwen3"
++                and not any(getattr(d, f, 0) for f in ef)
++            ):
++                return
+         raise ValueError(
+             "DeepEP v2 MoE is not validated as a speculative draft backend. "
+             "Select another --speculative-moe-a2a-backend."
+diff --git a/python/sglang/srt/configs/all_configs.py b/python/sglang/srt/configs/all_configs.py
+index 8255718c..a388be47 100644
+--- a/python/sglang/srt/configs/all_configs.py
++++ b/python/sglang/srt/configs/all_configs.py
+@@ -16,6 +16,7 @@ from sglang.srt.configs.deepseekvl2 import DeepseekVL2Config
+ from sglang.srt.configs.dots3 import Dots3Config
+ from sglang.srt.configs.dots_ocr import DotsOCRConfig
+ from sglang.srt.configs.dots_vlm import DotsVLMConfig
++from sglang.srt.configs.ergo import ErgoConfig
+ from sglang.srt.configs.ernie55 import Ernie5_5_MoeConfig
+ from sglang.srt.configs.exaone import ExaoneConfig
+ from sglang.srt.configs.falcon_h1 import FalconH1Config
+@@ -146,6 +147,7 @@ __all__ = [
+     "InternS2PreviewConfig",
+     "IQuestQ1Config",
+     "FlintConfig",
++    "ErgoConfig",
+     "IQuestQ1MTPConfig",
+     "InternS2MobiusConfig",
+     "InternS2MobiusTextConfig",
+diff --git a/python/sglang/srt/configs/ergo.py b/python/sglang/srt/configs/ergo.py
+new file mode 100644
+index 00000000..f142899e
+--- /dev/null
++++ b/python/sglang/srt/configs/ergo.py
+@@ -0,0 +1,21 @@
++# SPDX-License-Identifier: Apache-2.0
++from transformers import PretrainedConfig
++
++_K = (
++    "vocab_size hidden_size num_hidden_layers num_attention_heads "
++    "num_key_value_heads head_dim max_position_embeddings rope_theta "
++    "rms_norm_eps global_attention_every_n_layers local_attention_window "
++    "global_attention_scale intermediate_size num_experts num_experts_per_tok "
++    "num_dense_blocks first_dense_intermediate_size moe_intermediate_size "
++    "shared_intermediate_size moe_routed_scaling_factor"
++).split()
++_V = (262144, 2048, 16, 16, 16, 128, 16384, 1e6, 1e-12, 4, 512, None, 5504, 0, 8, 1)
++
++
++class ErgoConfig(PretrainedConfig):
++    model_type = "ergo"
++
++    def __init__(self, **kwargs):
++        for k, v in zip(_K, (*_V, None, None, None, None)):
++            setattr(self, k, kwargs.pop(k, v))
++        super().__init__(**kwargs)
+diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
+index d1e73d23..6a12fbe0 100644
+--- a/python/sglang/srt/configs/model_config.py
++++ b/python/sglang/srt/configs/model_config.py
+@@ -2939,6 +2939,7 @@ def _is_listed_hybrid_swa_model(
+     hybrid_swa_archs = {
+         "BeamForCausalLM",
+         "Llama4ForConditionalGeneration",
++        "ErgoForCausalLM",
+         "DeepseekV4ForCausalLM",
+         "DeepseekV4ForCausalLMNextN",
+         "DeepseekV4ForCausalLMDSpark",
+@@ -2993,6 +2994,14 @@ def get_hybrid_layer_ids(
+         full_attention_layer_ids = [
+             i for i in range(num_hidden_layers) if (i + 1) % 4 == 0
+         ]
++    elif "ErgoForCausalLM" in model_architectures:
++        global_every = hf_text_config.global_attention_every_n_layers
++        swa_attention_layer_ids = [
++            i for i in range(num_hidden_layers) if (i + 1) % global_every != 0
++        ]
++        full_attention_layer_ids = [
++            i for i in range(num_hidden_layers) if (i + 1) % global_every == 0
++        ]
+     elif any(arch in SWA_SINK_ARCHS for arch in model_architectures) or any(
+         arch in ("Dots3NoteForCausalLM", "Dots3NoteForCausalLMNextN")
+         for arch in model_architectures
+diff --git a/python/sglang/srt/configs/moe_model_registry.py b/python/sglang/srt/configs/moe_model_registry.py
+index 2975e439..916b4157 100644
+--- a/python/sglang/srt/configs/moe_model_registry.py
++++ b/python/sglang/srt/configs/moe_model_registry.py
+@@ -20,6 +20,7 @@ class _DeepEPv2ModelPolicy(msgspec.Struct, frozen=True):
+ _DEEPEP_V2_MODELS: dict[str, _DeepEPv2ModelPolicy] = {
+     "DeepseekV3ForCausalLM": _DeepEPv2ModelPolicy(),
+     "DeepseekV4ForCausalLM": _DeepEPv2ModelPolicy(),
++    "ErgoForCausalLM": _DeepEPv2ModelPolicy(),
+     "Qwen3MoeForCausalLM": _DeepEPv2ModelPolicy(),
+     "Glm5NextForConditionalGeneration": _DeepEPv2ModelPolicy(),
+     "GlmMoeDsaForCausalLM": _DeepEPv2ModelPolicy(),
+diff --git a/python/sglang/srt/constrained/reasoner_grammar_backend.py b/python/sglang/srt/constrained/reasoner_grammar_backend.py
+index 588a7c4d..c49a1339 100644
+--- a/python/sglang/srt/constrained/reasoner_grammar_backend.py
++++ b/python/sglang/srt/constrained/reasoner_grammar_backend.py
+@@ -22,7 +22,11 @@ import torch
+ from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
+ 
+ from sglang.srt.environ import envs
+-from sglang.srt.parser.reasoning_parser import ReasoningParser
++from sglang.srt.parser.reasoning_parser import (
++    BaseReasoningFormatDetector,
++    ErgoReasoningDetector,
++    ReasoningParser,
++)
+ from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
+ from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
+ 
+@@ -397,7 +401,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
+         return self.apply_vocab_mask_fn
+ 
+     def copy(self):
+-        new_obj = ReasonerGrammarObject(
++        new_obj = type(self)(
+             grammar=self.grammar.copy() if self.grammar is not None else None,
+             think_end_ids=self.think_end_ids,
+             think_excluded_token_ids=self.think_excluded_token_ids,
+@@ -441,6 +445,112 @@ class ReasonerGrammarObject(BaseGrammarObject):
+             self._finished = finished
+ 
+ 
++class ErgoReasonerGrammarObject(ReasonerGrammarObject):
++    def __init__(self, *args, think_open_id: Optional[int] = None, **kwargs):
++        super().__init__(*args, **kwargs)
++        self.think_open_id = think_open_id
++        self._block_start = self._grammar_tokens = 0
++        self._reopen_stack: List[Tuple[int, int, int]] = []
++        self._grammar_steps: List[bool] = []
++
++    def maybe_init_reasoning(self, reasoning: bool):
++        super().maybe_init_reasoning(reasoning)
++        self._block_start = self._grammar_tokens = 0
++        self._reopen_stack, self._grammar_steps = [], []
++
++    def _block_is_empty(self) -> bool:
++        t0 = self._block_start + len(self._opening)
++        no_end = not self._matched_think_end_tokens
++        return self._is_thinking() and no_end and self.tokens_in_think == t0
++
++    def _grammar_allows_reopen(self, token: int) -> bool:
++        g, c, b = self.grammar, type(self.grammar), BaseGrammarObject
++        if g.is_terminated():
++            return False
++        no_try = c.try_accept_tokens is b.try_accept_tokens
++        if self.tokens_in_think >= 0 and (not self._grammar_tokens or no_try):
++            return True
++        if no_try or c.rollback is b.rollback:
++            return False
++        prev = g.current_token
++        if not g.try_accept_tokens([token]):
++            return False
++        g.rollback(1)
++        g.current_token = prev
++        return True
++
++    def transfer_state(self, token: int) -> None:
++        can = self._is_generation() and token == self.think_open_id
++        if can and not self.is_terminated():
++            s = (self.tokens_in_think, self.tokens_after_end, self._block_start)
++            self._reopen_stack.append(s)
++            self.tokens_in_think = self._block_start = max(0, self.tokens_in_think)
++            self.tokens_after_end = -1
++            self._matched_think_end_tokens = self._matched_tool_start_tokens = 0
++            return
++        super().transfer_state(token)
++
++    def rollback_state(self):
++        if self._is_thinking() and self._reopen_stack and self._block_is_empty():
++            s = self._reopen_stack.pop()
++            self.tokens_in_think, self.tokens_after_end, self._block_start = s
++            self._matched_think_end_tokens = self._matched_tool_start_tokens = 0
++            return
++        super().rollback_state()
++
++    def accept_token(self, token: int):
++        if self.grammar is not None and not self.reasoning_in_grammar:
++            can_re = self._is_generation() and token == self.think_open_id
++            if can_re and self._grammar_allows_reopen(token):
++                self.current_token = token
++                self._grammar_steps.append(False)
++                self.transfer_state(token)
++                return
++            active = self._grammar_active()
++            super().accept_token(token)
++            self._grammar_steps.append(active)
++            self._grammar_tokens += int(active)
++            return
++        super().accept_token(token)
++
++    def rollback(self, k):
++        if self.grammar is not None and not self.reasoning_in_grammar:
++            n = min(k, len(self._grammar_steps))
++            steps = sum(self._grammar_steps.pop() for _ in range(n))
++            self._grammar_tokens -= steps
++            if self._is_generation() and k > self.tokens_after_end:
++                steps += self._tool_start_prefix_len
++            if steps > 0:
++                self.grammar.rollback(steps)
++            for _ in range(k):
++                self.rollback_state()
++            return
++        super().rollback(k)
++
++    def fill_vocab_mask(self, vocab_mask: torch.Tensor, idx: int) -> None:
++        super().fill_vocab_mask(vocab_mask, idx)
++        if self._is_generation() and (oid := self.think_open_id) is not None:
++            mtt, g, t = self.max_think_tokens, self.grammar, self.tokens_in_think
++            if self.enable_token_filter and 0 <= mtt <= max(0, t):
++                self._do_token_filter(vocab_mask, [oid], idx, False, g is None)
++            elif g is not None and t >= 0 and not self._grammar_tokens:
++                if not self.reasoning_in_grammar and not g.is_terminated():
++                    self._do_token_filter(vocab_mask, [oid], idx, True, False)
++            return
++        if self.enable_token_filter and self._block_is_empty():
++            if self._can_think_more():
++                reset = self.grammar is None and self.think_excluded_token_ids is None
++                ends = list(self.think_end_ids)
++                self._do_token_filter(vocab_mask, ends, idx, False, reset)
++
++    def copy(self):
++        n = super().copy()
++        n.think_open_id, n._block_start = self.think_open_id, self._block_start
++        n._grammar_tokens, n._reopen_stack = self._grammar_tokens, [*self._reopen_stack]
++        n._grammar_steps = [*self._grammar_steps]
++        return n
++
++
+ class ReasonerGrammarBackend(BaseGrammarBackend):
+     def __init__(
+         self,
+@@ -482,6 +592,11 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
+                     "by the tokenizer."
+                 )
+         self._enable_strict_thinking = enable_strict_thinking
++        is_ergo = isinstance(detector, ErgoReasoningDetector)
++        cls = ErgoReasonerGrammarObject if is_ergo else ReasonerGrammarObject
++        self._grammar_object_cls = cls
++        proto = getattr(tokenizer, "control_protocol", None) if is_ergo else None
++        self._think_open_id = getattr(proto, "reasoning_open_id", None)
+         self._answer_frame = reasoning_parser.detector.get_answer_frame()
+         if self._answer_frame is not None:
+             self.grammar_backend.reserve_framing_tokens(
+@@ -511,11 +626,16 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
+         tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
+     ) -> Optional[List[int]]:
+         excluded_ids = []
+-        if (not self.enable_strict_thinking) or (
+-            not reasoning_parser.detector.think_excluded_tokens
+-        ):
++        if not self.enable_strict_thinking:
+             return None
+-        for token in reasoning_parser.detector.think_excluded_tokens:
++        detector = reasoning_parser.detector
++        get_excluded_ids = getattr(detector, "get_think_excluded_token_ids", None)
++        if get_excluded_ids is not None:
++            # A detector framing by token ids names them; no text encodes to them.
++            return get_excluded_ids(tokenizer) or None
++        if not detector.think_excluded_tokens:
++            return None
++        for token in detector.think_excluded_tokens:
+             new_ids = tokenizer.encode(token, add_special_tokens=False)
+             if not new_ids:
+                 raise ValueError(
+@@ -529,7 +649,12 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
+     def _make_grammar_object(
+         self, grammar: Optional[BaseGrammarObject], reasoning: bool
+     ) -> ReasonerGrammarObject:
+-        obj = ReasonerGrammarObject(
++        extra_kwargs = (
++            {"think_open_id": self._think_open_id}
++            if self._grammar_object_cls is ErgoReasonerGrammarObject
++            else {}
++        )
++        obj = self._grammar_object_cls(
+             grammar=grammar,
+             think_end_ids=self.think_end_ids,
+             think_excluded_token_ids=self.think_excluded_token_ids,
+@@ -542,6 +667,7 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
+             think_starts=self.think_starts,
+             decode=self._decode,
+             tool_start_ids=self.tool_start_ids,
++            **extra_kwargs,
+         )
+         obj.maybe_init_reasoning(reasoning)
+         return obj
+diff --git a/python/sglang/srt/constrained/xgrammar_backend.py b/python/sglang/srt/constrained/xgrammar_backend.py
+index 78fd1445..666c56e1 100644
+--- a/python/sglang/srt/constrained/xgrammar_backend.py
++++ b/python/sglang/srt/constrained/xgrammar_backend.py
+@@ -212,6 +212,14 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
+                 raise TokenizerNotSupportedError(
+                     f"Tokenizer type {type(tokenizer).__name__} is not supported by XGrammar"
+                 )
++            if get_bitmask_shape(1, tokenizer_info.vocab_size) != get_bitmask_shape(
++                1, vocab_size
++            ):
++                raise TokenizerNotSupportedError(
++                    f"Tokenizer type {type(tokenizer).__name__} registers "
++                    f"{tokenizer_info.vocab_size} tokens with XGrammar but the model "
++                    f"has {vocab_size}; grammar bitmasks would not match"
++                )
+         else:
+             # Create TokenizerInfo with model's EOS tokens as the authoritative stop tokens
+             # This ensures consistency between what the model considers EOS and what XGrammar uses
+diff --git a/python/sglang/srt/entrypoints/anthropic/serving.py b/python/sglang/srt/entrypoints/anthropic/serving.py
+index 3b3a9b4d..1d8e3026 100644
+--- a/python/sglang/srt/entrypoints/anthropic/serving.py
++++ b/python/sglang/srt/entrypoints/anthropic/serving.py
+@@ -190,6 +190,7 @@ def convert_to_chat_completion_request(
+     apply_reasoning_enabled: Optional[
+         Callable[[ChatCompletionRequest, bool], None]
+     ] = None,
++    joined_assistant_indices_fn: Optional[Callable[[list[dict]], Any]] = None,
+ ) -> ChatCompletionRequest:
+     """Convert an Anthropic Messages request to an OpenAI ChatCompletion request."""
+     openai_messages = []
+@@ -424,8 +425,25 @@ def convert_to_chat_completion_request(
+         openai_msg = {"role": msg.role}
+         content_parts: list[dict] = []
+         tool_calls: list[dict] = []
++        use_join = msg.role == "assistant" and joined_assistant_indices_fn is not None
++        if use_join:
++
++            def _flush_asst() -> None:
++                nonlocal openai_msg, content_parts, tool_calls
++                if content_parts:
++                    c0 = content_parts[0]
++                    t1 = len(content_parts) == 1 and c0["type"] == "text"
++                    openai_msg["content"] = c0["text"] if t1 else content_parts
++                if tool_calls:
++                    openai_msg["tool_calls"] = tool_calls
++                openai_messages.append(openai_msg)
++                openai_msg, content_parts, tool_calls = (
++                    {"role": "assistant"},
++                    [],
++                    [],
++                )
+ 
+-        if msg.role == "assistant":
++        if msg.role == "assistant" and not use_join:
+             reasoning_content, reasoning_history = _convert_assistant_thinking_blocks(
+                 msg.content
+             )
+@@ -439,6 +457,18 @@ def convert_to_chat_completion_request(
+             # the reasoning-history reconstruction above; skip them here
+             # to avoid double-injecting their text into the prompt.
+             if block.type in ("thinking", "redacted_thinking"):
++                if use_join:
++                    rc, rh = _convert_assistant_thinking_blocks([block])
++                    if rc is not None:
++                        if content_parts or tool_calls:
++                            _flush_asst()
++                        prev = openai_msg.get("reasoning_content")
++                        val = f"{prev}\n{rc}" if prev else rc
++                        openai_msg["reasoning_content"] = val
++                    if rh is not None:
++                        if tool_calls:
++                            _flush_asst()
++                        content_parts.append({"type": "text", "text": rh})
+                 continue
+ 
+             # ``is not None`` (not truthy) so an empty-string text block
+@@ -446,6 +476,8 @@ def convert_to_chat_completion_request(
+             # assistant turn whose only content is "" vanishes and
+             # subsequent user→user pairs trip strict chat templates.
+             if block.type == "text" and block.text is not None:
++                if use_join and tool_calls:
++                    _flush_asst()
+                 content_parts.append({"type": "text", "text": block.text})
+ 
+             elif block.type == "image" and block.source:
+@@ -550,6 +582,10 @@ def convert_to_chat_completion_request(
+         )
+ 
+     chat_request = ChatCompletionRequest(**request_data)
++    if joined_assistant_indices_fn is not None:
++        chat_request._joined_assistant_indices = joined_assistant_indices_fn(
++            openai_messages
++        )
+ 
+     if anthropic_request.thinking is not None:
+         if anthropic_request.thinking.budget_tokens is not None:
+@@ -825,6 +861,11 @@ class AnthropicServing:
+             apply_reasoning_enabled=lambda request, enabled: (
+                 self.openai_serving_chat.apply_reasoning_enabled(request, enabled)
+             ),
++            joined_assistant_indices_fn=getattr(
++                getattr(self.openai_serving_chat, "encoding_adapter", None),
++                "joined_assistant_indices",
++                None,
++            ),
+         )
+ 
+     async def _handle_non_streaming(
+diff --git a/python/sglang/srt/entrypoints/ollama/serving.py b/python/sglang/srt/entrypoints/ollama/serving.py
+index fb62ce6e..56235c96 100644
+--- a/python/sglang/srt/entrypoints/ollama/serving.py
++++ b/python/sglang/srt/entrypoints/ollama/serving.py
+@@ -5,12 +5,13 @@ This module provides handlers that convert Ollama API requests to SGLang's
+ internal format and return Ollama-compatible responses.
+ """
+ 
++import sys
+ import time
+ from datetime import datetime, timezone
+ from typing import AsyncIterator, Union
+ 
+ import orjson
+-from fastapi import Request
++from fastapi import HTTPException, Request
+ from fastapi.responses import StreamingResponse
+ 
+ from sglang.srt.entrypoints.ollama.protocol import (
+@@ -76,13 +77,23 @@ class OllamaServing:
+             {"role": msg.role, "content": msg.content} for msg in request.messages
+         ]
+ 
+-        # Apply chat template using tokenizer
+-        prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
+-            messages,
+-            tokenize=True,
+-            add_generation_prompt=True,
+-            return_dict=False,
+-        )
++        tok = self.tokenizer_manager.tokenizer
++        ergo_mod = sys.modules.get("sglang.srt.tokenizer.ergo_tokenizer")
++        if ergo_mod is not None and isinstance(tok, ergo_mod.ErgoTokenizer):
++            from sglang.srt.entrypoints.openai.serving_ergo import encode_messages
++
++            sargs = getattr(self.tokenizer_manager, "server_args", None)
++            defaults = getattr(sargs, "default_chat_template_kwargs", None) or {}
++            t = request.think
++            thinking = defaults.get("thinking", True) if t is None else bool(t)
++            try:
++                prompt_ids = encode_messages(messages, tokenizer=tok, thinking=thinking)
++            except ValueError as e:
++                raise HTTPException(status_code=400, detail=str(e)) from e
++        else:
++            prompt_ids = tok.apply_chat_template(
++                messages, tokenize=True, add_generation_prompt=True, return_dict=False
++            )
+ 
+         # Convert options to sampling params
+         sampling_params = self._convert_options_to_sampling_params(request.options)
+diff --git a/python/sglang/srt/entrypoints/openai/chat_encoding.py b/python/sglang/srt/entrypoints/openai/chat_encoding.py
+index 03381e52..014f4c61 100644
+--- a/python/sglang/srt/entrypoints/openai/chat_encoding.py
++++ b/python/sglang/srt/entrypoints/openai/chat_encoding.py
+@@ -46,6 +46,8 @@ def resolve_chat_encoding_spec(
+         return "dsv4"
+     if "KimiK3" in arch:
+         return "kimi_k3"
++    if "ErgoForCausalLM" in arch:
++        return "ergo"
+ 
+     # Inkling has no Jinja chat_template and uses a tiktoken base + a special-token
+     # overlay + negative MM placeholders, so it can't go through apply_chat_template;
+@@ -61,8 +63,8 @@ def resolve_chat_encoding_spec(
+ 
+ def spec_supports_inline_system(spec: Optional[str]) -> bool:
+     """Native encoders verified to render mid-conversation system messages in place."""
+-    # K3's tokenizer renders in Python, so there is no Jinja source to probe.
+-    return spec == "kimi_k3"
++    # K3's and Ergo's tokenizers render in Python, so there is no Jinja source to probe.
++    return spec in ("kimi_k3", "ergo")
+ 
+ 
+ def spec_owns_reasoning_history(spec: Optional[str]) -> bool:
+@@ -85,7 +87,13 @@ def spec_renders_prompt_ids(spec: Optional[str]) -> bool:
+     Token-first encoders leave the text prompt empty; the MM processor
+     expands their single placeholder ids rather than re-tokenizing text.
+     """
+-    return spec in ("inkling", "kimi_k3", "dsv41")
++    return spec in ("inkling", "kimi_k3", "dsv41", "ergo")
++
++
++def continues_final_assistant(
++    *, last_role: Optional[str], continue_final_message: bool
++) -> bool:
++    return continue_final_message and last_role == "assistant"
+ 
+ 
+ def encode_simple_chat(
+@@ -115,6 +123,13 @@ def encode_simple_chat(
+             {"messages": list(messages), "thinking": thinking_mode == "thinking"}
+         )
+ 
++    if spec == "ergo":
++        from sglang.srt.entrypoints.openai import serving_ergo
++
++        return serving_ergo.encode_messages(
++            messages, tokenizer=tokenizer, thinking=thinking_mode == "thinking"
++        )
++
+     if spec == "dsv32":
+         from sglang.srt.entrypoints.openai import encoding_dsv32
+ 
+diff --git a/python/sglang/srt/entrypoints/openai/chat_encoding_adapters.py b/python/sglang/srt/entrypoints/openai/chat_encoding_adapters.py
+index c807f048..5aaf0457 100644
+--- a/python/sglang/srt/entrypoints/openai/chat_encoding_adapters.py
++++ b/python/sglang/srt/entrypoints/openai/chat_encoding_adapters.py
+@@ -275,6 +275,7 @@ class NativeTextParser(Protocol):
+ ADAPTER_OUTPUT_PARSERS: dict[str, tuple[str, str]] = {
+     "dsv4": ("deepseek-v4", "deepseekv4"),
+     "dsv41": ("deepseek-v41", "deepseekv41"),
++    "ergo": ("ergo", "ergo"),
+ }
+ 
+ 
+@@ -375,7 +376,7 @@ class ChatEncodingAdapterContext(msgspec.Struct, frozen=True, kw_only=True):
+     """Everything a builder may read; a builder takes only what its encoding needs.
+ 
+     Consumers:
+-      tokenizer: prompt encoding (Inkling, DeepSeek-V4 / V4.1, Kimi-K3).
++      tokenizer: prompt encoding (Inkling, DeepSeek-V4 / V4.1, Kimi-K3, Ergo).
+       reasoning_parser, tool_call_parser, chat_hooks: adapter-owned output parsing.
+       hf_config: config-dependent encoding (DeepSeek V4.1 image_token_id, Kimi-K3.1
+         effort levels).
+@@ -446,6 +447,20 @@ def _build_deepseek_recipe(
+     )
+ 
+ 
++def _build_ergo(ctx: ChatEncodingAdapterContext) -> Optional[ChatEncodingAdapter]:
++    if ctx.tokenizer is None:
++        return None  # --skip-tokenizer-init: the server encodes no chat prompts.
++    from sglang.srt.entrypoints.openai.serving_ergo import ErgoChatEncodingAdapter
++
++    return ErgoChatEncodingAdapter(
++        tokenizer=ctx.tokenizer,
++        reasoning_parser=ctx.reasoning_parser,
++        tool_call_parser=ctx.tool_call_parser,
++        chat_hooks=ctx.chat_hooks,
++    )
++
++
++
+ _BUILDERS: dict[
+     str,
+     dict[
+@@ -457,6 +472,7 @@ _BUILDERS: dict[
+     "kimi_k3": {"builtin": _build_kimi_k3},
+     "dsv4": {"builtin": _build_deepseek_recipe},
+     "dsv41": {"builtin": _build_deepseek_recipe},
++    "ergo": {"builtin": _build_ergo},
+ }
+ 
+ 
+diff --git a/python/sglang/srt/entrypoints/openai/protocol.py b/python/sglang/srt/entrypoints/openai/protocol.py
+index 32acff93..adaa6c8c 100644
+--- a/python/sglang/srt/entrypoints/openai/protocol.py
++++ b/python/sglang/srt/entrypoints/openai/protocol.py
+@@ -1032,6 +1032,7 @@ class ChatCompletionRequest(PDRoutingFields):
+     # Indices of the messages the client sent a non-empty `tools` on, including
+     # user messages, whose model drops the field.
+     _message_tools_indices: List[int] = PrivateAttr(default_factory=list)
++    _joined_assistant_indices: frozenset[int] = PrivateAttr(default=frozenset())
+     parallel_tool_calls: bool = True
+     return_hidden_states: Union[bool, Literal["last"]] = False
+     return_routed_experts: bool = False
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index a92ca1c6..56fe554a 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -1853,6 +1853,10 @@ class OpenAIServingChat(OpenAIServingBase):
+                     request.tool_choice,
+                     parallel_tool_calls=request.parallel_tool_calls,
+                     thinking_mode=xgrammar_reasoning,
++                    allow_auto_structural_tag=(
++                        self.tokenizer_manager.config_value("grammar_backend")
++                        == "xgrammar"
++                    ),
+                 )
+                 if (
+                     tool_call_constraint is not None
+@@ -3664,6 +3668,15 @@ class OpenAIServingChat(OpenAIServingBase):
+         if not self.reasoning_parser:
+             return False
+ 
++        if (
++            self.chat_encoding_spec == "ergo"
++            and chat_encoding.continues_final_assistant(
++                last_role=request.messages[-1].role if request.messages else None,
++                continue_final_message=request.continue_final_message,
++            )
++        ):
++            return False
++
+         if self.reasoning_parser == "iquest_q1":
+             return IQuestQ1ReasoningDetector.thinking_enabled(
+                 request.chat_template_kwargs or {}
+diff --git a/python/sglang/srt/entrypoints/openai/serving_ergo.py b/python/sglang/srt/entrypoints/openai/serving_ergo.py
+new file mode 100644
+index 00000000..848acd1a
+--- /dev/null
++++ b/python/sglang/srt/entrypoints/openai/serving_ergo.py
+@@ -0,0 +1,546 @@
++from __future__ import annotations
++
++import json
++from collections.abc import Mapping, Sequence
++from http import HTTPStatus
++from typing import Any, Optional
++
++import msgspec
++from fastapi import HTTPException
++
++from sglang.srt.entrypoints.openai import chat_encoding_adapters as _cea
++from sglang.srt.entrypoints.openai.chat_encoding import continues_final_assistant
++from sglang.srt.entrypoints.openai.protocol import FunctionResponse, ToolCall
++from sglang.srt.function_call.core_types import ToolCallItem
++from sglang.srt.runtime_context import get_serving
++
++_TEXT_PARSING_ERROR = (
++    "Ergo reasoning and tool calls are framed by CONTROL token ids, not decoded text"
++)
++_COMPLETION_ONLY_ERROR = (
++    "Ergo tokenizer has no CONTROL pieces; serves /generate and /v1/completions only."
++)
++_JOINED = object()
++
++
++class ErgoChatEncodingAdapter:
++    collects_openai_media = renders_response_format = False
++    history_tool_call_arguments = "strict"
++    uncounted_prompt_tokens = 0
++    wire, native_encoder = _cea.OPENAI_CHAT_WIRE, None
++
++    def __init__(self, *, tokenizer, reasoning_parser, tool_call_parser, chat_hooks):
++        if (reasoning_parser, tool_call_parser) != _cea.ADAPTER_OUTPUT_PARSERS["ergo"]:
++            raise ValueError(
++                f"Ergo requires ergo parsers; got --reasoning-parser {reasoning_parser!r} "
++                f"and --tool-call-parser {tool_call_parser!r}. Leave both unset."
++            )
++        self._tokenizer, self._hooks = tokenizer, chat_hooks
++
++    output = property(lambda self: self)
++    validate_request = lambda s, _: (
++        None if s._tokenizer.control_protocol else _COMPLETION_ONLY_ERROR
++    )
++
++    @staticmethod
++    def joined_assistant_indices(msgs: Sequence[Mapping[str, Any]]) -> frozenset[int]:
++        joined, calls = set(), False
++        for i, m in enumerate(msgs):
++            if not isinstance(m, Mapping) or m.get("role") != "assistant":
++                calls = False
++                continue
++            p = msgs[i - 1] if i > 0 else None
++            if isinstance(p, Mapping) and p.get("role") == "assistant":
++                r = p.get("reasoning_content") and not p.get("content")
++                p_open = calls or (r and not p.get("tool_calls"))
++                if p_open or m.get("reasoning_content") or m.get("tool_calls"):
++                    joined.add(i)
++            calls = calls or bool(m.get("tool_calls"))
++        return frozenset(joined)
++
++    def encode_messages(self, *, messages, request, tools, thinking, image_data):
++        kw = {"tokenizer": self._tokenizer, "tools": tools, "thinking": thinking}
++        kw |= {"continue_final_message": request.continue_final_message}
++        kw["joined_indices"] = request._joined_assistant_indices
++        return encode_messages(messages, **kw)
++
++    def parse_chat_response(self, *, request, output_ids, finish_reason):
++        p, keep = self._new_chat_parser(request), request.no_stop_trim
++        d = p.finish(output_ids, finish_reason, keep_matched_stop=keep)
++        if not d.tool_calls:
++            return d.reasoning or None, d.content, None, finish_reason
++        if finish_reason["type"] == "stop":
++            finish_reason = {**finish_reason, "type": "tool_calls", "matched": None}
++        calls = self._chat_tool_calls(d.tool_calls, request)
++        return d.reasoning or None, d.content, calls, finish_reason
++
++    def stream_chat_chunks(self, **kw) -> list[str]:
++        content, idx, req = kw["content"], kw["index"], kw["request"]
++        meta, frt = content["meta_info"], kw["finish_reason_type"]
++        lp = kw["choice_logprobs"]
++        parser = kw["parser_dict"].setdefault(idx, self._new_chat_parser(req))
++        inc = get_serving().incremental_streaming_output
++        s_kw = {"output_ids": content["output_ids"], "finish_reason_type": frt}
++        s_kw |= {"num_consumed_tokens": parser.num_consumed_tokens, "incremental": inc}
++        s_kw["completion_tokens"] = meta["completion_tokens"]
++        ids = _cea.select_new_output_ids(**s_kw)
++        fr, k, p = meta["finish_reason"], req.no_stop_trim, parser
++        d = p.feed(ids) if frt is None else p.finish(ids, fr, keep_matched_stop=k)
++        if d.tool_calls:
++            kw["has_tool_calls"][idx] = True
++        chunks, items = [], d.segments or ((("", ""),) if lp is not None else ())
++        base = {"chunk_id": meta["id"], "created": kw["created"], "model": req.model}
++        base |= {"index": idx, "usage": kw["usage"]}
++        for k, v in items:
++            calls = self._chat_tool_calls((v,), req) if k == "tool_call" else []
++            r, c = (v if k == "reasoning" else ""), (v if k == "content" else "")
++            c_kw = {**base, "logprobs": lp, "reasoning": r, "content": c}
++            chunks.extend(_cea.token_output_sse_chunks(**c_kw, tool_calls=calls))
++            lp = None
++        return chunks
++
++    def _resp_parser(self, *, require_reasoning, **kw):
++        kw["starts_in_reasoning"] = require_reasoning
++        return ErgoOutputParser(self._tokenizer, **kw)
++
++    def parse_responses_segments(self, *, request, output_ids, finish_reason, **kw):
++        lp = kw.pop("output_logprobs", None)
++        p = self._resp_parser(track_spans=lp is not None, **kw)
++        d, out = p.finish(output_ids, finish_reason, keep_matched_stop=False), []
++        for (k, v), sp in zip(d.segments, p._spans):
++            ok = k == "content" and lp is not None
++            slp = [lp[i] for _, i in sp if i < len(lp)] if ok else None
++            out.append((k, _tool_item(v) if k == "tool_call" else v, slp))
++        return tuple(out)
++
++    def parse_responses_output(self, *, request, **kwargs):
++        segs = self.parse_responses_segments(request=request, **kwargs)
++        j = lambda k: "".join(v for t, v, _ in segs if t == k)
++        return j("reasoning"), j("content"), [v for k, v, _ in segs if k == "tool_call"]
++
++    def new_responses_stream(self, *, request, **kw) -> ErgoResponsesStream:
++        s = _request_stops(request)
++        return ErgoResponsesStream(self._resp_parser(stop=s, track_spans=False, **kw))
++
++    def _no_text(self, *_, **__):
++        raise HTTPException(HTTPStatus.BAD_REQUEST, _TEXT_PARSING_ERROR)
++
++    separate_reasoning_text = parse_function_call_text = _no_text
++
++    def _new_chat_parser(self, req: Any) -> ErgoOutputParser:
++        last = req.messages[-1].role if req.messages else None
++        cf = req.continue_final_message
++        cont = continues_final_assistant(last_role=last, continue_final_message=cf)
++        kw = {"starts_in_reasoning": self._hooks.thinking_requested(req) and not cont}
++        kw |= {"parse_tool_calls": self._hooks.tool_call_parsing_active(req)}
++        kw |= {"separate_reasoning": req.separate_reasoning, "track_spans": False}
++        kw |= {"stream_reasoning": req.stream_reasoning, "ignore_eos": req.ignore_eos}
++        kw["stop"] = _request_stops(req)
++        return ErgoOutputParser(self._tokenizer, **kw)
++
++    def _chat_tool_calls(self, calls, req: Any) -> list[ToolCall]:
++        h, tid = self._hooks.history_tool_calls_count(req), self._hooks.tool_call_id
++        out = []
++        for c in calls:
++            cid = tid(ToolCallItem(tool_index=c.index, name=c.name, parameters=""), h)
++            fn = FunctionResponse(name=c.name, arguments=c.arguments)
++            out.append(ToolCall(id=cid, index=c.index, function=fn))
++        return out
++
++
++class ErgoResponsesStream:
++    def __init__(self, parser: ErgoOutputParser):
++        self._parser, self._inc = parser, get_serving().incremental_streaming_output
++
++    def _step_delta(self, chunk: dict[str, Any], fr: Optional[dict[str, Any]]):
++        m, p = chunk["meta_info"], self._parser
++        kw = {"output_ids": chunk.get("output_ids") or [], "incremental": self._inc}
++        f = fr["type"] if fr else None
++        kw |= {"num_consumed_tokens": p.num_consumed_tokens, "finish_reason_type": f}
++        kw["completion_tokens"] = m["completion_tokens"]
++        ids = _cea.select_new_output_ids(**kw)
++        return p.feed(ids) if fr is None else p.finish(ids, fr, keep_matched_stop=False)
++
++    def step(self, chunk: dict[str, Any], fr: Optional[dict[str, Any]]):
++        d = self._step_delta(chunk, fr)
++        return d.reasoning, d.content, [_tool_item(c) for c in d.tool_calls]
++
++    def step_segments(self, chunk: dict[str, Any], fr: Optional[dict[str, Any]]):
++        segs = self._step_delta(chunk, fr).segments
++        return tuple((k, _tool_item(v) if k == "tool_call" else v) for k, v in segs)
++
++
++def _request_stops(req: Any) -> tuple[str, ...]:
++    s = getattr(req, "stop", None)
++    return tuple(x for x in ((s,) if isinstance(s, str) else (s or ())) if x)
++
++
++def _tool_item(c: ErgoToolCall) -> ToolCallItem:
++    return ToolCallItem(tool_index=c.index, name=c.name, parameters=c.arguments)
++
++
++DEFAULT_SYSTEM_PROMPT = (
++    "You are Ergo, a model built by Amazon. You are a helpful agent that is good "
++    "at everything. Do not present yourself as a real human being; act as a "
++    "helpful assistant."
++)
++_SPK_K = "system developer user assistant tool function".split()
++_SPK_V = "System System User Assistant CodeExecutor CodeExecutor".split()
++_SPEAKER_LABELS = dict(zip(_SPK_K, _SPK_V))
++
++
++def encode_messages(messages, *, tokenizer: Any, **kw) -> list[int]:
++    tools, thinking = kw.get("tools"), kw.get("thinking", True)
++    cont_f, joined_indices = (
++        kw.get("continue_final_message", False),
++        kw.get("joined_indices", ()),
++    )
++    if (p := tokenizer.control_protocol) is None:
++        raise ValueError(_COMPLETION_ONLY_ERROR)
++    msgs = [dict(m) for m in messages]
++    for i in joined_indices:
++        if 0 < i < len(msgs) and msgs[i]["role"] == "assistant" == msgs[i - 1]["role"]:
++            msgs[i][_JOINED] = True
++    ordered = _order_tool_results(msgs)
++    if not any(m["role"] in ("system", "developer") for m in messages):
++        ordered.insert(0, {"role": "system", "content": DEFAULT_SYSTEM_PROMPT})
++    cont = continues_final_assistant(
++        last_role=ordered[-1]["role"], continue_final_message=cont_f
++    )
++    out, pending_tools = [], list(tools or [])
++    for idx, msg in enumerate(ordered):
++        role, joined = msg["role"], bool(msg.get(_JOINED))
++        if role not in _SPEAKER_LABELS:
++            raise ValueError(f"Unsupported Ergo chat role: {role!r}")
++        if not joined:
++            pre = tokenizer.encode("\n") if out else ()
++            out += [*pre, *tokenizer.encode(_SPEAKER_LABELS[role]), p.open_id]
++        if role == "assistant":
++            out += _encode_assistant_body(msg, tokenizer, joined=joined)
++        else:
++            text = _content_to_text(msg.get("content"), role=role)
++            if role in ("system", "developer") and pending_tools:
++                # Concatenate before tokenizing so trailing "\n" merges as in training.
++                text, pending_tools = text + _format_tool_definitions(pending_tools), []
++            out += tokenizer.encode(text)
++        nxt = ordered[idx + 1] if idx + 1 < len(ordered) else None
++        if not (nxt and nxt.get(_JOINED)) and not (cont and nxt is None):
++            out.append(p.close_id)
++    if not cont:
++        out += [*tokenizer.encode("\nAssistant"), p.open_id, p.reasoning_open_id]
++        if not thinking:
++            out.append(p.reasoning_close_id)
++    return out
++
++
++def _order_tool_results(messages: list[dict]) -> list[dict]:
++    # CONTROL framing pairs results by position, so every run must cover all calls.
++    ordered, i = [], 0
++    while i < len(messages):
++        msg, i = messages[i], i + 1
++        if msg["role"] in ("tool", "function"):
++            raise ValueError("Ergo tool results must follow assistant tool calls")
++        ordered.append(msg)
++        if msg["role"] != "assistant":
++            continue
++        calls = list(msg.get("tool_calls") or ())
++        while i < len(messages) and messages[i].get(_JOINED):
++            ordered.append(messages[i])
++            calls.extend(messages[i].get("tool_calls") or ())
++            i += 1
++        if not calls:
++            continue
++        start = i
++        while i < len(messages) and messages[i]["role"] in ("tool", "function"):
++            i += 1
++        res = messages[start:i]
++        if not res and i == len(messages):
++            continue
++        if len(res) != len(calls):
++            m = f"Ergo tool-result run requires {len(calls)} results; got {len(res)}"
++            raise ValueError(m)
++        rids = [r.get("tool_call_id") for r in res]
++        if all(x is None for x in rids):
++            ordered.extend(res)
++            continue
++        if any(x is None for x in rids):
++            raise ValueError("Ergo tool-result run must provide/omit all tool_call_id")
++        cids = [c.get("id") for c in calls]
++        if None in cids or len(set(cids)) != len(cids):
++            raise ValueError("Ergo assistant tool calls must have unique ids")
++        if len(set(rids)) != len(rids) or set(rids) != set(cids):
++            raise ValueError(f"Ergo tool_call_id mismatch: {cids!r} vs {rids!r}")
++        by_id = dict(zip(rids, res))
++        ordered.extend(by_id[cid] for cid in cids)
++    return ordered
++
++
++def _encode_assistant_body(msg, tok: Any, *, joined: bool = False):
++    p = tok.control_protocol
++    r = _content_to_text(msg.get("reasoning_content"), role="assistant reasoning")
++    c = _content_to_text(msg.get("content"), role="assistant")
++    out = []
++    if r or not joined:
++        out = [p.reasoning_open_id, *tok.encode(r), p.reasoning_close_id]
++    out += tok.encode(c)
++    for call in msg.get("tool_calls") or []:
++        fn = call["function"]
++        args = fn.get("arguments") or {}
++        args = json.loads(args) if isinstance(args, str) else args
++        if not isinstance(args, dict):
++            raise ValueError("Ergo assistant tool call arguments must be a JSON object")
++        d = {"name": fn["name"], "arguments": args}
++        js = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
++        out += [p.function_open_id, *tok.encode(js), p.function_close_id]
++    return out
++
++
++def _content_to_text(content: Any, *, role: str) -> str:
++    if content is None or isinstance(content, str):
++        return content or ""
++    if not isinstance(content, list):
++        raise ValueError(f"Ergo {role} content must be a string or a list of parts")
++    out = []
++    for p in content:
++        if isinstance(p, str) or p.get("type") == "text":
++            out.append(p if isinstance(p, str) else p["text"])
++        else:
++            raise ValueError(f"Ergo {role} text parts only, got {p.get('type')!r}")
++    return "".join(out)
++
++
++def _format_tool_definitions(tools: Sequence[Mapping[str, Any]]) -> str:
++    js = json.dumps(
++        [_tool_definition(t) for t in tools], ensure_ascii=False, separators=(",", ":")
++    )
++    return f"\nThe tool definition is:\n\n```json\n{js}\n```"
++
++
++def _tool_definition(tool: Mapping[str, Any]) -> dict[str, Any]:
++    tool = tool.model_dump() if hasattr(tool, "model_dump") else tool
++    if not isinstance(tool, Mapping):
++        raise ValueError("Ergo tool definitions must be objects")
++    fn = tool.get("function") or {}
++    name, desc = fn.get("name"), fn.get("description") or ""
++    params = {} if fn.get("parameters") is None else fn["parameters"]
++    if not isinstance(params, dict):
++        raise ValueError(f"tool {name!r}: parameters must be a JSON object")
++    params = dict(params) if "type" in params else {"type": "object", **params}
++    if "properties" not in params:
++        items, at = list(params.items()), list(params).index("type") + 1
++        params = dict([*items[:at], ("properties", {}), *items[at:]])
++    return {
++        "type": "function",
++        "function": {"name": name, "description": desc, "parameters": params},
++    }
++
++
++# Preceding tokens kept so SentencePiece preserves word-boundary spaces.
++_DECODE_CONTEXT_TOKENS = 5
++
++
++class ErgoToolCall(msgspec.Struct, frozen=True):
++    index: int
++    name: str
++    arguments: str
++
++
++class ErgoOutputDelta(msgspec.Struct, frozen=True):
++    reasoning: str = ""
++    content: str = ""
++    tool_calls: tuple[ErgoToolCall, ...] = ()
++    segments: tuple[tuple[str, str | ErgoToolCall], ...] = ()
++
++
++class ErgoOutputParser:
++    def __init__(self, tokenizer, *, starts_in_reasoning, parse_tool_calls, **kw):
++        self._tok, p = tokenizer, tokenizer.control_protocol
++        self._p, end_ids = p, (p.close_id, tokenizer.eos_token_id)
++        self._end_ids = () if kw.get("ignore_eos", False) else end_ids
++        c = (p.open_id, p.reasoning_open_id, p.reasoning_close_id)
++        f = (p.function_open_id, p.function_close_id)
++        self._ctrl_ids = {*end_ids, *c, *f} | getattr(
++            tokenizer, "control_token_ids", frozenset()
++        )
++        self._parse_tools = parse_tool_calls
++        self._sep_reason = kw.get("separate_reasoning", True)
++        self._hold_r = not kw.get("stream_reasoning", True) and self._sep_reason
++        self._track_spans, self._r_buf = kw.get("track_spans", True), []
++        self._in_reasoning, self._payload_ids = starts_in_reasoning, None
++        self._n_calls, self._ended, self.num_consumed_tokens = 0, False, 0
++        self._pos, self._upos, self._ppos, self._spans = 0, [], [], []
++        self._ctx_ids, self._undecoded, self._pending = [], [], []
++        self._hold = max(0, max((len(s) for s in kw.get("stop", ())), default=0) - 1)
++
++    def feed(self, token_ids: Sequence[int], *, final: bool = False) -> ErgoOutputDelta:
++        if final:
++            return self.finish(token_ids)
++        self.num_consumed_tokens += len(token_ids)
++        self._spans = []
++        if self._ended:
++            return ErgoOutputDelta()
++        self._pending.extend(token_ids)
++        if not (ready := self._release_pending()):
++            return ErgoOutputDelta()
++        segs: list[tuple[str, str | ErgoToolCall]] = []
++        self._consume(ready, segs)
++        if self._ended:
++            self._finish(segs)
++        return _build_delta(segs)
++
++    def _decode_suffix(self, prefix: list[int], suffix: Sequence[int]) -> str:
++        ctx = prefix[-_DECODE_CONTEXT_TOKENS:]
++        a, b = self._tok.decode(ctx), self._tok.decode([*ctx, *suffix])
++        n = min(len(a), len(b))
++        return b[next((j for j in range(n) if a[j] != b[j]), n) :]
++
++    def finish(self, token_ids=(), finish_reason=None, *, keep_matched_stop=False):
++        self.num_consumed_tokens += len(token_ids)
++        self._spans = []
++        if self._ended:
++            return ErgoOutputDelta()
++        ids, self._pending = self._pending + list(token_ids), []
++        m = (finish_reason or {}).get("matched")
++        if isinstance(m, int) and not keep_matched_stop and ids and ids[-1] == m:
++            ids = ids[:-1] if m not in self._ctrl_ids else ids
++        is_str = isinstance(m, str) and bool(m) and bool(ids)
++        pre = self._ctx_ids + self._undecoded + (self._payload_ids or []) + ids[:-1]
++        tail = len(self._decode_suffix(pre, ids[-1:])) if is_str else 0
++        segs: list[tuple[str, str | ErgoToolCall]] = []
++        self._consume(ids, segs)
++        self._finish(segs)
++        if is_str and segs and segs[-1][0] in ("reasoning", "content"):
++            k, txt = segs[-1]
++            cut = txt.find(m, max(0, len(txt) - (tail + len(m) - 1)))
++            if cut != -1:
++                cut += len(m) if keep_matched_stop else 0
++                segs[-1:] = [(k, txt[:cut])] if cut else []
++                sp = self._spans[-1]
++                self._spans[-1:] = [[x for x in sp if x[0] < cut]] if cut else []
++        return _build_delta(segs)
++
++    def _release_pending(self) -> list[int]:
++        if not self._hold:
++            ready, self._pending = self._pending, []
++            return ready
++        b, p, dec = self._ctx_ids + self._undecoded, self._pending, self._decode_suffix
++        h = len(p)
++        while h > 0 and len(dec(b + p[:h], p[h:]).rstrip("\ufffd")) < self._hold:
++            h -= 1
++        self._pending = p[h:]
++        return p[:h]
++
++    def _add(self, segs: list, kind: str, text: str, pos: Sequence[int]) -> None:
++        if not text:
++            return
++        kind = "content" if kind == "reasoning" and not self._sep_reason else kind
++        if segs and segs[-1][0] == kind:
++            off = len(segs[-1][1])
++            segs[-1] = (kind, segs[-1][1] + text)
++            self._spans[-1].extend((off, i) for i in pos)
++        else:
++            segs.append((kind, text))
++            self._spans.append([(0, i) for i in pos])
++
++    def _consume(self, tids: Sequence[int], segs: list) -> None:
++        p = self._p
++        for tid in tids:
++            pos, self._pos = self._pos, self._pos + 1
++            if self._ended:
++                break
++            if tid in self._end_ids:
++                self._ended = True
++            elif self._in_reasoning:
++                if tid == p.reasoning_close_id:
++                    self._flush_r(segs)
++                    self._add(segs, "reasoning", *self._flush())
++                    self._in_reasoning = False
++                elif tid != p.reasoning_open_id:
++                    txt, tpos = self._dec(tid, pos)
++                    if self._hold_r and txt:
++                        self._r_buf.append(txt)
++                    elif not self._hold_r:
++                        self._add(segs, "reasoning", txt, tpos)
++            elif self._payload_ids is not None:
++                if tid != p.function_close_id:
++                    self._payload_ids.append(tid)
++                    self._ppos.append(pos)
++                else:
++                    pids, ppos = self._payload_ids, self._ppos
++                    self._payload_ids, self._ppos = None, []
++                    payload = self._tok.decode(pids)
++                    if (call := self._parse_call(payload)) is None:
++                        self._emit_raw(segs, pids, ppos, payload)
++                    else:
++                        segs.append(("tool_call", call))
++                        self._spans.append([])
++                        self._n_calls += 1
++            elif tid in (p.reasoning_open_id, p.function_open_id):
++                self._add(segs, "content", *self._flush())
++                if tid == p.reasoning_open_id:
++                    self._in_reasoning = True
++                else:
++                    self._payload_ids, self._ppos = [], []
++            elif tid != p.function_close_id:
++                self._add(segs, "content", *self._dec(tid, pos))
++
++    def _parse_call(self, payload: str) -> Optional[ErgoToolCall]:
++        try:
++            v = json.loads(payload) if self._parse_tools else None
++        except json.JSONDecodeError:
++            return None
++        name = v.get("name") if isinstance(v, dict) else None
++        args = v.get("arguments") if isinstance(v, dict) else None
++        if not (isinstance(name, str) and isinstance(args, dict)):
++            return None
++        return ErgoToolCall(self._n_calls, name, json.dumps(args, ensure_ascii=False))
++
++    def _emit_raw(self, segs: list, ids, ppos, text=None):
++        if not self._track_spans:
++            out = self._tok.decode(ids) if text is None else text
++            return self._add(segs, "content", out, ())
++        self._ctx_ids, self._undecoded, self._upos = [], [], []
++        for tid, pos in zip(ids, ppos):
++            self._add(segs, "content", *self._dec(tid, pos))
++        self._add(segs, "content", *self._flush())
++
++    def _flush_r(self, segs: list) -> None:
++        if self._r_buf:
++            self._add(segs, "reasoning", "".join(self._r_buf), ())
++            self._r_buf.clear()
++
++    def _finish(self, segs: list) -> None:
++        self._flush_r(segs)
++        self._add(
++            segs, "reasoning" if self._in_reasoning else "content", *self._flush()
++        )
++        if (pids := self._payload_ids) is not None:
++            ppos, self._payload_ids, self._ppos = self._ppos, None, []
++            self._emit_raw(segs, pids, ppos)
++        self._ended = True
++
++    def _dec(self, tid: int, pos: int) -> tuple[str, list[int]]:
++        self._undecoded.append(tid)
++        self._upos.append(pos)
++        out = self._decode_suffix(self._ctx_ids, self._undecoded)
++        # Hold incomplete multi-byte characters (U+FFFD) until the final byte arrives.
++        if out.endswith("\ufffd"):
++            return "", []
++        self._ctx_ids = (self._ctx_ids + self._undecoded)[-_DECODE_CONTEXT_TOKENS:]
++        ppos, self._undecoded, self._upos = self._upos, [], []
++        return out, ppos
++
++    def _flush(self) -> tuple[str, list[int]]:
++        out = (
++            self._decode_suffix(self._ctx_ids, self._undecoded)
++            if self._undecoded
++            else ""
++        )
++        ppos, self._ctx_ids, self._undecoded, self._upos = self._upos, [], [], []
++        return out, ppos
++
++
++def _build_delta(segs: list[tuple[str, str | ErgoToolCall]]) -> ErgoOutputDelta:
++    j = lambda k: "".join(v for t, v in segs if t == k)
++    calls = tuple(v for t, v in segs if t == "tool_call")
++    return ErgoOutputDelta(j("reasoning"), j("content"), calls, tuple(segs))
+diff --git a/python/sglang/srt/entrypoints/openai/serving_responses.py b/python/sglang/srt/entrypoints/openai/serving_responses.py
+index ab520af6..e154dc01 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_responses.py
++++ b/python/sglang/srt/entrypoints/openai/serving_responses.py
+@@ -763,10 +763,15 @@ class OpenAIServingResponses(OpenAIServingChat):
+             chat_template_kwargs=request.chat_template_kwargs,
+         )
+         chat_request._template_tools = self._response_tools_to_template_tools(request)
++        if fn := getattr(self._encoding_adapter, "joined_assistant_indices", None):
++            chat_request._joined_assistant_indices = fn(messages)
+ 
+         media_error = self._validate_media_content(chat_request)
+         if media_error:
+             raise _MediaInputValidationError(media_error)
++        if (ea := self._encoding_adapter) is not None:
++            if err := ea.validate_request(chat_request):
++                raise _MediaInputValidationError(err)
+ 
+         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
+         processed_messages = self._process_messages(
+@@ -1135,7 +1140,7 @@ class OpenAIServingResponses(OpenAIServingChat):
+         encoding_output = self._encoding_output()
+         if encoding_output is not None:
+             required_json = self._uses_required_tool_json(request, chat_tools)
+-            reasoning_content, content, calls = encoding_output.parse_responses_output(
++            parse_args = dict(
+                 request=request,
+                 require_reasoning=require_reasoning,
+                 output_ids=output_ids or [],
+@@ -1146,6 +1151,23 @@ class OpenAIServingResponses(OpenAIServingChat):
+                     and not required_json
+                 ),
+             )
++            seg_fn = getattr(encoding_output, "parse_responses_segments", None)
++            if not required_json and seg_fn is not None:
++                items = []
++                for kind, val, seg_lp in seg_fn(
++                    **parse_args, output_logprobs=output_logprobs
++                ):
++                    if kind == "tool_call":
++                        for it in items:
++                            if isinstance(it, ResponseOutputMessage):
++                                it.phase = "commentary"
++                    r = val if kind == "reasoning" else None
++                    c = val if kind == "content" else None
++                    cs = [val] if kind == "tool_call" else []
++                    items.extend(self._output_items(request, r, c, cs, set(), seg_lp))
++                return items
++            out_fn = encoding_output.parse_responses_output
++            reasoning_content, content, calls = out_fn(**parse_args)
+             if required_json and content:
+                 content, calls = self._parse_required_tool_json(content)
+             incomplete_calls = set()
+@@ -1748,7 +1770,8 @@ class OpenAIServingResponses(OpenAIServingChat):
+         # One Responses-API assistant turn maps to multiple input items
+         # (message + function_call(s)); collapse them into one chat message
+         # so chat templates render a single assistant block per turn.
+-        messages = self._merge_consecutive_assistant_messages(messages)
++        if getattr(self, "chat_encoding_spec", None) != "ergo":
++            messages = self._merge_consecutive_assistant_messages(messages)
+ 
+         # Preserve the history prefix when a later instruction is appended.
+         if self.supports_inline_system:
+@@ -2622,6 +2645,22 @@ class OpenAIServingResponses(OpenAIServingChat):
+             state["done"] = True
+             return events
+ 
++        is_arr = isinstance(tool_parser, JsonArrayParser)
++        step_segments = None if is_arr else getattr(token_stream, "step_segments", None)
++        seg: Any = None
++
++        async def _iter_segments(src):
++            nonlocal seg
++            async for raw in src:
++                c = raw if isinstance(raw, dict) else getattr(raw, "last_output", None)
++                if not isinstance(c, dict):
++                    continue
++                fr = (c.get("meta_info") or {}).get("finish_reason") or finish_reason
++                for i, seg in enumerate(step_segments(c, fr) or (None,)):
++                    yield c if i == 0 else {}
++
++        if step_segments is not None:
++            result_generator = _iter_segments(result_generator)
+         try:
+             async for ctx in result_generator:
+                 if isinstance(ctx, dict):
+@@ -2641,7 +2680,15 @@ class OpenAIServingResponses(OpenAIServingChat):
+                 finish_reason = meta.get("finish_reason") or finish_reason
+ 
+                 token_calls: list[ToolCallItem] = []
+-                if token_stream is not None:
++                if step_segments is not None:
++                    if seg is None:
++                        continue
++                    kind, val = seg
++                    reasoning_chunk = val if kind == "reasoning" else None
++                    delta = val if kind == "content" else ""
++                    token_calls = [val] if kind == "tool_call" else []
++                    flush = False
++                elif token_stream is not None:
+                     reasoning_chunk, delta, token_calls = token_stream.step(
+                         chunk, finish_reason
+                     )
+@@ -2691,10 +2738,13 @@ class OpenAIServingResponses(OpenAIServingChat):
+                         reasoning_chunk = None
+ 
+                 if reasoning_chunk:
+-                    if message_state["open"]:
+-                        for ev in _close_message_item():
+-                            yield ev
+                     if not reasoning_state["open"]:
++                        if message_state["open"]:
++                            for ev in _close_message_item():
++                                yield ev
++                        for tool_index in list(tool_call_states):
++                            for ev in _close_tool_call_state(tool_index):
++                                yield ev
+                         item_id = _open_reasoning_item()
+                         yield _send_event(
+                             openai_responses_types.ResponseOutputItemAddedEvent(
+diff --git a/python/sglang/srt/function_call/ergo_detector.py b/python/sglang/srt/function_call/ergo_detector.py
+new file mode 100644
+index 00000000..76d57f02
+--- /dev/null
++++ b/python/sglang/srt/function_call/ergo_detector.py
+@@ -0,0 +1,67 @@
++from __future__ import annotations
++
++import json
++from typing import TYPE_CHECKING
++
++from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
++from sglang.srt.function_call.base_format_detector import BaseFormatDetector
++
++if TYPE_CHECKING:
++    from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
++
++_TEXT_PARSING_ERROR = "Ergo tool calls are parsed from token ids, not from text"
++
++
++class ErgoDetector(BaseFormatDetector):
++    def __init__(self, tokenizer: ErgoTokenizer):
++        super().__init__()
++        self._protocol = p = getattr(tokenizer, "control_protocol", None)
++        if p is None:
++            raise ValueError("Ergo tokenizer has no CONTROL pieces; completion only.")
++        eos = tokenizer.eos_token_id
++        allowed = {p.reasoning_open_id, p.function_open_id, p.close_id, eos}
++        self._text_excluded_ids = sorted(set(tokenizer.all_special_ids) - allowed)
++
++    def _no_text(self, *_, **__):
++        raise NotImplementedError(_TEXT_PARSING_ERROR)
++
++    has_tool_call = detect_and_parse = structure_info = _no_text
++
++    def get_auto_tool_call_structural_tag(
++        self, tools=None, thinking_mode=False, parallel_tool_calls=True
++    ):
++        return self.get_structural_tag(tools, "auto", False, parallel_tool_calls)
++
++    def get_structural_tag(
++        self,
++        tools=None,
++        tool_choice="auto",
++        thinking_mode=False,
++        parallel_tool_calls=True,
++    ):
++        # lazy: xgrammar is an optional constrained-decoding dependency.
++        from xgrammar import structural_tag as st
++
++        sel = tool_choice.function.name if isinstance(tool_choice, ToolChoice) else None
++        tags = [
++            self._call_tag(st, t) for t in tools or [] if sel in (None, t.function.name)
++        ]
++        if not tags:
++            return None
++        kw = {"trigger_tokens": [self._protocol.function_open_id], "tags": tags}
++        kw |= {"exclude_tokens": self._text_excluded_ids}
++        kw |= {"at_least_one": tool_choice != "auto"}
++        kw["stop_after_first"] = not parallel_tool_calls
++        return st.StructuralTag(format=st.TokenTriggeredTagsFormat(**kw))
++
++    def _call_tag(self, st, tool: Tool):
++        fn, p = tool.function, self._protocol
++        schema = fn.parameters if fn.strict and fn.parameters else {"type": "object"}
++        pre = '{"name":' + json.dumps(fn.name, ensure_ascii=False) + ',"arguments":'
++        js = st.JSONSchemaFormat(
++            json_schema=schema, any_order=True, max_whitespace_cnt=4
++        )
++        elems = [st.ConstStringFormat(value=pre), js, st.ConstStringFormat(value="}")]
++        b = st.TokenFormat(token=p.function_open_id)
++        e = st.TokenFormat(token=p.function_close_id)
++        return st.TagFormat(begin=b, content=st.SequenceFormat(elements=elems), end=e)
+diff --git a/python/sglang/srt/function_call/function_call_parser.py b/python/sglang/srt/function_call/function_call_parser.py
+index 7b1aaebd..b95f1ad9 100644
+--- a/python/sglang/srt/function_call/function_call_parser.py
++++ b/python/sglang/srt/function_call/function_call_parser.py
+@@ -23,6 +23,7 @@ from sglang.srt.function_call.deepseekv31_detector import DeepSeekV31Detector
+ from sglang.srt.function_call.deepseekv32_detector import DeepSeekV32Detector
+ from sglang.srt.function_call.deepseekv41_detector import DeepSeekV41Detector
+ from sglang.srt.function_call.dots_detector import DotsToolDetector
++from sglang.srt.function_call.ergo_detector import ErgoDetector
+ from sglang.srt.function_call.ernie55_detector import Ernie5_5Detector
+ from sglang.srt.function_call.gemma4_detector import Gemma4Detector
+ from sglang.srt.function_call.gigachat3_detector import GigaChat3Detector
+@@ -95,6 +96,7 @@ class FunctionCallParser:
+         "glm": Glm4MoeDetector,
+         "glm47": Glm47MoeDetector,
+         "flint": Glm47MoeDetector,
++        "ergo": ErgoDetector,
+         "gpt-oss": GptOssDetector,
+         "granite_toolcall_parser": GraniteToolCallDetector,
+         "k2_horizon": K2V3Detector,
+@@ -349,6 +351,7 @@ class FunctionCallParser:
+         tool_choice: Union[ToolChoice, Literal["auto", "required"]],
+         parallel_tool_calls: bool = True,
+         thinking_mode: bool = False,
++        allow_auto_structural_tag: bool = True,
+     ) -> Optional[ToolCallConstraint]:
+         """
+         Returns the appropriate structure constraint for tool calls based on the tool_choice.
+@@ -408,7 +411,11 @@ class FunctionCallParser:
+                     ),
+                 )
+             # Highest priority: model-native structural_tag when available.
+-            if tool_choice == "auto" and not should_constrain_auto:
++            if (
++                allow_auto_structural_tag
++                and tool_choice == "auto"
++                and not should_constrain_auto
++            ):
+                 structural_tag = self.detector.get_auto_tool_call_structural_tag(
+                     tools=self.tools,
+                     thinking_mode=thinking_mode,
+diff --git a/python/sglang/srt/function_call/parser_names.py b/python/sglang/srt/function_call/parser_names.py
+index 2a264e7a..b88f5049 100644
+--- a/python/sglang/srt/function_call/parser_names.py
++++ b/python/sglang/srt/function_call/parser_names.py
+@@ -17,6 +17,7 @@ TOOL_CALL_PARSER_NAMES = [
+     "deepseekv4",
+     "deepseekv41",
+     "dots",
++    "ergo",
+     "ernie55",
+     "glm",
+     "glm47",
+diff --git a/python/sglang/srt/hf_transformers/common.py b/python/sglang/srt/hf_transformers/common.py
+index 9e79915a..d8625395 100644
+--- a/python/sglang/srt/hf_transformers/common.py
++++ b/python/sglang/srt/hf_transformers/common.py
+@@ -37,6 +37,7 @@ from sglang.srt.configs.all_configs import (
+     Dots3Config,
+     DotsOCRConfig,
+     DotsVLMConfig,
++    ErgoConfig,
+     Ernie5_5_MoeConfig,
+     ExaoneConfig,
+     FalconH1Config,
+@@ -174,6 +175,7 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
+         IQuestQ1Config,
+         IQuestQ1MTPConfig,
+         FlintConfig,
++        ErgoConfig,
+         InternS2MobiusConfig,
+         InternS2MobiusTextConfig,
+         JetNemotronConfig,
+diff --git a/python/sglang/srt/hf_transformers/tokenizer.py b/python/sglang/srt/hf_transformers/tokenizer.py
+index 352289db..90518df5 100644
+--- a/python/sglang/srt/hf_transformers/tokenizer.py
++++ b/python/sglang/srt/hf_transformers/tokenizer.py
+@@ -25,6 +25,7 @@ from transformers import (
+     PreTrainedTokenizer,
+     PreTrainedTokenizerFast,
+ )
++from transformers.utils import cached_file
+ 
+ from sglang.srt.connector import create_remote_connector
+ from sglang.srt.utils import is_remote_url, logger
+@@ -520,6 +521,39 @@ def _load_fastokens_over_repaired_backend(tokenizer_name, *args, **kwargs):
+     return _shim_fastokens_backend(tokenizer)
+ 
+ 
++_ERGO_CLASSES = (_TOKENIZERS_BACKEND, "PreTrainedTokenizerFast", "SentencePieceBackend")
++_HUB_KEYS = (
++    "cache_dir force_download local_files_only proxies repo_type "
++    "resume_download revision subfolder token user_agent"
++).split()
++
++
++def _is_ergo_tokenizer(tokenizer_name, kwargs: dict, tokenizer=None) -> bool:
++    if tokenizer is not None and not kwargs.get("trust_remote_code"):
++        if type(tokenizer).__name__ not in (*_ERGO_CLASSES, "ErgoTokenizer"):
++            return False
++    try:
++        p = Path(tokenizer_name)
++        if p.is_dir():
++            cfg = p / (kwargs.get("subfolder") or "") / "tokenizer_config.json"
++        else:
++            kw = {k: kwargs[k] for k in _HUB_KEYS if k in kwargs}
++            kw |= {"local_files_only": True, "force_download": False}
++            cfg = cached_file(tokenizer_name, "tokenizer_config.json", **kw)
++        data = json.loads(Path(cfg).read_text()) if cfg else None
++        return isinstance(data, dict) and data.get("tokenizer_class") == "ErgoTokenizer"
++    except Exception as e:
++        logger.debug("Ergo tokenizer check skipped for %s: %s", tokenizer_name, e)
++        return False
++
++
++def _load_ergo_tokenizer(tokenizer_name, kwargs: dict):
++    from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
++
++    kw = {k: kwargs[k] for k in _HUB_KEYS if k in kwargs}
++    return ErgoTokenizer.from_pretrained(tokenizer_name, **kw)
++
++
+ def get_tokenizer(
+     tokenizer_name: str,
+     *args,
+@@ -595,7 +629,9 @@ def get_tokenizer(
+             # With fastokens, the patched TokenizersBackend.from_pretrained already
+             # returned a tokenizer whose backend is a fastokens shim. Re-resolving via
+             # the declared class (e.g. Qwen2Tokenizer) would discard that work.
+-            if (
++            if _is_ergo_tokenizer(tokenizer_name, common_kwargs, tokenizer):
++                tokenizer = None
++            elif (
+                 type(tokenizer).__name__ == _TOKENIZERS_BACKEND
+                 and tokenizer_backend != "fastokens"
+             ):
+@@ -603,8 +639,11 @@ def get_tokenizer(
+                     tokenizer_name, *args, **common_kwargs
+                 )
+ 
+-        return _apply_post_load_fixes(tokenizer, tokenizer_name, tokenizer_revision)
++        if tokenizer is not None:
++            return _apply_post_load_fixes(tokenizer, tokenizer_name, tokenizer_revision)
+     except Exception as e:
++        if _is_ergo_tokenizer(tokenizer_name, kwargs):
++            return _load_ergo_tokenizer(tokenizer_name, kwargs)
+         if tokenizer_backend == "fastokens":
+             tokenizer = _load_fastokens_over_repaired_backend(
+                 tokenizer_name,
+@@ -624,6 +663,8 @@ def get_tokenizer(
+             ) from e
+         raise
+ 
++    return _load_ergo_tokenizer(tokenizer_name, kwargs)
++
+ 
+ # ---------------------------------------------------------------------------
+ # Exported helpers (used by processor.py, etc.)
+diff --git a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+index 46c40cdc..d5f02224 100644
+--- a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
++++ b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+@@ -322,6 +322,11 @@ def _validate_deepep_v2_quant_method(quant_method) -> None:
+     if isinstance(quant_method, UnquantizedFusedMoEMethod):
+         return
+ 
++    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
++
++    if isinstance(quant_method, Mxfp4MoEMethod) and quant_method.use_deep_gemm:
++        return
++
+     config = (
+         quant_method.quant_config if isinstance(quant_method, Fp8MoEMethod) else None
+     )
+@@ -341,8 +346,8 @@ def _validate_deepep_v2_quant_method(quant_method) -> None:
+     if reason is not None:
+         raise ValueError(
+             "--moe-a2a-backend deepep_v2 requires 128x128 blockwise FP8 or 1x32 MXFP8 "
+-            "experts with dynamic activation scaling or unquantized BF16 "
+-            f"experts, but this layer {reason}. Use a compatible checkpoint or "
++            "experts with dynamic activation scaling, MXFP4 experts on the DeepGEMM "
++            f"runner, or unquantized BF16 experts, but this layer {reason}. Use a compatible checkpoint or "
+             "--moe-a2a-backend deepep."
+         )
+ 
+diff --git a/python/sglang/srt/layers/moe/moe_runner/deep_gemm.py b/python/sglang/srt/layers/moe/moe_runner/deep_gemm.py
+index fe79d5cb..dbd797ef 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/deep_gemm.py
++++ b/python/sglang/srt/layers/moe/moe_runner/deep_gemm.py
+@@ -10,6 +10,7 @@ import triton
+ import triton.language as tl
+ 
+ from sglang.kernels.arch import current_arch
++from sglang.kernels.ops.activation.activation import relu2
+ from sglang.kernels.ops.activation.silu_and_mul_clamp import silu_and_mul_clamp
+ from sglang.kernels.ops.moe.dsv4 import silu_and_mul_masked_post_quant
+ from sglang.kernels.ops.moe.triton_pad_expert_counts import pad_expert_counts
+@@ -151,7 +152,8 @@ def _estimate_masked_standard_layout_peak_bytes(
+     gateup_row_bytes = gateup_size * torch.bfloat16.itemsize
+     down_output_row_bytes = quant_info.w2_weight.shape[1] * torch.bfloat16.itemsize
+     input_row_bytes = hidden_size * activation_dtype.itemsize
+-    down_input_row_bytes = gateup_size // 2 * activation_dtype.itemsize
++    down_input_size = gateup_size // 2 if runner_config.is_gated else gateup_size
++    down_input_row_bytes = down_input_size * activation_dtype.itemsize
+ 
+     if activation_dtype == torch.bfloat16:
+         input_scale_row_bytes = 0
+@@ -163,7 +165,7 @@ def _estimate_masked_standard_layout_peak_bytes(
+             torch.uint8.itemsize if packed_scales else torch.float32.itemsize
+         )
+         input_scale_row_bytes = ceil_div(hidden_size, block_k) * scale_item_bytes
+-        down_scale_row_bytes = ceil_div(gateup_size // 2, block_k) * scale_item_bytes
++        down_scale_row_bytes = ceil_div(down_input_size, block_k) * scale_item_bytes
+ 
+     # Graph capture skips dispose_tensor, so the runner input remains live
+     # through activation and the down GEMM. Use the same bound during warmup
+@@ -364,8 +366,10 @@ class DeepGemmRunnerCore(MoeRunnerCore):
+             )
+         # SiTU (Kimi K3) is applied outside the GEMMs in python, so it only
+         # needs the masked-gemm activation site to branch (see _run_masked_gemm).
+-        assert self.config.activation in ("silu", "situ")
+-        assert self.config.is_gated
++        if self.config.is_gated:
++            assert self.config.activation in ("silu", "situ")
++        else:
++            assert self.config.activation == "relu2"
+         self.swiglu_limit = self.config.swiglu_limit
+         # SM120's contiguous GEMM only consumes standard-layout activations, so
+         # it opts out of swizzle regardless of the a2a backend.
+@@ -485,7 +489,17 @@ class DeepGemmRunnerCore(MoeRunnerCore):
+         dispose_tensor(hidden_states)
+         dispose_tensor(hidden_states_scale)
+ 
+-        if self.config.activation == "situ":
++        if not self.config.is_gated:
++            from sglang.kernels.ops.quantization import fp8_kernel as _fk
++
++            relu2(gateup_output, gateup_output, fast_math=False)
++            u = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
++            kw = dict(column_major_scales=u, scale_tma_aligned=u, scale_ue8m0=u)
++            down_input_fp8, down_input_scale = _fk.sglang_per_token_group_quant_fp8(
++                gateup_output, scale_block_size, **kw
++            )
++            del gateup_output
++        elif self.config.activation == "situ":
+             situ_beta = self.config.gemm1_alpha
+             situ_linear_beta = self.config.gemm1_clamp_limit
+             assert situ_beta is not None and situ_linear_beta is not None
+@@ -694,8 +708,10 @@ class DeepGemmRunnerCore(MoeRunnerCore):
+ 
+         dispose_tensor(hidden_states)
+ 
+-        # Act: (M, N) -> (M, N/2)
+-        if not _is_musa:
++        # Act: (M, N) -> (M, N/2), or in place for non-gated experts.
++        if not self.config.is_gated:
++            down_input = relu2(gateup_output, gateup_output, fast_math=False)
++        elif not _is_musa:
+             down_input = torch.empty(
+                 (
+                     all_tokens,
+@@ -825,7 +841,15 @@ class DeepGemmRunnerCore(MoeRunnerCore):
+             swiglu_limit_arg = self.swiglu_limit
+ 
+         # Act.
+-        if self.config.activation == "situ":
++        if not self.config.is_gated:
++            from sglang.kernels.ops.moe.ep_moe_kernels import relu2_masked_post_quant
++
++            tma = deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
++            u = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
++            kw = dict(masked_m=masked_m, group_size=scale_block_size)
++            kw |= dict(scale_tma_aligned=tma, scale_ue8m0=u)
++            down_input, down_input_scale = relu2_masked_post_quant(gateup_output, **kw)
++        elif self.config.activation == "situ":
+             scale_block_size = 128
+             down_input, down_input_scale = _varlen_deep_gemm_situ_mul_quant(
+                 gateup_output,
+@@ -964,18 +988,18 @@ class DeepGemmRunnerCore(MoeRunnerCore):
+         )
+         dispose_tensor(hidden_states)
+ 
+-        down_input = torch.empty(
+-            (
+-                gateup_output.shape[0],
+-                gateup_output.shape[1],
+-                gateup_output.shape[2] // 2,
+-            ),
+-            device=hidden_states_device,
+-            dtype=torch.bfloat16,
+-        )
+-
+         # Act
+-        silu_and_mul_masked_fwd(gateup_output, down_input, masked_m)
++        if self.config.is_gated:
++            down_input = torch.empty(
++                (num_groups, m, n // 2),
++                device=hidden_states_device,
++                dtype=torch.bfloat16,
++            )
++            silu_and_mul_masked_fwd(gateup_output, down_input, masked_m)
++        else:
++            from sglang.kernels.ops.moe.ep_moe_kernels import relu2_masked_fwd_
++
++            down_input = relu2_masked_fwd_(gateup_output, masked_m)
+         del gateup_output
+ 
+         # GroupGemm-1
+@@ -1293,6 +1317,15 @@ def post_permute_deep_gemm_to_standard(
+ 
+     src2dst = running_state["src2dst"]
+ 
++    if runner_config.no_combine:
++        # Unweighted [tokens, top_k, hidden] routes; remote (-1) slots stay 0.
++        rows = runner_output.hidden_states.view(-1, hidden_states_shape[1])
++        route_out = rows[src2dst.view(-1).clamp_min(0).to(torch.int64)].view(
++            *topk_ids.shape, hidden_states_shape[1]
++        )
++        route_out.masked_fill_((topk_ids < 0).unsqueeze(-1), 0)
++        return StandardCombineInput(hidden_states=route_out)
++
+     with use_symmetric_memory(
+         get_parallel().tp_group, disabled=not is_allocation_symmetric()
+     ):
+@@ -1767,7 +1800,7 @@ def pre_permute_deepep_v2_to_deep_gemm(
+             "activation scales or BF16 dispatch output, but the dispatch "
+             f"output carried {hidden_states.dtype} without scales."
+         )
+-    assert runner_config.activation == "silu"
++    assert runner_config.activation in ("silu", "relu2")
+ 
+     if is_expanded:
+         if psum_num_recv_tokens_per_expert is None:
+diff --git a/python/sglang/srt/layers/moe/moe_runner/deep_gemm_sm120.py b/python/sglang/srt/layers/moe/moe_runner/deep_gemm_sm120.py
+index 860db125..81f28648 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/deep_gemm_sm120.py
++++ b/python/sglang/srt/layers/moe/moe_runner/deep_gemm_sm120.py
+@@ -61,6 +61,7 @@ def _eligible(hidden_states, quant_info, runner_config) -> bool:
+         # Under EP the standard dispatcher maps non-local experts to -1,
+         # which the contiguous path does not handle; keep the masked path.
+         and runner_config.num_local_experts == runner_config.num_experts
++        and not runner_config.no_combine
+     )
+ 
+ 
+diff --git a/python/sglang/srt/layers/quantization/fp8.py b/python/sglang/srt/layers/quantization/fp8.py
+index fa5e94d4..fec7dfbf 100644
+--- a/python/sglang/srt/layers/quantization/fp8.py
++++ b/python/sglang/srt/layers/quantization/fp8.py
+@@ -77,9 +77,11 @@ from sglang.srt.layers.quantization.fp8_utils import (
+     normalize_e4m3fn_to_e4m3fnuz,
+     pack_mxfp8_weight_scale_for_deepgemm,
+     prepare_xpu_block_scale_for_scaled_mm,
++    repack_deepgemm_ue8m0_scale,
+     requant_block_scale_ue8m0_for_deepgemm,
+     resolve_block_fp8_mxfp8_backend,
+     resolve_mxfp8_dense_gemm_backend,
++    stage_deepgemm_ue8m0_scale,
+     unshuffle_aiter_fp8_weight,
+     use_aiter_bpreshuffle_gemm,
+ )
+@@ -2658,6 +2660,20 @@ class Fp8MoEMethod(FusedMoEMethodBase):
+         layer.w13_input_scale = None
+         layer.w2_input_scale = None
+ 
++    def _stages_deepgemm_scales(self) -> bool:
++        a2a = get_moe_a2a_backend()
++        mega = a2a.is_megamoe() or a2a.is_flashinfer_megamoe()
++        dg = get_moe_runner_backend().is_deep_gemm()
++        return bool(self.use_mxfp8 and not (_is_hip or _is_xpu or mega) and dg)
++
++    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
++        if not self._stages_deepgemm_scales():
++            return
++        for p in ("w13", "w2"):
++            w = getattr(layer, f"{p}_weight")
++            sh = (*w.shape[:2], w.shape[2] // 32)
++            stage_deepgemm_ue8m0_scale(layer, f"{p}_weight_scale_inv", sh)
++
+     def _process_mxfp8_moe_weights(self, layer: Module, quantize: bool = True) -> None:
+ 
+         if not (
+@@ -2866,11 +2882,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
+             elif get_moe_runner_backend().is_deep_gemm():
+                 w13_q = layer.w13_weight.data
+                 w2_q = layer.w2_weight.data
+-                w13_s = _convert_ue8m0_scales_for_deepgemm(
+-                    layer.w13_weight_scale_inv.data, layer.w13_weight.data.shape
++                cv = _convert_ue8m0_scales_for_deepgemm
++                w13_s = repack_deepgemm_ue8m0_scale(
++                    layer, "w13_weight_scale_inv", lambda s: cv(s, w13_q.shape)
+                 )
+-                w2_s = _convert_ue8m0_scales_for_deepgemm(
+-                    layer.w2_weight_scale_inv.data, layer.w2_weight.data.shape
++                w2_s = repack_deepgemm_ue8m0_scale(
++                    layer, "w2_weight_scale_inv", lambda s: cv(s, w2_q.shape)
+                 )
+             else:
+                 raise _unsupported_runner_backend()
+@@ -2878,6 +2895,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
+         # Keep parameter objects to preserve weight_loader attrs for hot reload.
+         # Prefer in-place copy; rebind only when shape/dtype changes (online quantize).
+         def _copy_or_rebind(param: Parameter, new_value: torch.Tensor) -> None:
++            if param.data is new_value:
++                return
+             if (
+                 param.data.shape == new_value.shape
+                 and param.data.dtype == new_value.dtype
+diff --git a/python/sglang/srt/layers/quantization/fp8_utils.py b/python/sglang/srt/layers/quantization/fp8_utils.py
+index d9bfbb43..a9ee9431 100755
+--- a/python/sglang/srt/layers/quantization/fp8_utils.py
++++ b/python/sglang/srt/layers/quantization/fp8_utils.py
+@@ -2798,6 +2798,58 @@ def _get_mn_major_tma_aligned_packed_ue8m0_tensor_torch_impl(
+     return aligned_x.squeeze(0) if remove_dim else aligned_x
+ 
+ 
++def unpack_deepgemm_ue8m0_scale(packed: torch.Tensor, k_groups: int) -> torch.Tensor:
++    flat = packed.reshape(-1).contiguous()
++    if packed.dtype == torch.int32:
++        raw = flat.view(torch.uint8).view(*packed.shape[:-1], packed.shape[-1] * 4)
++        return raw[..., :k_groups].clone()
++    if packed.dtype == torch.float32:
++        raw = flat.view(torch.int32).view(packed.shape)
++        return (raw >> 23).to(torch.uint8)[..., :k_groups].clone()
++    raise ValueError(f"Unsupported DeepGEMM UE8M0 scale dtype: {packed.dtype}")
++
++
++def stage_deepgemm_ue8m0_scale(layer, scale_name, orig_shape):
++    scale, attr = getattr(layer, scale_name), f"_packed_{scale_name}_buf"
++    if scale.data.dtype != torch.uint8 or tuple(scale.data.shape) != orig_shape:
++        if (packed := getattr(layer, attr, None)) is None:
++            packed = scale.data
++            setattr(layer, attr, packed)
++        scale.data = unpack_deepgemm_ue8m0_scale(packed, orig_shape[-1])
++
++
++def revert_deepgemm_ue8m0_scales(layer) -> None:
++    for p in ("w13", "w2"):
++        for suf in ("scale", "scale_inv"):
++            sn = f"{p}_weight_{suf}"
++            if (packed := getattr(layer, f"_packed_{sn}_buf", None)) is not None:
++                getattr(layer, sn).data = packed
++                setattr(layer, f"_packed_{sn}_buf", None)
++                w = getattr(layer, f"{p}_weight", None) if suf == "scale" else None
++                if w is not None and w.data.dtype == torch.uint8:
++                    w.data = w.data.view(torch.int8)
++
++
++def repack_deepgemm_ue8m0_scale(layer, scale_name: str, transform_fn) -> torch.Tensor:
++    scale, attr = getattr(layer, scale_name), f"_packed_{scale_name}_buf"
++    packed = getattr(layer, attr, None)
++    if scale.data.dtype != torch.uint8:
++        res = scale.data
++    elif packed is not None and torch.equal(
++        scale.data, unpack_deepgemm_ue8m0_scale(packed, scale.data.shape[-1])
++    ):
++        res = packed
++    else:
++        t = transform_fn(scale.data)
++        p, meta = packed, (t.shape, t.dtype, t.device)
++        same = p is not None and (p.shape, p.dtype, p.device) == meta
++        res = p.copy_(t) if same else t
++    scale.data = res
++    if packed is not None:
++        setattr(layer, attr, None)
++    return res
++
++
+ def inverse_transform_scale_ue8m0(sf_packed, mn):
+     sf_fp32 = _inverse_transform_scale_ue8m0_impl(sf_packed)
+     # Can call consistency check every time since this is only called on startup
+diff --git a/python/sglang/srt/layers/quantization/mxfp4.py b/python/sglang/srt/layers/quantization/mxfp4.py
+index c89dee77..e72c1823 100644
+--- a/python/sglang/srt/layers/quantization/mxfp4.py
++++ b/python/sglang/srt/layers/quantization/mxfp4.py
+@@ -224,6 +224,20 @@ if _is_hip:
+         dynamic_mxfp4_quant = e8m0_shuffle = err
+ 
+ 
++def quantize_to_mxfp4(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    *lead, k = weight.shape
++    blocks = weight.float().reshape(-1, k // 32, 32)
++    m, exp = torch.frexp(blocks.abs().amax(dim=-1).clamp(min=1e-30) / 6.0)
++    exp = torch.where(m == 0.5, exp - 1, exp)
++    mag = torch.ldexp(blocks.abs(), -exp.unsqueeze(-1))
++    code = (mag > 0.25).to(torch.uint8) + (mag >= 0.75) + (mag > 1.25) + (mag >= 1.75)
++    code = code + (mag > 2.5) + (mag >= 3.5) + (mag > 5.0)
++    code |= ((blocks < 0) & (code != 0)).to(torch.uint8) << 3
++    nib = code.reshape(-1, k // 2, 2)
++    packed = (nib[..., 0] | (nib[..., 1] << 4)).reshape(*lead, k // 2)
++    return packed, (exp + _UE8M0_ONE).to(torch.uint8).reshape(*lead, k // 32)
++
++
+ def _dequant_mxfp4_to_bf16_torch(
+     packed: torch.Tensor, scale: torch.Tensor
+ ) -> torch.Tensor:
+@@ -292,6 +306,17 @@ def dequant_mxfp4(
+     return mx.dq_mxfp4(x, scale, float_dtype)
+ 
+ 
++def _moe_runner_config(layer: torch.nn.Module, method=None):
++    return getattr(layer, "moe_runner_config", None) or getattr(
++        method, "moe_runner_config", None
++    )
++
++
++def _w13_rows(layer: torch.nn.Module, intermediate_size: int, method=None) -> int:
++    config = _moe_runner_config(layer, method)
++    return (2 if getattr(config, "is_gated", True) else 1) * intermediate_size
++
++
+ class Mxfp4Config(QuantizationConfig):
+     def __init__(
+         self,
+@@ -360,8 +385,10 @@ class Mxfp4Config(QuantizationConfig):
+         elif isinstance(layer, FusedMoE):
+             if self.is_checkpoint_mxfp4_serialized:
+                 return Mxfp4MoEMethod(prefix=prefix)
+-            else:
++            elif _is_hip:
+                 return Mxfp4DynamicQuantMoEMethod()
++            else:
++                return Mxfp4OnlineMoEMethod(prefix=prefix)
+         else:
+             if self.is_checkpoint_mxfp4_serialized:
+                 raise NotImplementedError("Mxfp4 attention layer is not implemented")
+@@ -561,7 +588,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+         w13_weight = torch.nn.Parameter(
+             torch.zeros(
+                 layer.num_local_experts,
+-                2 * intermediate_size_per_partition_after_pad,
++                _w13_rows(layer, intermediate_size_per_partition_after_pad, self),
+                 hidden_size // 2,
+                 dtype=weight_dtype,
+             ),
+@@ -574,7 +601,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             torch.full(
+                 (
+                     layer.num_local_experts,
+-                    2 * intermediate_size_per_partition_after_pad,
++                    _w13_rows(layer, intermediate_size_per_partition_after_pad, self),
+                     hidden_size // mxfp4_block,
+                 ),
+                 fill_value=_UE8M0_ONE,
+@@ -591,7 +618,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             w13_weight_bias = torch.nn.Parameter(
+                 torch.zeros(
+                     layer.num_local_experts,
+-                    2 * intermediate_size_per_partition_after_pad,
++                    _w13_rows(layer, intermediate_size_per_partition_after_pad, self),
+                     dtype=torch.bfloat16,
+                 ),
+                 requires_grad=False,
+@@ -651,29 +678,42 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             if hasattr(layer, name)
+         ]
+ 
+-    def restore_weights_before_loading(self, layer):
+-        if not (self.use_marlin and not self.use_mega_moe):
++    def _stages_deepgemm_scales(self) -> bool:
++        return bool(self.use_deep_gemm and not self.use_mega_moe)
++
++    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
++        if self.use_marlin and not self.use_mega_moe:
++            from sglang.srt.layers.quantization.marlin_utils_fp4 import (
++                _view_tensor_storage,
++            )
++
++            specs = layer._mxfp4_marlin_checkpoint_parameter_specs
++            runtime_specs = layer._mxfp4_marlin_runtime_parameter_specs
++            for name in self._marlin_parameter_names(layer):
++                shape, dtype = specs[name]
++                param = getattr(layer, name)
++                current_spec = (tuple(param.shape), param.dtype)
++                if current_spec not in ((shape, dtype), runtime_specs[name]):
++                    raise ValueError(
++                        f"Unexpected MXFP4 Marlin parameter state for {name}: "
++                        f"shape={param.shape}, dtype={param.dtype}."
++                    )
++                # the loader fills only the unpadded slice, so the padding must start at zero
++                param.data = _view_tensor_storage(param.data, shape, dtype)
++                param.data.zero_()
++            layer._mxfp4_marlin_reload_in_place = True
+             return
+ 
+-        from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+-            _view_tensor_storage,
+-        )
++        if not self._stages_deepgemm_scales():
++            return
++        from sglang.srt.layers.quantization.fp8_utils import stage_deepgemm_ue8m0_scale
+ 
+-        specs = layer._mxfp4_marlin_checkpoint_parameter_specs
+-        runtime_specs = layer._mxfp4_marlin_runtime_parameter_specs
+-        for name in self._marlin_parameter_names(layer):
+-            shape, dtype = specs[name]
+-            param = getattr(layer, name)
+-            current_spec = (tuple(param.shape), param.dtype)
+-            if current_spec not in ((shape, dtype), runtime_specs[name]):
+-                raise ValueError(
+-                    f"Unexpected MXFP4 Marlin parameter state for {name}: "
+-                    f"shape={param.shape}, dtype={param.dtype}."
+-                )
+-            # the loader fills only the unpadded slice, so the padding must start at zero
+-            param.data = _view_tensor_storage(param.data, shape, dtype)
+-            param.data.zero_()
+-        layer._mxfp4_marlin_reload_in_place = True
++        for p in ("w13", "w2"):
++            w = getattr(layer, f"{p}_weight")
++            sh = (*w.shape[:2], w.shape[2] // 16)
++            stage_deepgemm_ue8m0_scale(layer, f"{p}_weight_scale", sh)
++            if w.data.dtype == torch.int8:
++                w.data = w.data.view(torch.uint8)
+ 
+     def process_weights_after_loading(self, layer):
+         if get_moe_a2a_backend().is_mori() and hasattr(layer, "dispatcher"):
+@@ -728,7 +768,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             return
+ 
+         if self.use_deep_gemm or self.use_mega_moe:
+-            from deep_gemm import transform_sf_into_required_layout
++            from sglang.srt.layers.quantization.fp8_utils import (
++                repack_deepgemm_ue8m0_scale,
++            )
+ 
+             # Packed fp4 (e2m1 x2 per byte) weights: DeepGEMM expects int8.
+             layer.w13_weight.data = layer.w13_weight.data.view(torch.int8)
+@@ -740,18 +782,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 ("w13_weight_scale", layer.w13_weight),
+                 ("w2_weight_scale", layer.w2_weight),
+             ):
+-                scale = getattr(layer, scale_name)
+-                num_experts, n, _ = scale.data.shape
+-                k = weight.shape[2] * 2
+-                scale_f32 = scale.data.view(torch.float8_e8m0fnu).to(torch.float32)
+-                scale.data = transform_sf_into_required_layout(
+-                    scale_f32,
+-                    mn=n,
+-                    k=k,
+-                    recipe=(1, 32),
+-                    num_groups=num_experts,
+-                    disable_ue8m0_cast=False,
+-                )
++
++                def _transform(s_u8: torch.Tensor, k: int = weight.shape[2] * 2):
++                    from deep_gemm import transform_sf_into_required_layout
++
++                    f32 = s_u8.view(torch.float8_e8m0fnu).to(torch.float32)
++                    kw = dict(mn=s_u8.shape[1], k=k, recipe=(1, 32))
++                    kw |= dict(num_groups=s_u8.shape[0], disable_ue8m0_cast=False)
++                    return transform_sf_into_required_layout(f32, **kw)
++
++                repack_deepgemm_ue8m0_scale(layer, scale_name, _transform)
+             if self.use_mega_moe:
+                 # MegaMoE consumes the same transformed sf, plus its own
+                 # interleaved/UTCCP weight layout. K3 routes EVERY batch
+@@ -797,8 +837,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             # Per-expert buffers are local (create_weights uses num_local_experts);
+             # the global self.num_experts here breaks EP>1. Mirrors the SM90 path.
+             E = layer.num_local_experts
+-            _alpha = getattr(layer.moe_runner_config, "gemm1_alpha", None) or 1.702
+-            _limit = getattr(layer.moe_runner_config, "gemm1_clamp_limit", None) or 7.0
++            runner_config = _moe_runner_config(layer, self)
++            _alpha = getattr(runner_config, "gemm1_alpha", None) or 1.702
++            _limit = getattr(runner_config, "gemm1_clamp_limit", None) or 7.0
+             layer.gemm1_alpha = Parameter(
+                 torch.tensor([_alpha] * E, dtype=torch.float32).cuda(),
+                 requires_grad=False,
+@@ -818,14 +859,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 layer.w13_weight.dim() == 3
+                 and layer.w13_weight.shape[0] == E
+                 and layer.w13_weight.shape[1]
+-                == self.intermediate_size_per_partition * 2
++                == _w13_rows(layer, self.intermediate_size_per_partition, self)
+                 and layer.w13_weight.shape[2] == self.hidden_size // 2
+             )
+             assert (
+                 layer.w13_weight_scale.dim() == 3
+                 and layer.w13_weight_scale.shape[0] == E
+                 and layer.w13_weight_scale.shape[1]
+-                == self.intermediate_size_per_partition * 2
++                == _w13_rows(layer, self.intermediate_size_per_partition, self)
+                 and layer.w13_weight_scale.shape[2] == self.hidden_size // sf_block_size
+             )
+             assert (
+@@ -845,7 +886,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 layer.w13_weight_bias.dim() == 2
+                 and layer.w13_weight_bias.shape[0] == E
+                 and layer.w13_weight_bias.shape[1]
+-                == self.intermediate_size_per_partition * 2
++                == _w13_rows(layer, self.intermediate_size_per_partition, self)
+             )
+             assert (
+                 layer.w2_weight_bias.dim() == 2
+@@ -878,7 +919,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 new_shape = list(shape)
+                 return x.reshape(*new_shape)
+ 
+-            if getattr(layer.moe_runner_config, "gate_up_interleaved", True):
++            if not getattr(runner_config, "is_gated", True):
++                pass  # One projection per row: no gate/up pairs to reorder.
++            elif getattr(runner_config, "gate_up_interleaved", True):
+                 w13_weight_scale = swap_every_two_rows(w13_weight_scale, -2)
+                 w13_weight = swap_every_two_rows(w13_weight, -2)
+                 w13_bias = swap_every_two_rows(w13_bias, -1)
+@@ -977,7 +1020,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 torch.stack(gemm1_scales_mxfp4_shuffled)
+                 .reshape(
+                     E,
+-                    2 * self.intermediate_size_per_partition,
++                    _w13_rows(layer, self.intermediate_size_per_partition, self),
+                     self.hidden_size // sf_block_size,
+                 )
+                 .view(torch.float8_e4m3fn)
+@@ -1011,7 +1054,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 reserve_trtllm_mxfp4_moe_workspace,
+             )
+ 
+-            layer.use_cuda_mxfp4_decode_moe = cuda_mxfp4_decode_moe_supported(
++            layer.use_cuda_mxfp4_decode_moe = getattr(
++                runner_config, "is_gated", True
++            ) and cuda_mxfp4_decode_moe_supported(
+                 layer,
+                 "situ",
+                 layer.w13_weight.shape[1] // 2,  # after the 128 padding
+@@ -1853,6 +1898,105 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+         )
+ 
+ 
++class Mxfp4OnlineMoEMethod(Mxfp4MoEMethod):
++    def create_weights(self, layer, *args, **extra):
++        h = args[1] if len(args) > 1 else extra["hidden_size"]
++        inter = args[2] if len(args) > 2 else extra["intermediate_size_per_partition"]
++        layer._online_mxfp4_dims = (getattr(layer, "hidden_size_unpadded", h), inter)
++        super().create_weights(layer, *args, **extra)
++        if (base := extra.get("weight_loader")) is not None:
++            for pn in ("w13_weight", "w2_weight"):
++                getattr(layer, pn).weight_loader = self._wrap_loader(layer, pn, base)
++
++    def _wrap_loader(self, layer, pn: str, base):
++        def _shard(w: torch.Tensor, dim: int, split: bool = False) -> torch.Tensor:
++            if layer.use_presharded_weights or (tp := layer.moe_tp_size) <= 1:
++                return w
++            if split:
++                return torch.cat([_shard(h, dim) for h in w.chunk(2, dim=dim)], dim=dim)
++            if w.shape[dim] % tp:
++                raise ValueError(f"Online MXFP4 {pn}: {w.shape[dim]} % {tp} != 0")
++            sz = w.shape[dim] // tp
++            return w.narrow(dim, sz * layer.moe_tp_rank, sz)
++
++        def _loader(param, loaded_weight, weight_name, shard_id, expert_id=None):
++            w, sid = loaded_weight, shard_id
++            if w.dtype == torch.uint8:
++                a = () if expert_id is None and sid in ("w13", "w2") else (expert_id,)
++                return base(param, w, weight_name, sid, *a)
++            if not w.is_floating_point():
++                msg = f"Online MXFP4 expects float: {weight_name} ({w.dtype})"
++                raise ValueError(msg)
++            gated = getattr(_moe_runner_config(layer, self), "is_gated", True)
++            split = sid == "w13" and gated
++            if sid in ("w13", "w2") and w.ndim == 3:
++                if w.shape[0] == layer.num_local_experts:
++                    w = _shard(w, 1 if sid == "w13" else 2, split)
++                    return self.load_online_slab(layer, pn, slice(0, w.shape[0]), w)
++                for ge, ew in enumerate(w):
++                    if les := list(layer._weight_loader_expert_ids(param, ge)):
++                        sw = _shard(ew, 0 if sid == "w13" else 1, split)
++                        for le in les:
++                            self._quantize_expert_slice(layer, pn, le, sw, sid)
++                return
++            sw = _shard(w, 0 if sid != "w2" else 1, split)
++            for le in layer._weight_loader_expert_ids(param, expert_id):
++                self._quantize_expert_slice(layer, pn, le, sw, sid)
++
++        return _loader
++
++    def _quantize_expert_slice(self, layer, pn, eid, weight, sid=None) -> None:
++        pk, sc = getattr(layer, pn).data, getattr(layer, f"{pn}_scale").data
++        if pk.dtype != torch.uint8 or sc.dtype != torch.uint8:
++            raise ValueError(f"Online MXFP4 {pn} needs uint8: {pk.dtype}/{sc.dtype}")
++        gated = getattr(_moe_runner_config(layer, self), "is_gated", True)
++        h, inter = getattr(layer, "_online_mxfp4_dims", None) or (
++            getattr(layer, "hidden_size_unpadded", layer.hidden_size),
++            layer.intermediate_size_per_partition,
++        )
++        r_exp = 2 * inter if gated and sid not in ("w1", "w3") else inter
++        exp = (r_exp, h) if pn == "w13_weight" else (h, inter)
++        if tuple(weight.shape) != exp or weight.shape[1] % 32 != 0:
++            raise ValueError(f"Online MXFP4 {pn}: {tuple(weight.shape)} != {exp}")
++        nr, k = weight.shape
++        ep, es = quantize_to_mxfp4(weight.to(pk.device))
++        for dst, src, cols, fill in (
++            (pk, ep, k // 2, 0),
++            (sc, es, k // 32, _UE8M0_ONE),
++        ):
++            if pn == "w13_weight" and gated:
++                pr = dst.shape[1] // 2
++                if sid in ("w1", "w3"):
++                    off = 0 if sid == "w1" else pr
++                    dst[eid, off : off + pr].fill_(fill)
++                    dst[eid, off : off + nr, :cols] = src
++                else:
++                    r = nr // 2
++                    dst[eid].fill_(fill)
++                    dst[eid, :r, :cols], dst[eid, pr : pr + r, :cols] = src[:r], src[r:]
++            else:
++                if nr != dst.shape[1] or cols != dst.shape[2]:
++                    dst[eid].fill_(fill)
++                dst[eid, :nr, :cols] = src
++
++    def load_online_slab(self, layer, pn: str, loc_sl: slice, slab: torch.Tensor):
++        eids = range(*loc_sl.indices(getattr(layer, pn).shape[0]))
++        if not slab.is_floating_point() or len(eids) != slab.shape[0]:
++            raise ValueError(
++                f"Online MXFP4 {pn}: {slab.dtype} {slab.shape[0]}/{len(eids)}"
++            )
++        for eid, w in zip(eids, slab):
++            self._quantize_expert_slice(layer, pn, eid, w)
++
++    def process_weights_after_loading(self, layer):
++        rc = _moe_runner_config(layer, self)
++        if rc is not None and getattr(rc, "is_gated", True):
++            layer.moe_runner_config = self.moe_runner_config = replace(
++                rc, gate_up_interleaved=False
++            )
++        super().process_weights_after_loading(layer)
++
++
+ class Mxfp4DynamicQuantMoEMethod(FusedMoEMethodBase):
+     def create_weights(
+         self,
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index fcaa5d8a..3816cbec 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -1949,6 +1949,9 @@ class ModelRunner:
+         skip_attn_backend_init: Optional[bool] = None,  # deprecated
+         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+     ) -> ModelRunnerOutput:
++        err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
++        if isinstance(err, str):
++            raise RuntimeError(err)
+         # Deprecated kwarg: pre-planners mark the batch themselves now.
+         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
+ 
+@@ -2141,6 +2144,10 @@ class ModelRunner:
+         forward_batch: ForwardBatch,
+         pp_proxy_tensors: Optional[PPProxyTensors],
+     ) -> ModelRunnerOutput:
++        err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
++        if isinstance(err, str):
++            raise RuntimeError(err)
++        # The model's hooks must see this model's values.
+         prepare = getattr(self.model, "prepare_for_forward", None)
+         if prepare is not None:
+             prepare(forward_batch)
+diff --git a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+index 2d631276..ae3e23b5 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
++++ b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import functools
+ import gc
+ import logging
+ from dataclasses import dataclass, field
+@@ -10,6 +11,8 @@ import torch
+ from sglang.srt.configs.load_config import LoadConfig
+ from sglang.srt.model_loader.loader import (
+     DefaultModelLoader,
++    _modules_with_quant_method,
++    device_loading_context,
+     get_model_loader,
+     post_load_weights,
+     refresh_gemma_weights,
+@@ -240,6 +243,8 @@ class WeightUpdater:
+             # Expert loaders may copy in parallel; restore before any thread writes.
+             DefaultModelLoader.restore_weights_before_loading(model, target_device)
+             loader.load_weights_and_postprocess(model, iter, target_device)
++            if weight_name_filter is None:
++                model._weights_invalid_error = None
+             return model
+ 
+         with set_default_torch_dtype(self.model_config.dtype):
+@@ -356,6 +361,7 @@ class WeightUpdater:
+             self.get_model(), torch.device(self.device)
+         )
+         self._assert_published_storage_unmoved()
++        self.get_model()._weights_invalid_error = None
+ 
+     def _assert_published_storage_unmoved(self: WeightUpdater) -> None:
+         """Peers write weight updates straight into the addresses this rank published at startup (p2p), so a
+@@ -498,16 +504,92 @@ class WeightUpdater:
+                 SGLangCheckpointEngineWorkerExtensionImpl,
+             )
+ 
++            model = self.get_model()
+             # Create a worker extension that integrates with SGLang's model
+             worker = SGLangCheckpointEngineWorkerExtensionImpl(self.get_model_runner())
+-            worker.update_weights_from_ipc(recv_req.zmq_handles)
++            if stageable := [
++                (m, qm)
++                for m, qm in _modules_with_quant_method(model)
++                if getattr(qm, "_stages_deepgemm_scales", lambda: False)()
++            ]:
++                loaded = self._update_ipc_with_staged_scales(
++                    worker, recv_req, model, stageable
++                )
++            else:
++                worker.update_weights_from_ipc(recv_req.zmq_handles)
++                loaded = True
++            if loaded:
++                model._weights_invalid_error = None
+             return True, "IPC weight update completed successfully"
+         except ImportError as e:
+             return False, f"IPC weight update failed: ImportError {e}"
+         except Exception as e:
+-            logger.error(f"IPC weight update failed: {e}")
++            logger.error(f"IPC weight update failed (tp_rank={self.tp_rank}): {e}")
+             return False, str(e)
+ 
++    def _update_ipc_with_staged_scales(self, worker, recv_req, model, stageable):
++        dev = torch.device(self.device)
++        staged, loaded, post_ran, post_err = [], False, False, None
++
++        def _fail(exc):
++            from sglang.srt.layers.quantization import fp8_utils
++
++            for m, _ in reversed(staged):
++                fp8_utils.revert_deepgemm_ue8m0_scales(m)
++            staged.clear()
++            if loaded:
++                # Live weight bytes may already be overwritten; fail closed until reload.
++                model._weights_invalid_error = (
++                    f"Model weights are inconsistent after failed IPC update "
++                    f"(tp_rank={self.tp_rank}): {exc}. Reload weights before serving."
++                )
++
++        def _restore():
++            if staged:
++                return
++            for m, qm in stageable:
++                staged.append((m, qm))
++                with device_loading_context(m, dev):
++                    qm.restore_weights_before_loading(m)
++
++        def _postprocess():
++            nonlocal post_ran, post_err
++            post_ran = True
++            try:
++                DefaultModelLoader.postprocess_weights(model, dev)
++                post_load_weights(model)
++                staged.clear()
++            except Exception as exc:
++                post_err = exc
++                _fail(exc)
++                raise
++
++        def _run_load(fn, *args, **kwargs):
++            nonlocal loaded, post_ran
++            _restore()
++            loaded, post_ran = True, False
++            return fn(*args, **kwargs)
++
++        if (orig_loader := getattr(worker, "get_model_loader", None)) is not None:
++            worker.get_model_loader = lambda: functools.partial(
++                _run_load, orig_loader()
++            )
++        if getattr(worker, "get_post_hook", None) is not None:
++            worker.get_post_hook = lambda: _postprocess
++        try:
++            if orig_loader is None:
++                _restore()
++                loaded = True
++            worker.update_weights_from_ipc(recv_req.zmq_handles)
++        except Exception as exc:
++            _fail(exc)
++            raise
++        if post_err is not None:
++            raise post_err
++        if loaded and not post_ran:
++            _postprocess()
++        return loaded
++
+ 
+ def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tensor]]):
+     params_dict = dict(model.named_parameters())
+diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
+index ade63974..e00ea198 100644
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -1160,6 +1160,7 @@ class DFlashDraftModel(nn.Module):
+     own_quant_config = staticmethod(keeps_no_quant_config)
+     # `project_target_hidden` gathers a TP-split `fc` (SGLANG_OPT_DFLASH_TP_AUX_FC).
+     supports_fc_tp_split = True
++    _embed_cast_dtype: Optional[torch.dtype] = None
+ 
+     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+         super().__init__()
+@@ -1332,6 +1333,13 @@ class DFlashDraftModel(nn.Module):
+     def get_input_embeddings(self) -> Optional[VocabParallelEmbedding]:
+         return self.embed_tokens
+ 
++    def configure_embed_dtype(self, embed_module: Optional[nn.Module]) -> None:
++        ew = getattr(embed_module, "weight", None)
++        ln = getattr(self.layers[0], "input_layernorm", None) if self.layers else None
++        nw = getattr(ln, "weight", None)
++        ok = ew is not None and nw is not None and ew.dtype != nw.dtype
++        self._embed_cast_dtype = nw.dtype if ok else None
++
+     def prepare_context_hidden_for_kv(
+         self, layer: DFlashDecoderLayer, ctx_hidden: torch.Tensor
+     ) -> torch.Tensor:
+@@ -1424,7 +1432,8 @@ class DFlashDraftModel(nn.Module):
+                     "DFlashDraftModel requires `input_embeds` (use the target "
+                     "embedding)."
+                 )
+-        hidden_states = input_embeds
++        dt = self._embed_cast_dtype
++        hidden_states = input_embeds if dt is None else input_embeds.to(dt)
+         residual: Optional[torch.Tensor] = None
+         attn_kwargs = {}
+         if self.draft_config.is_mla:
+diff --git a/python/sglang/srt/models/dspark.py b/python/sglang/srt/models/dspark.py
+index 17e4c866..8295a32d 100644
+--- a/python/sglang/srt/models/dspark.py
++++ b/python/sglang/srt/models/dspark.py
+@@ -556,6 +556,8 @@ class DSparkDraftMixin:
+     ) -> None:
+         if not self.is_nemotron_35_draft:
+             self.embed_tokens = embed_tokens
++        if hasattr(self, "configure_embed_dtype"):
++            self.configure_embed_dtype(self.embed_tokens)
+         self.lm_head = lm_head
+         if (
+             not self.supports_vocab_parallel_draft_logits
+diff --git a/python/sglang/srt/models/ergo.py b/python/sglang/srt/models/ergo.py
+new file mode 100644
+index 00000000..19d753af
+--- /dev/null
++++ b/python/sglang/srt/models/ergo.py
+@@ -0,0 +1,466 @@
++# SPDX-License-Identifier: Apache-2.0
++from __future__ import annotations
++
++import copy
++import re
++from typing import Iterable
++
++import torch
++import torch.nn.functional as F
++from torch import nn
++
++from sglang.kernels.ops.activation.activation import relu2
++from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
++from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
++from sglang.kernels.ops.moe import ep_moe_kernels as _ep
++from sglang.srt.configs.ergo import ErgoConfig
++from sglang.srt.layers import linear as _lin
++from sglang.srt.layers import vocab_parallel_embedding as _vpe
++from sglang.srt.layers.dp_attention import is_dp_attention_enabled
++from sglang.srt.layers.logits_processor import LogitsProcessor
++from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
++from sglang.srt.layers.moe.token_dispatcher import base as _td
++from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
++from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
++from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
++from sglang.srt.layers.moe.utils import get_moe_runner_backend
++from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
++from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
++from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod, Mxfp4OnlineMoEMethod
++from sglang.srt.layers.radix_attention import RadixAttention
++from sglang.srt.layers.rotary_embedding import get_rope
++from sglang.srt.layers.utils.common import add_prefix
++from sglang.srt.runtime_context import get_parallel
++
++
++class ErgoModel(nn.Module):
++    def __init__(self, c: ErgoConfig, qcfg=None, prefix: str = "") -> None:
++        super().__init__()
++        self.config, self.compute_dtype = c, torch.get_default_dtype()
++        dp, pfx = is_dp_attention_enabled(), add_prefix("tok_embeddings", prefix)
++        kw = {"params_dtype": torch.float32, "use_attn_tp_group": dp, "prefix": pfx}
++        self.tok_embeddings = _vpe.VocabParallelEmbedding(
++            c.vocab_size, c.hidden_size, **kw
++        )
++        self.layers = nn.ModuleList(
++            ErgoBlock(c, i, qcfg, add_prefix(f"layers.{i}", prefix))
++            for i in range(c.num_hidden_layers)
++        )
++        self.norm = ErgoRMSNorm(c.hidden_size, c.rms_norm_eps)
++        self.aux_capture_layer_ids: tuple[int, ...] = ()
++
++    @torch.no_grad()
++    def forward(self, input_ids, positions, forward_batch, input_embeds=None):
++        x = self.tok_embeddings(input_ids) if input_embeds is None else input_embeds
++        res = x.float()
++        hidden = self.layers[0].attention_norm(res).to(self.compute_dtype)
++        next_norms = [layer.attention_norm for layer in self.layers[1:]] + [self.norm]
++        aux = []
++        for lid, layer in enumerate(self.layers):
++            res, hidden = layer(res, hidden, next_norms[lid], positions, forward_batch)
++            if lid in self.aux_capture_layer_ids:
++                aux.append(res.to(self.compute_dtype))
++        return hidden, aux or None
++
++
++class ErgoForCausalLM(nn.Module):
++    def __init__(self, config: ErgoConfig, quant_config=None, prefix: str = "") -> None:
++        super().__init__()
++        self.config, self.model = config, ErgoModel(config, quant_config, prefix)
++        dp_lm, pfx = get_parallel().enable_dp_lm_head, add_prefix("output", prefix)
++        o_kw = {"prefix": pfx, "use_attn_tp_group": dp_lm}
++        self.output = _vpe.ParallelLMHead(config.vocab_size, config.hidden_size, **o_kw)
++        self.logits_processor, self._weights_loaded = LogitsProcessor(config), False
++
++    @torch.no_grad()
++    def forward(self, input_ids, positions, forward_batch, input_embeds=None):
++        h, aux = self.model(input_ids, positions, forward_batch, input_embeds)
++        lp = self.logits_processor
++        return lp(input_ids, h, self.output, forward_batch, aux_hidden_states=aux)
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
++        expected, loaded, local_ex = _checkpoint_weight_names(self), set(), {}
++        p = get_parallel()
++        for ckpt_name, weight in weights:
++            m = re.fullmatch(r"(.+)\[(\d+):\d+\]", ckpt_name)
++            name, first_id = (m.group(1), int(m.group(2))) if m else (ckpt_name, 0)
++            name = name if name.startswith("output.") else f"model.{name}"
++            if name not in expected:
++                raise ValueError(f"Unexpected Ergo weight: {ckpt_name} (r={p.tp_rank})")
++            mod_name, _, leaf = name.rpartition(".")
++            mod = self.get_submodule(mod_name)
++            is_ex = isinstance(mod, ErgoMoEFeedForward)
++            if is_ex and leaf in _expert_stack_params(mod):
++                seen = local_ex.setdefault(name, set())
++                nw = weight.shape[0] if weight.ndim else 0
++                lo = max(first_id, mod.first_local_expert_id)
++                hi = min(first_id + nw, mod.end_local_expert_id)
++                dup = () if self._weights_loaded else seen.intersection(range(lo, hi))
++                if dup:
++                    raise ValueError(
++                        f"Duplicate Ergo experts {name}: {sorted(dup)[:8]}"
++                    )
++                seen.update(_load_experts(mod, leaf, weight, first_id))
++            else:
++                _load_checkpoint_weight(mod, leaf, weight)
++                loaded.add(name)
++        if not self._weights_loaded:
++            for name, cov in local_ex.items():
++                mod_e = self.get_submodule(name.rpartition(".")[0]).experts
++                if len(cov) != (n_loc := mod_e.num_local_experts):
++                    msg = f"Ergo {name}: {len(cov)}/{n_loc} (ep={p.moe_ep_rank})"
++                    raise ValueError(msg)
++                loaded.add(name)
++            if missing := sorted(expected - loaded):
++                raise ValueError(
++                    f"Missing Ergo weights (r={p.tp_rank}): {missing[:10]}"
++                )
++        self.post_load_weights()
++
++    def post_load_weights(self) -> None:
++        for module in self.modules():
++            if isinstance(module, ErgoResidual):
++                module.refresh_coefficients()
++        self._weights_loaded = True
++
++    get_input_embeddings = lambda self: self.model.tok_embeddings
++    lm_head = property(lambda self: self.output)
++    capture_aux_hidden_states = property(lambda s: bool(s.model.aux_capture_layer_ids))
++    get_embed_and_head = lambda s: (s.model.tok_embeddings.weight, s.output.weight)
++    get_attention_sliding_window_size = lambda s: s.config.local_attention_window - 1
++
++    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
++        if not all(0 <= lid < len(self.model.layers) for lid in layer_ids):
++            raise ValueError(f"Capture layer ids out of range: {layer_ids}")
++        self.model.aux_capture_layer_ids = tuple(layer_ids)
++
++
++class ErgoBlock(nn.Module):
++    def __init__(self, c: ErgoConfig, lid: int, qcfg, prefix: str) -> None:
++        super().__init__()
++        h, eps = c.hidden_size, c.rms_norm_eps
++        self.attention_norm, self.ffn_norm = ErgoRMSNorm(h, eps), ErgoRMSNorm(h, eps)
++        self.attention = ErgoAttention(c, lid, add_prefix("attention", prefix))
++        self.post_attention_norm = ErgoRMSNorm(h, eps)
++        self.post_attention_residual = ErgoResidual(h)
++        pfx = add_prefix("feed_forward", prefix)
++        if not c.num_experts or lid < c.num_dense_blocks:
++            self.feed_forward = ErgoDenseFeedForward(c, not c.num_experts, pfx)
++        else:
++            self.feed_forward = ErgoMoEFeedForward(c, lid, qcfg, pfx)
++        self.post_ffn_norm = ErgoRMSNorm(h, eps)
++        self.post_ffn_residual = ErgoResidual(h)
++
++    def forward(self, res, x, next_norm, pos, fb):
++        an, ar = self.post_attention_norm, self.post_attention_residual
++        res, ffn_in = _blend(self.attention(x, pos, fb), res, an, ar, self.ffn_norm)
++        fn, fr = self.post_ffn_norm, self.post_ffn_residual
++        return _blend(self.feed_forward(ffn_in, fb), res, fn, fr, next_norm)
++
++
++class ErgoAttention(nn.Module):
++    def __init__(self, c: ErgoConfig, layer_id: int, prefix: str) -> None:
++        super().__init__()
++        h, hd, eps = c.hidden_size, c.head_dim, c.rms_norm_eps
++        nh, nkv, self.head_dim = c.num_attention_heads, c.num_key_value_heads, hd
++        is_local = (layer_id + 1) % c.global_attention_every_n_layers != 0
++        kw = {"bias": False, "parallel_group": "attn_tp"}
++        wp, op = add_prefix("wqkv", prefix), add_prefix("wo", prefix)
++        self.wqkv = _lin.QKVParallelLinear(h, hd, nh, nkv, prefix=wp, **kw)
++        wo_kw = {"prefix": op, "use_dp_attention_reduce": True, **kw}
++        self.wo = _lin.RowParallelLinear(nh * hd, h, **wo_kw)
++        self.q_norm, self.k_norm = ErgoRMSNorm(hd, eps), ErgoRMSNorm(hd, eps)
++        r_kw = {"rotary_dim": hd, "max_position": c.max_position_embeddings}
++        r_kw |= {"base": c.rope_theta, "is_neox_style": False}
++        self.rotary_emb = get_rope(hd, **r_kw) if is_local else None
++        gs, win = c.global_attention_scale, c.local_attention_window - 1
++        g_scale = gs if not is_local and gs is not None else 1.0
++        q = self.wqkv
++        a_kw = {"num_kv_heads": q.num_kv_heads, "layer_id": layer_id}
++        a_kw |= {"sliding_window_size": win if is_local else -1}
++        a_kw["prefix"] = add_prefix("attn", prefix)
++        self.attn = RadixAttention(q.num_heads, hd, hd**-0.5 * g_scale, **a_kw)
++
++    def forward(self, hidden_states, positions, forward_batch) -> torch.Tensor:
++        # Idle DP ranks run empty batches, which RoPE cannot reshape.
++        if hidden_states.shape[0] == 0:
++            return hidden_states
++        qkv, _ = self.wqkv(hidden_states)
++        qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
++        q, k, v = qkv.split([qs, kvs, kvs], dim=-1)
++        q, k = self._norm_heads(q, self.q_norm), self._norm_heads(k, self.k_norm)
++        if self.rotary_emb is not None:
++            q, k = self.rotary_emb(positions, q, k)
++        return self.wo(self.attn(q, k, v, forward_batch))[0]
++
++    def _norm_heads(self, heads: torch.Tensor, norm: ErgoRMSNorm) -> torch.Tensor:
++        rows = heads.contiguous().view(-1, self.head_dim)
++        return _rms_norm_rows_(rows, norm.weight, norm.eps).view(heads.shape)
++
++
++class ErgoDenseFeedForward(nn.Module):
++    def __init__(self, c: ErgoConfig, gated: bool, prefix: str) -> None:
++        super().__init__()
++        h = c.hidden_size
++        d = c.intermediate_size if gated else c.first_dense_intermediate_size
++        kw = {"bias": False, "parallel_group": "attn_tp"}
++        if gated:
++            p_ug = add_prefix("up_gate", prefix)
++            self.up_gate = _lin.MergedColumnParallelLinear(h, [d, d], prefix=p_ug, **kw)
++        else:
++            p_up = add_prefix("up", prefix)
++            self.up = _lin.ColumnParallelLinear(h, d, prefix=p_up, **kw)
++        dn = {"prefix": add_prefix("down", prefix), "use_dp_attention_reduce": True}
++        self.down, self._gated = _lin.RowParallelLinear(d, h, **dn, **kw), gated
++
++    def forward(self, hidden_states, forward_batch) -> torch.Tensor:
++        if self._gated:
++            up, gate = self.up_gate(hidden_states)[0].chunk(2, dim=-1)
++            return self.down(up * F.silu(gate))[0]
++        return self.down(relu2(self.up(hidden_states)[0], fast_math=False))[0]
++
++
++class ErgoMoEFeedForward(nn.Module):
++    def __init__(self, c: ErgoConfig, lid: int, qcfg, prefix: str) -> None:
++        super().__init__()
++        p = get_parallel()
++        # Per-expert norm precedes route reduction, so experts cannot shard across TP.
++        if p.moe_tp_size != 1:
++            raise ValueError("Ergo MoE requires --ep-size equal to --tp-size")
++        h, ne, self.rms_norm_eps = c.hidden_size, c.num_experts, c.rms_norm_eps
++        self.attn_tp_size, self.attn_tp_rank = p.attn_tp_size, p.attn_tp_rank
++        n_loc = ne // p.moe_ep_size
++        self.first_local_expert_id = p.moe_ep_rank * n_loc
++        self.end_local_expert_id = self.first_local_expert_id + n_loc
++        self.gate_kernel = nn.Parameter(torch.empty(ne, h, dtype=torch.bfloat16))
++        self.router_bias = nn.Parameter(torch.empty(ne, dtype=torch.float32))
++        tk = {"top_k": c.num_experts_per_tok, "layer_id": lid, "renormalize": True}
++        tk |= {"scoring_func": "sigmoid", "correction_bias": self.router_bias}
++        tk |= {"routed_scaling_factor": c.moe_routed_scaling_factor}
++        tk |= {"apply_routed_scaling_factor_on_output": True}
++        self.topk_router = TopK(**tk, output_format=TopKOutputFormat.STANDARD)
++        is_mxfp8 = isinstance(qcfg, Fp8Config) and qcfg.use_mxfp8
++        dg = get_moe_runner_backend().is_deep_gemm()
++        q_on_load = is_mxfp8 and not qcfg.is_checkpoint_fp8_serialized and dg
++        self.quantize_experts_on_load = q_on_load
++        ex_qcfg = copy.copy(qcfg) if q_on_load else qcfg
++        if q_on_load:
++            ex_qcfg.is_checkpoint_fp8_serialized = True
++        pf = lambda n: add_prefix(n, prefix)
++        ex = {"num_experts": ne, "top_k": c.num_experts_per_tok, "hidden_size": h}
++        ex |= {"intermediate_size": c.moe_intermediate_size, "layer_id": lid}
++        ex |= {"quant_config": ex_qcfg, "prefix": pf("experts")}
++        ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
++        self.experts = FusedMoE(**ex, no_combine=True)
++        self.expert_output_norm = ErgoNormScale((ne, h))
++        sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
++        si = c.shared_intermediate_size
++        s_kw = {"bias": False, "parallel_group": "attn_tp" if sh_tp else "replicated"}
++        self.shared_up_proj = _lin.ColumnParallelLinear(
++            h, si, prefix=pf("shared_up_proj"), **s_kw
++        )
++        d_kw = {"prefix": pf("shared_down_proj"), "use_dp_attention_reduce": sh_tp}
++        self.shared_down_proj = _lin.RowParallelLinear(si, h, **d_kw, **s_kw)
++        self.shared_expert_output_norm = ErgoNormScale((h,))
++
++    def forward(self, x: torch.Tensor, fb) -> torch.Tensor:
++        sh, _ = self.shared_up_proj(x)
++        sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
++        if self.attn_tp_size == 1:
++            routed = self._run_routed_experts(x)
++        else:
++            q, rem = divmod(n := x.shape[0], self.attn_tp_size)
++            # Match tensor_split so DeepEP v2 shards differ by at most one row.
++            shard = x.tensor_split(self.attn_tp_size)[self.attn_tp_rank]
++            r_sl, grp = self._run_routed_experts(shard), get_parallel().attn_tp_group
++            if n == 0 or rem == 0:
++                routed = r_sl if n == 0 else grp.all_gather(r_sl, dim=0)
++            else:
++                sz, h = q + 1, r_sl.shape[-1]
++                pad = r_sl if r_sl.shape[0] == sz else r_sl.new_zeros((sz, h))
++                if pad is not r_sl:
++                    pad[: r_sl.shape[0]] = r_sl
++                g = grp.all_gather(pad, dim=0).view(self.attn_tp_size, sz, h)
++                head, tail = g[:rem].reshape(-1, h), g[rem:, :q].reshape(-1, h)
++                routed = head if q == 0 else torch.cat((head, tail), 0)
++        sh_sc = self.shared_expert_output_norm.scale
++        sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
++        return (routed.float() + sh_n.float()).to(x.dtype)
++
++    def _run_routed_experts(self, x: torch.Tensor) -> torch.Tensor:
++        topk_out = self.topk_router(x, F.linear(x.float(), self.gate_kernel.float()))
++        disp = self.experts.dispatcher
++        d_out = disp.dispatch(hidden_states=x, topk_output=topk_out)
++        routes = self.experts.run_moe_core(dispatch_output=d_out)
++        return disp.combine(combine_input=self._finalize_routes(d_out, routes))
++
++    def _finalize_routes(self, d_out: _td.DispatchOutput, routes: _td.CombineInput):
++        lo, hi = self.first_local_expert_id, self.end_local_expert_id
++        sc, hs = self.expert_output_norm.scale[lo:hi], routes.hidden_states
++        eps = self.rms_norm_eps
++        is_std = isinstance(routes, StandardCombineInput)
++        if is_std or routes.routewise_layout == _td.RoutewiseLayout.TOKEN_TOPK:
++            ids = d_out.topk_output.topk_ids if is_std else d_out.topk_ids
++            w = d_out.topk_output.topk_weights if is_std else routes.topk_weights
++            out = _ep.expert_rmsnorm_weighted_sum(
++                hs, ids.to(torch.int32), w.float(), sc, eps
++            )
++            cls = StandardCombineInput if is_std else DeepEPv2CombineInput
++            return cls(out) if is_std else cls(out, routes.topk_weights)
++        assert isinstance(routes, DeepEPv2CombineInput)
++        tp = min(32, max(8, -(-d_out.expected_m // 32)))
++        rw, ends = routes.topk_weights.float(), d_out.psum_num_recv_tokens_per_expert
++        kw = {"alignment": d_out.expert_alignment, "token_programs": tp}
++        _ep.expert_rmsnorm_masked_inplace(hs, ends, sc, eps, **kw, route_weights=rw)
++        return DeepEPv2CombineInput(hs, None)
++
++
++class ErgoRMSNorm(nn.Module):
++    def __init__(self, size: int, eps: float) -> None:
++        super().__init__()
++        self.weight, self.eps = nn.Parameter(torch.ones(size, dtype=torch.float32)), eps
++
++    forward = lambda s, x: F.rms_norm(x.float(), s.weight.shape, s.weight, s.eps)
++
++
++class ErgoNormScale(nn.Module):
++    def __init__(self, shape: tuple[int, ...]) -> None:
++        super().__init__()
++        self.scale = nn.Parameter(torch.empty(shape, dtype=torch.float32))
++
++
++class ErgoResidual(nn.Module):
++    _direct_weight_update_error = (
++        "ErgoResidual caches derived coefficients and requires checkpoint-format "
++        "weight updates to refresh them; load_format='direct' is not supported."
++    )
++
++    def __init__(self, h: int) -> None:
++        super().__init__()
++        self.scale = nn.Parameter(torch.empty(h, dtype=torch.float32))
++        for buf in ("branch_coefficient", "residual_coefficient"):
++            self.register_buffer(buf, torch.empty(h, dtype=torch.float32), False)
++
++    forward = lambda s, b, r: s.branch_coefficient * b + s.residual_coefficient * r
++
++    def refresh_coefficients(self) -> None:
++        s = self.scale.data
++        sig = torch.sigmoid(s)
++        # Update in place so captured CUDA graphs keep valid buffer addresses.
++        self.branch_coefficient.copy_(sig)
++        # Rewritten sqrt(1 - sigmoid^2) avoids cancellation at large positive scales.
++        hi = sig * torch.sqrt(2.0 * torch.exp(-s) + torch.exp(-2.0 * s))
++        rc = torch.where(s < 1.0, torch.sqrt(1.0 - sig * sig), hi)
++        self.residual_coefficient.copy_(rc)
++
++
++_SHARED_EXPERT_WEIGHT_SUFFIXES = (".shared_up_proj.weight", ".shared_down_proj.weight")
++
++
++def _blend(br, res, bn: ErgoRMSNorm, blend: ErgoResidual, nn_: ErgoRMSNorm):
++    if br.shape[0] == 0:
++        res = blend(bn(br), res)
++        return res, nn_(res).to(br.dtype)
++    bc, rc = blend.branch_coefficient, blend.residual_coefficient
++    return ergo_norm_residual_norm(br, res, bn.weight, bc, rc, nn_.weight, eps=bn.eps)
++
++
++def _rms_norm_rows_(rows: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
++    return rows if rows.shape[0] == 0 else fused_rmsnorm(rows, w, eps, inplace=True)
++
++
++def _checkpoint_weight_names(model: nn.Module) -> set[str]:
++    sfx = _SHARED_EXPERT_WEIGHT_SUFFIXES
++    names = {
++        n.removesuffix(".weight") if n.endswith(sfx) else n
++        for n, _ in model.named_parameters()
++        if ".experts." not in n
++    }
++    for name, mod in model.named_modules():
++        if isinstance(mod, ErgoMoEFeedForward):
++            names |= {f"{name}.{leaf}" for leaf in _expert_stack_params(mod)}
++    return names
++
++
++def _expert_stack_params(mod: ErgoMoEFeedForward) -> dict[str, nn.Parameter]:
++    ex, qm = mod.experts, mod.experts.quant_method
++    params = {"up_proj": ex.w13_weight, "down_proj": ex.w2_weight}
++    online = mod.quantize_experts_on_load or isinstance(qm, Mxfp4OnlineMoEMethod)
++    if not online and ex.w13_weight.element_size() == 1:
++        if isinstance(qm, Fp8MoEMethod):
++            s1, s2 = ex.w13_weight_scale_inv, ex.w2_weight_scale_inv
++        elif isinstance(qm, Mxfp4MoEMethod):
++            s1, s2 = ex.w13_weight_scale, ex.w2_weight_scale
++        else:
++            raise ValueError(f"Unsupported Ergo expert quant: {type(qm).__name__}")
++        params |= {"up_proj_scale": s1, "down_proj_scale": s2}
++    return params
++
++
++def _load_checkpoint_weight(mod: nn.Module, leaf: str, weight: torch.Tensor) -> None:
++    if isinstance(mod, _lin.QKVParallelLinear):
++        hs = mod.head_size
++        qs, kvs = mod.total_num_heads * hs, mod.total_num_kv_heads * hs
++        for sid, shard in zip(("q", "k", "v"), weight.split([qs, kvs, kvs], dim=0)):
++            mod.weight_loader(mod.weight, shard, sid)
++    elif isinstance(mod, _lin.MergedColumnParallelLinear):
++        for sid, shard in enumerate(weight.chunk(2, dim=0)):
++            mod.weight_loader(mod.weight, shard, sid)
++    elif isinstance(
++        mod,
++        (
++            _lin.ColumnParallelLinear,
++            _lin.RowParallelLinear,
++            _vpe.VocabParallelEmbedding,
++        ),
++    ):
++        mod.weight_loader(mod.weight, weight)
++    elif leaf in ("shared_up_proj", "shared_down_proj"):
++        lin = getattr(mod, leaf)
++        lin.weight_loader(lin.weight, weight.t())
++    elif leaf == "gate_kernel":
++        mod.gate_kernel.data.copy_(weight.t().to(torch.bfloat16))
++    else:
++        param = getattr(mod, leaf)
++        if param.shape != weight.shape:
++            raise ValueError(
++                f"Ergo {leaf}: {tuple(weight.shape)} != {tuple(param.shape)}"
++            )
++        param.data.copy_(weight)
++
++
++def _load_experts(mod, leaf_name: str, experts: torch.Tensor, first_id: int):
++    ex = mod.experts
++    qm, param = ex.quant_method, _expert_stack_params(mod)[leaf_name]
++    is_mxfp4_online = isinstance(qm, Mxfp4OnlineMoEMethod)
++    bad_f = not (experts.is_floating_point() and param.dtype == torch.uint8)
++    if is_mxfp4_online and bad_f:
++        msg = f"Ergo online MXFP4 {leaf_name}: {experts.dtype}->{param.dtype}"
++        raise ValueError(msg)
++    if not (is_mxfp4_online or mod.quantize_experts_on_load):
++        if experts.dtype != param.dtype:
++            msg = f"Ergo expert {leaf_name}: {experts.dtype} != {param.dtype}"
++            raise ValueError(msg)
++    lo0 = mod.first_local_expert_id
++    lo, hi = max(first_id, lo0), min(first_id + len(experts), mod.end_local_expert_id)
++    if lo >= hi:
++        return range(0)
++    loc_sl, loc = slice(lo - lo0, hi - lo0), experts[lo - first_id : hi - first_id]
++    # Packed weights and UE8M0 scales already store the input dim last.
++    if mod.quantize_experts_on_load or is_mxfp4_online or param.element_size() != 1:
++        loc = loc.transpose(1, 2)
++    up = leaf_name == "up_proj"
++    if is_mxfp4_online:
++        qm.load_online_slab(ex, "w13_weight" if up else "w2_weight", loc_sl, loc)
++    elif not mod.quantize_experts_on_load:
++        param.data[loc_sl].copy_(loc)
++    else:
++        scale = ex.w13_weight_scale_inv if up else ex.w2_weight_scale_inv
++        loc = loc.to(param.device, ex.params_dtype).contiguous()
++        qw, su8 = mxfp8_group_quantize(loc.view(-1, loc.shape[-1]))
++        param.data[loc_sl].copy_(qw.view(loc.shape))
++        scale.data[loc_sl].copy_(su8.view(scale.data[loc_sl].shape))
++    return range(lo, hi)
++
++
++EntryClass = ErgoForCausalLM
+diff --git a/python/sglang/srt/parser/reasoning_parser.py b/python/sglang/srt/parser/reasoning_parser.py
+index f8958c47..7ea00fdd 100644
+--- a/python/sglang/srt/parser/reasoning_parser.py
++++ b/python/sglang/srt/parser/reasoning_parser.py
+@@ -2341,6 +2341,20 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
+         return StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
+ 
+ 
++class ErgoReasoningDetector(BaseReasoningFormatDetector):
++    def __init__(self, **kwargs):
++        kw = {"thinks_internally": True, "reasoning_default": "explicit_thinking"}
++        super().__init__("<ctrl1>", "<ctrl2>", **kw, **kwargs)
++
++    def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
++        p = getattr(tokenizer, "control_protocol", None)
++        return [] if p is None else [p.reasoning_close_id]
++
++    def get_think_excluded_token_ids(self, tokenizer) -> List[int]:
++        close_ids = self.get_think_end_token_ids(tokenizer)
++        return [tid for tid in tokenizer.all_special_ids if tid not in close_ids]
++
++
+ class ReasoningParser:
+     """
+     Parser that handles both streaming and non-streaming scenarios for extracting
+@@ -2393,6 +2407,7 @@ class ReasoningParser:
+         "inkling": InklingDetector,
+         "iquest_q1": IQuestQ1ReasoningDetector,
+         "flint": _FlintDetector,
++        "ergo": ErgoReasoningDetector,
+         "cohere_command4": CohereCommand4Detector,
+         "response_template": ResponseTemplateReasoningDetector,
+         "xing4_0": Xing4_0Detector,
+diff --git a/python/sglang/srt/parser/reasoning_parser_names.py b/python/sglang/srt/parser/reasoning_parser_names.py
+index 6510573a..3b573c4c 100644
+--- a/python/sglang/srt/parser/reasoning_parser_names.py
++++ b/python/sglang/srt/parser/reasoning_parser_names.py
+@@ -11,6 +11,7 @@ REASONING_PARSER_NAMES = [
+     "deepseek-v4",
+     "deepseek-v41",
+     "dots",
++    "ergo",
+     "ernie55",
+     "glm45",
+     "ling3",
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index dcb95a9a..b72c0a01 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -785,6 +785,10 @@ class DFlashWorkerV2(BaseSpecWorker):
+         )
+         self._maybe_merge_trained_mask_embedding()
+         self._cache_full_embed_weight()
++        if hasattr(self.draft_model, "configure_embed_dtype"):
++            emb = _resolve_dflash_embedding_module(self.draft_model, target_model)
++            with draft_model_scope():
++                self.draft_model.configure_embed_dtype(unwrap_lora_layer(emb))
+         if get_parallel().tp_rank == 0:
+             logger.info(
+                 "Initialized DFLASH draft runner. attention_backend=%s, model=%s, block_size=%s, draft_window_size=%s, compact_cache=%s",
+diff --git a/python/sglang/srt/tokenizer/ergo_tokenizer.py b/python/sglang/srt/tokenizer/ergo_tokenizer.py
+new file mode 100644
+index 00000000..b22df136
+--- /dev/null
++++ b/python/sglang/srt/tokenizer/ergo_tokenizer.py
+@@ -0,0 +1,111 @@
++from __future__ import annotations
++
++import json
++from collections.abc import Sequence
++from pathlib import Path
++
++import msgspec
++import sentencepiece as spm
++from transformers.utils import cached_file
++
++_CTRL_K = "open_id close_id reasoning_open_id reasoning_close_id function_open_id function_close_id"
++_CTRL_V = "<ctrl0> <ctrl100> <ctrl1> <ctrl2> <ctrl3> <ctrl4>"
++
++
++class ErgoControlProtocol(msgspec.Struct, frozen=True, kw_only=True):
++    open_id: int
++    close_id: int
++    reasoning_open_id: int
++    reasoning_close_id: int
++    function_open_id: int
++    function_close_id: int
++
++    @classmethod
++    def from_sentencepiece(cls, sp) -> ErgoControlProtocol | None:
++        cp = dict(zip(_CTRL_K.split(), _CTRL_V.split()))
++        itp, ic = sp.id_to_piece, sp.is_control
++        ids = {f: sp.piece_to_id(p) for f, p in cp.items()}
++        bad = [p for f, p in cp.items() if itp(ids[f]) != p or not ic(ids[f])]
++        if len(bad) == len(cp):
++            return None
++        if bad:
++            raise ValueError("Ergo tokenizer CONTROL pieces missing: " + ", ".join(bad))
++        return cls(**ids)
++
++
++class ErgoTokenizer:
++    is_fast, chat_template = False, None
++
++    def __init__(self, tokenizer_path: str, model_vocab_size: int | None = None):
++        self.name_or_path, self.model_vocab_size = tokenizer_path, model_vocab_size
++        sp = self.sp_model = spm.SentencePieceProcessor(model_file=tokenizer_path)
++        p = self.control_protocol = ErgoControlProtocol.from_sentencepiece(sp)
++        v = self.vocab_size = sp.vocab_size()
++        ids = (sp.bos_id(), sp.eos_id(), sp.pad_id(), sp.unk_id())
++        self.bos_token_id, self.eos_token_id, self.pad_token_id, self.unk_token_id = ids
++        pcs = tuple(map(sp.id_to_piece, ids))
++        self.bos_token, self.eos_token, self.pad_token, self.unk_token = pcs
++        self.additional_stop_token_ids = {p.close_id} if p else None
++        ctrl = {t for t in range(v) if sp.is_control(t)}
++        self.control_token_ids = frozenset(ctrl)
++        ctrl |= {self.unk_token_id} if 0 <= self.unk_token_id < v else set()
++        self.all_special_ids = sorted(ctrl)
++        self.all_special_tokens = [sp.id_to_piece(t) for t in self.all_special_ids]
++        self._all_special_ids_set = frozenset(self.all_special_ids)
++
++    @classmethod
++    def from_pretrained(cls, tokenizer_name: str, **hub_kwargs):
++        no_err = {"_raise_exceptions_for_missing_entries": False}
++        cfg = cached_file(tokenizer_name, "config.json", **no_err, **hub_kwargs)
++        vocab = json.loads(Path(cfg).read_text()).get("vocab_size") if cfg else None
++        return cls(cached_file(tokenizer_name, "tokenizer.model", **hub_kwargs), vocab)
++
++    __len__ = lambda self: self.vocab_size
++    num_special_tokens_to_add = lambda self, *a, **kw: 0
++    get_added_vocab = lambda self: {}
++    get_vocab = lambda s: {s.sp_model.id_to_piece(i): i for i in range(s.vocab_size)}
++
++    def __call__(self, text: str | Sequence[str], **kw) -> dict[str, list]:
++        e = self.encode
++        enc = e(text, **kw) if isinstance(text, str) else [e(t, **kw) for t in text]
++        return {"input_ids": enc}
++
++    def encode(self, text: str, add_special_tokens: bool = False, **_) -> list[int]:
++        ids = self.sp_model.encode(text, out_type=int)
++        return [self.bos_token_id, *ids] if add_special_tokens else ids
++
++    def decode(self, token_ids, skip_special_tokens: bool = False, **_) -> str:
++        ids = [token_ids] if isinstance(token_ids, int) else token_ids
++        skip = self._all_special_ids_set if skip_special_tokens else ()
++        v = self.vocab_size
++        return self.sp_model.decode([t for t in ids if 0 <= t < v and t not in skip])
++
++    def batch_decode(self, batch, skip_special_tokens: bool = False, **_) -> list[str]:
++        items = [[t] for t in batch] if batch and isinstance(batch[0], int) else batch
++        return [self.decode(t, skip_special_tokens=skip_special_tokens) for t in items]
++
++    def init_xgrammar(self):
++        if self.control_protocol is None:
++            return None, None
++        from xgrammar import TokenizerInfo, VocabType
++
++        stops = [self.eos_token_id, self.control_protocol.close_id]
++        vocab = [self._xgrammar_spelling(i, stops) for i in range(self.vocab_size)]
++        vsize = self.model_vocab_size or self.vocab_size
++        ti = TokenizerInfo(vocab, VocabType.RAW, vocab_size=vsize, stop_token_ids=stops)
++        return ti, None
++
++    def _xgrammar_spelling(self, tid: int, stops: list[int]) -> bytes:
++        piece = self.sp_model.id_to_piece(tid)
++        if self.sp_model.is_byte(tid):
++            return bytes([int(piece[1:-1], 16)])
++        if tid in stops or tid not in self._all_special_ids_set:
++            return piece.replace("\u2581", " ").encode()
++        # 0xFF never starts UTF-8, so text rules cannot match CONTROL ids.
++        return b"\xff" + str(tid).encode()
++
++    def _sp_map(self, fn, x):
++        return fn(x) if isinstance(x, (int, str)) else [fn(i) for i in x]
++
++    convert_ids_to_tokens = lambda s, ids: s._sp_map(s.sp_model.id_to_piece, ids)
++    convert_tokens_to_ids = lambda s, toks: s._sp_map(s.sp_model.piece_to_id, toks)
+diff --git a/test/registered/unit/constrained/test_reasoner_grammar_backend.py b/test/registered/unit/constrained/test_reasoner_grammar_backend.py
+index d60ac20a..4fa10a88 100644
+--- a/test/registered/unit/constrained/test_reasoner_grammar_backend.py
++++ b/test/registered/unit/constrained/test_reasoner_grammar_backend.py
+@@ -14,6 +14,7 @@ from sglang.srt.constrained.base_grammar_backend import (
+     BaseGrammarObject,
+ )
+ from sglang.srt.constrained.reasoner_grammar_backend import (
++    ErgoReasonerGrammarObject,
+     ReasonerGrammarBackend,
+     ReasonerGrammarObject,
+ )
+@@ -36,7 +37,11 @@ from sglang.srt.parser.inkling_tokenizer import (
+     INKLING_SPECIAL_TOKEN_IDS,
+     MESSAGE_MODEL,
+ )
+-from sglang.srt.parser.reasoning_parser import InklingDetector
++from sglang.srt.parser.reasoning_parser import (
++    BaseReasoningFormatDetector,
++    ErgoReasoningDetector,
++    InklingDetector,
++)
+ from sglang.srt.parser.reasoning_parser import KimiK3Detector as KimiK3ReasoningDetector
+ from sglang.srt.parser.reasoning_parser import Qwen3Detector
+ from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
+@@ -254,6 +259,47 @@ class TestReasonerGrammarBackend(CustomTestCase):
+                 self.assertNotIn(token_id, excluded, f"{token} must stay generatable")
+         self.assertEqual(set(think_end_ids) & set(excluded), set())
+ 
++    def test_ergo_strict_thinking_and_reopen(self):
++        rp = SimpleNamespace(detector=ErgoReasoningDetector())
++        p0 = SimpleNamespace(reasoning_close_id=12)
++        t0 = SimpleNamespace(control_protocol=p0, all_special_ids=[10, 11, 12, 13, 100])
++        rb0 = ReasonerGrammarBackend(_DummyGrammarBackend(True), rp, t0, True)
++        obj = rb0.init_strict_reasoning_grammar(reasoning=True)
++        self.assertIsInstance(obj, ErgoReasonerGrammarObject)
++        probe = [5, 10, 11, 12, 13, 100]
++        al0 = lambda: _allowed_token_ids(self._vocab_mask(obj, 128), probe)
++        self.assertEqual(al0(), [5])
++        obj.accept_token(5)
++        self.assertEqual(al0(), [5, 12])
++        obj.rollback(1)
++        self.assertEqual(al0(), [5])
++        obj.max_think_tokens = 0
++        self.assertEqual(al0(), [12])
++        vocab = [chr(i) if i < 128 else f"<ctrl{i - 127}>" for i in range(131)]
++        info = TokenizerInfo(vocab, stop_token_ids=[130])
++        p1 = SimpleNamespace(reasoning_open_id=128, reasoning_close_id=129)
++        t1 = SimpleNamespace(control_protocol=p1, all_special_ids=[128, 129, 130])
++        t1.init_xgrammar = lambda: (info, None)
++        xb = XGrammarGrammarBackend(t1, 131, model_eos_token_ids=[130])
++        rb = ReasonerGrammarBackend(xb, rp, t1, True)
++        key = ("json", '{"type":"object"}')
++        al = lambda g, ids: _allowed_token_ids(self._vocab_mask(g, 131), ids)
++        g0 = rb._init_value_dispatch(key, reasoning=False)
++        self.assertEqual(al(g0, [128, 123]), [123])
++        self.assertRaises(ValueError, g0.accept_token, 128)
++        self.assertFalse(g0._is_thinking())
++        g1 = rb._init_value_dispatch(key, reasoning=True)
++        g1.accept_token(ord("x"))
++        g1.accept_token(129)
++        self.assertEqual(al(g1, [128, 123]), [128, 123])
++        g1.accept_token(128)
++        self.assertTrue(g1._is_thinking())
++        g1.rollback(1)
++        self.assertTrue(g1._is_generation() and g1.tokens_in_think == 1)
++        g1.accept_token(123)
++        self.assertEqual(al(g1, [128]), [])
++        self.assertRaises(ValueError, g1.accept_token, 128)
++
+     def test_init_strict_reasoning_grammar_none_when_strict_disabled(self):
+         backend = _DummyGrammarBackend(support_token_filter=True)
+         reasoner = ReasonerGrammarBackend(
+diff --git a/test/registered/unit/entrypoints/anthropic/test_serving.py b/test/registered/unit/entrypoints/anthropic/test_serving.py
+index c920c537..e1d0660b 100644
+--- a/test/registered/unit/entrypoints/anthropic/test_serving.py
++++ b/test/registered/unit/entrypoints/anthropic/test_serving.py
+@@ -1836,6 +1836,64 @@ class TestAnthropicServing(unittest.TestCase):
+             f"expected a warning mentioning the unmapped finish_reason: {log.output}",
+         )
+ 
++    def test_ergo_adjacent_assistant_tool_use_joins_turn(self):
++        from sglang.srt.entrypoints.openai.serving_ergo import ErgoChatEncodingAdapter
++
++        ks = "open close reasoning_open reasoning_close function_open function_close"
++        ids_map = dict(zip((f"{k}_id" for k in ks.split()), (99, 100, 1, 2, 3, 4)))
++        tok = SimpleNamespace(
++            control_protocol=SimpleNamespace(**ids_map),
++            encode=lambda s: [s] if s else [],
++        )
++        kw = dict(tokenizer=tok, reasoning_parser="ergo", tool_call_parser="ergo")
++        adp = ErgoChatEncodingAdapter(**kw, chat_hooks=None)
++
++        def _proc(req, _mm):
++            ms = [m.model_dump(exclude_none=True) for m in req.messages]
++            ids = adp.encode_messages(
++                messages=ms, request=req, tools=None, thinking=True, image_data=[]
++            )
++            return SimpleNamespace(prompt_ids=ids)
++
++        chat = _FakeOpenAIServingChat()
++        chat.native_reasoning_history = True
++        chat.encoding_adapter, chat._process_messages = adp, _proc
++        chat.tokenizer_manager.model_config = SimpleNamespace(is_multimodal=False)
++        srv = AnthropicServing(chat)
++        tu = lambda i, n: {"type": "tool_use", "id": i, "name": n, "input": {}}
++        tr = lambda i, c: {"type": "tool_result", "tool_use_id": i, "content": c}
++        tu1, tu2 = tu("c1", "f1"), tu("c2", "f2")
++        tr1, tr2 = tr("c1", "r1"), tr("c2", "r2")
++        _t = lambda s: {"type": "text", "text": s}
++        _th = lambda s: {"type": "thinking", "thinking": s}
++        _a = lambda c: {"role": "assistant", "content": c}
++        _u = lambda c: {"role": "user", "content": c}
++        u = _u("hi")
++        adj = [u, _a([tu1]), _a([tu2]), _u([tr2, tr1])]
++        post = [u, _a([_t("A"), tu1]), _a("B"), _u([tr1])]
++        tail = [u, _a([tu1]), _a([tu2, _t("Z")]), _u([tr1, tr2])]
++        mid = [u, _a([_t("T1"), tu1, _t("T2"), tu2, _t("T3")]), _u([tr1, tr2])]
++        th_mid = [u, _a([tu1, _th("R2"), _t("T2")]), _u([tr1])]
++        th_both = [u, _a([_th("R1"), tu1, _th("R2"), _t("T2")]), _u([tr1])]
++        cases = [(adj, {2}, ("r1", "r2")), (post, {2}, ("B", "r1"))]
++        cases += [(tail, {2, 3}, ("f2", "Z", "r1", "r2"))]
++        cases += [([u, _a("a"), _a("b")], (), None)]
++        cases += [(mid, {2, 3}, ("T1", "f1", "T2", "f2", "T3", "r1", "r2"))]
++        cases += [(th_mid, {2}, ("f1", "R2", "T2", "r1"))]
++        cases += [(th_both, {2}, ("R1", "f1", "R2", "T2", "r1"))]
++        for msgs, exp, order in cases:
++            ar = self._anthropic_request(messages=msgs)
++            req = srv._convert_to_chat_completion_request(ar)
++            self.assertEqual(req._joined_assistant_indices, frozenset(exp))
++            if order:
++                enc = "".join(map(str, _proc(req, False).prompt_ids))
++                pos = [enc.index(s) for s in order]
++                self.assertEqual(pos, sorted(pos))
++        for msgs in (adj, tail, mid, th_mid):
++            ct = AnthropicCountTokensRequest(model="m", messages=msgs)
++            res = asyncio.run(srv.handle_count_tokens(ct, object()))
++            self.assertEqual(res.status_code, 200)
++
+ 
+ class TestDetectInlineSystemSupport(unittest.TestCase):
+     """Chat-template detection for mid-conversation system messages (#28883)."""
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_responses.py b/test/registered/unit/entrypoints/openai/test_serving_responses.py
+index 09b4c02a..9b9726fb 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_responses.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_responses.py
+@@ -4,6 +4,7 @@ import functools
+ import sys
+ import unittest
+ from contextlib import asynccontextmanager
++from pathlib import Path
+ from types import SimpleNamespace
+ from unittest.mock import AsyncMock, Mock, patch
+ 
+@@ -33,7 +34,9 @@ from sglang.srt.entrypoints.context import (
+     SimpleContext,
+ )
+ from sglang.srt.entrypoints.harmony_utils import get_encoding
++from sglang.srt.entrypoints.openai import encoding_dsv32, serving_ergo
+ from sglang.srt.entrypoints.openai.protocol import (
++    ChatCompletionRequest,
+     MessageProcessingResult,
+     RequestResponseMetadata,
+     ResponsesRequest,
+@@ -707,6 +710,131 @@ class SkipSpecialTokensForwardingTestCase(CustomTestCase):
+         self.assertFalse(params["skip_special_tokens"])
+         self.assertFalse(params["spaces_between_special_tokens"])
+ 
++    def test_replay_preserves_post_tool_text_and_ergo_order(self):
++        ks = "open close reasoning_open reasoning_close function_open function_close"
++        ids = (99, 100, 1, 2, 3, 4)
++        proto = SimpleNamespace(**{f"{k}_id": v for k, v in zip(ks.split(), ids)})
++        tok = SimpleNamespace(control_protocol=proto, encode=lambda s: [s] if s else [])
++        fmt = lambda xs: "".join(f"<{x}>" if isinstance(x, int) else x for x in xs)
++        em = serving_ergo.encode_messages
++        enc = lambda ms, **kw: fmt(em(ms, tokenizer=tok, **kw))
++        C, F = "commentary", "final_answer"
++        ce, A = "\nCodeExecutor<99>", "\nAssistant<99>"
++        st = lambda t: {"type": "summary_text", "text": t}
++        r = lambda t: {"type": "reasoning", "summary": [st(t)]}
++        mk = {"type": "message", "role": "assistant"}
++        m = lambda t, p=None: {**mk, "content": t, **({"phase": p} if p else {})}
++        ck = {"type": "function_call", "arguments": "{}"}
++        c = lambda i, n="f": {**ck, "call_id": i, "name": n}
++        o = lambda i, t: {"type": "function_call_output", "call_id": i, "output": t}
++        base, srv = dict(model="x", store=False), make_serving()
++        ds_it = [{"role": "user", "content": "hi"}, c("c1"), m("B"), o("c1", "ok")]
++        srv.msg_store["p0"] = ds_it[:-1]
++        ds_kw = ({"input": ds_it}, {"previous_response_id": "p0", "input": ds_it[-1:]})
++        enc_ds, fn_m = encoding_dsv32.encode_messages, srv._construct_input_messages
++        for kw in ds_kw:
++            ms = [{"role": "system", "content": ""}]
++            ms.extend(fn_m(ResponsesRequest(**base, **kw)))
++            for tm in ("chat", "thinking"):
++                self.assertIn("ok", enc_ds(ms, thinking_mode=tm))
++        pairs = (("system", "s"), ("user", "u"), ("assistant", "a"), ("assistant", "b"))
++        raw = [{"role": k, "content": v} for k, v in pairs]
++        pay = {"model": "x", "messages": raw, "_joined_assistant_indices": [3]}
++        cr = ChatCompletionRequest.model_validate(pay)
++        ji0 = cr._joined_assistant_indices
++        self.assertEqual(ji0, frozenset())
++        self.assertNotIn("_joined_assistant_indices", cr.model_dump())
++        cmsgs = [x.model_dump() for x in cr.messages]
++        want = f"System<99>s<100>\nUser<99>u<100>{A}<1><2>a<100>{A}<1><2>b"
++        for cont, tail in ((True, ""), (False, f"<100>{A}<1>")):
++            out = enc(cmsgs, continue_final_message=cont, joined_indices=ji0)
++            self.assertEqual(out, want + tail)
++        fn_d = {"name": "f", "arguments": "{}"}
++        tc = [{"id": "c1", "type": "function", "function": fn_d}]
++        split = [raw[0], {"role": "assistant", "tool_calls": tc}, raw[2]]
++        split.append({"role": "tool", "tool_call_id": "c1", "content": "r"})
++        self.assertRaisesRegex(
++            ValueError, "requires 1 results; got 0", em, split, tokenizer=tok
++        )
++        srv.chat_encoding_spec = "ergo"
++        f0 = '{"name":"f","arguments":{}}'
++        f1, f2 = f0.replace('"f"', '"f1"'), f0.replace('"f"', '"f2"')
++        c1 = [r("R"), m("A", C), c("c1"), m("B", F), o("c1", "r")]
++        c2 = [r("R"), c("c1"), m("B"), o("c1", "r")]
++        c3 = [r("R1"), m("A", C), c("c1"), r("R2"), m("B", F), o("c1", "r")]
++        c4 = [m("A", C), c("c1", "f1"), m("B", C), c("c2", "f2"), m("D", F)]
++        c4 += [o("c2", "2"), o("c1", "1")]
++        c5 = [m("a", C), m("b", F)]
++        e1 = f"{A}<1>R<2>A<3>{f0}<4>B<100>{ce}r<100>"
++        e2 = f"{A}<1>R<2><3>{f0}<4>B<100>{ce}r<100>"
++        e3 = f"{A}<1>R1<2>A<3>{f0}<4><1>R2<2>B<100>{ce}r<100>"
++        e4 = f"{A}<1><2>A<3>{f1}<4>B<3>{f2}<4>D<100>{ce}1<100>{ce}2<100>"
++        e5 = f"{A}<1><2>a<100>{A}<1><2>b<100>"
++        cases = ((c1, e1), (c2, e2), (c3, e3), (c4, e4), (c5, e5))
++        for i, (it, exp) in enumerate(cases):
++            srv.msg_store[f"r{i}"] = it[:-1]
++            modes = ({"instructions": "s", "input": it}, {"input": it})
++            modes += ({"previous_response_id": f"r{i}", "input": it[-1:]},)
++            for kw in modes:
++                ms = fn_m(ResponsesRequest(**base, **kw))
++                ji = serving_ergo.ErgoChatEncodingAdapter.joined_assistant_indices(ms)
++                got = fmt(em(ms, tokenizer=tok, joined_indices=ji)[4:-3])
++                self.assertEqual(got, exp)
++        vocab = {10: b'{"name":"f",', 11: b'"arguments":{"a":"hi', 12: b"ST", 13: b"OP"}
++        vocab |= {14: b"\xc3", 15: b"\xa9", 16: b"hi ", 17: b"a", 18: b'"}}'}
++        dec_n, eq = [0], self.assertEqual
++
++        def _dec(xs):
++            dec_n[0] += 1
++            return b"".join(vocab.get(x, b"") for x in xs).decode("utf-8", "replace")
++
++        dtok = SimpleNamespace(control_protocol=proto, eos_token_id=101, decode=_dec)
++        kw_a = dict(tokenizer=dtok, reasoning_parser="ergo", tool_call_parser="ergo")
++        adp = serving_ergo.ErgoChatEncodingAdapter(**kw_a, chat_hooks=None)
++        kw_p = dict(request=None, require_reasoning=False, parse_tool_calls=True)
++        fr_s, lps = {"type": "stop", "matched": "STOP"}, [f"lp{i}" for i in range(5)]
++        ps_kw = {**kw_p, "output_ids": [3, 10, 11, 12, 13], "finish_reason": fr_s}
++        segs = adp.parse_responses_segments(**ps_kw, output_logprobs=lps)
++        raw_arg = '{"name":"f","arguments":{"a":"hi'
++        eq(segs, (("content", raw_arg, ["lp1", "lp2"]),))
++        kw_o = dict(starts_in_reasoning=False, parse_tool_calls=True)
++        p_u8 = serving_ergo.ErgoOutputParser(dtok, **kw_o, stop=("é",))
++        eq(p_u8.feed([3, 10, 11, 14]).segments, ())
++        d_u8 = p_u8.finish([15], {"type": "stop", "matched": "é"})
++        eq((d_u8.content, [pos for _, pos in p_u8._spans[-1]]), (raw_arg, [1, 2]))
++        p_s = serving_ergo.ErgoOutputParser(dtok, **kw_o, stop=("aé",))
++        out_s = "".join(p_s.feed([t]).content for t in (16, 17, 14))
++        eq(out_s + p_s.finish([15], {"type": "stop", "matched": "aé"}).content, "hi ")
++        dec_n[0], fr_l = 0, {"type": "length"}
++        s0_kw = {**kw_p, "output_ids": [3, 10, 11, 11, 11], "finish_reason": fr_l}
++        eq((adp.parse_responses_segments(**s0_kw)[0][0], dec_n[0]), ("content", 1))
++        tc_kw = {**kw_p, "output_ids": [3, 10, 11, 18, 4], "finish_reason": fr_l}
++        tc = adp.parse_responses_segments(**tc_kw)[0]
++        eq((tc[0], tc[1].tool_index, tc[1].name), ("tool_call", 0, "f"))
++        eq(tc[1].parameters, '{"a": "hi"}')
++        kw_r = dict(starts_in_reasoning=True, parse_tool_calls=False)
++        pr = serving_ergo.ErgoOutputParser(dtok, **kw_r, stream_reasoning=False)
++        eq((pr.feed([16]).reasoning, pr.feed([2]).reasoning), ("", "hi "))
++        eq((pr.feed([1, 17]).reasoning, pr.finish([], fr_l).reasoning), ("", "a"))
++        from sglang.srt.entrypoints.ollama import protocol as op
++        from sglang.srt.entrypoints.ollama import serving as osrv
++        from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
++
++        et, seen_ids = object.__new__(ErgoTokenizer), []
++        et.control_protocol, et.encode = proto, lambda s: [ord(s[0])] if s else []
++
++        async def _gen(req, _raw):
++            seen_ids.append(req.input_ids)
++            yield {"text": "ok", "meta_info": {}}
++
++        om = SimpleNamespace(served_model_name="m", tokenizer=et, generate_request=_gen)
++        ms = [{"role": "user", "content": "x"}]
++        os = osrv.OllamaServing(om)
++        for tk, tail in ((None, [99, 1]), (False, [99, 1, 2]), (True, [99, 1])):
++            oreq = op.OllamaChatRequest(model="m", messages=ms, stream=False, think=tk)
++            res = asyncio.run(os.handle_chat(oreq, None))
++            eq((res.message.content, seen_ids[-1][-len(tail) :]), ("ok", tail))
++
+ 
+ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
+     # Every field is delimited, so the template gives no field to the JSON.
+diff --git a/test/registered/unit/function_call/test_streaming_chunk_boundaries.py b/test/registered/unit/function_call/test_streaming_chunk_boundaries.py
+index ed831412..224830e5 100644
+--- a/test/registered/unit/function_call/test_streaming_chunk_boundaries.py
++++ b/test/registered/unit/function_call/test_streaming_chunk_boundaries.py
+@@ -545,6 +545,7 @@ SAMPLES = {
+ 
+ # Parsers that cannot be driven from a fixed sample, with the reason.
+ NOT_COVERED = {
++    "ergo": "Grammar-only detector; CONTROL token IDs are parsed in serving_ergo.py",
+     "gigachat3": "the chat template renders only one tool call per message",
+     "response_template": (
+         "built from a per-model response template; chunking is covered in "
+diff --git a/test/registered/unit/layers/quantization/test_mxfp4_aiter_runner_selection.py b/test/registered/unit/layers/quantization/test_mxfp4_aiter_runner_selection.py
+index f30eee6d..b80c1c8f 100644
+--- a/test/registered/unit/layers/quantization/test_mxfp4_aiter_runner_selection.py
++++ b/test/registered/unit/layers/quantization/test_mxfp4_aiter_runner_selection.py
+@@ -77,6 +77,7 @@ class TestMxfp4AiterRunnerSelection(CustomTestCase):
+         layer.hidden_size = _HIDDEN
+         layer.intermediate_size_per_partition = _INTERMEDIATE
+         layer.num_local_experts = _EXPERTS
++        layer.moe_runner_config = MoeRunnerConfig(activation="silu")
+         method.create_weights(
+             layer,
+             num_experts=_EXPERTS,
+@@ -84,7 +85,7 @@ class TestMxfp4AiterRunnerSelection(CustomTestCase):
+             intermediate_size_per_partition=_INTERMEDIATE,
+             params_dtype=torch.bfloat16,
+         )
+-        method.create_moe_runner(layer, MoeRunnerConfig(activation="silu"))
++        method.create_moe_runner(layer, layer.moe_runner_config)
+         self.assertEqual(method.runner.runner_backend.is_aiter(), expect_aiter)
+         return method, layer, expect_aiter
+ 
+diff --git a/test/registered/unit/test_model_overrides.py b/test/registered/unit/test_model_overrides.py
+index 542aed7a..7d45f0be 100644
+--- a/test/registered/unit/test_model_overrides.py
++++ b/test/registered/unit/test_model_overrides.py
+@@ -219,6 +219,11 @@ class TestModelOverridableWhitelist(CustomTestCase):
+                     "speculative_moe_a2a_backend",
+                     "disable_shared_experts_fusion",
+                     "kv_cache_dtype",
++                    "reasoning_parser",
++                    "tool_call_parser",
++                    "default_chat_template_kwargs",
++                    "enable_strict_thinking",
++                    "grammar_backend",
+                     "dsa_prefill_backend",
+                     "dsa_decode_backend",
+                     "dsv4_attn_backend",
+@@ -4944,5 +4949,37 @@ class TestGlm5NextAgenticMambaPool(CustomTestCase):
+                 )
+ 
+ 
++class TestErgoServingBundle(CustomTestCase):
++    def test_defaults_and_explicit_overrides(self):
++        from sglang.srt.server_args import ServerArgs
++
++        cases = [(True, None, None, True), (False, None, None, False)]
++        cases += [(True, "none", None, False), (True, "outlines", None, False)]
++        cases += [(True, "none", True, True), (True, None, False, False)]
++        target = "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer"
++        ks = "reasoning_parser tool_call_parser default_chat_template_kwargs "
++        ks += "grammar_backend enable_strict_thinking moe_runner_backend "
++        ks += "moe_a2a_backend speculative_draft_kv_cache_dtype"
++        for control, gb, strict, expected_strict in cases:
++            ex = strict is not None
++            tok = SimpleNamespace(control_protocol=object() if control else None)
++            with (
++                self.subTest(c=control, g=gb, s=strict),
++                patch(target, return_value=tok),
++            ):
++                dkv = "fp8_e4m3" if ex else None
++                kw = {"enable_strict_thinking": strict} if ex else {}
++                kw |= {"ep_size": 4, "speculative_algorithm": "DSPARK"}
++                kw |= {"grammar_backend": gb, "speculative_draft_kv_cache_dtype": dkv}
++                sa = ServerArgs(model_path="dummy", **kw)
++                sa.resolve_once()
++                decls = collect_model_override_declarations("ErgoForCausalLM", sa, None)
++                validate_declarations(sa, decls)
++                sa._resolved_overrides.extend(decls)
++                vals = ["ergo", "ergo", {"thinking": True}, gb or "xgrammar"]
++                vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
++                self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
++
++
+ if __name__ == "__main__":
+     unittest.main()

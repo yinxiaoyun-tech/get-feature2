@@ -1,0 +1,409 @@
+diff --git a/python/sglang/srt/models/nemotron_decision.py b/python/sglang/srt/models/nemotron_decision.py
+index ad324192..d6d30db6 100644
+--- a/python/sglang/srt/models/nemotron_decision.py
++++ b/python/sglang/srt/models/nemotron_decision.py
+@@ -1,7 +1,11 @@
+ # Copyright 2026 SGLang Team
++# Copyright contributors to the vLLM project
+ # Licensed under the Apache License, Version 2.0.
++# Bounded sequence grouping adapted from:
++# https://github.com/vllm-project/vllm/blob/bffb4bb3495e8c9e967cc78cc8f6a1990d5ea50f/vllm/model_executor/models/nemotron_packed_layout.py#L174
+ """Nemotron Decision: a bidirectional Ministral3 with a vocabulary readout."""
+ 
++import msgspec
+ import torch
+ 
+ from sglang.srt.configs.nemotron_decision import nemotron_decision_state_end_token_id
+@@ -16,7 +20,17 @@ from sglang.srt.layers.utils.common import add_prefix
+ from sglang.srt.model_loader.auto_loader import WeightsMapper
+ from sglang.srt.models.ministral3 import Ministral3ForCausalLM, Ministral3Model
+ from sglang.srt.runtime_context import get_buffer, get_exec
+-from sglang.srt.utils.device import get_device_sm
++from sglang.srt.utils.device import get_device_sm, is_sm100_supported
++
++
++class _PackedFA4Call(msgspec.Struct):
++    query_start: int
++    query_end: int
++    query_ptr: torch.Tensor
++    key_ptr: torch.Tensor
++    key_rows: torch.Tensor
++    max_query_length: int
++    max_key_length: int
+ 
+ 
+ def _expand_ranges(ranges, size, *, dtype, device):
+@@ -35,11 +49,23 @@ def _expand_ranges(ranges, size, *, dtype, device):
+ 
+ 
+ class PackedDecisionAttention:
+-    def __init__(self, deterministic=False):
++    def __init__(self, *, use_fa4=False, deterministic=False):
+         self.active = False
+         self.wrapper = None
+         self.needs_plan = False
++        self.use_fa4 = use_fa4
+         self.deterministic = deterministic
++        self.fa4_num_splits = 1 if deterministic else 0
++        if use_fa4 and deterministic:
++            from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import (
++                set_batch_invariant,
++            )
++
++            # Set this before FA4 compiles the packed attention kernel.
++            set_batch_invariant(True)
++        self.fa4_kernel = None
++        self.fa4_keys = None
++        self.fa4_values = None
+ 
+     def prepare(self, forward_batch, positions):
+         layouts = forward_batch.decision_layouts
+@@ -90,6 +116,8 @@ class PackedDecisionAttention:
+         self.needs_plan = True
+ 
+     def run(self, q, k, v, layer):
++        if self.use_fa4:
++            return self._run_fa4(q, k, v, layer)
+         if self.wrapper is None:
+             from flashinfer import BatchPrefillWithPagedKVCacheWrapper
+ 
+@@ -138,6 +166,104 @@ class PackedDecisionAttention:
+             return padded
+         return out
+ 
++    def _plan_fa4(self, k, v, layer):
++        query_ptr = self.query_ptr_cpu.tolist()
++        key_ptr = self.key_ptr_cpu.tolist()
++        row_bytes = k.element_size() * (
++            layer.tp_k_head_num * layer.head_dim
++            + layer.tp_v_head_num * layer.v_head_dim
++        )
++        # Limit state duplication when a request has many questions.
++        # One sequence must keep all its keys together.
++        max_rows = max(1, envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get() // row_bytes)
++        groups = []
++        first = 0
++        for end in range(1, len(key_ptr)):
++            if end > first + 1 and key_ptr[end] - key_ptr[first] > max_rows:
++                groups.append((first, end - 1))
++                first = end - 1
++        groups.append((first, len(key_ptr) - 1))
++        self.fa4_calls = []
++        for first, end in groups:
++            self.fa4_calls.append(
++                _PackedFA4Call(
++                    query_start=query_ptr[first],
++                    query_end=query_ptr[end],
++                    query_ptr=(
++                        self.query_ptr_cpu[first : end + 1] - query_ptr[first]
++                    ).to(k.device),
++                    key_ptr=(self.key_ptr_cpu[first : end + 1] - key_ptr[first]).to(
++                        k.device
++                    ),
++                    key_rows=self.kv_indices[key_ptr[first] : key_ptr[end]],
++                    max_query_length=max(
++                        query_ptr[i + 1] - query_ptr[i] for i in range(first, end)
++                    ),
++                    max_key_length=max(
++                        key_ptr[i + 1] - key_ptr[i] for i in range(first, end)
++                    ),
++                )
++            )
++        rows = max(call.key_rows.numel() for call in self.fa4_calls)
++        if self.fa4_keys is None or self.fa4_keys.shape[0] < rows:
++            self.fa4_keys = torch.empty(
++                rows,
++                layer.tp_k_head_num,
++                layer.head_dim,
++                dtype=k.dtype,
++                device=k.device,
++            )
++            self.fa4_values = torch.empty(
++                rows,
++                layer.tp_v_head_num,
++                layer.v_head_dim,
++                dtype=v.dtype,
++                device=v.device,
++            )
++        self.needs_plan = False
++
++    def _run_fa4(self, q, k, v, layer):
++        if self.fa4_kernel is None:
++            from sglang.kernels.ops.attention.flash_attention_v4 import (
++                flash_attn_varlen_func,
++            )
++
++            self.fa4_kernel = flash_attn_varlen_func
++        if self.needs_plan:
++            self._plan_fa4(k, v, layer)
++        query = q[: self.num_tokens].view(-1, layer.tp_q_head_num, layer.head_dim)
++        keys = k.view(-1, layer.tp_k_head_num, layer.head_dim)
++        values = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
++        total_tokens = q.shape[0]
++        output = torch.empty(
++            total_tokens,
++            layer.tp_q_head_num,
++            layer.v_head_dim,
++            dtype=q.dtype,
++            device=q.device,
++        )
++        for call in self.fa4_calls:
++            rows = call.key_rows.numel()
++            kk, vv = self.fa4_keys[:rows], self.fa4_values[:rows]
++            torch.index_select(keys, 0, call.key_rows, out=kk)
++            torch.index_select(values, 0, call.key_rows, out=vv)
++            self.fa4_kernel(
++                q=query[call.query_start : call.query_end],
++                k=kk,
++                v=vv,
++                out=output[call.query_start : call.query_end],
++                cu_seqlens_q=call.query_ptr,
++                cu_seqlens_k=call.key_ptr,
++                max_seqlen_q=call.max_query_length,
++                max_seqlen_k=call.max_key_length,
++                softmax_scale=layer.scaling,
++                causal=False,
++                num_splits=self.fa4_num_splits,
++            )
++        if total_tokens > self.num_tokens:
++            output[self.num_tokens :].zero_()
++        return output.reshape(total_tokens, -1)
++
+ 
+ class NemotronDecisionRadixAttention(RadixAttention):
+     def __init__(self, *, packed, **kwargs):
+@@ -190,8 +316,19 @@ class NemotronDecisionModel(Ministral3Model):
+                 for layer_config in quant_config.quantized_layers.values()
+             )
+         )
++        deterministic = get_exec().deterministic.enable_deterministic_inference
++        # The loader sets the model dtype during construction.
+         self.packed_attention = packed_attention = PackedDecisionAttention(
+-            deterministic=get_exec().deterministic.enable_deterministic_inference
++            deterministic=deterministic,
++            use_fa4=(
++                (
++                    quant_config is None
++                    or quant_config.get_name()
++                    in ("fp8", "modelopt_fp4", "modelopt_mixed")
++                )
++                and torch.get_default_dtype() == torch.bfloat16
++                and is_sm100_supported()
++            ),
+         )
+ 
+         def packed_read_active() -> bool:
+diff --git a/test/registered/kernels/ops/attention/test_nemotron_decision_packing.py b/test/registered/kernels/ops/attention/test_nemotron_decision_packing.py
+index 3812ce41..f241bb52 100644
+--- a/test/registered/kernels/ops/attention/test_nemotron_decision_packing.py
++++ b/test/registered/kernels/ops/attention/test_nemotron_decision_packing.py
+@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
+ import torch
+ import torch.nn.functional as F
+ 
++from sglang.srt.environ import envs
+ from sglang.srt.layers.linear import ReplicatedLinear
+ from sglang.srt.layers.quantization.modelopt_quant import (
+     ModelOptFp8Config,
+@@ -20,10 +21,12 @@ from sglang.srt.models.nemotron_decision import (
+     PackedDecisionAttention,
+ )
+ from sglang.srt.runtime_context import get_buffer
++from sglang.srt.utils.device import is_sm100_supported
+ from sglang.test.ci.ci_register import register_cuda_ci
+ from sglang.test.test_utils import CustomTestCase
+ 
+ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
++register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+ 
+ 
+ class TestPackedDecisionAttention(CustomTestCase):
+@@ -33,8 +36,11 @@ class TestPackedDecisionAttention(CustomTestCase):
+     )
+     def test_packed_attention_keeps_existing_questions_exact(self):
+         """Adding a question can change KV splits for earlier questions."""
+-        packed = PackedDecisionAttention()
+-        layout = [80, 194, 73, 77, 84, 74]
++        self._check_existing_questions_exact(
++            PackedDecisionAttention(), [80, 194, 73, 77, 84, 74]
++        )
++
++    def _check_existing_questions_exact(self, packed, layout):
+         positions = torch.arange(sum(layout), device="cuda")
+         generator = torch.Generator(device="cuda").manual_seed(17)
+         q, k, v = (
+@@ -187,7 +193,54 @@ class TestPackedDecisionAttention(CustomTestCase):
+                 self.assertEqual(attention.max_position_embeddings, 16384)
+ 
+     def test_paged_read_matches_independent_mask_after_layout_changes(self):
+-        packed = PackedDecisionAttention()
++        self._check_independent_mask(PackedDecisionAttention())
++
++    @unittest.skipUnless(is_sm100_supported(), "FA4 packed reads require SM100/SM103")
++    def test_fa4_matches_independent_mask_after_layout_changes(self):
++        self._check_independent_mask(PackedDecisionAttention(use_fa4=True))
++
++    @unittest.skipUnless(is_sm100_supported(), "FA4 packed reads require SM100/SM103")
++    def test_deterministic_fa4_keeps_existing_questions_exact(self):
++        from sglang.kernels.ops.attention.flash_attention_v4 import (
++            flash_attn_varlen_func,
++        )
++        from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import (
++            is_batch_invariant,
++            set_batch_invariant,
++        )
++        from sglang.srt.model_loader.utils import set_default_torch_dtype
++
++        def init_without_weights(model, **kwargs):
++            torch.nn.Module.__init__(model)
++            model.layers = torch.nn.ModuleList()
++            model.start_layer = model.end_layer = 0
++
++        self.addCleanup(set_batch_invariant, is_batch_invariant())
++        set_batch_invariant(False)
++        execution = SimpleNamespace(
++            deterministic=SimpleNamespace(enable_deterministic_inference=True)
++        )
++        with (
++            patch.object(Ministral3Model, "__init__", init_without_weights),
++            patch(
++                "sglang.srt.models.nemotron_decision.get_exec", return_value=execution
++            ),
++            set_default_torch_dtype(torch.bfloat16),
++        ):
++            packed = NemotronDecisionModel(config=None).packed_attention
++
++        with patch(
++            "sglang.kernels.ops.attention.flash_attention_v4.flash_attn_varlen_func",
++            wraps=flash_attn_varlen_func,
++        ) as fa4:
++            self._check_existing_questions_exact(packed, [4096, 64, 80, 96, 112, 144])
++
++        self.assertTrue(is_batch_invariant())
++        self.assertEqual(
++            [call.kwargs["num_splits"] for call in fa4.call_args_list], [1, 1]
++        )
++
++    def _check_independent_mask(self, packed):
+         # Keep the total token count equal so a stale plan produces wrong attention.
+         cases = (
+             (
+@@ -303,6 +356,118 @@ class TestPackedDecisionAttention(CustomTestCase):
+                     1,
+                 )
+ 
++    @unittest.skipUnless(is_sm100_supported(), "FA4 packed reads require SM100/SM103")
++    def test_fa4_bounds_and_reuses_copies_with_grouped_heads_and_padding(self):
++        for query_heads, kv_heads in ((32, 8), (16, 4)):
++            with self.subTest(query_heads=query_heads, kv_heads=kv_heads):
++                layer = SimpleNamespace(
++                    tp_q_head_num=query_heads,
++                    tp_k_head_num=kv_heads,
++                    tp_v_head_num=kv_heads,
++                    head_dim=128,
++                    v_head_dim=128,
++                    scaling=128**-0.5,
++                )
++                batch = SimpleNamespace(
++                    decision_layouts=[[16, 16, 16], [16, 16], None],
++                    extend_seq_lens_cpu=[48, 32, 16],
++                )
++                q = torch.zeros(
++                    112, query_heads, 128, device="cuda", dtype=torch.bfloat16
++                )
++                k = torch.zeros(112, kv_heads, 128, device="cuda", dtype=q.dtype)
++                v = torch.empty_like(k)
++                key_bias = (
++                    16 * torch.arange(kv_heads, device="cuda", dtype=q.dtype)[:, None]
++                )
++                query_bias = (
++                    16
++                    * (torch.arange(query_heads, device="cuda") // 4).to(q.dtype)[
++                        :, None
++                    ]
++                )
++                for i, value in enumerate((1, 3, 7, 11, 13, 17, 1000)):
++                    v[16 * i : 16 * (i + 1)] = value + key_bias
++                # Zero Q/K gives exact means of the permitted state/question values.
++                expected = torch.cat(
++                    [
++                        torch.full(
++                            (16, query_heads, 128), value, device="cuda", dtype=q.dtype
++                        )
++                        + query_bias
++                        for value in (1, 2, 4, 11, 12, 17)
++                    ]
++                    + [torch.zeros_like(q[-16:])]
++                )
++                attention = PackedDecisionAttention(use_fa4=True)
++                positions = torch.arange(112, device="cuda")
++                copy_budget = 32 * 2 * kv_heads * 128 * q.element_size()
++                with patch.object(
++                    envs.SGLANG_FLASHINFER_WORKSPACE_SIZE,
++                    "get",
++                    return_value=copy_budget,
++                ):
++                    small_batch = SimpleNamespace(
++                        decision_layouts=[[8, 8]], extend_seq_lens_cpu=[16]
++                    )
++                    attention.prepare(small_batch, positions)
++                    small = attention.run(q[:16], k, v, layer).view_as(expected[:16])
++                    self.assertTrue(torch.equal(small, expected[:16]))
++                    initial_rows = attention.fa4_keys.shape[0]
++                    attention.prepare(batch, positions)
++                    actual = attention.run(q, k, v, layer)
++                    self.assertEqual(actual.shape, (q.shape[0], query_heads * 128))
++                    actual = actual.view_as(expected)
++                    self.assertTrue(torch.equal(actual, expected))
++                    self.assertGreater(attention.fa4_keys.shape[0], initial_rows)
++                    self.assertGreater(attention.fa4_values.shape[0], initial_rows)
++                    self.assertGreater(len(attention.fa4_calls), 1)
++                    self.assertLessEqual(
++                        attention.fa4_keys.nbytes + attention.fa4_values.nbytes,
++                        copy_budget,
++                    )
++                    key_pointer = attention.fa4_keys.data_ptr()
++                    value_pointer = attention.fa4_values.data_ptr()
++                    next_batch = SimpleNamespace(
++                        decision_layouts=[[16, 16], [16, 16, 16], None],
++                        extend_seq_lens_cpu=[32, 48, 16],
++                    )
++                    next_expected = expected.clone()
++                    next_expected[32:48] = 7 + query_bias
++                    next_expected[48:64] = 9 + query_bias
++                    next_expected[64:80] = 10 + query_bias
++                    attention.prepare(next_batch, positions)
++                    repeated = attention.run(q, k, v, layer).view_as(expected)
++                    self.assertTrue(torch.equal(repeated, next_expected))
++                    self.assertEqual(attention.fa4_keys.data_ptr(), key_pointer)
++                    self.assertEqual(attention.fa4_values.data_ptr(), value_pointer)
++                    attention.prepare(batch, positions)
++                    restored = attention.run(q, k, v, layer).view_as(expected)
++                    self.assertTrue(torch.equal(restored, expected))
++                if query_heads == 32:
++                    with patch.object(
++                        envs.SGLANG_FLASHINFER_WORKSPACE_SIZE,
++                        "get",
++                        return_value=copy_budget // 4,
++                    ):
++                        fresh = PackedDecisionAttention(use_fa4=True)
++                        fresh.prepare(batch, positions)
++                        oversized = fresh.run(q, k, v, layer).view_as(expected)
++                        self.assertTrue(torch.equal(oversized, expected))
++                        copied_bytes = fresh.fa4_keys.nbytes + fresh.fa4_values.nbytes
++                        self.assertGreater(copied_bytes, copy_budget // 4)
++                        self.assertLessEqual(copied_bytes, copy_budget)
++                changed = v.clone()
++                changed[32:48] = 99 + key_bias
++                result = attention.run(q, k, changed, layer).view_as(expected)
++                self.assertTrue(torch.equal(result[:32], actual[:32]))
++                self.assertTrue(torch.equal(result[48:], actual[48:]))
++                self.assertTrue(
++                    torch.equal(
++                        result[32:48], torch.full_like(result[32:48], 50) + query_bias
++                    )
++                )
++
+     def test_packed_to_unpacked_reset_workspace_reuse_and_padded_rows(self):
+         model = object.__new__(NemotronDecisionModel)
+         model.packed_attention = PackedDecisionAttention()

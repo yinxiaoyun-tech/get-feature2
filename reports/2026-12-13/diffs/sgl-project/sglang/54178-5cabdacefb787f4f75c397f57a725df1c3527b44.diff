@@ -1,0 +1,1030 @@
+diff --git a/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla.py b/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla.py
+index af68fa45..93e2ca06 100644
+--- a/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla.py
++++ b/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla.py
+@@ -100,6 +100,84 @@ def _as_scaled_fp8_kv(
+     return kv, True
+ 
+ 
++def _prepare_mla_kv_format(
++    q_nope: torch.Tensor,
++    q_rope: torch.Tensor,
++    kv: torch.Tensor,
++    d_v: int,
++    kv_format: str = "auto",
++) -> tuple[torch.Tensor, bool, bool, int, bool]:
++    """Validate row format; return KV, scaled, FP8, row stride, hardware unpack."""
++    if kv_format == "auto":
++        kv, kv_scaled = _as_scaled_fp8_kv(kv, d_v, q_rope.shape[-1])
++        return (
++            kv,
++            kv_scaled,
++            _validate_input_dtypes(q_nope, q_rope, kv),
++            kv.shape[-1],
++            False,
++        )
++    if kv_format != "mxfp4":
++        raise ValueError(f"Unsupported sparse MLA KV format: {kv_format!r}.")
++    if (
++        q_nope.dtype != torch.bfloat16
++        or q_rope.dtype != torch.bfloat16
++        or d_v != 512
++        or q_nope.ndim != 3
++        or q_nope.shape[-1] != 512
++        or q_rope.shape != (*q_nope.shape[:2], 64)
++    ):
++        raise ValueError("MXFP4 MLA requires BF16 [N,H,512/64] queries.")
++    if kv.dtype != torch.uint8 or kv.shape[1:] != (1, 400):
++        raise ValueError("MXFP4 MLA requires uint8 [pages,1,400] KV rows.")
++    if (
++        kv.stride(-1) != 1
++        or kv.stride(0) < 400
++        or kv.stride(0) % 2
++        or kv.data_ptr() % 2
++    ):
++        raise ValueError(
++            "MXFP4 MLA requires unit byte columns and BF16-aligned rows with stride >= 400."
++        )
++    hardware_unpack = q_nope.is_cuda and _mxfp4_hw_unpack_supported(q_nope.device.index)
++    return kv, False, False, kv.stride(0), hardware_unpack
++
++
++@triton.jit
++def _mxfp4_code_bf16_software(code, encoded_scale):
++    """Exact E2M1/E8M0 reconstruction in the bounded [-30, 30] scale domain."""
++    magnitude = code & 7
++    # Direct BF16 bit construction follows vLLM's _e2m1_inline (Apache-2.0).
++    bits = tl.where(magnitude == 1, 0x3F00, 0x3F00 + (magnitude << 6))
++    bits += (encoded_scale - 127) << 7
++    bits |= (code & 8) << 12
++    # Both E2M1 zero encodings reconstruct to positive zero in this codec.
++    bits = tl.where(magnitude == 0, 0, bits)
++    return bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
++
++
++@triton.jit
++def _mxfp4_pair_bf16_gfx950(packed, encoded_scale):
++    """Convert one byte's two nibbles with the gfx950 scaled BF16 converter."""
++    # Follows vLLM's Apache-2.0 v1/attention/ops/mxfp4_mla/read.py (0599e4ba72fd),
++    # fusing the actual E8M0 scale as in smallm_moe_gfx950/smallm_moe.hip::cvt8.
++    scale = (encoded_scale << 23).to(tl.float32, bitcast=True)
++    pair = tl.inline_asm_elementwise(
++        asm="v_cvt_scalef32_pk_bf16_fp4 $0, $1, $2 op_sel:[0,0,0]",
++        constraints="=v,v,v",
++        args=[packed, scale],
++        dtype=tl.int32,
++        is_pure=True,
++        pack=1,
++    )
++    # srcSel=0 converts low nibble first; clear negative zero to match codec contract.
++    low_bits = tl.where((packed & 7) == 0, 0, pair)
++    high_bits = tl.where((packed & 0x70) == 0, 0, pair >> 16)
++    low = low_bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
++    high = high_bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
++    return low, high
++
++
+ @triton.jit
+ def _load_kv_group(
+     kv_base,
+@@ -107,24 +185,50 @@ def _load_kv_group(
+     GROUP: tl.constexpr,
+     D_V: tl.constexpr,
+     KV_SCALED: tl.constexpr,
++    KV_MXFP4: tl.constexpr = False,
++    MXFP4_HW_UNPACK: tl.constexpr = False,
+     GW: tl.constexpr = _G,
+     CACHE_MOD: tl.constexpr = "",
+ ):
+     """Load NoPE columns [GROUP * GW, GROUP * GW + GW) of [BLOCK_K] KV rows."""
+-    # Scaled rows carry one scale per 128 NoPE values, so a group must not span two.
+-    tl.static_assert(not KV_SCALED or GW == _G)
+-    g = tl.arange(0, GW)
+-    kv = tl.load(
+-        kv_base + (GROUP * GW + g)[None, :],
+-        mask=valid[:, None],
+-        other=0.0,
+-        cache_modifier=CACHE_MOD,
+-    )
+-    if KV_SCALED:
+-        scale_ptr = (kv_base + D_V).to(tl.pointer_type(tl.float32)) + GROUP
+-        scale = tl.load(scale_ptr, mask=valid[:, None], other=0.0)
+-        kv = kv.to(tl.float32) * scale
+-    return kv
++    # Scaled rows must not span two NoPE scale groups.
++    tl.static_assert(not (KV_SCALED or KV_MXFP4) or GW == _G)
++    if KV_MXFP4:
++        # Load each payload byte and group scale once before expanding.
++        rows: tl.constexpr = valid.shape[0]
++        packed = tl.load(
++            kv_base + (GROUP * (_G // 2) + tl.arange(0, _G // 2))[None, :],
++            mask=valid[:, None],
++            other=0,
++        ).to(tl.int32)
++        encoded_scale = tl.load(
++            kv_base + D_V // 2 + (GROUP * 4 + tl.arange(0, 4))[None, :],
++            mask=valid[:, None],
++            other=127,
++        ).to(tl.int32)
++        encoded_scale = tl.broadcast_to(
++            encoded_scale[:, :, None], (rows, 4, 16)
++        ).reshape(rows, _G // 2)
++        if MXFP4_HW_UNPACK:
++            low, high = _mxfp4_pair_bf16_gfx950(packed, encoded_scale)
++        else:
++            low = _mxfp4_code_bf16_software(packed, encoded_scale)
++            high = _mxfp4_code_bf16_software(packed >> 4, encoded_scale)
++        result = tl.interleave(low, high)
++    else:
++        g = tl.arange(0, GW)
++        result = tl.load(
++            kv_base + (GROUP * GW + g)[None, :],
++            mask=valid[:, None],
++            other=0.0,
++            cache_modifier=CACHE_MOD,
++        )
++        if KV_SCALED:
++            scale_ptr = (kv_base + D_V).to(tl.pointer_type(tl.float32)) + GROUP
++            scale = tl.load(scale_ptr, mask=valid[:, None], other=0.0)
++            result = result.to(tl.float32) * scale
++    # One return lets Triton specialize the result dtype for each KV format.
++    return result
+ 
+ 
+ @triton.jit
+@@ -135,18 +239,29 @@ def _load_kv_tail(
+     D_TAIL: tl.constexpr,
+     NUM_GROUPS: tl.constexpr,
+     KV_SCALED: tl.constexpr,
++    KV_MXFP4: tl.constexpr = False,
+     CACHE_MOD: tl.constexpr = "",
+ ):
+     dt = tl.arange(0, D_TAIL)
+-    if KV_SCALED:
+-        # The BF16 tail follows the FP8 NoPE bytes and one FP32 scale per group.
+-        tail_base = (kv_base + D_V + 4 * NUM_GROUPS).to(tl.pointer_type(tl.bfloat16))
+-        tail_ptr = tail_base + dt[None, :]
++    if KV_MXFP4 or KV_SCALED:
++        tail_off: tl.constexpr = (
++            D_V // 2 + D_V // 32 if KV_MXFP4 else D_V + 4 * NUM_GROUPS
++        )
++        tail_ptr = (kv_base + tail_off).to(tl.pointer_type(tl.bfloat16)) + dt[None, :]
+     else:
+         tail_ptr = kv_base + (D_V + dt)[None, :]
+     return tl.load(tail_ptr, mask=valid[:, None], other=0.0, cache_modifier=CACHE_MOD)
+ 
+ 
++@functools.lru_cache(maxsize=None)
++def _mxfp4_hw_unpack_supported(device: int) -> bool:
++    """The native FP4 pair converter is available on gfx950 only."""
++    if torch.version.hip is None:
++        return False
++    arch = torch.cuda.get_device_properties(device).gcnArchName
++    return arch.split(":", 1)[0] == "gfx950"
++
++
+ def _async_copy_is_harmful() -> bool:
+     try:
+         from triton import knobs
+@@ -270,11 +385,13 @@ def _sparse_mla_block_k(kv: torch.Tensor) -> int:
+     )
+ 
+ 
+-def _scaled_kv_block_k(kv: torch.Tensor, kv_scaled: bool) -> int:
+-    # gfx950 with scaled-FP8 (fp8_ds_mla) KV: 64-key tiles spill scratch, 32-key tiles
+-    # do not (1.4-2.1x faster at 8-384 rows, measured on MI350X, K3.1).
++def _scaled_kv_block_k(
++    kv: torch.Tensor, kv_scaled: bool, kv_mxfp4: bool = False
++) -> int:
++    # gfx950 with scaled-FP8 (fp8_ds_mla) or packed MXFP4 KV: 64-key tiles spill
++    # scratch, 32-key tiles do not (1.4-2.1x faster at 8-384 rows on MI350X, K3.1).
+     block_k = _sparse_mla_block_k(kv)
+-    if kv_scaled and is_gfx95_supported():
++    if (kv_scaled or kv_mxfp4) and is_gfx95_supported():
+         return min(block_k, 32)
+     return block_k
+ 
+@@ -422,7 +539,18 @@ def _prune_configs(configs, named_args, **kwargs):
+         for c in candidates
+         if c.kwargs["BLOCK_N"] <= topk and c.kwargs["BLOCK_N"] <= max_block_n
+     ]
+-    return keep or [candidates[0]]
++    legal = keep or [candidates[0]]
++    if not kwargs["KV_MXFP4"]:
++        return legal
++    # One surviving config avoids benchmarking during the first native prefill.
++    return [
++        min(
++            legal,
++            key=lambda c: (
++                (c.kwargs["BLOCK_N"], c.num_warps, c.num_stages) != (32, 2, 3)
++            ),
++        )
++    ]
+ 
+ 
+ _LONG_PREFILL_SEQ_THRESHOLD = 32768
+@@ -443,7 +571,15 @@ _SPLIT_DIM_CONFIGS = [
+ 
+ @triton.autotune(
+     configs=_SPLIT_DIM_CONFIGS,
+-    key=["topk", "H", "USE_FP8_DOT", "KV_SCALED", "SEQ_BUCKET"],
++    key=[
++        "topk",
++        "H",
++        "USE_FP8_DOT",
++        "KV_SCALED",
++        "KV_MXFP4",
++        "MXFP4_HW_UNPACK",
++        "SEQ_BUCKET",
++    ],
+     prune_configs_by={"early_config_prune": _prune_configs},
+ )
+ @triton.jit
+@@ -471,6 +607,8 @@ def _sparse_mla_fwd_split_dim_kernel(
+     BLOCK_N: tl.constexpr,
+     lse_out_ptr=None,
+     STORE_LSE: tl.constexpr = False,
++    KV_MXFP4: tl.constexpr = False,
++    MXFP4_HW_UNPACK: tl.constexpr = False,
+ ):
+     s_i = tl.program_id(0).to(tl.int64)
+ 
+@@ -514,16 +652,48 @@ def _sparse_mla_fwd_split_dim_kernel(
+         page = tl.where(valid, idx, 0).to(tl.int64)
+         kbase = kv_ptr + page[:, None] * DIM
+ 
+-        kv0 = _load_kv_group(kbase, valid, 0, D_V, KV_SCALED).to(input_type)
++        kv0 = _load_kv_group(
++            kbase,
++            valid,
++            0,
++            D_V,
++            KV_SCALED,
++            KV_MXFP4=KV_MXFP4,
++            MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
++        ).to(input_type)
+         if NUM_GROUPS >= 2:
+-            kv1 = _load_kv_group(kbase, valid, 1, D_V, KV_SCALED).to(input_type)
++            kv1 = _load_kv_group(
++                kbase,
++                valid,
++                1,
++                D_V,
++                KV_SCALED,
++                KV_MXFP4=KV_MXFP4,
++                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
++            ).to(input_type)
+         if NUM_GROUPS >= 3:
+-            kv2 = _load_kv_group(kbase, valid, 2, D_V, KV_SCALED).to(input_type)
++            kv2 = _load_kv_group(
++                kbase,
++                valid,
++                2,
++                D_V,
++                KV_SCALED,
++                KV_MXFP4=KV_MXFP4,
++                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
++            ).to(input_type)
+         if NUM_GROUPS >= 4:
+-            kv3 = _load_kv_group(kbase, valid, 3, D_V, KV_SCALED).to(input_type)
+-        kv_tail = _load_kv_tail(kbase, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED).to(
+-            input_type
+-        )
++            kv3 = _load_kv_group(
++                kbase,
++                valid,
++                3,
++                D_V,
++                KV_SCALED,
++                KV_MXFP4=KV_MXFP4,
++                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
++            ).to(input_type)
++        kv_tail = _load_kv_tail(
++            kbase, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED, KV_MXFP4=KV_MXFP4
++        ).to(input_type)
+ 
+         qk = tl.dot(q0, tl.trans(kv0))
+         if NUM_GROUPS >= 2:
+@@ -604,10 +774,13 @@ def _triton_sparse_mla_fwd_single(
+     d_v: int = 512,
+     return_lse: bool = False,
+     bf16_dot: bool = False,
++    kv_format: str = "auto",
+ ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+     """Single-pass prefill: grid=(seq,), loops over all topk per CTA."""
+-    kv, kv_scaled = _as_scaled_fp8_kv(kv, d_v, q_rope.shape[-1])
+-    is_fp8 = _validate_input_dtypes(q_nope, q_rope, kv)
++    kv, kv_scaled, is_fp8, kv_row_stride, mxfp4_hw_unpack = _prepare_mla_kv_format(
++        q_nope, q_rope, kv, d_v, kv_format
++    )
++    kv_mxfp4 = kv_format == "mxfp4"
+     use_fp8_dot = is_fp8 and not kv_scaled and not bf16_dot
+     seq, H, d_v_in = q_nope.shape
+     assert d_v_in == d_v
+@@ -625,7 +798,6 @@ def _triton_sparse_mla_fwd_single(
+         "pick another DSA prefill backend (--dsa-prefill-backend tilelang)."
+     )
+     d_tail = q_rope.shape[-1]
+-    dim = kv.shape[-1]
+     topk = indices.shape[-1]
+     q_nope, stride_qn_t, stride_qn_h = _row_strides(q_nope)
+     q_rope, stride_qr_t, stride_qr_h = _row_strides(q_rope)
+@@ -668,7 +840,7 @@ def _triton_sparse_mla_fwd_single(
+             _FP8_MAX,
+             topk,
+             H=H_pad,
+-            DIM=dim,
++            DIM=kv_row_stride,
+             D_V=d_v,
+             D_TAIL=d_tail,
+             NUM_GROUPS=num_groups,
+@@ -678,6 +850,8 @@ def _triton_sparse_mla_fwd_single(
+             STRIDE_QR_H=stride_qr_h,
+             USE_FP8_DOT=use_fp8_dot,
+             KV_SCALED=kv_scaled,
++            KV_MXFP4=kv_mxfp4,
++            MXFP4_HW_UNPACK=mxfp4_hw_unpack,
+             SEQ_BUCKET=seq_bucket,
+             lse_out_ptr=lse,
+             STORE_LSE=return_lse,
+@@ -701,7 +875,7 @@ def _triton_sparse_mla_fwd_single(
+             _FP8_MAX,
+             topk,
+             H=H,
+-            DIM=dim,
++            DIM=kv_row_stride,
+             D_V=d_v,
+             D_TAIL=d_tail,
+             NUM_GROUPS=num_groups,
+@@ -711,6 +885,8 @@ def _triton_sparse_mla_fwd_single(
+             STRIDE_QR_H=stride_qr_h,
+             USE_FP8_DOT=use_fp8_dot,
+             KV_SCALED=kv_scaled,
++            KV_MXFP4=kv_mxfp4,
++            MXFP4_HW_UNPACK=mxfp4_hw_unpack,
+             SEQ_BUCKET=seq_bucket,
+             lse_out_ptr=lse,
+             STORE_LSE=return_lse,
+@@ -777,6 +953,8 @@ def _sparse_mla_fused_kernel(
+     # topk, leaving the -1 tail to slot >= 0.
+     TOPK_TAIL_INVALID: tl.constexpr = False,
+     KV_SCALED: tl.constexpr = False,
++    KV_MXFP4: tl.constexpr = False,
++    MXFP4_HW_UNPACK: tl.constexpr = False,
+ ):
+     """Single-pass with head-block splitting. grid=(seq, head_blocks)."""
+     t = tl.program_id(0).to(tl.int64)
+@@ -851,16 +1029,48 @@ def _sparse_mla_fused_kernel(
+             page = page.to(tl.int64)
+ 
+         kv_base = kv_ptr + page[:, None] * KV_DIM
+-        kv0 = _load_kv_group(kv_base, valid, 0, D_V, KV_SCALED).to(input_type)
++        kv0 = _load_kv_group(
++            kv_base,
++            valid,
++            0,
++            D_V,
++            KV_SCALED,
++            KV_MXFP4=KV_MXFP4,
++            MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
++        ).to(input_type)
+         if NUM_GROUPS >= 2:
+-            kv1 = _load_kv_group(kv_base, valid, 1, D_V, KV_SCALED).to(input_type)
++            kv1 = _load_kv_group(
++                kv_base,
++                valid,
++                1,
++                D_V,
++                KV_SCALED,
++                KV_MXFP4=KV_MXFP4,
++                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
++            ).to(input_type)
+         if NUM_GROUPS >= 3:
+-            kv2 = _load_kv_group(kv_base, valid, 2, D_V, KV_SCALED).to(input_type)
++            kv2 = _load_kv_group(
++                kv_base,
++                valid,
++                2,
++                D_V,
++                KV_SCALED,
++                KV_MXFP4=KV_MXFP4,
++                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
++            ).to(input_type)
+         if NUM_GROUPS >= 4:
+-            kv3 = _load_kv_group(kv_base, valid, 3, D_V, KV_SCALED).to(input_type)
+-        kv_tail = _load_kv_tail(kv_base, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED).to(
+-            input_type
+-        )
++            kv3 = _load_kv_group(
++                kv_base,
++                valid,
++                3,
++                D_V,
++                KV_SCALED,
++                KV_MXFP4=KV_MXFP4,
++                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
++            ).to(input_type)
++        kv_tail = _load_kv_tail(
++            kv_base, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED, KV_MXFP4=KV_MXFP4
++        ).to(input_type)
+ 
+         scores = tl.dot(q0, tl.trans(kv0))
+         if NUM_GROUPS >= 2:
+@@ -983,6 +1193,8 @@ def _sparse_mla_split_k_kernel(
+     topk_length_ptr=None,
+     USE_TOPK_LENGTH: tl.constexpr = False,
+     KV_SCALED: tl.constexpr = False,
++    KV_MXFP4: tl.constexpr = False,
++    MXFP4_HW_UNPACK: tl.constexpr = False,
+ ):
+     """Split-K partial kernel. grid=(seq, head_blocks, kv_splits).
+ 
+@@ -1110,27 +1322,65 @@ def _sparse_mla_split_k_kernel(
+             valid = (k_pos < topk) & (slot >= 0)
+         page = tl.where(valid, slot, 0)
+         if USE_I64_PAGE:
+-            kv_base = kv_ptr + page[:, None].to(tl.int64) * KV_DIM
+-        else:
+-            kv_base = kv_ptr + page[:, None] * KV_DIM
++            page = page.to(tl.int64)
++        kv_base = kv_ptr + page[:, None] * KV_DIM
+ 
+-        kv0 = _load_kv_group(kv_base, valid, 0, D_V, KV_SCALED, GW, KV_CACHE_MOD).to(
+-            input_type
+-        )
++        kv0 = _load_kv_group(
++            kv_base,
++            valid,
++            0,
++            D_V,
++            KV_SCALED,
++            KV_MXFP4=KV_MXFP4,
++            MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
++            GW=GW,
++            CACHE_MOD=KV_CACHE_MOD,
++        ).to(input_type)
+         if NUM_GROUPS >= 2:
+             kv1 = _load_kv_group(
+-                kv_base, valid, 1, D_V, KV_SCALED, GW, KV_CACHE_MOD
++                kv_base,
++                valid,
++                1,
++                D_V,
++                KV_SCALED,
++                KV_MXFP4=KV_MXFP4,
++                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
++                GW=GW,
++                CACHE_MOD=KV_CACHE_MOD,
+             ).to(input_type)
+         if NUM_GROUPS >= 3:
+             kv2 = _load_kv_group(
+-                kv_base, valid, 2, D_V, KV_SCALED, GW, KV_CACHE_MOD
++                kv_base,
++                valid,
++                2,
++                D_V,
++                KV_SCALED,
++                KV_MXFP4=KV_MXFP4,
++                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
++                GW=GW,
++                CACHE_MOD=KV_CACHE_MOD,
+             ).to(input_type)
+         if NUM_GROUPS >= 4:
+             kv3 = _load_kv_group(
+-                kv_base, valid, 3, D_V, KV_SCALED, GW, KV_CACHE_MOD
++                kv_base,
++                valid,
++                3,
++                D_V,
++                KV_SCALED,
++                KV_MXFP4=KV_MXFP4,
++                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
++                GW=GW,
++                CACHE_MOD=KV_CACHE_MOD,
+             ).to(input_type)
+         kv_tail = _load_kv_tail(
+-            kv_base, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED, KV_CACHE_MOD
++            kv_base,
++            valid,
++            D_V,
++            D_TAIL,
++            NUM_GROUPS,
++            KV_SCALED,
++            KV_MXFP4=KV_MXFP4,
++            CACHE_MOD=KV_CACHE_MOD,
+         ).to(input_type)
+ 
+         scores = tl.dot(q0, tl.trans(kv0))
+@@ -1464,6 +1714,7 @@ def _triton_sparse_mla_fwd_splitk(
+     decode_tuned: bool = False,
+     return_lse: bool = False,
+     bf16_dot: bool = False,
++    kv_format: str = "auto",
+ ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+     """Split-K path for short sequences.
+ 
+@@ -1473,8 +1724,10 @@ def _triton_sparse_mla_fwd_splitk(
+     stores no LSE.
+     """
+     assert not (decode_tuned and (return_lse or use_topk_length or kv_splits < 2))
+-    kv, kv_scaled = _as_scaled_fp8_kv(kv, d_v, q_rope.shape[-1])
+-    is_fp8 = _validate_input_dtypes(q_nope, q_rope, kv)
++    kv, kv_scaled, is_fp8, kv_row_stride, mxfp4_hw_unpack = _prepare_mla_kv_format(
++        q_nope, q_rope, kv, d_v, kv_format
++    )
++    kv_mxfp4 = kv_format == "mxfp4"
+     use_fp8_dot = is_fp8 and not kv_scaled and not bf16_dot
+     seq, H, d_v_in = q_nope.shape
+     assert d_v_in == d_v
+@@ -1495,7 +1748,7 @@ def _triton_sparse_mla_fwd_splitk(
+     q_rope, stride_qr_t, stride_qr_h = _row_strides(q_rope)
+ 
+     BLOCK_H = H if decode_tuned else 16
+-    BLOCK_K = _scaled_kv_block_k(kv, kv_scaled)
++    BLOCK_K = _scaled_kv_block_k(kv, kv_scaled, kv_mxfp4=kv_mxfp4)
+     n_head_blocks = (H + BLOCK_H - 1) // BLOCK_H
+     h_padded = n_head_blocks * BLOCK_H
+     num_cu = _cu_count(q_nope.device)
+@@ -1554,7 +1807,7 @@ def _triton_sparse_mla_fwd_splitk(
+                 _FP8_MAX,
+                 topk=topk,
+                 H=H,
+-                KV_DIM=kv_dim,
++                KV_DIM=kv_row_stride,
+                 D_V=d_v,
+                 D_TAIL=d_tail,
+                 NUM_GROUPS=num_groups,
+@@ -1563,6 +1816,8 @@ def _triton_sparse_mla_fwd_splitk(
+                 STRIDE_QR_T=stride_qr_t,
+                 STRIDE_QR_H=stride_qr_h,
+                 USE_FP8_DOT=use_fp8_dot,
++                KV_MXFP4=kv_mxfp4,
++                MXFP4_HW_UNPACK=mxfp4_hw_unpack,
+                 USE_TOPK_LENGTH=use_topk_length,
+                 BLOCK_H=BLOCK_H,
+                 BLOCK_K=BLOCK_K,
+@@ -1641,7 +1896,7 @@ def _triton_sparse_mla_fwd_splitk(
+             _FP8_MAX,
+             topk=topk,
+             H=H,
+-            KV_DIM=kv_dim,
++            KV_DIM=kv_row_stride,
+             D_V=d_v,
+             D_TAIL=d_tail,
+             NUM_GROUPS=split_num_groups,
+@@ -1650,6 +1905,8 @@ def _triton_sparse_mla_fwd_splitk(
+             STRIDE_QR_T=stride_qr_t,
+             STRIDE_QR_H=stride_qr_h,
+             USE_FP8_DOT=use_fp8_dot,
++            KV_MXFP4=kv_mxfp4,
++            MXFP4_HW_UNPACK=mxfp4_hw_unpack,
+             KV_SPLITS=kv_splits,
+             BLOCK_H=BLOCK_H,
+             BLOCK_K=BLOCK_K,
+@@ -1734,6 +1991,7 @@ def triton_sparse_mla_fwd(
+     max_topk_length: int | None = None,
+     return_lse: bool = False,
+     bf16_dot: bool = False,
++    kv_format: str = "auto",
+ ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+     """Unified sparse MLA forward. Auto-selects single-pass vs split-K.
+ 
+@@ -1747,6 +2005,9 @@ def triton_sparse_mla_fwd(
+     Returns [1, seq, H, d_v] bf16 to match tilelang_sparse_fwd, and with
+     return_lse also its [seq, H] fp32 natural-log LSE (-inf for rows with no key).
+     """
++    if kv_format not in ("auto", "mxfp4"):
++        raise ValueError(f"Unsupported sparse MLA KV format: {kv_format!r}.")
++    kv_mxfp4 = kv_format == "mxfp4"
+     seq = q_nope.shape[0]
+     H = q_nope.shape[1]
+     num_cu = _cu_count(q_nope.device)
+@@ -1759,7 +2020,7 @@ def triton_sparse_mla_fwd(
+     optimize_gfx950_fp8 = _is_gfx950_sparse_mla_fp8(
+         kv.dtype, H, d_v, q_rope.shape[-1], kv.shape[-1]
+     )
+-    use_topk_length = (
++    use_topk_length = (kv_mxfp4 and topk_length is not None) or (
+         optimize_gfx950_fp8
+         and topk >= 2048
+         and topk % 128 == 0
+@@ -1785,10 +2046,12 @@ def triton_sparse_mla_fwd(
+                 use_topk_length=True,
+                 return_lse=return_lse,
+                 bf16_dot=bf16_dot,
++                kv_format=kv_format,
+             )
+     # The decode plan was measured on the FP8-dot, output-only path.
+     decode_fp8_64h = (
+-        not return_lse
++        not kv_mxfp4
++        and not return_lse
+         and not bf16_dot
+         and _is_gfx950_decode_fp8_64h(kv.dtype, H, d_v, q_rope.shape[-1], kv.shape[-1])
+     )
+@@ -1807,7 +2070,11 @@ def triton_sparse_mla_fwd(
+                 kv_splits=decode_splits,
+                 decode_tuned=True,
+             )
+-    if _HIP_SPLIT_MIN_ROWS <= seq <= _HIP_SPLIT_MAX_ROWS and is_gfx95_supported():
++    if (
++        not kv_mxfp4
++        and _HIP_SPLIT_MIN_ROWS <= seq <= _HIP_SPLIT_MAX_ROWS
++        and is_gfx95_supported()
++    ):
+         from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
+             sparse_mla_decode_splits,
+             sparse_mla_split_gfx950,
+@@ -1825,7 +2092,7 @@ def triton_sparse_mla_fwd(
+                 d_v=d_v,
+                 return_lse=return_lse,
+             )
+-    if base_ctas > num_cu and is_gfx95_supported():
++    if not kv_mxfp4 and base_ctas > num_cu and is_gfx95_supported():
+         from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
+             sparse_mla_prefill_gfx950,
+             supports_sparse_mla_prefill_gfx950,
+@@ -1854,6 +2121,7 @@ def triton_sparse_mla_fwd(
+                     kv_splits=1,
+                     return_lse=return_lse,
+                     bf16_dot=bf16_dot,
++                    kv_format=kv_format,
+                 )
+         return _triton_sparse_mla_fwd_single(
+             q_nope,
+@@ -1864,6 +2132,7 @@ def triton_sparse_mla_fwd(
+             d_v,
+             return_lse=return_lse,
+             bf16_dot=bf16_dot,
++            kv_format=kv_format,
+         )
+     kv_splits = min(
+         _kv_splits_heuristic(
+@@ -1890,4 +2159,5 @@ def triton_sparse_mla_fwd(
+         kv_splits,
+         return_lse=return_lse,
+         bf16_dot=bf16_dot,
++        kv_format=kv_format,
+     )
+diff --git a/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py b/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py
+index 4197093d..c36ca18a 100644
+--- a/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py
++++ b/python/sglang/kernels/ops/attention/dsa/triton_sparse_mla_decode.py
+@@ -18,7 +18,6 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
+     _FP8_MAX,
+     _LOG2E,
+     _PREFERRED_BLOCK_K,
+-    _as_scaled_fp8_kv,
+     _cu_count,
+     _gfx950_sparse_mla_kv_splits,
+     _gfx950_sparse_mla_num_warps,
+@@ -27,13 +26,13 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
+     _next_pow2,
+     _no_async_copy,
+     _page_offsets_fit_i32,
++    _prepare_mla_kv_format,
+     _reduce_d_chunk,
+     _row_strides,
+     _sparse_mla_block_k,
+     _sparse_mla_fused_kernel,
+     _sparse_mla_reduce_kernel,
+     _sparse_mla_split_k_kernel,
+-    _validate_input_dtypes,
+ )
+ from sglang.srt.utils import is_gfx95_supported
+ 
+@@ -119,6 +118,7 @@ def triton_sparse_mla_decode_splitk(
+     lengths: torch.Tensor | None = None,
+     expected_topk: int | None = None,
+     natural_lse: bool = False,
++    kv_format: str = "auto",
+ ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+     """Split-K Triton sparse MLA decode (DSv4 pattern).
+ 
+@@ -133,10 +133,14 @@ def triton_sparse_mla_decode_splitk(
+              transform_index_page_table_dcp (transform_index.py) or dcp_local_topk.
+     expected_topk: typical lengths value, which sizes the split count instead of topk
+     natural_lse: return the LSE in natural log, -inf for a row with no key
++    kv_format: "auto" (BF16/FP8) or "mxfp4" (BF16 Q + uint8 [pages,1,400] packed
++        rows with BF16-aligned stride >= 400 and bounded [-30, 30] E8M0 scales).
+     returns: [1, bs, H, d_v] bf16, plus a [bs, H] fp32 base-2 LSE if return_lse
+     """
+-    kv, kv_scaled = _as_scaled_fp8_kv(kv, d_v, q_rope.shape[-1])
+-    is_fp8 = _validate_input_dtypes(q_nope, q_rope, kv)
++    kv, kv_scaled, is_fp8, kv_row_stride, mxfp4_hw_unpack = _prepare_mla_kv_format(
++        q_nope, q_rope, kv, d_v, kv_format
++    )
++    kv_mxfp4 = kv_format == "mxfp4"
+     use_fp8_dot = is_fp8 and not kv_scaled
+     bs, H, d_v_in = q_nope.shape
+     assert d_v_in == d_v
+@@ -234,7 +238,7 @@ def triton_sparse_mla_decode_splitk(
+                 _FP8_MAX,
+                 topk=topk,
+                 H=H,
+-                KV_DIM=kv_dim,
++                KV_DIM=kv_row_stride,
+                 D_V=d_v,
+                 D_TAIL=d_tail,
+                 NUM_GROUPS=num_groups,
+@@ -246,6 +250,8 @@ def triton_sparse_mla_decode_splitk(
+                 USE_TOPK_LENGTH=lengths is not None,
+                 TOPK_TAIL_INVALID=lengths is not None,
+                 KV_SCALED=kv_scaled,
++                KV_MXFP4=kv_mxfp4,
++                MXFP4_HW_UNPACK=mxfp4_hw_unpack,
+                 BLOCK_H=BLOCK_H,
+                 BLOCK_K=BLOCK_K,
+                 USE_I64_PAGE=not (
+@@ -295,7 +301,7 @@ def triton_sparse_mla_decode_splitk(
+             _FP8_MAX,
+             topk=topk,
+             H=H,
+-            KV_DIM=kv_dim,
++            KV_DIM=kv_row_stride,
+             D_V=d_v,
+             D_TAIL=d_tail,
+             NUM_GROUPS=num_groups,
+@@ -304,6 +310,8 @@ def triton_sparse_mla_decode_splitk(
+             STRIDE_QR_T=stride_qr_t,
+             STRIDE_QR_H=stride_qr_h,
+             USE_FP8_DOT=use_fp8_dot,
++            KV_MXFP4=kv_mxfp4,
++            MXFP4_HW_UNPACK=mxfp4_hw_unpack,
+             KV_SPLITS=kv_splits,
+             BLOCK_H=BLOCK_H,
+             BLOCK_K=BLOCK_K,
+diff --git a/python/sglang/kernels/ops/kvcache/__init__.py b/python/sglang/kernels/ops/kvcache/__init__.py
+index 0ae1d26b..4042baa7 100644
+--- a/python/sglang/kernels/ops/kvcache/__init__.py
++++ b/python/sglang/kernels/ops/kvcache/__init__.py
+@@ -64,6 +64,7 @@ _TRITON_KERNELS = [
+     ("cache_move", "copy_all_layer_kv_cache_tiled"),
+     ("mla_buffer", "set_mla_kv_buffer_triton"),
+     ("mla_buffer", "get_mla_kv_buffer_triton"),
++    ("dsa_quant_mxfp4", "set_mla_kv_buffer_mxfp4"),
+     ("mxfp8_dequant_paged", "mxfp8_dequant_paged"),
+ ]
+ for _mod, _fn in _TRITON_KERNELS:
+diff --git a/python/sglang/kernels/ops/kvcache/dsa_quant_mxfp4.py b/python/sglang/kernels/ops/kvcache/dsa_quant_mxfp4.py
+new file mode 100644
+index 00000000..95d12f25
+--- /dev/null
++++ b/python/sglang/kernels/ops/kvcache/dsa_quant_mxfp4.py
+@@ -0,0 +1,121 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# MXFP4 recipe and E2M1 thresholds adapted from:
++# https://github.com/vllm-project/vllm/blob/0599e4ba72fd29265a0206b29a0d54b308dddcb8/vllm/v1/attention/ops/mxfp4_mla/store.py
++"""Native bounded DSA MXFP4 scatter writer."""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _write_mxfp4_rows(
++    X,
++    R,
++    Slots,
++    Cache,
++    XS: tl.constexpr,
++    XC: tl.constexpr,
++    RS: tl.constexpr,
++    RC: tl.constexpr,
++    SS: tl.constexpr,
++    CAP: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    slot = tl.load(Slots + row * SS).to(tl.int64)
++    in_bounds = (slot >= 0) & (slot < CAP)
++    tl.device_assert(in_bounds, "native MXFP4 write location is out of bounds")
++    # Slot zero is reserved for padded tokens, which may repeat and contain NaNs.
++    valid = (slot > 0) & in_bounds
++    cols = tl.arange(0, 512)
++    x = tl.load(X + row * XS + cols * XC, valid, 0).to(tl.float32)
++    grouped = tl.reshape(x, (16, 32))
++    amax = tl.max(tl.abs(grouped), 1)
++    ratio = tl.where(amax > 0, amax / 6.0, 1.0)
++    bits = ratio.to(tl.int32, bitcast=True)
++    exponent = ((bits >> 23) & 255) - 127 + ((bits & 0x7FFFFF) != 0).to(tl.int32)
++    # Groups needing scale <= 2^-31 flush to zero.
++    flush = (amax > 0) & (exponent < -30)
++    finite = tl.sum((tl.abs(x) < float("inf")).to(tl.int32), 0) == 512
++    bounded = tl.sum((exponent <= 30).to(tl.int32), 0) == 16
++    rc = tl.arange(0, 64)
++    rope_value = tl.load(R + row * RS + rc * RC, valid, 0)
++    rope_finite = (
++        tl.sum((tl.abs(rope_value.to(tl.float32)) < float("inf")).to(tl.int32), 0) == 64
++    )
++    row_ok = finite & bounded & rope_finite
++    tl.device_assert(
++        (~valid) | row_ok,
++        "native MXFP4 requires finite BF16 and scale exponents <= 30",
++    )
++    encoded = tl.where((amax == 0) | flush, 127, exponent + 127)
++    grouped = tl.where(flush[:, None], 0.0, grouped)
++    scale = (encoded << 23).to(tl.float32, bitcast=True)
++    normalized = tl.reshape(grouped / scale[:, None], (512,))
++    a = tl.abs(normalized)
++    # Midpoints choose the code with an even least significant bit.
++    q = tl.where(a > 0.25, 1, 0)
++    q = tl.where(a >= 0.75, 2, q)
++    q = tl.where(a > 1.25, 3, q)
++    q = tl.where(a >= 1.75, 4, q)
++    q = tl.where(a > 2.5, 5, q)
++    q = tl.where(a >= 3.5, 6, q)
++    q = tl.where(a > 5.0, 7, q)
++    q = q | ((normalized < 0).to(tl.int32) << 3)
++    pairs = tl.reshape(q, (256, 2))
++    packed = tl.sum(pairs << (tl.arange(0, 2)[None, :] * 4), 1)
++    packed = tl.where(row_ok, packed, 0)
++    encoded = tl.where(row_ok, encoded, 127)
++    dst = Cache + slot * 400
++    tl.store(dst + tl.arange(0, 256), packed.to(tl.uint8), valid)
++    tl.store(dst + 256 + tl.arange(0, 16), encoded.to(tl.uint8), valid)
++    rope = tl.where(row_ok, rope_value.to(tl.uint16, bitcast=True), 0)
++    tl.store(dst + 272 + 2 * rc, (rope & 255).to(tl.uint8), valid)
++    tl.store(dst + 273 + 2 * rc, (rope >> 8).to(tl.uint8), valid)
++
++
++def set_mla_kv_buffer_mxfp4(
++    cache: torch.Tensor,
++    loc: torch.Tensor,
++    k_nope: torch.Tensor,
++    k_rope: torch.Tensor,
++) -> None:
++    """Scatter BF16 [N,1,512]/[N,1,64] rows into contiguous uint8 [CAP,1,400].
++
++    Nonzero slots must be unique; slot 0 is reserved padding and may repeat.
++    Underflows flush to 0; nonfinite/overflowing rows assert in debug builds
++    and overwrite the slot with zeros in release builds.
++    """
++    if cache.dtype != torch.uint8 or cache.shape[1:] != (1, 400):
++        raise ValueError("native MXFP4 cache requires uint8 [capacity,1,400]")
++    if not cache.is_contiguous():
++        raise ValueError("native MXFP4 cache must be contiguous")
++    if loc.ndim != 1 or loc.dtype not in (torch.int32, torch.int64):
++        raise ValueError(
++            "native MXFP4 locations require a one-dimensional int32/int64 tensor"
++        )
++    n = loc.numel()
++    if k_rope is None or not (k_nope.dtype == k_rope.dtype == torch.bfloat16):
++        raise ValueError("native MXFP4 writer requires BF16 NoPE and RoPE")
++    if k_nope.shape != (n, 1, 512) or k_rope.shape != (n, 1, 64):
++        raise ValueError(
++            "native MXFP4 writer requires [N,1,512] NoPE and [N,1,64] RoPE"
++        )
++    if any(t.device != cache.device for t in (loc, k_nope, k_rope)):
++        raise ValueError("native MXFP4 writer tensors must share a device")
++    if n == 0:
++        return
++    _write_mxfp4_rows[(n,)](
++        k_nope,
++        k_rope,
++        loc,
++        cache,
++        k_nope.stride(0),
++        k_nope.stride(2),
++        k_rope.stride(0),
++        k_rope.stride(2),
++        loc.stride(0),
++        cache.shape[0],
++        num_warps=4,
++    )
+diff --git a/test/registered/kernels/ops/attention/test_triton_sparse_mla_hip.py b/test/registered/kernels/ops/attention/test_triton_sparse_mla_hip.py
+index ec6b792e..df976d87 100644
+--- a/test/registered/kernels/ops/attention/test_triton_sparse_mla_hip.py
++++ b/test/registered/kernels/ops/attention/test_triton_sparse_mla_hip.py
+@@ -413,6 +413,129 @@ def _keys_reference(q, keys, idx, sm_scale):
+     return out, lse
+ 
+ 
++@pytest.mark.parametrize("hardware", [False, True], ids=["software", "gfx950"])
++@pytest.mark.parametrize(
++    "reader,natural", [("split_dim", True), ("fused", False), ("split_k", True)]
++)
++def test_mxfp4_reader_matches_dense_keys(monkeypatch, reader, natural, hardware):
++    if hardware and not tsm._mxfp4_hw_unpack_supported(torch.cuda.current_device()):
++        pytest.skip("native pair conversion requires gfx950")
++    monkeypatch.setattr(tsm, "_mxfp4_hw_unpack_supported", lambda _: hardware)
++    torch.manual_seed(31)
++    device = "cuda"
++    # Deliberate row padding would be read as the next slot with a 400-byte stride.
++    pages = torch.full((96, 1, 416), 0xFF, dtype=torch.uint8, device=device)
++    rows = pages[..., :400]
++    codes = torch.randint(16, (96, 512), device=device)
++    exponents = torch.randint(-3, 1, (96, 16), device=device)
++    rope = torch.randn(96, 64, device=device, dtype=torch.bfloat16)
++    rows[:, 0, :256] = codes[:, ::2] | (codes[:, 1::2] << 4)
++    rows[:, 0, 256:272] = exponents + 127
++    rows[:, 0, 272:] = rope.view(torch.uint8)
++    e2m1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=device)
++    latent = e2m1[codes & 7] * torch.where(codes < 8, 1, -1)
++    latent = latent * exponents.float().exp2().repeat_interleave(32, 1)
++    keys = torch.cat((latent, rope), 1)
++    lengths = torch.tensor([65, 0, 1], dtype=torch.int32, device=device)
++    idx = torch.full((3, 128), -1, dtype=torch.int32, device=device)
++    idx[0, :65] = torch.randperm(96, device=device)[:65]
++    idx[2, 0] = 90
++    q = torch.randn(3, 12, 576, device=device, dtype=torch.bfloat16)
++    scale = 576**-0.5
++    args = (q[..., :512], q[..., 512:], rows, idx.unsqueeze(1), scale)
++    if reader == "split_dim":
++        out, lse = tsm._triton_sparse_mla_fwd_single(
++            *args, return_lse=True, kv_format="mxfp4"
++        )
++    else:
++        out, lse = triton_sparse_mla_decode_splitk(
++            *args,
++            lengths=lengths,
++            kv_splits=1 if reader == "fused" else 2,
++            return_lse=True,
++            natural_lse=natural,
++            kv_format="mxfp4",
++        )
++    expected, log_e = _keys_reference(q.float(), keys, idx, scale)
++    torch.testing.assert_close(out[0].float(), expected, rtol=0, atol=3e-2)
++    keep = lengths > 0
++    log_ref = log_e if natural else log_e / math.log(2)
++    torch.testing.assert_close(lse[keep], log_ref[keep], rtol=0, atol=1e-3)
++    assert torch.all(out[0, ~keep] == 0)
++    if natural:
++        assert torch.isneginf(lse[~keep]).all()
++    else:
++        assert torch.isfinite(lse[~keep]).all() and (lse[~keep] < -1e8).all()
++
++
++def test_mxfp4_writer_roundtrip():
++    from sglang.kernels.ops.kvcache.dsa_quant_mxfp4 import set_mla_kv_buffer_mxfp4
++    from sglang.kernels.selector import get_kernel
++
++    assert get_kernel("kvcache.set_mla_kv_buffer_mxfp4") is set_mla_kv_buffer_mxfp4
++    torch.manual_seed(37)
++    device = "cuda"
++    cache = torch.full((8, 1, 400), 0xA5, dtype=torch.uint8, device=device)
++    # Exact E2M1 grid values scaled by 2^-1 so encode->decode is lossless.
++    grid = torch.tensor(
++        [-3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0], device=device
++    )
++    k_nope = grid[torch.randint(len(grid), (4, 1, 512), device=device)].to(
++        torch.bfloat16
++    )
++    k_rope = torch.randn(4, 1, 64, device=device, dtype=torch.bfloat16)
++    k_nope[0] = float("nan")  # Slot 0 is padding and must be ignored without writing.
++    # Ties-to-even midpoint check: block max 6 -> scale 127; (2.5, 3.5) -> (4, 6) = 0x64.
++    k_nope[3, 0, :32] = 0.0
++    k_nope[3, 0, :3] = torch.tensor(
++        [2.5, 3.5, 6.0], device=device, dtype=torch.bfloat16
++    )
++    set_mla_kv_buffer_mxfp4(
++        cache,
++        torch.tensor([0, 3, 5, 6], dtype=torch.int32, device=device),
++        k_nope,
++        k_rope,
++    )
++    assert torch.all(cache[0] == 0xA5) and torch.all(cache[4] == 0xA5)
++    assert int(cache[6, 0, 256]) == 127 and int(cache[6, 0, 0]) == 0x64
++    q = torch.randn(1, 16, 576, device=device, dtype=torch.bfloat16)
++    idx = torch.tensor([[[3, 5]]], dtype=torch.int32, device=device)
++    scale = 576**-0.5
++    out = triton_sparse_mla_decode_splitk(
++        q[..., :512], q[..., 512:], cache, idx, scale, kv_splits=1, kv_format="mxfp4"
++    )
++    keys = torch.zeros(8, 576, device=device, dtype=torch.float32)
++    keys[[3, 5], :512] = k_nope[1:3, 0].float()
++    keys[[3, 5], 512:] = k_rope[1:3, 0].float()
++    expected, _ = _keys_reference(q.float(), keys, idx.squeeze(1), scale)
++    torch.testing.assert_close(out[0].float(), expected, rtol=0, atol=3e-2)
++
++
++def test_mxfp4_writer_overwrites_nonfinite_slot():
++    import triton
++
++    if triton.knobs.runtime.debug:
++        pytest.skip("device assertions trap nonfinite rows when TRITON_DEBUG=1")
++    from sglang.kernels.ops.kvcache.dsa_quant_mxfp4 import set_mla_kv_buffer_mxfp4
++
++    device = "cuda"
++    cache = torch.full((8, 1, 400), 0xA5, dtype=torch.uint8, device=device)
++    k_nope = torch.ones((1, 1, 512), dtype=torch.bfloat16, device=device)
++    k_nope[0, 0, 0] = float("nan")
++    k_rope = torch.ones((1, 1, 64), dtype=torch.bfloat16, device=device)
++    set_mla_kv_buffer_mxfp4(
++        cache,
++        torch.tensor([7], dtype=torch.int32, device=device),
++        k_nope,
++        k_rope,
++    )
++    assert (
++        torch.all(cache[7, 0, :256] == 0)
++        and torch.all(cache[7, 0, 256:272] == 127)
++        and torch.all(cache[7, 0, 272:] == 0)
++    )
++
++
+ def _decode_reference(qn, qr, idx, kd, sm, mxfp8_q=True):
+     """FP32 attention using the production MXFP8 Q quantizer and dequantized KV."""
+     R, H, _ = qn.shape

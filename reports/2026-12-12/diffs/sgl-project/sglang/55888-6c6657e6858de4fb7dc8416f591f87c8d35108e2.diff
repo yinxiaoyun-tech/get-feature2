@@ -1,0 +1,626 @@
+diff --git a/python/sglang/launch_server.py b/python/sglang/launch_server.py
+index 80db6a21..781d672c 100644
+--- a/python/sglang/launch_server.py
++++ b/python/sglang/launch_server.py
+@@ -10,6 +10,9 @@ from sglang.srt.plugins import load_plugins
+ from sglang.srt.server_args import prepare_server_args
+ from sglang.srt.utils import kill_process_tree
+ from sglang.srt.utils.log_utils import suppress_noisy_warnings
++from sglang.srt.utils.weight_page_cache_prefetch import (
++    maybe_start_weight_page_cache_prefetch,
++)
+ 
+ suppress_noisy_warnings()
+ 
+@@ -19,6 +22,7 @@ def run_server(server_args):
+     # `prepare_server_args` returns raw input. Resolve it before any server
+     # starts, so that its checks, among them that `--grpc-mode` requires
+     # `--encoder-only`, run first.
++    maybe_start_weight_page_cache_prefetch(server_args)
+     server_args.resolve_once()
+     cfg = resolving_view(server_args)
+ 
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 7d7e8549..617cef7e 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1887,6 +1887,11 @@ class Envs:
+     SGLANG_MINICPM_FORCE_DENSE = EnvBool(False)
+ 
+     SGLANG_USE_SGL_FA3_KERNEL = EnvBool(True)
++    # Opt-in: the launcher reads a local checkpoint into the Linux page cache in the
++    # background while the server imports and resolves arguments. Checkpoints over
++    # half the free host memory are skipped, so it helps small models; measured on
++    # Qwen4-35B only.
++    SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH = EnvBool(False)
+     # Force every sglang.kernels BaseFusedOp onto one backend (a KernelBackend
+     # value, e.g. "torch" / "torch_compile" / "triton" / "helion" / "aot"); unset =
+     # auto-select by priority. "torch" flips all fused ops to their pure-torch
+diff --git a/python/sglang/srt/layers/quantization/marlin_utils_fp4.py b/python/sglang/srt/layers/quantization/marlin_utils_fp4.py
+index b74fa4f2..ec86b69d 100644
+--- a/python/sglang/srt/layers/quantization/marlin_utils_fp4.py
++++ b/python/sglang/srt/layers/quantization/marlin_utils_fp4.py
+@@ -394,6 +394,11 @@ def _repack_moe_fp4_weight_for_marlin(
+     return torch.stack(tensor_list)
+ 
+ 
++# Input scale bytes per chunk of experts. Measured on 256 experts of
++# [1024, 128] BF16 scales: peak extra memory below the per-expert loop's.
++_SCALE_CHUNK_BYTES = 4 * 1024 * 1024
++
++
+ def _permute_moe_fp4_scales_for_marlin(
+     scales: torch.Tensor,
+     *,
+@@ -403,17 +408,27 @@ def _permute_moe_fp4_scales_for_marlin(
+     group_size: int,
+     process_scales: Callable[[torch.Tensor], torch.Tensor],
+ ) -> torch.Tensor:
+-    tensor_list = []
+-    for i in range(num_experts):
+-        scale = scales[i].T.contiguous()
++    # The permutation and every process_scales work on whole rows of one expert,
++    # so a chunk of experts goes through at once: a few host syncs per chunk, not
++    # per expert. Chunks bound the temporaries to about _SCALE_CHUNK_BYTES each.
++    expert_bytes = scales[0].numel() * scales.element_size()
++    chunk = max(1, _SCALE_CHUNK_BYTES // expert_bytes)
++    out = None
++    for start in range(0, num_experts, chunk):
++        end = min(start + chunk, num_experts)
++        scale = scales[start:end].transpose(1, 2).contiguous()
+         marlin_scales = marlin_permute_scales(
+             s=scale,
+             size_k=size_k,
+             size_n=size_n,
+             group_size=group_size,
+         )
+-        tensor_list.append(process_scales(marlin_scales))
+-    return torch.stack(tensor_list)
++        processed = process_scales(marlin_scales)
++        processed = processed.reshape(end - start, -1, processed.shape[-1])
++        if out is None:
++            out = processed.new_empty((num_experts, *processed.shape[1:]))
++        out[start:end] = processed
++    return out
+ 
+ 
+ def prepare_moe_mxfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index dcd3ed74..b5a5938c 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2,6 +2,7 @@
+ 
+ import math
+ import os
++import re
+ from contextlib import contextmanager, nullcontext
+ from dataclasses import dataclass
+ from functools import partial
+@@ -2552,6 +2553,32 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
+         return hidden_states
+ 
+ 
++def _expert_mapping_matcher(expert_params_mapping):
++    """The entries of ``expert_params_mapping`` whose weight name occurs in a
++    checkpoint name, in mapping order: what a scan of the whole mapping visits,
++    without testing every expert of every projection for each name."""
++    by_weight_name = {}
++    for index, mapping in enumerate(expert_params_mapping):
++        by_weight_name.setdefault(mapping[1], (index, mapping))
++    projections = sorted({name.split(".")[2] for name in by_weight_name})
++    if not projections:
++        return lambda name: ()
++    # Lookahead so overlapping occurrences are found, as substring tests would.
++    pattern = re.compile(
++        r"(?=(experts\.\d+\.(?:" + "|".join(map(re.escape, projections)) + r")\.))"
++    )
++
++    def match(name: str):
++        hits = {
++            by_weight_name[found]
++            for found in pattern.findall(name)
++            if found in by_weight_name
++        }
++        return [mapping for _, mapping in sorted(hits)]
++
++    return match
++
++
+ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
+     hf_to_sglang_mapper = None
+@@ -2696,6 +2723,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+             ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
+             ("experts.w2_weight", "experts.down_proj", 0, "w2"),
+         ]
++        match_expert_params = _expert_mapping_matcher(expert_params_mapping)
+         ignore_suffixes = (
+             ".bias",
+             "_bias",
+@@ -2925,7 +2953,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+                 current_expert_params_mapping = (
+                     fused_expert_params_mapping
+                     if is_fused_expert
+-                    else expert_params_mapping
++                    else match_expert_params(name)
+                 )
+                 for mapping in current_expert_params_mapping:
+                     param_name, weight_name, expert_id, shard_id = mapping
+diff --git a/python/sglang/srt/utils/weight_page_cache_prefetch.py b/python/sglang/srt/utils/weight_page_cache_prefetch.py
+new file mode 100644
+index 00000000..e1f6cc4d
+--- /dev/null
++++ b/python/sglang/srt/utils/weight_page_cache_prefetch.py
+@@ -0,0 +1,216 @@
++"""Read a local checkpoint into the Linux page cache while the server starts up.
++
++The launcher and the scheduler spend tens of seconds importing and resolving
++arguments before the loader opens the first shard. Reading the shards in the
++background during that time turns the loader's disk reads into page-cache hits.
++Reads release the GIL, so the imports are not slowed. Best effort: any failure
++skips the prefetch and leaves loading as it was.
++"""
++
++from __future__ import annotations
++
++import atexit
++import glob
++import json
++import logging
++import os
++import queue
++import stat
++import threading
++
++logger = logging.getLogger(__name__)
++
++_BLOCK_BYTES = 16 * 1024 * 1024
++_NUM_READERS = 8
++# Leave the page cache room for everything else the start needs; arbitrary.
++_MAX_FRACTION_OF_AVAILABLE_MEMORY = 0.5
++# Shared storage is left to --weight-loader-prefetch-checkpoints, which splits
++# the reads across ranks; a whole-checkpoint read per node is unmeasured there.
++_SHARED_FILESYSTEMS = frozenset(
++    (
++        "nfs",
++        "nfs4",
++        "lustre",
++        "cifs",
++        "smb3",
++        "ceph",
++        "glusterfs",
++        "beegfs",
++        "gpfs",
++        "wekafs",
++        "9p",
++        "virtiofs",
++    )
++)
++
++
++def maybe_start_weight_page_cache_prefetch(server_args) -> bool:
++    """Prefetch a plain safetensors checkpoint on a local disk into the page cache."""
++    from sglang.srt.environ import envs
++
++    if not envs.SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH.get():
++        return False
++    if server_args.load_format not in ("auto", "safetensors"):
++        return False
++    # These modes own the reads: the rank-aware prefetch, the overlapped
++    # startup load with its own prefetch, and weights served by the cache daemon.
++    if (
++        server_args.weight_loader_prefetch_checkpoints
++        or server_args.startup_weight_load_mode == "overlap"
++        or server_args.weight_cache_mode != "off"
++    ):
++        return False
++    # Drop-cache-after-load evicts each shard once loaded, which a late reader
++    # would undo; an encoder-only server loads only part of the checkpoint.
++    if server_args.weight_loader_drop_cache_after_load or server_args.encoder_only:
++        return False
++    try:
++        return _start_weight_page_cache_prefetch(server_args.model_path)
++    except (OSError, ValueError, KeyError, RuntimeError) as error:
++        logger.debug("Weight prefetch skipped: %s", error)
++        return False
++
++
++def _mount_table() -> list[tuple[str, str]]:
++    """(mount point, filesystem type), longest mount point first."""
++    mounts = []
++    with open("/proc/self/mounts") as f:
++        for line in f:
++            fields = line.split()
++            if len(fields) >= 3:
++                mounts.append((fields[1].replace("\\040", " "), fields[2]))
++    return sorted(mounts, key=lambda mount: len(mount[0]), reverse=True)
++
++
++def _filesystem_type(path: str, mounts: list[tuple[str, str]]) -> str | None:
++    path = os.path.realpath(path)
++    for mount, fs_type in mounts:
++        if path == mount or path.startswith(mount.rstrip("/") + "/"):
++            return fs_type
++    return None
++
++
++def _is_shared_filesystem(fs_type: str | None) -> bool:
++    return fs_type is not None and (
++        fs_type in _SHARED_FILESYSTEMS or fs_type.startswith("fuse")
++    )
++
++
++def _checkpoint_shards(model_dir: str) -> list[str]:
++    """The regular ``*.safetensors`` files the loader would open.
++
++    Index entries count only when they name such a file in ``model_dir``.
++    """
++    on_disk = set(glob.glob(os.path.join(model_dir, "*.safetensors")))
++    index_path = os.path.join(model_dir, "model.safetensors.index.json")
++    if os.path.isfile(index_path):
++        with open(index_path) as f:
++            listed = set(json.load(f)["weight_map"].values())
++        on_disk &= {os.path.join(model_dir, name) for name in listed}
++    return sorted(path for path in on_disk if stat.S_ISREG(os.stat(path).st_mode))
++
++
++def _read_through(path: str, cancel: threading.Event) -> None:
++    # O_NONBLOCK keeps a shard swapped for a FIFO after the listing from
++    # blocking the open; the fstat check then refuses anything but a regular file.
++    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
++    with os.fdopen(fd, "rb", buffering=0) as f:
++        info = os.fstat(fd)
++        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
++            return
++        buffer = bytearray(min(_BLOCK_BYTES, info.st_size))
++        while not cancel.is_set() and f.readinto(buffer):
++            pass
++
++
++def _reader(shards: queue.SimpleQueue, cancel: threading.Event) -> None:
++    while not cancel.is_set():
++        try:
++            path = shards.get_nowait()
++        except queue.Empty:
++            return
++        try:
++            _read_through(path, cancel)
++        except OSError as error:
++            logger.debug("Weight prefetch read of %s failed: %s", path, error)
++
++
++def _start_weight_page_cache_prefetch(model_path: str) -> bool:
++    """Start reading ``model_path``'s safetensors shards in daemon threads.
++
++    Skipped for a non-local path or any shard on shared storage (symlinked
++    shards are checked where they resolve), or when the shards exceed half of
++    the memory the container may still use, so the prefetch cannot evict itself
++    before the loader runs.
++    """
++    from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
++
++    if not os.path.isdir(model_path):
++        return False
++    shards = _checkpoint_shards(model_path)
++    if not shards:
++        return False
++    mounts = _mount_table()
++    if any(_is_shared_filesystem(_filesystem_type(p, mounts)) for p in shards):
++        return False
++    sizes = [os.path.getsize(path) for path in shards]
++    num_readers = min(_NUM_READERS, len(shards))
++    total = sum(sizes) + _reader_buffer_bytes(sizes, num_readers)
++    # TODO(yz-wqf): prefetch the first shards that fit (loader order) and mlock them,
++    # or pin a shared workspace for copy-engine loads; today it is all or nothing.
++    if total > host_memory_headroom_bytes() * _MAX_FRACTION_OF_AVAILABLE_MEMORY:
++        return False
++
++    pending: queue.SimpleQueue = queue.SimpleQueue()
++    for path in shards:
++        pending.put(path)
++    # Daemon threads and a cancel flag set at exit: a launcher that fails while
++    # the disk is still being read exits without waiting for the remaining shards.
++    cancel = threading.Event()
++    atexit.register(cancel.set)
++    threading.Thread(
++        target=_start_readers,
++        args=(pending, cancel, num_readers),
++        name="weight-prefetch-start",
++        daemon=True,
++    ).start()
++    return True
++
++
++def _reader_buffer_bytes(sizes: list[int], num_readers: int) -> int:
++    """Most read-buffer memory live at once: the largest buffers, one per reader."""
++    buffers = sorted((min(_BLOCK_BYTES, size) for size in sizes), reverse=True)
++    return sum(buffers[:num_readers])
++
++
++def _gpu_has_dedicated_memory() -> bool:
++    """True only for an NVIDIA CUDA GPU that is not integrated (not GB10 / DGX Spark).
++
++    ``is_integrated_gpu`` reads device properties on CUDA only; it is False on
++    ROCm even for an APU that uses system RAM, so other backends do not qualify.
++    """
++    from sglang.srt.runtime_context import get_platform
++
++    try:
++        platform = get_platform()
++        return bool(platform.is_cuda and not platform.is_integrated_gpu)
++    except Exception as error:  # noqa: BLE001 -- unknown means stay out of the way
++        logger.debug("Weight prefetch skipped, GPU type unknown: %s", error)
++        return False
++
++
++def _start_readers(
++    shards: queue.SimpleQueue, cancel: threading.Event, num_readers: int
++) -> None:
++    # The GPU query starts CUDA, so it runs here rather than on the launcher's
++    # main thread. Where the GPU uses system RAM the page cache and the GPU's
++    # allocations share one pool; how the two interact there is unmeasured, so skip.
++    if not _gpu_has_dedicated_memory():
++        return
++    for i in range(num_readers):
++        threading.Thread(
++            target=_reader,
++            args=(shards, cancel),
++            name=f"weight-prefetch-{i}",
++            daemon=True,
++        ).start()
+diff --git a/test/registered/unit/utils/test_weight_page_cache_prefetch.py b/test/registered/unit/utils/test_weight_page_cache_prefetch.py
+new file mode 100644
+index 00000000..12c46c5a
+--- /dev/null
++++ b/test/registered/unit/utils/test_weight_page_cache_prefetch.py
+@@ -0,0 +1,249 @@
++"""Unit tests for srt/utils/weight_page_cache_prefetch.py -- no GPU, no model loading."""
++
++import json
++import os
++import shutil
++import tempfile
++import threading
++import time
++import unittest
++from types import SimpleNamespace
++from unittest import mock
++
++from sglang.srt.utils import weight_page_cache_prefetch as wp
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cpu_ci(1.0, "base-a-test-cpu")
++
++_LOCAL_MOUNTS = [("/", "ext4")]
++_REAL_GPU_HAS_DEDICATED_MEMORY = wp._gpu_has_dedicated_memory
++
++
++def _join_starter(before):
++    for t in set(threading.enumerate()) - before:
++        if t.name == "weight-prefetch-start":
++            t.join(5)
++
++
++def _readers(before):
++    return [
++        t
++        for t in set(threading.enumerate()) - before
++        if t.name.startswith("weight-prefetch-") and t.name[-1].isdigit()
++    ]
++
++
++def _server_args(model_path, **overrides):
++    args = dict(
++        model_path=model_path,
++        load_format="auto",
++        weight_loader_prefetch_checkpoints=False,
++        startup_weight_load_mode="serial",
++        weight_cache_mode="off",
++        weight_loader_drop_cache_after_load=False,
++        encoder_only=False,
++    )
++    args.update(overrides)
++    return SimpleNamespace(**args)
++
++
++class TestWeightPageCachePrefetch(CustomTestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.dir = self._tmp.name
++        for name in ("a.safetensors", "b.safetensors"):
++            with open(os.path.join(self.dir, name), "wb") as f:
++                f.write(b"x" * 1024)
++        self._write_index({"w1": "a.safetensors", "w2": "b.safetensors"})
++        patches = [
++            mock.patch.object(wp, "_mount_table", lambda: _LOCAL_MOUNTS),
++            mock.patch(
++                "sglang.srt.mem_cache.host_memory.host_memory_headroom_bytes",
++                lambda: 1 << 40,
++            ),
++            mock.patch.object(wp, "_gpu_has_dedicated_memory", lambda: True),
++            mock.patch.dict(
++                os.environ, {"SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH": "1"}
++            ),
++        ]
++        for p in patches:
++            p.start()
++            self.addCleanup(p.stop)
++
++    def tearDown(self):
++        self._tmp.cleanup()
++
++    def _write_index(self, weight_map):
++        with open(os.path.join(self.dir, "model.safetensors.index.json"), "w") as f:
++            json.dump({"weight_map": weight_map}, f)
++
++    def _start(self, **overrides):
++        return wp.maybe_start_weight_page_cache_prefetch(
++            _server_args(self.dir, **overrides)
++        )
++
++    def test_opt_in_and_modes_that_own_loading_skip(self):
++        """Off unless enabled; once enabled, modes that own the reads, evict them,
++        or load part of the checkpoint still skip."""
++        with mock.patch.dict(os.environ):
++            del os.environ["SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH"]
++            self.assertFalse(self._start())
++        self.assertTrue(self._start())
++        self.assertFalse(self._start(weight_loader_prefetch_checkpoints=True))
++        self.assertFalse(self._start(startup_weight_load_mode="overlap"))
++        self.assertFalse(self._start(weight_cache_mode="client"))
++        self.assertFalse(self._start(weight_cache_mode="daemon"))
++        self.assertFalse(self._start(weight_loader_drop_cache_after_load=True))
++        self.assertFalse(self._start(encoder_only=True))
++        self.assertFalse(self._start(load_format="pt"))
++
++    def test_index_entries_outside_the_shards_are_ignored(self):
++        """Only regular *.safetensors files in the directory are read."""
++        with open(os.path.join(self.dir, "notes.txt"), "wb") as f:
++            f.write(b"x")
++        self._write_index(
++            {"w1": "a.safetensors", "w2": "notes.txt", "w3": "../outside.safetensors"}
++        )
++        self.assertEqual(
++            wp._checkpoint_shards(self.dir), [os.path.join(self.dir, "a.safetensors")]
++        )
++
++    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
++    def test_fifo_shard_is_not_read(self):
++        """A FIFO named like a shard is neither listed nor able to block a read."""
++        fifo = os.path.join(self.dir, "b.safetensors")
++        os.unlink(fifo)
++        os.mkfifo(fifo)
++        self.assertNotIn(fifo, wp._checkpoint_shards(self.dir))
++        done = threading.Event()
++        threading.Thread(
++            target=lambda: (wp._read_through(fifo, threading.Event()), done.set()),
++            daemon=True,
++        ).start()
++        self.assertTrue(done.wait(5), "reading a FIFO shard blocked")
++
++    def test_shard_symlinked_onto_shared_storage_skips(self):
++        """The check uses where each shard resolves, not the model directory."""
++        target_dir = tempfile.mkdtemp()
++        self.addCleanup(shutil.rmtree, target_dir)
++        target = os.path.join(target_dir, "b.safetensors")
++        os.replace(os.path.join(self.dir, "b.safetensors"), target)
++        os.symlink(target, os.path.join(self.dir, "b.safetensors"))
++        mounts = [(os.path.realpath(target_dir), "nfs4"), ("/", "ext4")]
++        with mock.patch.object(wp, "_mount_table", lambda: mounts):
++            self.assertFalse(self._start())
++
++    def test_shard_vanishing_before_sizing_does_not_raise(self):
++        real_getsize = os.path.getsize
++
++        def vanished(path):
++            if path.endswith("b.safetensors"):
++                raise FileNotFoundError(path)
++            return real_getsize(path)
++
++        with mock.patch.object(wp.os.path, "getsize", vanished):
++            self.assertFalse(self._start())
++
++    def test_cancel_stops_readers_between_blocks(self):
++        """A set cancel flag stops a reader before it reads the next block."""
++        reads = []
++        cancel = threading.Event()
++
++        class _File:
++            def __init__(self, *a, **k):
++                pass
++
++            def __enter__(self):
++                return self
++
++            def __exit__(self, *a):
++                return False
++
++            def readinto(self, buffer):
++                reads.append(1)
++                cancel.set()
++                return len(buffer)
++
++        with (
++            mock.patch.object(wp.os, "fdopen", _File),
++            mock.patch.object(
++                wp.os, "fstat", lambda fd: os.stat(self.dir + "/a.safetensors")
++            ),
++        ):
++            start = time.monotonic()
++            wp._read_through(os.path.join(self.dir, "a.safetensors"), cancel)
++        self.assertEqual(len(reads), 1)
++        self.assertLess(time.monotonic() - start, 5)
++
++    def test_only_gpus_with_dedicated_memory_start_readers(self):
++        """An integrated NVIDIA GPU, a non-CUDA backend (e.g. a ROCm APU, which
++        is_integrated_gpu reports as False) or an unknown GPU read nothing."""
++        platforms = (
++            mock.Mock(
++                return_value=SimpleNamespace(is_cuda=True, is_integrated_gpu=True)
++            ),
++            mock.Mock(
++                return_value=SimpleNamespace(is_cuda=False, is_integrated_gpu=False)
++            ),
++            mock.Mock(side_effect=RuntimeError("no GPU")),
++        )
++        for get_platform in platforms:
++            with (
++                mock.patch.object(
++                    wp, "_gpu_has_dedicated_memory", _REAL_GPU_HAS_DEDICATED_MEMORY
++                ),
++                mock.patch("sglang.srt.runtime_context.get_platform", get_platform),
++            ):
++                before = set(threading.enumerate())
++                self.assertTrue(self._start())
++                _join_starter(before)
++                self.assertEqual(_readers(before), [])
++        discrete = SimpleNamespace(is_cuda=True, is_integrated_gpu=False)
++        with mock.patch("sglang.srt.runtime_context.get_platform", lambda: discrete):
++            self.assertTrue(_REAL_GPU_HAS_DEDICATED_MEMORY())
++
++    def test_read_buffers_are_capped_and_budgeted(self):
++        """Each reader's buffer is at most its shard's size, and live buffers count in the budget."""
++        for name in os.listdir(self.dir):
++            os.unlink(os.path.join(self.dir, name))
++        shard_bytes = 4096
++        for i in range(8):
++            with open(os.path.join(self.dir, f"{i}.safetensors"), "wb") as f:
++                f.write(b"x" * shard_bytes)
++        needed = 2 * 8 * shard_bytes
++        headroom = "sglang.srt.mem_cache.host_memory.host_memory_headroom_bytes"
++        for room, started in ((2 * needed, True), (2 * needed - 1, False)):
++            with self.subTest(room=room), mock.patch(headroom, lambda: room):
++                self.assertEqual(self._start(), started)
++
++        allocated = []
++        real_bytearray = bytearray
++        this_thread = threading.current_thread()
++
++        # Readers started above may still be running; count only this thread's buffer.
++        def spy(size):
++            if threading.current_thread() is this_thread:
++                allocated.append(size)
++            return real_bytearray(size)
++
++        with mock.patch.object(wp, "bytearray", spy, create=True):
++            wp._read_through(os.path.join(self.dir, "0.safetensors"), threading.Event())
++        self.assertEqual(allocated, [shard_bytes])
++
++    def test_readers_are_daemon_threads(self):
++        """Readers must not hold up interpreter exit after a failed start."""
++        gate = threading.Event()
++        self.addCleanup(gate.set)
++        with mock.patch.object(wp, "_read_through", lambda path, cancel: gate.wait(5)):
++            before = set(threading.enumerate())
++            self.assertTrue(self._start())
++            _join_starter(before)
++            started = _readers(before)
++            self.assertTrue(started)
++            self.assertTrue(all(t.daemon for t in started))
++            gate.set()
++
++
++if __name__ == "__main__":
++    unittest.main()

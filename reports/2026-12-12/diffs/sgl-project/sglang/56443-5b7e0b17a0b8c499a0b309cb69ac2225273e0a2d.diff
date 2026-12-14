@@ -1,0 +1,1563 @@
+diff --git a/python/sglang/kernels/jit/csrc/dsa/prefill_filter_topk_hip.cuh b/python/sglang/kernels/jit/csrc/dsa/prefill_filter_topk_hip.cuh
+new file mode 100644
+index 00000000..65f2d758
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/dsa/prefill_filter_topk_hip.cuh
+@@ -0,0 +1,859 @@
++// DSA prefill indexer top-2048 on gfx950 without the [rows, keys] logits matrix.
++//
++// The dense path scores every (query row, key) pair into an fp32 matrix (AITER's FlyDSL
++// fp8_mqa_logits) and then selects each row's top-k from it (dsa_topk_coop.cuh): the matrix is
++// written once and read twice. Here the same scores are filtered while they are still in
++// registers:
++//
++//   1. score_kernel<RPW, false>  scores a strided sample of each row's keys (dense, small).
++//   2. sample_threshold_kernel   sets a per-row threshold T from that sample, low enough that
++//                                the row's top-k all reach it (`sigmas`).
++//   3. score_kernel<RPW, true>   scores every key and keeps (position, score) with score >= T.
++//   4. candidate_topk_kernel     selects the exact top-k of the kept candidates.
++//
++// A row whose candidates do not contain its top-k (fewer than k reached T) or do not fit its
++// slab is redone by its select block: the same select over every key of the row, rescoring
++// the row once per radix round. So the result is the exact top-k whatever the sample says,
++// with no host read; such rows are rare (`sigmas`) and cost about a millisecond each.
++//
++// The scoring launches run several times more blocks than the device holds at once (the key
++// window of a row group is cut into `splits` shares, a block each): short blocks keep every
++// SIMD fed to the end of the launch, where a few long ones leave a tail.
++//
++// The scores are bit-identical to the FlyDSL mfma32x32x64 fp8_mqa_logits kernel: the same
++// scaled MFMA per (64 dims, 32 heads x 32 keys), then per lane
++//   s = relu(a[0]) w[0]; s = s + relu(a[j]) w[j] (j = 1..15); s = s * key_scale
++// and logit = s(heads 0-3, 8-11, ..) + s(heads 4-7, 12-15, ..) across the two lane halves.
++// No FMA contraction and no reordering: build with -ffp-contract=off (-fno-honor-nans only
++// drops the NaN quieting ahead of each relu).
++//
++// Selection order is (score descending, position ascending), so equal scores at the k-th
++// place resolve to the lowest positions: the selected set is a function of the inputs. The
++// order of a row's output slots is not (atomics), as in the dense path.
++
++#pragma once
++
++#ifndef USE_ROCM
++#error "prefill_filter_topk_hip.cuh targets gfx950: scaled CDNA4 MFMA and wave64"
++#endif
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <hip/hip_runtime.h>
++#include <tvm/ffi/container/tensor.h>
++
++#include <cstdint>
++
++namespace sglang {
++
++namespace prefill_filter_topk_hip_detail {
++
++typedef __attribute__((__vector_size__(8 * sizeof(int)))) int i32x8;
++typedef __attribute__((__vector_size__(4 * sizeof(int)))) int i32x4;
++typedef __attribute__((__vector_size__(2 * sizeof(int)))) int i32x2;
++typedef __attribute__((__vector_size__(4 * sizeof(float)))) float f32x4;
++typedef __attribute__((__vector_size__(2 * sizeof(float)))) float f32x2;
++typedef __attribute__((__vector_size__(16 * sizeof(float)))) float f32x16;
++
++constexpr int kHeads = 32;
++constexpr int kDim = 128;
++// keys per MFMA tile
++constexpr int kTile = 32;
++// candidates of one row: its slab, and what the select holds in LDS
++constexpr int kCandCap = 8192;
++// candidates a wave stages per row in LDS before one atomic claims their slab range
++constexpr int kStage = 128;
++constexpr int kRadix = 256;
++
++union V8 {
++  i32x8 v;
++  i32x4 h[2];
++};
++
++__device__ __forceinline__ uint32_t order_key32(float x) {
++  const uint32_t bits = __float_as_uint(x);
++  return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
++}
++
++__device__ __forceinline__ float key32_to_float(uint32_t key) {
++  return __uint_as_float((key & 0x80000000u) ? (key & 0x7fffffffu) : ~key);
++}
++
++// lane l reads lane l ^ 32 (v_permlane32_swap)
++__device__ __forceinline__ float xor32(float x, int lane) {
++  const int v = __builtin_bit_cast(int, x);
++  const i32x2 r = __builtin_amdgcn_permlane32_swap(v, v, false, false);
++  return __builtin_bit_cast(float, (lane & 32) ? r[0] : r[1]);
++}
++
++// The bin b of hist[0, 256) with above(b) < want <= above(b) + hist[b], above(b) the count
++// in the bins over b, by the first Threads (64 to 256) threads of the block, 256 / Threads
++// bins each. The caller synchronises on `hist` before and on the results after.
++template <int Threads>
++__device__ __forceinline__ void
++find_bin(const uint32_t* hist, uint32_t* scratch, uint32_t want, uint32_t* out_bin, uint32_t* out_above) {
++  constexpr uint32_t kPer = kRadix / Threads;
++  constexpr uint32_t kWaves = Threads / 64;
++  const uint32_t tx = threadIdx.x;
++  const bool on = tx < static_cast<uint32_t>(Threads);
++  const uint32_t lane = tx & 63, wave = tx >> 6;
++  uint32_t local[kPer];
++  uint32_t mine = 0;
++#pragma unroll
++  for (uint32_t b = 0; b < kPer; ++b) {
++    local[b] = on ? hist[tx * kPer + b] : 0u;
++    mine += local[b];
++  }
++  const uint32_t incl = device::warp::inclusive_sum<64>(mine, lane);
++  if (on && lane == 63) scratch[wave] = incl;
++  __syncthreads();
++  if (on) {
++    uint32_t base = 0, total = 0;
++#pragma unroll
++    for (uint32_t w = 0; w < kWaves; ++w) {
++      const uint32_t t = scratch[w];
++      if (w < wave) base += t;
++      total += t;
++    }
++    uint32_t running = base + incl - mine;
++#pragma unroll
++    for (uint32_t b = 0; b < kPer; ++b) {
++      running += local[b];
++      const uint32_t above = total - running;
++      if (above < want && above + local[b] >= want) {
++        *out_bin = tx * kPer + b;
++        *out_above = above;
++      }
++    }
++  }
++}
++
++// A query row's operands as one lane holds them: 2 x 32 bytes of q for head lane % 32 (dims
++// (lane / 32) * 32 on, of each 64-dim half) and the weights of the lane's 16 accumulator
++// elements, element j being head (j / 4) * 8 + (lane / 32) * 4 + j % 4.
++struct RowOperands {
++  V8 qa[2];
++  f32x2 w[8];
++};
++
++__device__ __forceinline__ void
++load_row(RowOperands& row, const uint8_t* __restrict__ q, const float* __restrict__ wgt, int index, int lane) {
++  const int n = lane & 31, g = lane >> 5;
++  const uint8_t* qp = q + (static_cast<size_t>(index) * kHeads + n) * kDim + g * 32;
++#pragma unroll
++  for (int kk = 0; kk < 2; ++kk) {
++    row.qa[kk].h[0] = *reinterpret_cast<const i32x4*>(qp + kk * 64);
++    row.qa[kk].h[1] = *reinterpret_cast<const i32x4*>(qp + kk * 64 + 16);
++  }
++  const float* wp = wgt + static_cast<size_t>(index) * kHeads + g * 4;
++#pragma unroll
++  for (int m = 0; m < 4; ++m) {
++    const f32x4 w4 = *reinterpret_cast<const f32x4*>(wp + m * 8);
++    row.w[2 * m] = __builtin_shufflevector(w4, w4, 0, 1);
++    row.w[2 * m + 1] = __builtin_shufflevector(w4, w4, 2, 3);
++  }
++}
++
++// One lane's 32 bytes of each 64-dim half of key min((tile * 32 + lane % 32) * stride,
++// n_kv - 1), and the key's scale.
++__device__ __forceinline__ void load_tile(
++    V8& b0,
++    V8& b1,
++    float& scale,
++    const uint8_t* __restrict__ kv,
++    const float* __restrict__ kscale,
++    int tile,
++    int stride,
++    int n_kv,
++    int lane) {
++  const int col = min((tile * kTile + (lane & 31)) * stride, n_kv - 1);
++  const uint8_t* kp = kv + static_cast<size_t>(col) * kDim + (lane >> 5) * 32;
++  b0.h[0] = *reinterpret_cast<const i32x4*>(kp);
++  b0.h[1] = *reinterpret_cast<const i32x4*>(kp + 16);
++  b1.h[0] = *reinterpret_cast<const i32x4*>(kp + 64);
++  b1.h[1] = *reinterpret_cast<const i32x4*>(kp + 80);
++  scale = kscale[col];
++}
++
++__device__ __forceinline__ f32x16 mfma_fp8(const V8& a, const V8& b, f32x16 c) {
++  return __builtin_amdgcn_mfma_scale_f32_32x32x64_f8f6f4(a.v, b.v, c, 0, 0, 0, 0x7f7f7f7f, 0, 0x7f7f7f7f);
++}
++
++// The row's score of the lane's key from its 32 x 32 accumulator tile: FlyDSL's rounding
++// order, see the top of the file. Both lanes of a key (lane, lane ^ 32) return it.
++__device__ __forceinline__ float lane_score(const f32x16& acc, const f32x2* w, float scale, int lane) {
++#pragma clang fp contract(off)
++  // pairs so the products are packed multiplies (v_pk_mul_f32); the sum stays in element order
++  float s = 0.f;
++#pragma unroll
++  for (int m = 0; m < 8; ++m) {
++    const f32x2 pair = {fmaxf(acc[2 * m], 0.f), fmaxf(acc[2 * m + 1], 0.f)};
++    const f32x2 p = pair * w[m];
++    s = m == 0 ? p[0] : s + p[0];
++    s = s + p[1];
++  }
++  s = s * scale;
++  return s + xor32(s, lane);
++}
++
++// One wave per block scores RPW query rows against one of `splits` shares of the tiles of
++// their (union) key window. Slot j of the scan is key j * stride; a tile is 32 slots.
++//   FILTER false: sample[row, j] = score for the row's slots (stride > 1: the sample).
++//   FILTER true:  stride 1; (position - ks[row], score) with score >= thr[row] is appended to
++//                 the row's slab, cnt[row] counts them (past kCandCap too). cnt starts at 0.
++template <int RPW, bool FILTER>
++__global__ __launch_bounds__(64) void score_kernel(
++    const uint8_t* __restrict__ q,
++    const uint8_t* __restrict__ kv,
++    const float* __restrict__ kscale,
++    const float* __restrict__ wgt,
++    const int32_t* __restrict__ ks,
++    const int32_t* __restrict__ ke,
++    int rows,
++    int n_kv,
++    int stride,
++    float* __restrict__ sample,
++    int64_t sample_stride,
++    const float* __restrict__ thr,
++    uint64_t* __restrict__ cand,
++    uint32_t* __restrict__ cnt_out,
++    int splits) {
++#pragma clang fp contract(off)
++  __shared__ uint64_t s_stage[FILTER ? RPW * kStage : 1];
++  const int lane = threadIdx.x;
++  const int n = lane & 31, g = lane >> 5;
++  // block b: split b % splits of row group b / splits, the longest windows first
++  const int groups = (rows + RPW - 1) / RPW;
++  const int y = blockIdx.x % splits;
++  const int row0 = (groups - 1 - static_cast<int>(blockIdx.x / splits)) * RPW;
++
++  RowOperands ops[RPW];
++  int rs[RPW], re[RPW];
++  float t_row[RPW];
++  uint32_t cnt[RPW];
++  int u0 = n_kv, u1 = 0;
++#pragma unroll
++  for (int r = 0; r < RPW; ++r) {
++    const int row = row0 + r;
++    const bool live = row < rows;
++    const int rl = live ? row : rows - 1;
++    const int a = max(ks[rl], 0), b = min(ke[rl], n_kv);
++    rs[r] = live ? a : 0;
++    re[r] = live ? b : 0;
++    if (live) {
++      u0 = min(u0, a);
++      u1 = max(u1, b);
++    }
++    load_row(ops[r], q, wgt, rl, lane);
++    t_row[r] = FILTER ? thr[rl] : 0.f;
++    cnt[r] = 0;
++  }
++
++  const int slot_lo = u0 / stride;
++  const int slot_hi = (max(u1, u0) + stride - 1) / stride;
++  const int tile_lo = slot_lo / kTile;
++  const int tiles = max((slot_hi + kTile - 1) / kTile - tile_lo, 0);
++  const int per = (tiles + splits - 1) / splits;
++  const int ta = tile_lo + y * per;
++  const int tb = min(ta + per, tile_lo + tiles);
++
++  // Claim slab space for row r's staged candidates with one atomic and move them out.
++  const auto flush = [&](int r) {
++    const uint32_t num = cnt[r];
++    uint32_t base = 0;
++    if (lane == 0) base = atomicAdd(&cnt_out[row0 + r], num);
++    base = __shfl(base, 0, 64);
++    uint64_t* __restrict__ slab = cand + static_cast<size_t>(row0 + r) * kCandCap;
++    for (uint32_t i = lane; i < num; i += 64) {
++      if (base + i < static_cast<uint32_t>(kCandCap)) slab[base + i] = s_stage[r * kStage + i];
++    }
++    cnt[r] = 0;
++  };
++
++  if (ta < tb) {
++    V8 nb0, nb1;
++    float nsc;
++    load_tile(nb0, nb1, nsc, kv, kscale, ta, stride, n_kv, lane);
++    for (int t = ta; t < tb; ++t) {
++      const V8 b0 = nb0, b1 = nb1;
++      const float sc = nsc;
++      // the next tile's keys are in flight while this one is scored
++      load_tile(nb0, nb1, nsc, kv, kscale, min(t + 1, tb - 1), stride, n_kv, lane);
++
++      const int slot = t * kTile + n;
++      const int col = slot * stride;
++      f32x16 acc[RPW];
++#pragma unroll
++      for (int r = 0; r < RPW; ++r) {
++        const f32x16 zero = {};
++        acc[r] = mfma_fp8(ops[r].qa[0], b0, zero);
++      }
++#pragma unroll
++      for (int r = 0; r < RPW; ++r) {
++        acc[r] = mfma_fp8(ops[r].qa[1], b1, acc[r]);
++      }
++#pragma unroll
++      for (int r = 0; r < RPW; ++r) {
++        const float v = lane_score(acc[r], ops[r].w, sc, lane);
++        const bool in_window = (g == 0) && (col >= rs[r]) && (col < re[r]);
++        if constexpr (FILTER) {
++          const bool hit = in_window && (v >= t_row[r]);
++          const uint64_t mask = __ballot(hit);
++          if (mask != 0) {
++            const uint32_t pos = cnt[r] + static_cast<uint32_t>(__popcll(mask & ((1ull << lane) - 1ull)));
++            if (hit) {
++              s_stage[r * kStage + pos] =
++                  (static_cast<uint64_t>(__float_as_uint(v)) << 32) | static_cast<uint32_t>(col - rs[r]);
++            }
++            cnt[r] += static_cast<uint32_t>(__popcll(mask));
++            // room for one more tile's hits
++            if (cnt[r] > static_cast<uint32_t>(kStage - kTile)) flush(r);
++          }
++        } else {
++          if (in_window) {
++            sample[static_cast<size_t>(row0 + r) * sample_stride + slot] = v;
++          }
++        }
++      }
++    }
++  }
++
++  if constexpr (FILTER) {
++#pragma unroll
++    for (int r = 0; r < RPW; ++r) {
++      if (cnt[r] != 0) flush(r);
++    }
++  }
++}
++
++// thr[row] = a score at or under the j-th largest of the row's sample scores (slots
++// ceil(ks / stride) up to ceil(ke / stride)) and over every sample score below it by more
++// than 2^-16 of the row's key range; -inf when the sample is too small to set one, and +inf
++// for a row of at most topk keys, which then appends nothing and the select gives every key
++// (repair_row) without scoring them. Zeroes cnt[row]. A sample is expected to hold
++// m = topk / stride of the row's top-k; the j-th largest sample is above the k-th largest
++// key only if fewer than m of the j land in the top-k, so j is `sigmas` standard
++// deviations over m: j - sigmas * sqrt(j) = m.
++//
++// Two radix-256 rounds from the highest key bit that varies within the row: digits above
++// it would put every score in one bin (and every LDS atomic on one address).
++template <int kThrThreads>
++__global__ __launch_bounds__(kThrThreads) void sample_threshold_kernel(
++    const float* __restrict__ sample,
++    int64_t sample_stride,
++    const int32_t* __restrict__ ks,
++    const int32_t* __restrict__ ke,
++    int n_kv,
++    int stride,
++    int topk,
++    float sigmas,
++    float* __restrict__ thr,
++    uint32_t* __restrict__ cnt) {
++  __shared__ uint32_t s_hist[kRadix];
++  __shared__ uint32_t s_scratch[kRadix / 64];
++  __shared__ uint32_t s_bin, s_above, s_min, s_max;
++
++  const int row = blockIdx.x;
++  const int tx = threadIdx.x;
++  if (tx == 0) cnt[row] = 0u;
++  const int a = max(ks[row], 0), b = min(ke[row], n_kv);
++  const int len = max(b - a, 0);
++  const int j0 = (a + stride - 1) / stride;
++  const int num = max((b + stride - 1) / stride - j0, 0);
++  const float m = static_cast<float>(topk) * static_cast<float>(num) / static_cast<float>(max(len, 1));
++  const float h = 0.5f * sigmas;
++  const float root = h + sqrtf(h * h + m);
++  const int j = static_cast<int>(ceilf(root * root)) + 1;
++  if (len <= topk) {
++    if (tx == 0) thr[row] = INFINITY;
++    return;
++  }
++  if (j >= num) {
++    if (tx == 0) thr[row] = -INFINITY;
++    return;
++  }
++  const float* __restrict__ x = sample + static_cast<size_t>(row) * sample_stride + j0;
++
++  if (tx == 0) {
++    s_min = 0xffffffffu;
++    s_max = 0u;
++  }
++  __syncthreads();
++  uint32_t lo_key = 0xffffffffu, hi_key = 0u;
++  for (int i = tx; i < num; i += kThrThreads) {
++    const uint32_t key = order_key32(x[i]);
++    lo_key = min(lo_key, key);
++    hi_key = max(hi_key, key);
++  }
++  lo_key = device::warp::reduce_min<64>(lo_key);
++  hi_key = device::warp::reduce_max<64>(hi_key);
++  if ((tx & 63) == 0) {
++    atomicMin(&s_min, lo_key);
++    atomicMax(&s_max, hi_key);
++  }
++  __syncthreads();
++  const uint32_t diff = s_min ^ s_max;
++  // bits [hi, 32) are common to every key of the row
++  int hi = diff == 0 ? 0 : 32 - __clz(static_cast<int>(diff));
++  uint32_t prefix = hi >= 32 ? 0u : (s_max >> hi) << hi;
++  uint32_t want = static_cast<uint32_t>(j);
++  for (int round = 0; round < 2 && hi > 0; ++round) {
++    const int lo = max(hi - 8, 0);
++    const uint32_t digit_mask = (1u << (hi - lo)) - 1u;
++    for (int i = tx; i < kRadix; i += kThrThreads)
++      s_hist[i] = 0u;
++    __syncthreads();
++    for (int i = tx; i < num; i += kThrThreads) {
++      const uint32_t key = order_key32(x[i]);
++      if (hi >= 32 || (key >> hi) == (prefix >> hi)) {
++        atomicAdd(&s_hist[(key >> lo) & digit_mask], 1u);
++      }
++    }
++    __syncthreads();
++    find_bin<kThrThreads>(s_hist, s_scratch, want, &s_bin, &s_above);
++    __syncthreads();
++    prefix |= s_bin << lo;
++    want -= s_above;
++    hi = lo;
++  }
++  if (tx == 0) {
++    // the low edge of the bin the j-th largest is in
++    // (a NaN, by its bits: the build may assume there are none)
++    const float t = key32_to_float(prefix);
++    thr[row] = (__float_as_uint(t) & 0x7fffffffu) > 0x7f800000u ? -INFINITY : t;
++  }
++}
++
++struct SelectSmem {
++  uint32_t key[kCandCap];
++  uint32_t hist[kRadix];
++  uint32_t scratch[kRadix / 64];
++  uint32_t bin, above, cursor;
++  uint32_t min_hi, max_hi;
++};
++
++// Whether the row's candidates cannot give its top-k: too few, or past the slab.
++__device__ __forceinline__ bool needs_repair(uint32_t candidates, int topk) {
++  return candidates < static_cast<uint32_t>(topk) || candidates > static_cast<uint32_t>(kCandCap);
++}
++
++// What a select block needs of the scoring inputs to redo a row.
++struct ScoreInputs {
++  const uint8_t* __restrict__ q;
++  const uint8_t* __restrict__ kv;
++  const float* __restrict__ kscale;
++  const float* __restrict__ wgt;
++  const int32_t* __restrict__ ks;
++  const int32_t* __restrict__ ke;
++  int n_kv;
++};
++
++// The select of candidate_topk_kernel over every key of the row's window instead of its
++// candidates: each wave rescores its share of the tiles once for the key range and once per
++// radix round. A row of at most topk keys gets them all, then -1.
++template <int Threads>
++__device__ __forceinline__ void
++repair_row(SelectSmem& s, const ScoreInputs& in, int row, int32_t base, int32_t* __restrict__ o, int topk) {
++#pragma clang fp contract(off)
++  const int tx = threadIdx.x;
++  const int lane = tx & 63, wave = tx >> 6;
++  const int rs = max(in.ks[row], 0), re = min(in.ke[row], in.n_kv);
++  const int len = max(re - rs, 0);
++  if (len <= topk) {
++    for (int i = tx; i < topk; i += Threads)
++      o[i] = i < len ? i + base : -1;
++    return;
++  }
++
++  RowOperands ops;
++  load_row(ops, in.q, in.wgt, row, lane);
++  // op(composite key (score key, ~position), in the window) for the keys of this wave's tiles
++  const auto scan = [&](auto&& op) {
++    for (int t = rs / kTile + wave; t < (re + kTile - 1) / kTile; t += Threads / 64) {
++      V8 b0, b1;
++      float sc;
++      load_tile(b0, b1, sc, in.kv, in.kscale, t, 1, in.n_kv, lane);
++      const f32x16 zero = {};
++      const f32x16 acc = mfma_fp8(ops.qa[1], b1, mfma_fp8(ops.qa[0], b0, zero));
++      const float v = lane_score(acc, ops.w, sc, lane);
++      const int col = t * kTile + (lane & 31);
++      const uint64_t c = (static_cast<uint64_t>(order_key32(v)) << 32) | static_cast<uint32_t>(~(col - rs));
++      op(c, lane < 32 && col >= rs && col < re);
++    }
++  };
++
++  if (tx == 0) {
++    s.cursor = 0;
++    s.min_hi = 0xffffffffu;
++    s.max_hi = 0u;
++  }
++  __syncthreads();
++  uint32_t k_min = 0xffffffffu, k_max = 0u;
++  scan([&](uint64_t c, bool live) {
++    if (live) {
++      k_min = min(k_min, static_cast<uint32_t>(c >> 32));
++      k_max = max(k_max, static_cast<uint32_t>(c >> 32));
++    }
++  });
++  k_min = device::warp::reduce_min<64>(k_min);
++  k_max = device::warp::reduce_max<64>(k_max);
++  if (lane == 0) {
++    atomicMin(&s.min_hi, k_min);
++    atomicMax(&s.max_hi, k_max);
++  }
++  __syncthreads();
++  const uint32_t diff = s.min_hi ^ s.max_hi;
++  int hi = diff == 0 ? 32 : 64 - __clz(static_cast<int>(diff));
++  uint64_t prefix = hi >= 64 ? 0ull : ((static_cast<uint64_t>(s.max_hi) << 32) >> hi) << hi;
++  uint32_t want = static_cast<uint32_t>(topk);
++  int lo;
++  for (;;) {
++    lo = max(hi - 8, 0);
++    const uint32_t digit_mask = (1u << (hi - lo)) - 1u;
++    for (int i = tx; i < kRadix; i += Threads)
++      s.hist[i] = 0u;
++    __syncthreads();
++    scan([&](uint64_t c, bool live) {
++      if (live && (hi >= 64 || (c >> hi) == (prefix >> hi))) {
++        atomicAdd(&s.hist[static_cast<uint32_t>(c >> lo) & digit_mask], 1u);
++      }
++    });
++    __syncthreads();
++    find_bin<(Threads < 256 ? Threads : 256)>(s.hist, s.scratch, want, &s.bin, &s.above);
++    __syncthreads();
++    const uint32_t bin = s.bin;
++    prefix |= static_cast<uint64_t>(bin) << lo;
++    want -= s.above;
++    if (s.hist[bin] == want || lo == 0) break;
++    __syncthreads();
++    hi = lo;
++  }
++  scan([&](uint64_t c, bool live) {
++    if (live && (c >> lo) >= (prefix >> lo)) {
++      const uint32_t p = atomicAdd(&s.cursor, 1u);
++      if (p < static_cast<uint32_t>(topk)) o[p] = static_cast<int32_t>(~static_cast<uint32_t>(c)) + base;
++    }
++  });
++}
++
++// out[row, 0:topk] = offsets[row] + the positions of the row's top-k candidates, by (score
++// descending, position ascending); a row that needs_repair goes through repair_row.
++//
++// Radix-256 select of the topk largest composite keys (score key, ~position), from the
++// highest bit that varies among the row's candidates down, until the candidates still in
++// play are exactly the ones wanted: positions are distinct, so at bit 0 at the latest, and
++// with distinct scores after two or three rounds.
++template <int kSelThreads>
++__global__ __launch_bounds__(kSelThreads) void candidate_topk_kernel(
++    const uint64_t* __restrict__ cand,
++    const uint32_t* __restrict__ cnt,
++    const int32_t* __restrict__ offsets,
++    int32_t* __restrict__ out,
++    int topk,
++    ScoreInputs in) {
++  __shared__ SelectSmem s;
++  const int row = blockIdx.x;
++  const uint32_t tx = threadIdx.x;
++  const int32_t base = offsets != nullptr ? offsets[row] : 0;
++  int32_t* __restrict__ o = out + static_cast<size_t>(row) * topk;
++
++  const uint32_t total = cnt[row];
++  if (needs_repair(total, topk)) {
++    repair_row<kSelThreads>(s, in, row, base, o, topk);
++    return;
++  }
++  if (tx == 0) {
++    s.cursor = 0;
++    s.min_hi = 0xffffffffu;
++    s.max_hi = 0u;
++  }
++  __syncthreads();
++  // The score keys sit in LDS; the positions (the low word of the composite, ~position)
++  // stay in the slab and are read only for the rounds under bit 32, among equal scores.
++  const uint64_t* __restrict__ slab = cand + static_cast<size_t>(row) * kCandCap;
++  const auto composite = [&](uint32_t i, bool low) {
++    const uint32_t pos = low ? static_cast<uint32_t>(slab[i]) : 0u;
++    return (static_cast<uint64_t>(s.key[i]) << 32) | static_cast<uint32_t>(~pos);
++  };
++  uint32_t k_min = 0xffffffffu, k_max = 0u;
++  for (uint32_t i = tx; i < total; i += kSelThreads) {
++    const uint32_t key = order_key32(__uint_as_float(static_cast<uint32_t>(slab[i] >> 32)));
++    s.key[i] = key;
++    k_min = min(k_min, key);
++    k_max = max(k_max, key);
++  }
++  k_min = device::warp::reduce_min<64>(k_min);
++  k_max = device::warp::reduce_max<64>(k_max);
++  if ((tx & 63) == 0) {
++    atomicMin(&s.min_hi, k_min);
++    atomicMax(&s.max_hi, k_max);
++  }
++  __syncthreads();
++  const uint32_t diff = s.min_hi ^ s.max_hi;
++  // bits [hi, 64) are common to every candidate; with one score for all, the positions decide
++  int hi = diff == 0 ? 32 : 64 - __clz(static_cast<int>(diff));
++  uint64_t prefix = hi >= 64 ? 0ull : ((static_cast<uint64_t>(s.max_hi) << 32) >> hi) << hi;
++  uint32_t want = static_cast<uint32_t>(topk);
++  int lo;
++  for (;;) {
++    lo = max(hi - 8, 0);
++    const uint32_t digit_mask = (1u << (hi - lo)) - 1u;
++    for (uint32_t i = tx; i < kRadix; i += kSelThreads)
++      s.hist[i] = 0u;
++    __syncthreads();
++    for (uint32_t i = tx; i < total; i += kSelThreads) {
++      const uint64_t c = composite(i, lo < 32);
++      if (hi >= 64 || (c >> hi) == (prefix >> hi)) {
++        atomicAdd(&s.hist[static_cast<uint32_t>(c >> lo) & digit_mask], 1u);
++      }
++    }
++    __syncthreads();
++    find_bin<(kSelThreads < 256 ? kSelThreads : 256)>(s.hist, s.scratch, want, &s.bin, &s.above);
++    __syncthreads();
++    const uint32_t bin = s.bin;
++    prefix |= static_cast<uint64_t>(bin) << lo;
++    want -= s.above;
++    if (s.hist[bin] == want || lo == 0) break;
++    __syncthreads();
++    hi = lo;
++  }
++
++  for (uint32_t i = tx; i < total; i += kSelThreads) {
++    const uint32_t pos = static_cast<uint32_t>(slab[i]);
++    const uint64_t c = (static_cast<uint64_t>(s.key[i]) << 32) | static_cast<uint32_t>(~pos);
++    if ((c >> lo) >= (prefix >> lo)) {
++      const uint32_t p = atomicAdd(&s.cursor, 1u);
++      if (p < static_cast<uint32_t>(topk)) o[p] = static_cast<int32_t>(pos) + base;
++    }
++  }
++}
++
++inline auto is_fp8_e4m3fn(DLDataType dtype) -> bool {
++  return dtype.lanes == 1 && dtype.bits == 8 && dtype.code == kDLFloat8_e4m3fn;
++}
++
++}  // namespace prefill_filter_topk_hip_detail
++
++template <int RPW>
++struct PrefillFilterTopkHip {
++  static void check_inputs(
++      const tvm::ffi::TensorView q,
++      const tvm::ffi::TensorView kv,
++      const tvm::ffi::TensorView kscale,
++      const tvm::ffi::TensorView weights,
++      const tvm::ffi::TensorView ks,
++      const tvm::ffi::TensorView ke) {
++    using namespace host;
++    using namespace prefill_filter_topk_hip_detail;
++    const int64_t rows = q.size(0);
++    RuntimeCheck(
++        q.ndim() == 3 && q.size(1) == kHeads && q.size(2) == kDim && q.is_contiguous() && is_fp8_e4m3fn(q.dtype()),
++        "q must be a dense fp8 e4m3fn [rows, 32, 128]");
++    RuntimeCheck(
++        kv.ndim() == 2 && kv.size(1) == kDim && kv.is_contiguous() && is_fp8_e4m3fn(kv.dtype()),
++        "kv must be a dense fp8 e4m3fn [keys, 128]");
++    RuntimeCheck(kv.size(0) >= 1 && kv.size(0) < (int64_t{1} << 24), "kv must hold 1 to 2^24 - 1 keys");
++    RuntimeCheck(
++        kscale.ndim() == 1 && kscale.size(0) == kv.size(0) && kscale.is_contiguous() && is_type<float>(kscale.dtype()),
++        "kscale must be one fp32 scale per key");
++    RuntimeCheck(
++        weights.ndim() == 2 && weights.size(0) == rows && weights.size(1) == kHeads && weights.is_contiguous() &&
++            is_type<float>(weights.dtype()),
++        "weights must be a dense fp32 [rows, 32]");
++    RuntimeCheck(
++        ks.ndim() == 1 && ks.size(0) == rows && ks.is_contiguous() && is_type<int32_t>(ks.dtype()),
++        "ks must be one int32 window start per row");
++    RuntimeCheck(
++        ke.ndim() == 1 && ke.size(0) == rows && ke.is_contiguous() && is_type<int32_t>(ke.dtype()),
++        "ke must be one int32 window end per row");
++  }
++
++  // sample[row, j] = score of key j * stride for the row's window
++  static void sample(
++      const tvm::ffi::TensorView q,
++      const tvm::ffi::TensorView kv,
++      const tvm::ffi::TensorView kscale,
++      const tvm::ffi::TensorView weights,
++      const tvm::ffi::TensorView ks,
++      const tvm::ffi::TensorView ke,
++      const tvm::ffi::TensorView sample,
++      const int64_t stride,
++      const int64_t splits) {
++    using namespace host;
++    using namespace prefill_filter_topk_hip_detail;
++    check_inputs(q, kv, kscale, weights, ks, ke);
++    const int64_t rows = q.size(0), n_kv = kv.size(0);
++    RuntimeCheck(stride >= 1 && splits >= 1, "stride and splits must be positive");
++    // the last tile is written whole
++    RuntimeCheck(
++        sample.ndim() == 2 && sample.size(0) == rows && sample.stride(1) == 1 && is_type<float>(sample.dtype()) &&
++            sample.size(1) >= ((n_kv + stride - 1) / stride + kTile - 1) / kTile * kTile,
++        "sample must be fp32 [rows, at least the slots of whole tiles]");
++    if (rows == 0) return;
++    LaunchKernel(static_cast<uint32_t>((rows + RPW - 1) / RPW * splits), 64, q.device())(
++        score_kernel<RPW, false>,
++        static_cast<const uint8_t*>(q.data_ptr()),
++        static_cast<const uint8_t*>(kv.data_ptr()),
++        static_cast<const float*>(kscale.data_ptr()),
++        static_cast<const float*>(weights.data_ptr()),
++        static_cast<const int32_t*>(ks.data_ptr()),
++        static_cast<const int32_t*>(ke.data_ptr()),
++        static_cast<int>(rows),
++        static_cast<int>(n_kv),
++        static_cast<int>(stride),
++        static_cast<float*>(sample.data_ptr()),
++        sample.stride(0),
++        static_cast<const float*>(nullptr),
++        static_cast<uint64_t*>(nullptr),
++        static_cast<uint32_t*>(nullptr),
++        static_cast<int>(splits));
++  }
++
++  // cand[row, :] / cnt[row] = the row's (position, score) pairs at or over thr[row]; cnt
++  // must come in zeroed (threshold does it)
++  static void filter(
++      const tvm::ffi::TensorView q,
++      const tvm::ffi::TensorView kv,
++      const tvm::ffi::TensorView kscale,
++      const tvm::ffi::TensorView weights,
++      const tvm::ffi::TensorView ks,
++      const tvm::ffi::TensorView ke,
++      const tvm::ffi::TensorView thr,
++      const tvm::ffi::TensorView cand,
++      const tvm::ffi::TensorView cnt,
++      const int64_t splits) {
++    using namespace host;
++    using namespace prefill_filter_topk_hip_detail;
++    check_inputs(q, kv, kscale, weights, ks, ke);
++    const int64_t rows = q.size(0);
++    RuntimeCheck(
++        thr.ndim() == 1 && thr.size(0) == rows && thr.is_contiguous() && is_type<float>(thr.dtype()),
++        "thr must be one fp32 threshold per row");
++    RuntimeCheck(
++        cand.ndim() == 2 && cand.size(0) == rows && cand.size(1) == kCandCap && cand.is_contiguous() &&
++            is_type<int64_t>(cand.dtype()),
++        "cand must be a dense int64 [rows, 8192]");
++    RuntimeCheck(
++        cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous() && is_type<int32_t>(cnt.dtype()),
++        "cnt must be one int32 count per row");
++    RuntimeCheck(splits >= 1, "splits must be positive");
++    if (rows == 0) return;
++    LaunchKernel(static_cast<uint32_t>((rows + RPW - 1) / RPW * splits), 64, q.device())(
++        score_kernel<RPW, true>,
++        static_cast<const uint8_t*>(q.data_ptr()),
++        static_cast<const uint8_t*>(kv.data_ptr()),
++        static_cast<const float*>(kscale.data_ptr()),
++        static_cast<const float*>(weights.data_ptr()),
++        static_cast<const int32_t*>(ks.data_ptr()),
++        static_cast<const int32_t*>(ke.data_ptr()),
++        static_cast<int>(rows),
++        static_cast<int>(kv.size(0)),
++        1,
++        static_cast<float*>(nullptr),
++        int64_t{0},
++        static_cast<const float*>(thr.data_ptr()),
++        static_cast<uint64_t*>(cand.data_ptr()),
++        static_cast<uint32_t*>(cnt.data_ptr()),
++        static_cast<int>(splits));
++  }
++};
++
++template <int THR, int SEL>
++struct PrefillFilterTopkSelectHip {
++  static void threshold(
++      const tvm::ffi::TensorView sample,
++      const tvm::ffi::TensorView ks,
++      const tvm::ffi::TensorView ke,
++      const tvm::ffi::TensorView thr,
++      const tvm::ffi::TensorView cnt,
++      const int64_t n_kv,
++      const int64_t stride,
++      const int64_t topk,
++      const double sigmas) {
++    using namespace host;
++    using namespace prefill_filter_topk_hip_detail;
++    const int64_t rows = thr.size(0);
++    RuntimeCheck(
++        sample.ndim() == 2 && sample.size(0) == rows && sample.stride(1) == 1 && is_type<float>(sample.dtype()),
++        "sample must be one fp32 row per row");
++    RuntimeCheck(sample.size(1) >= (n_kv + stride - 1) / stride, "sample must cover every slot");
++    RuntimeCheck(
++        ks.size(0) == rows && ke.size(0) == rows && is_type<int32_t>(ks.dtype()) && is_type<int32_t>(ke.dtype()),
++        "ks / ke must be one int32 window per row");
++    RuntimeCheck(
++        cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous() && is_type<int32_t>(cnt.dtype()),
++        "cnt must be one int32 count per row");
++    RuntimeCheck(stride >= 1 && topk >= 1, "stride and topk must be positive");
++    if (rows == 0) return;
++    LaunchKernel(static_cast<uint32_t>(rows), THR, thr.device())(
++        sample_threshold_kernel<THR>,
++        static_cast<const float*>(sample.data_ptr()),
++        sample.stride(0),
++        static_cast<const int32_t*>(ks.data_ptr()),
++        static_cast<const int32_t*>(ke.data_ptr()),
++        static_cast<int>(n_kv),
++        static_cast<int>(stride),
++        static_cast<int>(topk),
++        static_cast<float>(sigmas),
++        static_cast<float*>(thr.data_ptr()),
++        static_cast<uint32_t*>(cnt.data_ptr()));
++  }
++
++  static void select(
++      const tvm::ffi::TensorView q,
++      const tvm::ffi::TensorView kv,
++      const tvm::ffi::TensorView kscale,
++      const tvm::ffi::TensorView weights,
++      const tvm::ffi::TensorView ks,
++      const tvm::ffi::TensorView ke,
++      const tvm::ffi::TensorView cand,
++      const tvm::ffi::TensorView cnt,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> offsets,
++      const tvm::ffi::TensorView out) {
++    using namespace host;
++    using namespace prefill_filter_topk_hip_detail;
++    PrefillFilterTopkHip<1>::check_inputs(q, kv, kscale, weights, ks, ke);
++    const int64_t rows = q.size(0);
++    RuntimeCheck(
++        cand.ndim() == 2 && cand.size(0) == rows && cand.size(1) == kCandCap && cand.is_contiguous() &&
++            is_type<int64_t>(cand.dtype()),
++        "cand must be a dense int64 [rows, 8192]");
++    RuntimeCheck(
++        cnt.ndim() == 1 && cnt.size(0) == rows && cnt.is_contiguous() && is_type<int32_t>(cnt.dtype()),
++        "cnt must be one int32 count per row");
++    RuntimeCheck(
++        out.ndim() == 2 && out.size(0) == rows && out.is_contiguous() && out.size(1) >= 1 && out.size(1) <= kCandCap &&
++            is_type<int32_t>(out.dtype()),
++        "out must be a dense int32 [rows, topk]");
++    const int32_t* offsets_ptr = nullptr;
++    if (offsets.has_value()) {
++      RuntimeCheck(
++          offsets.value().size(0) >= rows && offsets.value().is_contiguous() &&
++              is_type<int32_t>(offsets.value().dtype()),
++          "offsets must be one int32 output offset per row");
++      offsets_ptr = static_cast<const int32_t*>(offsets.value().data_ptr());
++    }
++    if (rows == 0) return;
++    LaunchKernel(static_cast<uint32_t>(rows), SEL, out.device())(
++        candidate_topk_kernel<SEL>,
++        static_cast<const uint64_t*>(cand.data_ptr()),
++        static_cast<const uint32_t*>(cnt.data_ptr()),
++        offsets_ptr,
++        static_cast<int32_t*>(out.data_ptr()),
++        static_cast<int>(out.size(1)),
++        ScoreInputs{
++            static_cast<const uint8_t*>(q.data_ptr()),
++            static_cast<const uint8_t*>(kv.data_ptr()),
++            static_cast<const float*>(kscale.data_ptr()),
++            static_cast<const float*>(weights.data_ptr()),
++            static_cast<const int32_t*>(ks.data_ptr()),
++            static_cast<const int32_t*>(ke.data_ptr()),
++            static_cast<int>(kv.size(0))});
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/ops/attention/dsa/prefill_filter_topk_hip.py b/python/sglang/kernels/ops/attention/dsa/prefill_filter_topk_hip.py
+new file mode 100644
+index 00000000..c6aca248
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/dsa/prefill_filter_topk_hip.py
+@@ -0,0 +1,177 @@
++"""DSA prefill indexer top-k on gfx950 without the ``[rows, keys]`` logits matrix
++(csrc/dsa/prefill_filter_topk_hip.cuh).
++
++A strided sample of each row's scores sets a per-row threshold; one scoring launch
++then keeps only the keys that reach it and a select launch takes the exact top-k of
++those. A row the threshold served badly is redone by its select block, exactly and
++slowly, so nothing is read back. The scores are bit-identical to AITER's FlyDSL
++``fp8_mqa_logits`` (the mfma32x32x64 variants it picks for 32 heads), so the selected
++scores are those of the dense path; equal scores at the k-th place go to the lowest
++positions.
++"""
++
++from __future__ import annotations
++
++import os
++from typing import TYPE_CHECKING, Optional
++
++import torch
++
++from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++NUM_HEADS = 32
++HEAD_DIM = 128
++TOPK = 2048
++# index K rows the launchers accept (check_inputs)
++MAX_KEYS = (1 << 24) - 1
++# Odd, so a sample does not lock onto a period of the context.
++SAMPLE_STRIDE = 61
++# The sample's j-th largest score is the threshold, j this many standard deviations
++# over the sample's expected share of the top-k: about 2 * topk keys reach it, and
++# fewer than topk (a row to redo) at this many sigmas of a uniform sample.
++SIGMAS = 5.0
++# (position, score) pairs a row's slab holds: kCandCap of the kernels
++SLAB = 8192
++_TILE = 32
++# One wave per block, 2048 of them resident on the 256 CUs of an MI350X / MI355X.
++# A scoring launch wants about four times that: measured at 1118 rows x 140K keys,
++# 2240 / 4480 / 8960 / 17920 blocks take 1241 / 1002 / 944 / 948 us.
++_TARGET_BLOCKS = 8192
++_MAX_SPLITS = 64
++# tiles a block keeps at least: below it the per-block row setup shows
++_MIN_SPLIT_TILES = 8
++# threads of a threshold / select block
++_THRESHOLD_THREADS = 256
++_SELECT_THREADS = 512
++_ROWS_PER_WAVE = 4
++# FlyDSL's picks for 32 heads (_auto_variant), which the scores are tested against
++_FLYDSL_VARIANTS = (
++    "mfma32x32x64_bkv64_r2_w2_lds3",
++    "mfma32x32x64_bkv64_r2_w4_lds3",
++)
++# contract=off: the scores must round exactly as FlyDSL fp8_mqa_logits does;
++# no-honor-nans: one v_max per relu instead of two
++_SCORE_CFLAGS = [
++    "-O3",
++    "-ffp-contract=off",
++    "-fno-honor-nans",
++    "-mllvm",
++    "-amdgpu-mfma-vgpr-form",
++    "-mllvm",
++    "-amdgpu-early-inline-all=true",
++    "-mllvm",
++    "-amdgpu-function-calls=false",
++]
++
++
++@cache_once
++def _score_module(rows_per_wave: int) -> Module:
++    args = make_cpp_args(rows_per_wave)
++    return load_jit(
++        "dsa_prefill_filter_topk_score_hip",
++        *args,
++        cuda_files=["dsa/prefill_filter_topk_hip.cuh"],
++        cuda_wrappers=[
++            ("sample", f"PrefillFilterTopkHip<{args}>::sample"),
++            ("filter", f"PrefillFilterTopkHip<{args}>::filter"),
++        ],
++        extra_cuda_cflags=_SCORE_CFLAGS,
++    )
++
++
++@cache_once
++def _select_module() -> Module:
++    args = make_cpp_args(_THRESHOLD_THREADS, _SELECT_THREADS)
++    return load_jit(
++        "dsa_prefill_filter_topk_select_hip",
++        *args,
++        cuda_files=["dsa/prefill_filter_topk_hip.cuh"],
++        cuda_wrappers=[
++            ("threshold", f"PrefillFilterTopkSelectHip<{args}>::threshold"),
++            ("select", f"PrefillFilterTopkSelectHip<{args}>::select"),
++        ],
++        # redoing a row rescores it: the same flags as the scoring module
++        extra_cuda_cflags=_SCORE_CFLAGS,
++    )
++
++
++def matches_prefill_logits(logits_fn) -> bool:
++    """Whether ``logits_fn`` (the dense prefill logits) scores as this kernel does:
++    FlyDSL fp8_mqa_logits on its own variant pick, not the Triton fallback."""
++    if logits_fn.__name__ != "flydsl_fp8_mqa_logits":
++        return False
++    forced_variant = os.environ.get("FLYDSL_FP8_MQA_LOGITS_VARIANT", "")
++    return not forced_variant or forced_variant in _FLYDSL_VARIANTS
++
++
++def build() -> None:
++    """Compile the JIT modules prefill_filter_topk uses."""
++    _score_module(_ROWS_PER_WAVE)
++    _select_module()
++
++
++def workspace_bytes_per_row(n_kv: int) -> int:
++    """Device bytes prefill_filter_topk allocates per query row over ``n_kv`` keys:
++    its sample row, threshold, slab and count. No [rows, keys] matrix."""
++    slots = -(-n_kv // SAMPLE_STRIDE)
++    return -(-slots // _TILE) * _TILE * 4 + 4 + SLAB * 8 + 4
++
++
++def _splits(blocks: int, keys: int) -> int:
++    """Shares of the key window per row group, a block each."""
++    want = -(-_TARGET_BLOCKS // max(blocks, 1))
++    return max(1, min(want, _MAX_SPLITS, keys // (_MIN_SPLIT_TILES * _TILE)))
++
++
++def prefill_filter_topk(
++    q_fp8: torch.Tensor,
++    weights: torch.Tensor,
++    kv_fp8: torch.Tensor,
++    kv_scale: torch.Tensor,
++    ks: torch.Tensor,
++    ke: torch.Tensor,
++    topk: int,
++    out: torch.Tensor,
++    offsets: Optional[torch.Tensor] = None,
++    *,
++    rows_per_wave: int = _ROWS_PER_WAVE,
++    splits: Optional[int] = None,
++    sigmas: float = SIGMAS,
++) -> None:
++    """``out[r] = offsets[r] +`` the ``topk`` positions ``j - ks[r]`` of row ``r``'s
++    largest ``kv_scale[j] * sum_h weights[r, h] * relu(q_fp8[r, h] . kv_fp8[j])`` over
++    ``j`` in ``[ks[r], ke[r])``, equal scores by lowest position, in no particular
++    order; a row of fewer than ``topk`` keys gets them all, then -1.
++    """
++    rows = q_fp8.shape[0]
++    n_kv = kv_fp8.shape[0]
++    device = q_fp8.device
++    score = _score_module(rows_per_wave)
++    select = _select_module()
++    blocks = -(-rows // rows_per_wave)
++    slots = -(-n_kv // SAMPLE_STRIDE)
++    sample = torch.empty(
++        (rows, -(-slots // _TILE) * _TILE), dtype=torch.float32, device=device
++    )
++    thr = torch.empty((rows,), dtype=torch.float32, device=device)
++    cand = torch.empty((rows, SLAB), dtype=torch.int64, device=device)
++    cnt = torch.empty((rows,), dtype=torch.int32, device=device)
++    score.sample(
++        q_fp8,
++        kv_fp8,
++        kv_scale,
++        weights,
++        ks,
++        ke,
++        sample,
++        SAMPLE_STRIDE,
++        _splits(blocks, slots),
++    )
++    select.threshold(sample, ks, ke, thr, cnt, n_kv, SAMPLE_STRIDE, topk, sigmas)
++    if splits is None:
++        splits = _splits(blocks, n_kv)
++    score.filter(q_fp8, kv_fp8, kv_scale, weights, ks, ke, thr, cand, cnt, splits)
++    select.select(q_fp8, kv_fp8, kv_scale, weights, ks, ke, cand, cnt, offsets, out)
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+index ddd35946..4d687ea6 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+@@ -343,6 +343,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+     _hist_topk = None
+     fp4_index_k = False
+     rocm_nope_prologue = None
++    # gfx950 prefill top-k without the logits matrix (filter_topk_usable)
++    _filter_topk = False
+     # One measured budget per device for the process lifetime.
+     _mqa_logits_budget_bytes: Dict[int, int] = {}
+ 
+@@ -2243,10 +2245,31 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+                 )
+             dst_base = row_lo
+ 
++        filter_topk = (
++            _is_gfx95_supported
++            and global_topk_offset is not None
++            and dst.is_contiguous()
++            and dsa_indexer_hip.filter_topk_usable(
++                self, metadata, forward_batch, row_hi - row_lo, k_offset
++            )
++        )
++        if filter_topk and need_chunk:
++            max_rows = dsa_indexer_hip.filter_topk_max_rows(
++                int(logits_budget_bytes), kv_fp8[0].shape[0], row_hi - row_lo
++            )
+         start = row_lo
+         while start < row_hi:
+             end = min(start + max_rows, row_hi)
+ 
++            if filter_topk:
++                dsa_indexer_hip.filter_topk(
++                    self, q_fp8[start:end], weights[start:end], kv_fp8,
++                    ks[start:end], ke[start:end], global_topk_offset[start:end],
++                    dst[start - dst_base : end - dst_base],
++                )  # fmt: skip
++                start = end
++                continue
++
+             with self._with_real_sm_count():
+                 if _is_gfx95_supported:
+                     logits_chunk = dsa_indexer_hip.ragged_mqa_logits(
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer_hip.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer_hip.py
+index 587e7c72..4c7def55 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_indexer_hip.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer_hip.py
+@@ -261,6 +261,12 @@ def init_indexer_hip(indexer, config) -> None:
+         indexer._hist_topk = hist_topk_workspace(indexer, config)
+     # pick the prefill logits kernel now, not inside a graph capture
+     _prefill_mqa_logits_fn()
++    indexer._filter_topk = _filter_topk_supported(indexer)
++    if indexer._filter_topk:
++        from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip
++
++        # build the JIT modules at load, not in the first long prefill
++        prefill_filter_topk_hip.build()
+ 
+ 
+ def hist_topk_paged(
+@@ -705,6 +711,107 @@ def ragged_mqa_logits(
+     return _prefill_mqa_logits_fn()(q, kv, scale, weights, ks, ke, clean_logits=False)
+ 
+ 
++# Prefill extends whose rows see this many keys on average take the filter top-k,
++_FILTER_TOPK_MIN_KEYS = 16384
++# when a rank's rows also score this many (row, key) pairs: the filter's fixed launches
++# lose to FlyDSL logits + v2 top-k below it, later at fewer rows (gfx950: 512 rows win
++# from ~64K keys, not 49K; 1088 rows from ~20K)
++_FILTER_TOPK_MIN_SCORES = 26 << 20
++_FILTER_TOPK_MIN_SCORES_FROM_1K_ROWS = 20 << 20
++
++
++def _filter_topk_supported(indexer) -> bool:
++    """The indexer's fixed half of filter_topk_usable: SGLANG_DSA_FUSE_TOPK, gfx950,
++    fp8 index K of the kernel's shape, and FlyDSL prefill logits, whose scores the
++    filter reproduces."""
++    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
++    from sglang.srt.environ import envs
++
++    return (
++        envs.SGLANG_DSA_FUSE_TOPK.get()
++        and _is_gfx95
++        and not indexer.fp4_index_k
++        and indexer.n_heads == filter_hip.NUM_HEADS
++        and indexer.head_dim == filter_hip.HEAD_DIM
++        and indexer.index_topk == filter_hip.TOPK
++        and indexer.num_init_tokens == 0
++        and indexer.num_local_tokens == 0
++        and filter_hip.matches_prefill_logits(_prefill_mqa_logits_fn())
++    )
++
++
++def filter_topk_usable(indexer, metadata, forward_batch, rows: int, n_kv: int) -> bool:
++    """Whether the ragged top-k of this rank's ``rows`` extend rows over ``n_kv``
++    gathered index K rows can come from prefill_filter_topk_hip: the top-k of the
++    FlyDSL fp8_mqa_logits scores the dense path ranks, without the logits matrix."""
++    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
++    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
++
++    if not (
++        indexer._filter_topk
++        and n_kv <= filter_hip.MAX_KEYS
++        and metadata.topk_backend.is_sgl_kernel()
++        and not metadata.force_unfused_topk
++        and metadata.topk_transform_method == TopkTransformMethod.RAGGED
++        and not torch.cuda.is_current_stream_capturing()
++    ):
++        return False
++    # an extend of e tokens onto s total scores about e * (s - e / 2) keys; gate on the
++    # batch's average, not its shortest row, which costs the filter little
++    batch_rows = batch_keys = 0
++    for seq_len, extend_len in zip(
++        forward_batch.seq_lens_cpu.tolist(), forward_batch.extend_seq_lens_cpu
++    ):
++        batch_rows += extend_len
++        batch_keys += extend_len * (seq_len - extend_len // 2)
++    if rows >= 1024:
++        min_scores = _FILTER_TOPK_MIN_SCORES_FROM_1K_ROWS
++    else:
++        min_scores = _FILTER_TOPK_MIN_SCORES
++    return (
++        batch_rows > 0
++        and batch_keys >= batch_rows * _FILTER_TOPK_MIN_KEYS
++        and rows * batch_keys >= batch_rows * min_scores
++    )
++
++
++def filter_topk_max_rows(budget_bytes: int, n_kv: int, rows: int) -> int:
++    """Rows per filter_topk call within the dense logits' memory budget. The filter
++    holds no [rows, keys] logits, so its chunks are far larger than the dense path's
++    and each chunk streams the index K once."""
++    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
++
++    per_row = filter_hip.workspace_bytes_per_row(n_kv)
++    return max(1, min(rows, budget_bytes // per_row))
++
++
++def filter_topk(
++    indexer,
++    q: torch.Tensor,
++    weights: torch.Tensor,
++    kv_fp8,
++    ks: torch.Tensor,
++    ke: torch.Tensor,
++    offsets: torch.Tensor,
++    out: torch.Tensor,
++) -> None:
++    """Write the rows' ragged top-k to ``out`` (see filter_topk_usable)."""
++    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
++
++    kv, scale = kv_fp8
++    filter_hip.prefill_filter_topk(
++        q.contiguous(),
++        weights.contiguous(),
++        kv,
++        scale,
++        ks,
++        ke,
++        indexer.index_topk,
++        out,
++        offsets,
++    )
++
++
+ def tp_split_topk_rows(
+     tp_split, rows: int, topk: int, device
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+diff --git a/test/registered/kernels/ops/attention/test_prefill_filter_topk_hip.py b/test/registered/kernels/ops/attention/test_prefill_filter_topk_hip.py
+new file mode 100644
+index 00000000..0703daf8
+--- /dev/null
++++ b/test/registered/kernels/ops/attention/test_prefill_filter_topk_hip.py
+@@ -0,0 +1,339 @@
++"""gfx950 DSA prefill filter top-k: the positions of the dense path (FlyDSL fp8_mqa_logits
+++ top-k), without the logits matrix."""
++
++import sys
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_topk
++from sglang.srt.utils import is_gfx95_supported
++from sglang.test.ci.ci_register import register_amd_ci
++
++# backend-specific: gfx950-only kernel, bit-exact against AITER FlyDSL fp8_mqa_logits.
++register_amd_ci(est_time=40, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
++
++TOPK = 2048
++FP8 = torch.float8_e4m3fn
++
++pytestmark = pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
++
++
++def _inputs(rows: int, keys: int, seed: int, distinct_keys: int = 0):
++    """Random fp8 q / index K, signed head weights, positive key scales. With
++    ``distinct_keys`` the key rows repeat, so every score has that many copies."""
++    gen = torch.Generator().manual_seed(seed)
++    q = (torch.randn(rows, 32, 128, generator=gen) * 0.5).to(FP8)
++    num = distinct_keys or keys
++    kv = (torch.randn(num, 128, generator=gen) * 0.5).to(FP8)
++    scale = torch.rand(num, generator=gen) * 0.05 + 0.01
++    if distinct_keys:
++        pick = torch.arange(keys) % distinct_keys
++        kv, scale = kv[pick], scale[pick]
++    weights = torch.randn(rows, 32, generator=gen) * 0.05
++    return q.cuda(), weights.cuda(), kv.cuda().contiguous(), scale.cuda().contiguous()
++
++
++def _windows(rows: int, keys: int, shape: str):
++    if shape == "causal":
++        # one request: row i sees the cached prefix and the new tokens up to itself
++        ke = keys - rows + 1 + torch.arange(rows)
++        ks = torch.zeros(rows, dtype=torch.long)
++    else:
++        # two requests in one batch, the second one's keys after the first one's
++        half, split = rows // 2, keys // 2 + 37
++        ks = torch.cat([torch.zeros(half), torch.full((rows - half,), split)]).long()
++        ke = torch.cat(
++            [
++                split - half + 1 + torch.arange(half),
++                keys - (rows - half) + 1 + torch.arange(rows - half),
++            ]
++        )
++    return ks.to(torch.int32).cuda(), ke.to(torch.int32).cuda()
++
++
++def _dense_logits(q, weights, kv, scale, ks, ke, variant=None):
++    from aiter.ops.flydsl import flydsl_fp8_mqa_logits
++
++    logits = flydsl_fp8_mqa_logits(
++        q, kv, scale, weights, ks, ke, clean_logits=False, variant=variant
++    )
++    col = torch.arange(kv.shape[0], device=q.device)[None, :]
++    return logits, (col >= ks[:, None]) & (col < ke[:, None])
++
++
++def _reference(logits, window, ks):
++    """Per row: positions by (score descending, position ascending), and the scores."""
++    masked = torch.where(window, logits, torch.full_like(logits, float("-inf")))
++    scores, order = torch.sort(masked, dim=1, descending=True, stable=True)
++    return order[:, :TOPK] - ks[:, None], scores
++
++
++def _run(q, weights, kv, scale, ks, ke, offsets=None, **kwargs):
++    out = torch.full((q.shape[0], TOPK), -7, dtype=torch.int32, device=q.device)
++    filter_topk.prefill_filter_topk(
++        q, weights, kv, scale, ks, ke, TOPK, out, offsets, **kwargs
++    )
++    return out
++
++
++@pytest.mark.parametrize("variant", filter_topk._FLYDSL_VARIANTS)
++@pytest.mark.parametrize("rows_per_wave", [2, 4])
++@pytest.mark.parametrize("shape", ["causal", "two-requests"])
++def test_scores_are_bitwise_flydsl(variant, rows_per_wave, shape):
++    """The filter compares the scores the dense path ranks: every in-window score
++    equals FlyDSL fp8_mqa_logits bit for bit, on each variant FlyDSL picks for 32
++    heads (stride 1 writes them all out)."""
++    rows, keys = 203, 9001
++    q, weights, kv, scale = _inputs(rows, keys, seed=1)
++    ks, ke = _windows(rows, keys, shape)
++    logits, window = _dense_logits(q, weights, kv, scale, ks, ke, variant=variant)
++    mine = torch.full(
++        (rows, -(-keys // 32) * 32), float("nan"), dtype=torch.float32, device="cuda"
++    )
++    filter_topk._score_module(rows_per_wave).sample(
++        q, kv, scale, weights, ks, ke, mine, 1, 3
++    )
++    mine = mine[:, :keys]
++    assert torch.equal(mine.view(torch.int32)[window], logits.view(torch.int32)[window])
++    # nothing is written outside a row's window
++    assert bool(mine[~window].isnan().all())
++
++
++@pytest.mark.parametrize("shape", ["causal", "two-requests"])
++@pytest.mark.parametrize(
++    "rows,keys,splits",
++    # the last shape is not streaming (keys <= 2 * rows): FlyDSL picks r2_w4 there
++    [(301, 40000, None), (64, 150001, 16), (130, 70000, 1), (4200, 8400, None)],
++)
++def test_selects_the_dense_path_topk(shape, rows, keys, splits):
++    """The selected positions are exactly the top-2048 of the dense logits, plus the
++    row's output offset."""
++    q, weights, kv, scale = _inputs(rows, keys, seed=rows)
++    ks, ke = _windows(rows, keys, shape)
++    logits, window = _dense_logits(q, weights, kv, scale, ks, ke)
++    want, _ = _reference(logits, window, ks)
++    offsets = (torch.arange(rows, dtype=torch.int32) * 5 - 11).cuda()
++    out = _run(q, weights, kv, scale, ks, ke, offsets, splits=splits)
++    got = (out - offsets[:, None]).long().sort(dim=1).values
++    assert torch.equal(got, want.sort(dim=1).values)
++
++
++def test_equal_scores_resolve_to_the_lowest_positions():
++    """Every score has 16 copies, so the k-th place falls inside a run of equal
++    scores: the copies at the lowest positions are selected, and the selected scores
++    are those of the top-k the dense path runs (_topk_transform_v2_ragged)."""
++    from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
++        _topk_transform_v2_ragged,
++    )
++
++    rows, keys = 96, 65536
++    q, weights, kv, scale = _inputs(rows, keys, seed=7, distinct_keys=keys // 16)
++    ks, ke = _windows(rows, keys, "causal")
++    logits, window = _dense_logits(q, weights, kv, scale, ks, ke)
++    want, scores = _reference(logits, window, ks)
++    assert int((scores[:, TOPK - 1] == scores[:, TOPK]).sum()) > rows // 2
++    out = _run(q, weights, kv, scale, ks, ke)
++    assert torch.equal(out.long().sort(dim=1).values, want.sort(dim=1).values)
++
++    # v2 masks a few columns ahead of each window in place: give it its own copy
++    dense = _topk_transform_v2_ragged(logits.clone(), ke - ks, TOPK, ks, ks)
++    picked = torch.gather(logits, 1, out.long() + ks[:, None]).sort(dim=1).values
++    dense_picked = torch.gather(logits, 1, dense.long())
++    assert torch.equal(picked, dense_picked.sort(dim=1).values)
++
++
++def test_rows_past_the_slab_are_repaired():
++    """One key repeated: every score of a row is equal, so every key reaches the
++    threshold and no slab holds them. The select redoes the row and still picks the
++    lowest positions."""
++    rows, keys = 9, 40000
++    q, weights, kv, scale = _inputs(rows, keys, seed=3, distinct_keys=1)
++    ks, ke = _windows(rows, keys, "causal")
++    out = _run(q, weights, kv, scale, ks, ke)
++    want = torch.arange(TOPK, device="cuda").expand(rows, TOPK)
++    assert torch.equal(out.long().sort(dim=1).values, want)
++
++
++@pytest.mark.parametrize("threshold", [float("inf"), float("-inf")])
++def test_rows_the_threshold_fails_are_repaired(threshold):
++    """With a threshold no key reaches (no candidates) or every key reaches (a slab
++    overflow) the select redoes every row, which is exact on its own."""
++    rows, keys = 70, 30011
++    q, weights, kv, scale = _inputs(rows, keys, seed=5)
++    ks, ke = _windows(rows, keys, "two-requests")
++    logits, window = _dense_logits(q, weights, kv, scale, ks, ke)
++    want, _ = _reference(logits, window, ks)
++    offsets = torch.full((rows,), 3, dtype=torch.int32, device="cuda")
++
++    thr = torch.full((rows,), threshold, dtype=torch.float32, device="cuda")
++    cand = torch.empty((rows, filter_topk.SLAB), dtype=torch.int64, device="cuda")
++    cnt = torch.zeros((rows,), dtype=torch.int32, device="cuda")
++    out = torch.full((rows, TOPK), -7, dtype=torch.int32, device="cuda")
++    filter_topk._score_module(4).filter(
++        q, kv, scale, weights, ks, ke, thr, cand, cnt, 5
++    )
++    filter_topk._select_module().select(
++        q, kv, scale, weights, ks, ke, cand, cnt, offsets, out
++    )
++    assert torch.equal((out - 3).long().sort(dim=1).values, want.sort(dim=1).values)
++
++
++def test_short_rows_keep_every_key():
++    """Rows of at most 2048 keys select all of them, -1 after; the longer rows of
++    the same call are unaffected."""
++    lengths = [1, 700, TOPK - 1, TOPK, TOPK + 1, 5000, 30000]
++    rows, keys = len(lengths), 30000
++    q, weights, kv, scale = _inputs(rows, keys, seed=11)
++    ks = torch.zeros(rows, dtype=torch.int32, device="cuda")
++    ke = torch.tensor(lengths, dtype=torch.int32, device="cuda")
++    logits, window = _dense_logits(q, weights, kv, scale, ks, ke)
++    want, scores = _reference(logits, window, ks)
++    want = torch.where(scores[:, :TOPK] == float("-inf"), -1, want)
++    out = _run(q, weights, kv, scale, ks, ke)
++    assert torch.equal(out.long().sort(dim=1).values, want.sort(dim=1).values)
++
++
++def test_short_rows_get_an_infinite_threshold():
++    """A row of at most top-k keys gets an +inf threshold, so the filter appends none
++    of its keys and the select hands it every key; longer rows get a finite one."""
++    lengths = [1, 700, TOPK, TOPK + 1, 30000]
++    rows, keys = len(lengths), 30000
++    q, weights, kv, scale = _inputs(rows, keys, seed=13)
++    ks = torch.zeros(rows, dtype=torch.int32, device="cuda")
++    ke = torch.tensor(lengths, dtype=torch.int32, device="cuda")
++    slots = -(-keys // filter_topk.SAMPLE_STRIDE)
++    sample = torch.empty((rows, -(-slots // 32) * 32), device="cuda")
++    filter_topk._score_module(4).sample(
++        q, kv, scale, weights, ks, ke, sample, filter_topk.SAMPLE_STRIDE, 1
++    )
++    thr = torch.empty(rows, device="cuda")
++    cnt = torch.full((rows,), 9, dtype=torch.int32, device="cuda")
++    filter_topk._select_module().threshold(
++        sample,
++        ks,
++        ke,
++        thr,
++        cnt,
++        keys,
++        filter_topk.SAMPLE_STRIDE,
++        TOPK,
++        filter_topk.SIGMAS,
++    )
++    short = torch.tensor(lengths, device="cuda") <= TOPK
++    assert bool((thr[short] == float("inf")).all())
++    # the 30000-key row's sample is large enough for a finite threshold
++    assert bool((thr[~short] < float("inf")).all()) and bool(thr[-1].isfinite())
++    cand = torch.empty((rows, filter_topk.SLAB), dtype=torch.int64, device="cuda")
++    filter_topk._score_module(4).filter(
++        q, kv, scale, weights, ks, ke, thr, cand, cnt, 3
++    )
++    assert bool((cnt[short] == 0).all())
++
++
++def test_workspace_bytes_per_row_is_what_a_call_allocates(monkeypatch):
++    """filter_topk_max_rows sizes a chunk by workspace_bytes_per_row: it must be the
++    bytes prefill_filter_topk allocates for each row."""
++    allocated = []
++    empty = torch.empty
++
++    def _recording_empty(*args, **kwargs):
++        t = empty(*args, **kwargs)
++        allocated.append(t.numel() * t.element_size())
++        return t
++
++    rows, keys = 37, 20011
++    q, weights, kv, scale = _inputs(rows, keys, seed=17)
++    ks, ke = _windows(rows, keys, "causal")
++    out = torch.empty((rows, TOPK), dtype=torch.int32, device="cuda")
++    filter_topk.build()
++    monkeypatch.setattr(filter_topk.torch, "empty", _recording_empty)
++    filter_topk.prefill_filter_topk(q, weights, kv, scale, ks, ke, TOPK, out)
++    monkeypatch.undo()
++    assert sum(allocated) == rows * filter_topk.workspace_bytes_per_row(keys)
++
++
++def test_mixed_batch_gate_and_chunk_rows():
++    """The gate takes a batch whose rows see >= 16K keys on average, even with a
++    short request in it, if the rank's rows score >= 26M (row, key) pairs (20M from
++    1024 rows); the
++    filter's chunks are sized by its own workspace, not by a [rows, keys] logits row
++    it never allocates."""
++    from sglang.srt.layers.attention.dsa import dsa_indexer_hip
++    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
++
++    indexer = SimpleNamespace(_filter_topk=True)
++    metadata = SimpleNamespace(
++        topk_backend=SimpleNamespace(is_sgl_kernel=lambda: True),
++        force_unfused_topk=False,
++        topk_transform_method=TopkTransformMethod.RAGGED,
++    )
++
++    def usable(seq_lens, extend_lens):
++        batch = SimpleNamespace(
++            seq_lens_cpu=torch.tensor(seq_lens), extend_seq_lens_cpu=extend_lens
++        )
++        rows, n_kv = sum(extend_lens), sum(seq_lens)
++        return dsa_indexer_hip.filter_topk_usable(indexer, metadata, batch, rows, n_kv)
++
++    # a new 300-token request next to a 32K extend onto a 1.1M-token prefix
++    assert usable([300, 1_100_000], [300, 32_768])
++    assert not usable([300, 9_000], [300, 4_096])
++    assert not usable([0], [0])
++    # an extend onto 16K cached keys: dense for 1088 new rows, the filter for 4096
++    assert not usable([16_384 + 1_088], [1_088])
++    assert usable([16_384 + 4_096], [4_096])
++    # 1088 new rows over 20K cached keys keep the filter (1.07x) under the 512-row cutoff
++    assert usable([20_480 + 1_088], [1_088])
++    # 512 new rows: dense at 49K cached keys (0.95x), the filter at 64K
++    assert not usable([49_152 + 512], [512])
++    assert usable([65_536 + 512], [512])
++    # the gathered index K repeats a shared prefix per request: 32 x 512K is past MAX_KEYS
++    assert usable([1 << 19] * 31, [1024] * 31)
++    assert not usable([1 << 19] * 32, [1024] * 32)
++
++    budget, n_kv, rows = 2 << 30, 1_100_000, 32_768
++    filter_rows = dsa_indexer_hip.filter_topk_max_rows(budget, n_kv, rows)
++    assert filter_rows * filter_topk.workspace_bytes_per_row(n_kv) <= budget
++    # a 32K extend onto 1.1M keys under 2 GiB: 3 passes over the index K (68 dense)
++    assert -(-rows // filter_rows) == 3
++
++
++def test_fuse_topk_opt_out_skips_the_build(monkeypatch):
++    """With SGLANG_DSA_FUSE_TOPK=0 every batch declines the filter, so a matching
++    indexer must not take it at load, where taking it compiles the JIT modules."""
++    from sglang.srt.environ import envs
++    from sglang.srt.layers.attention.dsa import dsa_indexer_hip
++
++    indexer = SimpleNamespace(
++        fp4_index_k=False,
++        n_heads=filter_topk.NUM_HEADS,
++        head_dim=filter_topk.HEAD_DIM,
++        index_topk=filter_topk.TOPK,
++        num_init_tokens=0,
++        num_local_tokens=0,
++    )
++    assert dsa_indexer_hip._filter_topk_supported(indexer)
++    monkeypatch.setattr(envs.SGLANG_DSA_FUSE_TOPK, "get", lambda: False)
++    assert not dsa_indexer_hip._filter_topk_supported(indexer)
++
++
++def test_launchers_take_max_keys():
++    """The gate passes at most MAX_KEYS index K rows: the launchers must take that
++    many and refuse one more."""
++    rows = 1
++    q, weights, _, _ = _inputs(rows, 1, seed=19)
++    kv = torch.zeros((filter_topk.MAX_KEYS + 1, 128), dtype=FP8, device="cuda")
++    scale = torch.ones(filter_topk.MAX_KEYS + 1, device="cuda")
++    ks = torch.zeros(rows, dtype=torch.int32, device="cuda")
++    ke = torch.full((rows,), 10, dtype=torch.int32, device="cuda")
++    keys = filter_topk.MAX_KEYS
++    out = _run(q, weights, kv[:keys], scale[:keys], ks, ke)
++    assert out[0, :10].sort().values.tolist() == list(range(10))
++    with pytest.raises(RuntimeError, match="kv must hold"):
++        _run(q, weights, kv, scale, ks, ke)
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))

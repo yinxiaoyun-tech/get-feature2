@@ -1,0 +1,773 @@
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 64e6131c..83298906 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -336,6 +336,7 @@ async def init_multi_tokenizer() -> ServerArgs:
+ @asynccontextmanager
+ async def lifespan(fast_api_app: FastAPI):
+     warmup_thread = None
++    metrics_renderer = None
+     if getattr(fast_api_app, "is_single_tokenizer_mode", False):
+         server_args = fast_api_app.server_args
+         warmup_thread_kwargs = fast_api_app.warmup_thread_kwargs
+@@ -350,7 +351,7 @@ async def lifespan(fast_api_app: FastAPI):
+ 
+     # Add prometheus middleware
+     if get_observability().enable_metrics:
+-        add_prometheus_middleware(app)
++        metrics_renderer = add_prometheus_middleware(app)
+         enable_func_timer()
+         init_http_request_metrics()
+ 
+@@ -488,6 +489,8 @@ async def lifespan(fast_api_app: FastAPI):
+             await tool_server.aclose()
+         if warmup_thread is not None:
+             warmup_thread.join()
++        if metrics_renderer is not None:
++            await metrics_renderer.aclose()
+ 
+ 
+ # Fast API
+diff --git a/python/sglang/srt/entrypoints/server_utils.py b/python/sglang/srt/entrypoints/server_utils.py
+index 934691ed..5864a5c4 100644
+--- a/python/sglang/srt/entrypoints/server_utils.py
++++ b/python/sglang/srt/entrypoints/server_utils.py
+@@ -57,16 +57,20 @@ def set_prometheus_multiproc_dir():
+ 
+ 
+ def add_prometheus_middleware(app):
+-    # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
+-    from prometheus_client import CollectorRegistry, make_asgi_app, multiprocess
++    from sglang.srt.observability.prometheus_exposition import (
++        PrometheusExpositionProcess,
++        make_offloaded_metrics_app,
++    )
+ 
+-    registry = CollectorRegistry()
+-    multiprocess.MultiProcessCollector(registry)
+-    metrics_route = Mount("/metrics", make_asgi_app(registry=registry))
++    renderer = PrometheusExpositionProcess()
++    metrics_route = Mount("/metrics", make_offloaded_metrics_app(renderer))
+ 
+     # Workaround for 307 Redirect for /metrics
+     metrics_route.path_regex = re.compile("^/metrics(?P<path>.*)$")
+     app.routes.append(metrics_route)
++    # Callers with a lifespan await renderer.aclose() on shutdown; otherwise the
++    # helper exits when this process does.
++    return renderer
+ 
+ 
+ class UvicornAccessLogFilter(logging.Filter):
+diff --git a/python/sglang/srt/observability/prometheus_exposition.py b/python/sglang/srt/observability/prometheus_exposition.py
+new file mode 100644
+index 00000000..4763c06d
+--- /dev/null
++++ b/python/sglang/srt/observability/prometheus_exposition.py
+@@ -0,0 +1,288 @@
++"""Serve Prometheus ``/metrics`` without blocking the HTTP event loop.
++
++``prometheus_client.make_asgi_app`` renders the multiprocess registry inline: tens
++of milliseconds of pure Python that hold the GIL, during which the tokenizer
++manager streams no tokens to any client. A scraper polling every second then
++shows up as a periodic inter-token stall on every running request. Here a
++long-lived helper process runs the same ``MultiProcessCollector`` on
++``PROMETHEUS_MULTIPROC_DIR`` and the endpoint only awaits its pipe.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import logging
++import os
++import struct
++import sys
++from typing import List, Optional, Tuple
++from urllib.parse import parse_qs
++
++logger = logging.getLogger(__name__)
++
++# Covers a cold helper start (importing prometheus_client) plus one render, which
++# takes tens of milliseconds; a helper that misses it is treated as hung.
++_EXCHANGE_TIMEOUT_S = 5.0
++# Waiting for the pipe outlasts one stuck exchange, so callers queued behind a
++# silent helper are served by its replacement instead of failing with it.
++_LOCK_TIMEOUT_S = 2 * _EXCHANGE_TIMEOUT_S
++# A header announcing more than this is a desynchronized pipe, not a page.
++_MAX_FRAME_BYTES = 256 << 20
++
++# The helper imports only prometheus_client: importing sglang would pull in torch.
++# Replies go out on a dedicated pipe (fd in argv[1]); the helper's stdout and stderr
++# are the server's, so nothing it prints (even a sitecustomize at interpreter start)
++# can desynchronize the framing.
++_HELPER_SOURCE = """
++import json, os, struct, sys
++out = os.fdopen(int(sys.argv[1]), "wb")
++from prometheus_client import CollectorRegistry, multiprocess
++from prometheus_client.exposition import _bake_output
++
++registry = CollectorRegistry()
++multiprocess.MultiProcessCollector(registry)
++inp = sys.stdin.buffer
++while True:
++    size = inp.read(4)
++    if len(size) < 4:
++        break
++    request = json.loads(inp.read(struct.unpack("<I", size)[0]))
++    status, headers, body = _bake_output(
++        registry, request["accept"], request["accept_encoding"], request["params"], False
++    )
++    meta = json.dumps({"status": status, "headers": headers}).encode()
++    out.write(struct.pack("<II", len(meta), len(body)) + meta + body)
++    out.flush()
++"""
++
++Rendered = Tuple[str, List[Tuple[str, str]], bytes]
++
++
++def _retrieve_outcome(task: asyncio.Future) -> None:
++    """Done callback for a task nobody awaits: an exception it ends with is not
++    reported as never retrieved."""
++    if not task.cancelled():
++        task.exception()
++
++
++class _Helper:
++    """A running helper: requests on its stdin, replies on ``reader``."""
++
++    def __init__(
++        self,
++        proc: asyncio.subprocess.Process,
++        reader: asyncio.StreamReader,
++        transport: asyncio.ReadTransport,
++    ) -> None:
++        self.proc = proc
++        self.reader = reader
++        self.transport = transport
++
++    @classmethod
++    async def start(cls) -> _Helper:
++        read_fd, write_fd = os.pipe()
++        try:
++            proc = await asyncio.create_subprocess_exec(
++                sys.executable,
++                "-c",
++                _HELPER_SOURCE,
++                str(write_fd),
++                stdin=asyncio.subprocess.PIPE,
++                pass_fds=(write_fd,),
++            )
++        except BaseException:
++            os.close(read_fd)
++            raise
++        finally:
++            os.close(write_fd)
++        reader = asyncio.StreamReader()
++        try:
++            transport, _ = await asyncio.get_running_loop().connect_read_pipe(
++                lambda: asyncio.StreamReaderProtocol(reader),
++                os.fdopen(read_fd, "rb", buffering=0),
++            )
++        except BaseException:
++            proc.kill()
++            raise
++        return cls(proc, reader, transport)
++
++    def kill(self) -> None:
++        if self.proc.returncode is None:
++            self.proc.kill()
++        self.transport.close()
++
++
++class PrometheusExpositionProcess:
++    """Renders the multiprocess registry in a helper process, one request at a time.
++
++    The helper starts on the first request and exits when its stdin closes: on
++    ``aclose()`` or with this process. An exchange that raises or misses
++    ``_EXCHANGE_TIMEOUT_S`` kills the helper, fails that request, and the next
++    request starts a new one. A request waits at most ``_LOCK_TIMEOUT_S`` for the
++    pipe and leaves nothing behind if it gives up there, so callers that time out
++    against a slow helper do not pile up exchanges. A caller that is cancelled
++    mid-exchange leaves that one exchange running, so a healthy helper is kept. The
++    helper belongs to the event loop and process that started it; another loop or a
++    forked child starts its own.
++    """
++
++    def __init__(self) -> None:
++        # Same startup check as MultiProcessCollector, which now runs in the helper.
++        path = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
++        if not path or not os.path.isdir(path):
++            raise ValueError(
++                f"env PROMETHEUS_MULTIPROC_DIR is not set or not a directory: {path!r}"
++            )
++        self._helper: Optional[_Helper] = None
++        self._lock: Optional[asyncio.Lock] = None
++        self._loop: Optional[asyncio.AbstractEventLoop] = None
++        self._pid: Optional[int] = None
++
++    async def render(self, accept: str, accept_encoding: str, params: dict) -> Rendered:
++        loop = asyncio.get_running_loop()
++        if self._loop is not loop or self._pid != os.getpid():
++            # A new event loop or a forked child: never touch the old helper, whose
++            # pipes belong to another loop or are shared with the parent.
++            self._loop, self._pid = loop, os.getpid()
++            self._lock, self._helper = asyncio.Lock(), None
++        lock = self._lock
++        # Bounded; a caller that gives up or is cancelled here leaves nothing behind.
++        await asyncio.wait_for(lock.acquire(), _LOCK_TIMEOUT_S)
++        try:
++            task = loop.create_task(
++                self._exchange_owned(lock, accept, accept_encoding, params)
++            )
++        except BaseException:
++            lock.release()
++            raise
++        # A reply nobody awaits is not reported as unhandled.
++        task.add_done_callback(_retrieve_outcome)
++        # Only the exchange that owns the pipe is shielded: a cancelled caller
++        # leaves, and the exchange finishes and keeps the pipe in sync.
++        return await asyncio.shield(task)
++
++    async def aclose(self) -> None:
++        """Stops the helper; the next ``render`` would start a new one."""
++        helper, self._helper = self._helper, None
++        if (
++            helper is None
++            or self._pid != os.getpid()
++            or self._loop is not asyncio.get_running_loop()
++        ):
++            return
++        if helper.proc.returncode is None:
++            helper.proc.stdin.close()
++            try:
++                await asyncio.wait_for(helper.proc.wait(), _EXCHANGE_TIMEOUT_S)
++            except asyncio.TimeoutError:
++                helper.proc.kill()
++                await helper.proc.wait()
++        helper.transport.close()
++
++    async def _exchange_owned(
++        self, lock: asyncio.Lock, accept: str, accept_encoding: str, params: dict
++    ) -> Rendered:
++        """One exchange by the caller that acquired ``lock``; releases it."""
++        try:
++            return await asyncio.wait_for(
++                self._exchange(accept, accept_encoding, params),
++                _EXCHANGE_TIMEOUT_S,
++            )
++        except BaseException as exc:
++            # The pipe may hold a partial reply; never reuse it.
++            helper, self._helper = self._helper, None
++            if helper is not None:
++                helper.kill()
++            logger.warning(
++                "Prometheus metrics helper pid %s dropped after %r; "
++                "the next scrape starts a new one",
++                helper.proc.pid if helper is not None else None,
++                exc,
++            )
++            raise
++        finally:
++            lock.release()
++
++    async def _exchange(
++        self, accept: str, accept_encoding: str, params: dict
++    ) -> Rendered:
++        if self._helper is not None and self._helper.proc.returncode is not None:
++            self._helper.kill()  # exited between requests: release its pipe
++            self._helper = None
++        if self._helper is None:
++            self._helper = await _Helper.start()
++        helper = self._helper
++        request = json.dumps(
++            {"accept": accept, "accept_encoding": accept_encoding, "params": params}
++        ).encode()
++        helper.proc.stdin.write(struct.pack("<I", len(request)) + request)
++        await helper.proc.stdin.drain()
++        meta_size, body_size = struct.unpack("<II", await helper.reader.readexactly(8))
++        if max(meta_size, body_size) > _MAX_FRAME_BYTES:
++            raise ValueError(
++                f"bad frame from metrics helper: meta {meta_size} B, body {body_size} B"
++            )
++        meta = json.loads(await helper.reader.readexactly(meta_size))
++        body = await helper.reader.readexactly(body_size)
++        return meta["status"], [tuple(h) for h in meta["headers"]], body
++
++
++def make_offloaded_metrics_app(renderer: PrometheusExpositionProcess):
++    """ASGI app equivalent to ``prometheus_client.make_asgi_app`` for the
++    multiprocess registry, rendered by ``renderer``. A failed render answers 503; a
++    client that leaves while its render waits for the helper's pipe gives up its
++    place."""
++
++    async def metrics_app(scope, receive, send):
++        assert scope.get("type") == "http"
++        # As make_asgi_app does; a client that is already gone gets nothing.
++        message = await receive()
++        if message.get("type") != "http.request":
++            return
++        headers = scope.get("headers", [])
++        accept = ",".join(v.decode() for k, v in headers if k.lower() == b"accept")
++        accept_encoding = ",".join(
++            v.decode() for k, v in headers if k.lower() == b"accept-encoding"
++        )
++        params = parse_qs(scope.get("query_string", b"").decode())
++        render = asyncio.ensure_future(renderer.render(accept, accept_encoding, params))
++        # A server that does not cancel the handler when the client leaves (uvicorn)
++        # says so only through the next message, http.disconnect.
++        gone = asyncio.ensure_future(receive())
++        gone.add_done_callback(_retrieve_outcome)
++        try:
++            await asyncio.wait({render, gone}, return_when=asyncio.FIRST_COMPLETED)
++            if not render.done() and gone.result().get("type") != "http.disconnect":
++                await asyncio.wait({render})
++        finally:
++            gone.cancel()
++            left = not render.done()
++            if left:
++                # The client left or this handler was cancelled. A render still
++                # waiting for the pipe leaves nothing behind, so callers that gave
++                # up during an outage are not served ahead of live ones after it;
++                # an exchange that owns the pipe finishes in its own shielded task.
++                render.cancel()
++                render.add_done_callback(_retrieve_outcome)
++        if left:
++            return
++        try:
++            status, response_headers, body = render.result()
++        except Exception as exc:
++            # The renderer logged and dropped the helper; the next scrape retries.
++            status, response_headers = (
++                "503 Service Unavailable",
++                [("Content-Type", "text/plain; charset=utf-8")],
++            )
++            body = f"metrics render failed: {exc!r}\n".encode()
++        await send(
++            {
++                "type": "http.response.start",
++                "status": int(status.split(" ")[0]),
++                "headers": [(k.encode(), v.encode()) for k, v in response_headers],
++            }
++        )
++        await send({"type": "http.response.body", "body": body})
++
++    return metrics_app
+diff --git a/test/registered/unit/observability/test_prometheus_exposition.py b/test/registered/unit/observability/test_prometheus_exposition.py
+new file mode 100644
+index 00000000..59977768
+--- /dev/null
++++ b/test/registered/unit/observability/test_prometheus_exposition.py
+@@ -0,0 +1,413 @@
++"""/metrics rendered in a helper process, checked against prometheus_client."""
++
++from sglang.test.ci.ci_register import register_cpu_ci
++
++register_cpu_ci(est_time=15, suite="base-a-test-cpu")
++
++import asyncio
++import os
++import signal
++import subprocess
++import sys
++import tempfile
++import unittest
++from unittest import mock
++
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from prometheus_client import CollectorRegistry, make_asgi_app, multiprocess
++from starlette.routing import Mount
++
++from sglang.srt.entrypoints.server_utils import add_prometheus_middleware
++from sglang.srt.observability import prometheus_exposition
++from sglang.srt.observability.prometheus_exposition import (
++    PrometheusExpositionProcess,
++    make_offloaded_metrics_app,
++)
++from sglang.test.test_utils import CustomTestCase
++
++# Written by a separate process, as the scheduler and tokenizer processes do.
++_WRITER = """
++from prometheus_client import Counter, Gauge, Histogram
++c = Counter("sglang:demo_requests", "Requests.", ["model", "phase"])
++c.labels("m", "prefill").inc(3)
++c.labels("m", "decode").inc(7)
++Gauge("sglang:demo_running", "Running.", ["model"], multiprocess_mode="livesum").labels("m").set(4)
++h = Histogram("sglang:demo_latency_seconds", "Latency.", ["model"], buckets=(0.01, 0.1, 1.0))
++for v in (0.005, 0.05, 0.5, 5.0):
++    h.labels("m").observe(v)
++"""
++
++# Loaded into the helper through PYTHONPATH: writes to stdout at interpreter start
++# and on every request, as a chatty sitecustomize would.
++_NOISY_SITECUSTOMIZE = """
++import json, sys
++print("sitecustomize says hi", flush=True)
++_loads = json.loads
++def loads(*args, **kwargs):
++    sys.stdout.write("parsing a request\\n")
++    sys.stdout.flush()
++    return _loads(*args, **kwargs)
++json.loads = loads
++"""
++
++# Before each render the helper logs it and sleeps for the seconds in a file, so a
++# test can slow it down (an outage) and bring it back.
++_LOGGED_SLOW_RENDER = """
++    with open(os.environ["TEST_RENDER_LOG"], "a") as log:
++        log.write("render\\n")
++    with open(os.environ["TEST_RENDER_DELAY"]) as delay:
++        __import__("time").sleep(float(delay.read()))
++"""
++
++# A regression that hangs (e.g. an exchange without a deadline) fails, not stalls CI.
++_TEST_DEADLINE_S = 30
++
++
++def _run(coro):
++    async def bounded():
++        return await asyncio.wait_for(coro, _TEST_DEADLINE_S)
++
++    return asyncio.run(bounded())
++
++
++_REQUESTS = [
++    ("/metrics", {}),
++    ("/metrics", {"Accept": "application/openmetrics-text; version=1.0.0"}),
++    ("/metrics", {"Accept-Encoding": "gzip"}),
++    ("/metrics?name[]=sglang:demo_running", {}),
++]
++
++
++class TestPrometheusExposition(CustomTestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.dir = tmp.name
++        env = mock.patch.dict(os.environ, {"PROMETHEUS_MULTIPROC_DIR": self.dir})
++        env.start()
++        self.addCleanup(env.stop)
++        subprocess.run([sys.executable, "-c", _WRITER], check=True)
++
++    def test_responses_match_make_asgi_app(self):
++        registry = CollectorRegistry()
++        multiprocess.MultiProcessCollector(registry, path=self.dir)
++        # The route as it was before the offload.
++        expected_app = FastAPI()
++        expected_app.routes.append(Mount("/metrics", make_asgi_app(registry=registry)))
++        app = FastAPI()
++        renderer = add_prometheus_middleware(app)
++        with TestClient(app) as client, TestClient(expected_app) as expected_client:
++            for url, headers in _REQUESTS:
++                with self.subTest(url=url, headers=headers):
++                    got = client.get(url, headers=headers)
++                    want = expected_client.get(url, headers=headers)
++                    self.assertEqual(got.status_code, 200)
++                    self.assertEqual(
++                        got.headers.get("content-type"),
++                        want.headers.get("content-type"),
++                    )
++                    self.assertEqual(
++                        got.headers.get("content-encoding"),
++                        want.headers.get("content-encoding"),
++                    )
++                    self.assertEqual(got.content, want.content)
++            # The samples really came from the writer process.
++            body = client.get("/metrics").text
++            self.assertIn(
++                'sglang:demo_requests_total{model="m",phase="decode"} 7.0', body
++            )
++            self.assertIn('sglang:demo_running{model="m"} 4.0', body)
++            # httpx decodes the body; the header shows it was sent compressed.
++            gz = client.get("/metrics", headers={"Accept-Encoding": "gzip"})
++            self.assertEqual(gz.headers.get("content-encoding"), "gzip")
++            self.assertEqual(gz.text, body)
++            # As the server's lifespan does on shutdown.
++            client.portal.call(renderer.aclose)
++
++    def test_event_loop_runs_while_rendering(self):
++        async def run():
++            renderer = PrometheusExpositionProcess()
++            task = asyncio.create_task(renderer.render("", "", {}))
++            # One loop iteration runs the task until it first yields; rendering
++            # inline would finish the whole response within it.
++            await asyncio.sleep(0)
++            pending_after_start = not task.done()
++            status, _, body = await task
++            await renderer.aclose()
++            return status, body, pending_after_start
++
++        status, body, pending_after_start = _run(run())
++        self.assertEqual(status, "200 OK")
++        self.assertIn(b"sglang:demo_requests_total", body)
++        self.assertTrue(pending_after_start)
++
++    def test_dead_helper_is_replaced(self):
++        async def run():
++            renderer = PrometheusExpositionProcess()
++            first = await renderer.render("", "", {})
++            reaped = renderer._helper.proc
++            reaped.kill()
++            await reaped.wait()
++            after_reaped = await renderer.render("", "", {})
++            # Dies mid-exchange: this request fails, the next one recovers. Stopped
++            # first so it is alive when the request checks it, whatever the loop's
++            # child reaping does.
++            dying = renderer._helper.proc
++            self.assertIsNot(dying, reaped)
++            os.kill(dying.pid, signal.SIGSTOP)
++            in_flight = asyncio.create_task(renderer.render("", "", {}))
++            for _ in range(10):  # until the request waits on the reply
++                await asyncio.sleep(0)
++            dying.kill()
++            with self.assertLogs(prometheus_exposition.logger, "WARNING"):
++                with self.assertRaises(
++                    (asyncio.IncompleteReadError, BrokenPipeError, ConnectionResetError)
++                ):
++                    await in_flight
++            recovered = await renderer.render("", "", {})
++            self.assertIsNot(renderer._helper.proc, dying)
++            await renderer.aclose()
++            return first, after_reaped, recovered
++
++        first, after_reaped, recovered = _run(run())
++        self.assertEqual(after_reaped, first)
++        self.assertEqual(recovered, first)
++
++    def test_silent_helper_times_out_and_is_replaced(self):
++        async def run():
++            renderer = PrometheusExpositionProcess()
++            first = await renderer.render("", "", {})
++            stopped = renderer._helper.proc
++            os.kill(stopped.pid, signal.SIGSTOP)  # alive but silent
++            renders = [
++                asyncio.create_task(renderer.render("", "", {})) for _ in range(3)
++            ]
++            with self.assertLogs(prometheus_exposition.logger, "WARNING"):
++                results = await asyncio.gather(*renders, return_exceptions=True)
++            # The stopped helper was killed, not left holding the lock.
++            self.assertIsNotNone(await stopped.wait())
++            self.assertIsNot(renderer._helper.proc, stopped)
++            await renderer.aclose()
++            return first, results
++
++        with mock.patch.object(prometheus_exposition, "_EXCHANGE_TIMEOUT_S", 1.0):
++            first, results = _run(run())
++        self.assertIsInstance(results[0], asyncio.TimeoutError)
++        self.assertEqual(results[1:], [first, first])
++
++    def test_retries_against_a_silent_helper_do_not_pile_up(self):
++        async def run():
++            renderer = PrometheusExpositionProcess()
++            first = await renderer.render("", "", {})
++            stopped = renderer._helper.proc
++            os.kill(stopped.pid, signal.SIGSTOP)  # alive but silent
++            others = asyncio.all_tasks()
++            in_flight = []
++            with self.assertLogs(prometheus_exposition.logger, "WARNING"):
++                # A scraper that gives up on each request well before the exchange
++                # deadline and retries, as Prometheus does against a slow target.
++                for _ in range(5):
++                    with self.assertRaises(asyncio.TimeoutError):
++                        await asyncio.wait_for(renderer.render("", "", {}), 0.05)
++                    in_flight.append(len(asyncio.all_tasks() - others))
++                # The exchange that owns the pipe hits its deadline and is replaced.
++                recovered = await renderer.render("", "", {})
++            self.assertIsNotNone(await stopped.wait())
++            await renderer.aclose()
++            return first, in_flight, recovered
++
++        with mock.patch.object(prometheus_exposition, "_EXCHANGE_TIMEOUT_S", 1.0):
++            first, in_flight, recovered = _run(run())
++        # Only the first request's exchange holds the pipe; the retries that gave
++        # up while waiting for it left nothing behind.
++        self.assertEqual(in_flight, [1] * 5)
++        self.assertEqual(recovered, first)
++
++    def test_helper_output_does_not_desync_replies(self):
++        site = tempfile.TemporaryDirectory()
++        self.addCleanup(site.cleanup)
++        with open(os.path.join(site.name, "sitecustomize.py"), "w") as f:
++            f.write(_NOISY_SITECUSTOMIZE)
++
++        async def run():
++            renderer = PrometheusExpositionProcess()
++            renders = [await renderer.render("", "", {}) for _ in range(3)]
++            helper = renderer._helper.proc
++            await renderer.aclose()
++            return renders, helper
++
++        expected = _run(run())[0][0]
++        with mock.patch.dict(os.environ, {"PYTHONPATH": site.name}):
++            renders, helper = _run(run())
++        self.assertEqual(renders, [expected] * 3)
++        self.assertEqual(helper.returncode, 0)
++
++    def test_cancelled_caller_keeps_the_helper(self):
++        async def run():
++            renderer = PrometheusExpositionProcess()
++            first = await renderer.render("", "", {})
++            helper = renderer._helper.proc
++            # Stopped so the cancel lands while the exchange waits on the reply.
++            os.kill(helper.pid, signal.SIGSTOP)
++            caller = asyncio.create_task(renderer.render("", "", {}))
++            for _ in range(10):  # until the request waits on the reply
++                await asyncio.sleep(0)
++            caller.cancel()
++            with self.assertRaises(asyncio.CancelledError):
++                await caller
++            os.kill(helper.pid, signal.SIGCONT)
++            after_cancel = await renderer.render("", "", {})
++            kept = renderer._helper.proc is helper
++            await renderer.aclose()
++            return first, after_cancel, kept
++
++        first, after_cancel, kept = _run(run())
++        self.assertEqual(after_cancel, first)
++        self.assertTrue(kept)
++
++    def test_each_event_loop_gets_its_own_helper(self):
++        renderer = PrometheusExpositionProcess()
++        first_loop, second_loop = asyncio.new_event_loop(), asyncio.new_event_loop()
++        self.addCleanup(first_loop.close)
++        self.addCleanup(second_loop.close)
++
++        async def render():
++            return await renderer.render("", "", {}), renderer._helper
++
++        first, first_helper = first_loop.run_until_complete(
++            asyncio.wait_for(render(), _TEST_DEADLINE_S)
++        )
++        second, second_helper = second_loop.run_until_complete(
++            asyncio.wait_for(render(), _TEST_DEADLINE_S)
++        )
++        third, third_helper = second_loop.run_until_complete(
++            asyncio.wait_for(render(), _TEST_DEADLINE_S)
++        )
++        # The second loop started its own helper and left the first one alone.
++        self.assertEqual([second, third], [first, first])
++        self.assertIsNot(second_helper, first_helper)
++        self.assertIs(third_helper, second_helper)
++        self.assertIsNone(first_helper.proc.returncode)
++        second_loop.run_until_complete(renderer.aclose())
++        self.assertEqual(second_helper.proc.returncode, 0)
++        self.assertIsNone(renderer._helper)
++
++        async def close_first():
++            first_helper.proc.stdin.close()
++            await first_helper.proc.wait()
++            first_helper.transport.close()
++
++        first_loop.run_until_complete(close_first())
++
++    def test_app_skips_disconnected_client_and_fails_closed(self):
++        class FailingRenderer:
++            async def render(self, accept, accept_encoding, params):
++                raise RuntimeError("helper gone")
++
++        def call(app, message):
++            sent = []
++
++            async def receive():
++                return message
++
++            async def send(m):
++                sent.append(m)
++
++            scope = {"type": "http", "headers": [], "query_string": b""}
++            _run(app(scope, receive, send))
++            return sent
++
++        renderer = PrometheusExpositionProcess()
++        disconnect = {"type": "http.disconnect"}
++        self.assertEqual(call(make_offloaded_metrics_app(renderer), disconnect), [])
++        self.assertIsNone(renderer._helper)  # nothing was rendered
++        sent = call(
++            make_offloaded_metrics_app(FailingRenderer()),
++            {"type": "http.request", "body": b"", "more_body": False},
++        )
++        self.assertEqual(sent[0]["status"], 503)
++        self.assertIn(b"helper gone", sent[1]["body"])
++
++    def test_clients_that_left_during_an_outage_are_not_served(self):
++        log, delay = (os.path.join(self.dir, name) for name in ("log", "delay"))
++        with open(delay, "w") as f:
++            f.write("0")
++        request = {"type": "http.request", "body": b"", "more_body": False}
++        scope = {"type": "http", "headers": [], "query_string": b""}
++
++        async def run():
++            renderer = PrometheusExpositionProcess()
++            app = make_offloaded_metrics_app(renderer)
++            left = asyncio.Event()
++
++            def client(leaves):
++                # As uvicorn does: the request, then http.disconnect once the client
++                # is gone; the handler itself is never cancelled.
++                messages, sent = [request], []
++
++                async def receive():
++                    if messages:
++                        return messages.pop()
++                    await (left if leaves else asyncio.Event()).wait()
++                    return {"type": "http.disconnect"}
++
++                async def send(message):
++                    sent.append(message)
++
++                return sent, asyncio.create_task(app(scope, receive, send))
++
++            await renderer.render("", "", {})  # the helper is up
++            with open(delay, "w") as f:
++                f.write("0.5")  # the outage
++            abandoned = [client(leaves=True)]
++            await asyncio.sleep(0.1)  # its render owns the pipe
++            abandoned += [client(leaves=True) for _ in range(4)]
++            await asyncio.sleep(0.1)  # the others wait for the pipe
++            left.set()  # their scraper timed out
++            with open(delay, "w") as f:
++                f.write("0")  # the helper is back
++            live_sent, live = client(leaves=False)
++            await asyncio.gather(*(task for _, task in abandoned))
++            await live
++            await renderer.aclose()
++            with open(log) as f:
++                renders = len(f.readlines())
++            return [sent for sent, _ in abandoned], live_sent, renders
++
++        with (
++            mock.patch.object(
++                prometheus_exposition,
++                "_HELPER_SOURCE",
++                prometheus_exposition._HELPER_SOURCE.replace(
++                    "    status, headers, body = _bake_output(",
++                    _LOGGED_SLOW_RENDER.lstrip("\n")
++                    + "    status, headers, body = _bake_output(",
++                ),
++            ),
++            mock.patch.dict(
++                os.environ, {"TEST_RENDER_LOG": log, "TEST_RENDER_DELAY": delay}
++            ),
++        ):
++            abandoned_sent, live_sent, renders = _run(run())
++        self.assertEqual(abandoned_sent, [[]] * 5)
++        self.assertEqual(live_sent[0]["status"], 200)
++        self.assertIn(b"sglang:demo_requests_total", live_sent[1]["body"])
++        # The warm-up render, the exchange that owned the pipe when its client left,
++        # and the live client; none for the clients that left while waiting.
++        self.assertEqual(renders, 3)
++
++    def test_missing_multiproc_dir_fails_at_startup(self):
++        with mock.patch.dict(os.environ):
++            del os.environ["PROMETHEUS_MULTIPROC_DIR"]
++            with self.assertRaises(ValueError):
++                PrometheusExpositionProcess()
++        with mock.patch.dict(
++            os.environ, {"PROMETHEUS_MULTIPROC_DIR": os.path.join(self.dir, "nope")}
++        ):
++            with self.assertRaises(ValueError):
++                PrometheusExpositionProcess()
++
++
++if __name__ == "__main__":
++    unittest.main()

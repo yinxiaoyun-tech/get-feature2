@@ -1,0 +1,2087 @@
+diff --git a/python/sglang/kernels/ops/moe/__init__.py b/python/sglang/kernels/ops/moe/__init__.py
+index 529725e4..bf05e8a3 100644
+--- a/python/sglang/kernels/ops/moe/__init__.py
++++ b/python/sglang/kernels/ops/moe/__init__.py
+@@ -18,6 +18,24 @@ if TYPE_CHECKING:
+ 
+ _HIP = frozenset({CapabilityRequirement.HIP})
+ 
++register_kernel(
++    KernelSpec(
++        op="moe.pack_shared_routed",
++        backend=KernelBackend.TRITON,
++        target="sglang.kernels.ops.moe.ergo:pack_shared_routed",
++        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
++    )
++)
++
++register_kernel(
++    KernelSpec(
++        op="moe.expert_rmsnorm_weighted_sum_indexed",
++        backend=KernelBackend.TRITON,
++        target="sglang.kernels.ops.moe.ep_moe_kernels:expert_rmsnorm_weighted_sum_indexed",
++        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
++    )
++)
++
+ register_kernel(
+     KernelSpec(
+         op="moe.shared_expert_gate",
+diff --git a/python/sglang/kernels/ops/moe/ep_moe_kernels.py b/python/sglang/kernels/ops/moe/ep_moe_kernels.py
+index f8df6d3f..3b82862b 100644
+--- a/python/sglang/kernels/ops/moe/ep_moe_kernels.py
++++ b/python/sglang/kernels/ops/moe/ep_moe_kernels.py
+@@ -925,6 +925,90 @@ def _weighted_route_sum_kernel(
+     tl.store(out + tok * H + cols, acc, mask=cmask)
+ 
+ 
++@triton.jit
++def _expert_rmsnorm_weighted_sum_indexed_kernel(
++    rows_ptr,
++    route_index_ptr,
++    local_expert_ids_ptr,
++    route_weights_ptr,
++    norm_scales_ptr,
++    output_ptr,
++    eps,
++    hidden_size: tl.constexpr,
++    top_k: tl.constexpr,
++    num_local_experts: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++):
++    token = tl.program_id(0).to(tl.int64)
++    cols = tl.arange(0, BLOCK_H)
++    col_mask = cols < hidden_size
++    accumulator = tl.zeros((BLOCK_H,), dtype=tl.float32)
++    for slot in range(top_k):
++        route = token * top_k + slot
++        row = tl.load(route_index_ptr + route).to(tl.int64)
++        local_expert = tl.load(local_expert_ids_ptr + route)
++        is_local = (row >= 0) & (local_expert >= 0) & (local_expert < num_local_experts)
++        mask = col_mask & is_local
++        x = tl.load(rows_ptr + row * hidden_size + cols, mask=mask, other=0.0).to(
++            tl.float32
++        )
++        variance = tl.sum(x * x, axis=0) / hidden_size
++        rstd = tl.rsqrt(variance + eps)
++        scale = tl.load(
++            norm_scales_ptr + local_expert * hidden_size + cols, mask=mask, other=0.0
++        ).to(tl.float32)
++        normalized = tl.where(is_local, x * rstd * scale, 0.0)
++        # Rounded to the rows' dtype, as the two-kernel path stores it before weighting.
++        normalized = normalized.to(rows_ptr.dtype.element_ty).to(tl.float32)
++        accumulator += normalized * tl.load(route_weights_ptr + route).to(tl.float32)
++    tl.store(output_ptr + token * hidden_size + cols, accumulator, mask=col_mask)
++
++
++def expert_rmsnorm_weighted_sum_indexed(
++    rows: torch.Tensor,
++    route_index: torch.Tensor,
++    local_expert_ids: torch.Tensor,
++    route_weights: torch.Tensor,
++    norm_scales: torch.Tensor,
++    eps: float,
++) -> torch.Tensor:
++    """Normalize and sum indexed routes; negative row/expert indices are masked."""
++    num_tokens, top_k = route_index.shape
++    hidden_size = rows.shape[-1]
++    if (
++        local_expert_ids.shape != route_index.shape
++        or route_weights.shape != route_index.shape
++    ):
++        raise ValueError(
++            "Route indices, expert IDs, and weights must have matching shapes"
++        )
++    if norm_scales.ndim != 2 or norm_scales.shape[1] != hidden_size:
++        raise ValueError("Expert norm scales must have the same hidden width as rows")
++    if not rows.is_contiguous():
++        raise ValueError("Expert-sorted rows must be contiguous")
++    output = torch.empty(
++        (num_tokens, hidden_size), dtype=rows.dtype, device=rows.device
++    )
++    if num_tokens == 0:
++        return output
++    block_h = triton.next_power_of_2(hidden_size)
++    _expert_rmsnorm_weighted_sum_indexed_kernel[(num_tokens,)](
++        rows,
++        route_index.contiguous(),
++        local_expert_ids.contiguous(),
++        route_weights.contiguous(),
++        norm_scales.contiguous(),
++        output,
++        eps,
++        hidden_size=hidden_size,
++        top_k=top_k,
++        num_local_experts=norm_scales.shape[0],
++        BLOCK_H=block_h,
++        num_warps=16 if block_h >= 4096 else 8,
++    )
++    return output
++
++
+ def expert_rmsnorm_weighted_sum(eo, ids, rw, sc, eps: float) -> torch.Tensor:
+     nt, topk, h = eo.shape
+     assert ids.shape == (nt, topk) == rw.shape and sc.ndim == 2 and sc.shape[1] == h
+diff --git a/python/sglang/kernels/ops/moe/ergo.py b/python/sglang/kernels/ops/moe/ergo.py
+new file mode 100644
+index 00000000..e0a7976d
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/ergo.py
+@@ -0,0 +1,69 @@
++# SPDX-License-Identifier: Apache-2.0
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _pack_shared_routed_kernel(
++    output_ptr,
++    shared_ptr,
++    routed_ptr,
++    shared_stride_m,
++    shared_stride_h,
++    routed_stride_m,
++    routed_stride_h,
++    num_tokens,
++    first_token,
++    num_routed,
++    hidden_size: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    rows, cols = offsets // hidden_size, offsets % hidden_size
++    valid = rows < num_tokens
++    shared = tl.load(
++        shared_ptr + rows * shared_stride_m + cols * shared_stride_h,
++        mask=valid,
++        other=0,
++    )
++    local_rows = rows - first_token
++    routed = tl.load(
++        routed_ptr + local_rows * routed_stride_m + cols * routed_stride_h,
++        mask=valid & (local_rows >= 0) & (local_rows < num_routed),
++        other=0,
++    )
++    tl.store(output_ptr + offsets, shared, mask=valid)
++    tl.store(output_ptr + num_tokens * hidden_size + offsets, routed, mask=valid)
++
++
++def pack_shared_routed(
++    output: torch.Tensor,
++    shared: torch.Tensor,
++    routed: torch.Tensor,
++    first_token: int,
++) -> None:
++    """Pack shared rows and a disjoint routed slice into two contiguous regions.
++
++    The output must not alias either input; all other routed rows become zero.
++    Inputs may be strided, and stores cast to the output dtype.
++    """
++    num_tokens, hidden_size = shared.shape
++    if output.shape != (2 * num_tokens, hidden_size) or not output.is_contiguous():
++        raise ValueError("output must be contiguous with twice the shared rows")
++    if routed.ndim != 2 or routed.shape[1] != hidden_size or first_token < 0:
++        raise ValueError("routed must have the shared width and a nonnegative offset")
++    if not num_tokens:
++        return
++    _pack_shared_routed_kernel[(triton.cdiv(shared.numel(), 1024),)](
++        output,
++        shared,
++        routed,
++        *shared.stride(),
++        *routed.stride(),
++        num_tokens,
++        first_token,
++        routed.shape[0],
++        hidden_size,
++        BLOCK=1024,
++    )
+diff --git a/python/sglang/srt/arg_groups/cuda_graph_hook.py b/python/sglang/srt/arg_groups/cuda_graph_hook.py
+index 46e1b59c..688feb75 100644
+--- a/python/sglang/srt/arg_groups/cuda_graph_hook.py
++++ b/python/sglang/srt/arg_groups/cuda_graph_hook.py
+@@ -223,7 +223,14 @@ def disable_breakable_cudagraph_if_incompatible(server_args: Any):
+             "unvalidated a2a backend",
+             lambda: (
+                 resolved_view(server_args).moe_a2a_backend
+-                not in ("none", "deepep", "megamoe", "flashinfer_nvlink_one_sided")
++                not in (
++                    None,
++                    "none",
++                    "deepep",
++                    "deepep_v2",
++                    "megamoe",
++                    "flashinfer_nvlink_one_sided",
++                )
+             ),
+         ),
+         # Multimodal prefill replay faults under BCG; allowlisted archs opt back in.
+diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
+index 259b1a16..7379cac3 100644
+--- a/python/sglang/srt/arg_groups/fields/exec_.py
++++ b/python/sglang/srt/arg_groups/fields/exec_.py
+@@ -978,7 +978,8 @@ class ExecMoe(msgspec.Struct):
+             "ascend_ops",
+             "pplx",
+             "flashinfer_megamoe",
+-        ],
++        ]
++        | None,
+         Arg(
+             help="Choose the backend for MoE A2A. 'flashinfer_nvlink_one_sided' is "
+             "FlashInfer's NVLink one-sided all-to-all.",
+@@ -998,8 +999,9 @@ class ExecMoe(msgspec.Struct):
+                 "flashinfer_megamoe",
+             ],
+             resolvable=True,
++            fallback="none",
+         ),
+-    ] = "none"
++    ] = None
+     enable_w4a4_mxfp4_megamoe: A[
+         bool,
+         "Enable the W4A4 MXFP4 MegaMoE path with DeepGEMM's "
+diff --git a/python/sglang/srt/arg_groups/mega_moe_hook.py b/python/sglang/srt/arg_groups/mega_moe_hook.py
+index 5215ed95..44ea93c9 100644
+--- a/python/sglang/srt/arg_groups/mega_moe_hook.py
++++ b/python/sglang/srt/arg_groups/mega_moe_hook.py
+@@ -306,7 +306,7 @@ def handle_moe_runner_backend_alias(server_args: ServerArgs) -> None:
+     if cfg.moe_runner_backend != "megamoe":
+         return
+ 
+-    if cfg.moe_a2a_backend not in ("none", "megamoe"):
++    if cfg.moe_a2a_backend not in (None, "none", "megamoe"):
+         logger.warning(
+             "--moe-runner-backend megamoe is an alias for "
+             "--moe-a2a-backend megamoe; overriding "
+diff --git a/python/sglang/srt/arg_groups/model_overrides/bailing_moe_v3.py b/python/sglang/srt/arg_groups/model_overrides/bailing_moe_v3.py
+index ac29611f..a35582b6 100644
+--- a/python/sglang/srt/arg_groups/model_overrides/bailing_moe_v3.py
++++ b/python/sglang/srt/arg_groups/model_overrides/bailing_moe_v3.py
+@@ -22,7 +22,7 @@ def _bailing_moe_v3_overrides(server_args: Any, hf_config: Any) -> dict:
+     if (
+         cfg.moe_runner_backend != "auto"
+         or cfg.device != "cuda"
+-        or cfg.moe_a2a_backend != "none"
++        or cfg.moe_a2a_backend not in (None, "none")
+         or get_platform().is_hip
+     ):
+         return {}
+diff --git a/python/sglang/srt/arg_groups/model_overrides/beam.py b/python/sglang/srt/arg_groups/model_overrides/beam.py
+index 1adc448f..0d10b3b6 100644
+--- a/python/sglang/srt/arg_groups/model_overrides/beam.py
++++ b/python/sglang/srt/arg_groups/model_overrides/beam.py
+@@ -38,7 +38,7 @@ def _beam_overrides(server_args: Any, hf_config: Any) -> dict:
+         quantization in ("modelopt_fp4", "NVFP4")
+         and get_platform().is_sm100
+         and cfg.moe_runner_backend == "auto"
+-        and cfg.moe_a2a_backend == "none"
++        and cfg.moe_a2a_backend in (None, "none")
+     ):
+         logger.info("Use flashinfer_trtllm as MoE runner backend for quantized Beam")
+         overrides["moe_runner_backend"] = "flashinfer_trtllm"
+diff --git a/python/sglang/srt/arg_groups/model_overrides/ergo.py b/python/sglang/srt/arg_groups/model_overrides/ergo.py
+index 0f2e6bf1..7c9b31b2 100644
+--- a/python/sglang/srt/arg_groups/model_overrides/ergo.py
++++ b/python/sglang/srt/arg_groups/model_overrides/ergo.py
+@@ -12,6 +12,17 @@ from sglang.srt.runtime_context import get_platform
+ register_dspark_dp_a2a_backends("ErgoForCausalLM", ("none", "deepep_v2"))
+ 
+ 
++def _has_routed_moe_layers(hf_config: Any) -> bool:
++    if hf_config is None:
++        return False
++    num_experts = getattr(hf_config, "num_experts", 0) or 0
++    if num_experts <= 0:
++        return False
++    num_hidden_layers = getattr(hf_config, "num_hidden_layers", None)
++    num_dense_blocks = getattr(hf_config, "num_dense_blocks", 0) or 0
++    return num_hidden_layers is None or num_dense_blocks < num_hidden_layers
++
++
+ @_register_for("ErgoForCausalLM")
+ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
+     cfg, overrides = resolving_view(server_args), {}
+@@ -37,14 +48,28 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
+     quant = cfg.quantization or get_quantization_config(hf_config)
+     if cfg.moe_runner_backend == "auto":
+         overrides["moe_runner_backend"] = "deep_gemm"
++    elif cfg.moe_runner_backend == "flashinfer_mxfp4" and _has_routed_moe_layers(
++        hf_config
++    ):
++        raise ValueError(
++            "Ergo non-gated relu2 experts with per-expert RMSNorm are not "
++            "supported with --moe-runner-backend flashinfer_mxfp4; use "
++            "--moe-runner-backend deep_gemm (default)."
++        )
+     if quant == "mxfp4" and not get_platform().is_sm100:
+         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
++    a2a_backend = cfg.moe_a2a_backend or "none"
++    a2a_explicit = server_args.moe_a2a_backend is not None
+     if cfg.ep_size > 1:
+-        if cfg.moe_a2a_backend == "none":
+-            overrides["moe_a2a_backend"] = "deepep_v2"
+-        elif cfg.moe_a2a_backend != "deepep_v2":
+-            msg = f"Ergo EP>1 requires deepep_v2; got {cfg.moe_a2a_backend!r}."
+-            raise ValueError(msg)
++        if a2a_backend == "none":
++            if not a2a_explicit:
++                overrides["moe_a2a_backend"] = "deepep_v2"
++        elif a2a_backend != "deepep_v2":
++            raise ValueError(
++                "Ergo with --ep-size > 1 requires --moe-a2a-backend deepep_v2 "
++                "(default) or none (all-reduce EP); "
++                f"got {a2a_backend!r}."
++            )
+     if not cfg._speculative_draft_quantization_explicitly_set:
+         overrides["speculative_draft_model_quantization"] = None
+     # Draft context-projection values exceed FP8 E4M3 range; keep draft KV in BF16.
+diff --git a/python/sglang/srt/arg_groups/moe_hook.py b/python/sglang/srt/arg_groups/moe_hook.py
+index 96a932a5..81c25936 100644
+--- a/python/sglang/srt/arg_groups/moe_hook.py
++++ b/python/sglang/srt/arg_groups/moe_hook.py
+@@ -25,6 +25,7 @@ from sglang.srt.arg_groups.overrides import (
+     run_post_process_pass,
+ )
+ from sglang.srt.configs.moe_model_registry import (
++    model_deepep_v2_prefill_dispatch_breaks_graph,
+     model_deepep_v2_prefill_dispatch_tokens,
+     model_supports_deepep_v2,
+ )
+@@ -528,18 +529,24 @@ def handle_a2a_moe(server_args: Any):
+                 "--moe-a2a-backend deepep_v2."
+             )
+         if cfg.deepep_v2_mode == "direct" and cfg.nnodes > 1:
+-            raise ValueError(
+-                "--deepep-v2-mode direct is NVLink-only and cannot run across "
+-                f"nodes (nnodes={cfg.nnodes}); pass --deepep-v2-mode hybrid."
++            # Nodes of one NVLink rack (e.g. NVL72) share an NVLink domain, which
++            # cannot be told from here; other topologies need hybrid mode.
++            logger.warning(
++                "--deepep-v2-mode direct is NVLink-only: all %d nodes must share "
++                "one NVLink domain, otherwise pass --deepep-v2-mode hybrid.",
++                cfg.nnodes,
++            )
++        # Host receive counts require an eager break between captured segments.
++        if not _deepep_v2_prefill_graph_enabled(
++            cfg, model_config_of(server_args).hf_config
++        ):
++            declare_resolution(
++                server_args,
++                "_handle_a2a_moe",
++                cuda_graph_config=with_phase(
++                    cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
++                ),
+             )
+-        # Prefill reads host counts and is not graph-capturable.
+-        declare_resolution(
+-            server_args,
+-            "_handle_a2a_moe",
+-            cuda_graph_config=with_phase(
+-                cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+-            ),
+-        )
+         logger.warning(
+             f"DeepEP v2 MoE is enabled. The expert parallel size is adjusted to be the same as the tensor parallel size[{cfg.tp_size}]."
+         )
+@@ -762,15 +769,57 @@ def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
+     return {}
+ 
+ 
++def _deepep_v2_prefill_graph_enabled(cfg: Any, hf_config: Any) -> bool:
++    cg_config = cfg.cuda_graph_config
++    return (
++        cg_config is not None
++        and cg_config.prefill.backend == Backend.BREAKABLE
++        and model_deepep_v2_prefill_dispatch_breaks_graph(hf_config)
++    )
++
++
++def _prefill_graph_dispatch_tokens(
++    view: Any, model_config: Any, prefill_cfg: Any
++) -> int:
++    """Largest prefill graph bucket that survives cuda_graph_setup's pool/context filter."""
++    max_capture_tokens: int | None = None
++    context_length = getattr(model_config, "context_len", None) or view.context_length
++    if (
++        view.max_running_requests is not None
++        and context_length is not None
++        and context_length > 0
++    ):
++        max_capture_requests = max(1, view.max_running_requests // view.attn_dp_size)
++        max_capture_tokens = max_capture_requests * context_length
++    if prefill_cfg.bs is not None:
++        if max_capture_tokens is not None:
++            return max(
++                (n for n in prefill_cfg.bs if n <= max_capture_tokens),
++                default=0,
++            )
++        return max(prefill_cfg.bs, default=0)
++    max_bs = prefill_cfg.max_bs or 0
++    if max_capture_tokens is not None:
++        return min(max_bs, max_capture_tokens)
++    return max_bs
++
++
+ def required_deepep_v2_prefill_tokens_per_rank(server_args: Any) -> int:
+     """Largest prefill dispatch on one rank, after topology and model sharding."""
+     view = resolved_view(server_args)
++    model_config = model_config_of(server_args)
++    hf_config = model_config.hf_config
+     ceiling = max_prefill_buffer_tokens(server_args) or (view.max_prefill_tokens or 0)
++    if _deepep_v2_prefill_graph_enabled(view, hf_config):
++        prefill_graph_tokens = _prefill_graph_dispatch_tokens(
++            view, model_config, view.cuda_graph_config.prefill
++        )
++        ceiling = max(ceiling, prefill_graph_tokens)
+     # A per-DP chunk is scattered across tp_size // attn_dp_size ranks before
+     # dispatch, so that is the per-EP-rank divisor (pure TP scatters across all).
+     scatter_ranks = max(1, view.tp_size // view.attn_dp_size)
+     return model_deepep_v2_prefill_dispatch_tokens(
+-        hf_config=model_config_of(server_args).hf_config,
++        hf_config=hf_config,
+         cfg=view,
+         ceiling=ceiling,
+         default_tokens=-(-ceiling // scatter_ranks),
+@@ -788,7 +837,11 @@ def _decode_graph_dispatch_tokens_per_rank(server_args: Any) -> tuple[int, int]:
+         or cg_config.decode.backend == Backend.DISABLED
+     ):
+         return 0, 1
+-    graph_bs = cg_config.decode.max_bs or 0
++    graph_bs = (
++        max(cg_config.decode.bs)
++        if cg_config.decode.bs
++        else (cg_config.decode.max_bs or 0)
++    )
+     if view.max_running_requests is not None:
+         per_rank_pool_bs = max(1, view.max_running_requests // view.attn_dp_size)
+         graph_bs = min(graph_bs, per_rank_pool_bs)
+@@ -815,7 +868,7 @@ def validate_deepep_v2_dispatch_token_budget(server_args: Any) -> None:
+                 "SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "
+                 f"required={prefill_tokens}, capacity={capacity}. Raise the "
+                 "environment value or lower --chunked-prefill-size/"
+-                "--max-prefill-tokens."
++                "--max-prefill-tokens/--cuda-graph-max-bs-prefill."
+             )
+ 
+     graph_bs, tokens_per_req = _decode_graph_dispatch_tokens_per_rank(server_args)
+diff --git a/python/sglang/srt/arg_groups/serving_hook.py b/python/sglang/srt/arg_groups/serving_hook.py
+index dc91d14c..2ade1d24 100644
+--- a/python/sglang/srt/arg_groups/serving_hook.py
++++ b/python/sglang/srt/arg_groups/serving_hook.py
+@@ -635,6 +635,10 @@ def handle_missing_default_values(server_args: Any):
+         declare_resolution(
+             server_args, "_handle_missing_default_values", mm_process_config={}
+         )
++    if cfg.moe_a2a_backend is None:
++        declare_resolution(
++            server_args, "_handle_missing_default_values", moe_a2a_backend="none"
++        )
+ 
+     # Handle ModelScope model downloads
+     if envs.SGLANG_USE_MODELSCOPE.get():
+diff --git a/python/sglang/srt/arg_groups/validation_hook.py b/python/sglang/srt/arg_groups/validation_hook.py
+index b49a1713..3f8b645d 100644
+--- a/python/sglang/srt/arg_groups/validation_hook.py
++++ b/python/sglang/srt/arg_groups/validation_hook.py
+@@ -260,7 +260,7 @@ def check_routed_experts_forcing_server_args(server_args: Any) -> None:
+         # Some models (e.g. Qwen3-MoE) then pick experts with torch.topk, outside select_experts.
+         conflicts.append("a true-on-policy contract")
+     if attn_tp_size_of(cfg) > 1 and (
+-        cfg.moe_a2a_backend != "none"
++        cfg.moe_a2a_backend not in (None, "none")
+         or cfg.dwdp_size > 1
+         or cfg.enable_attn_tp_input_scattered
+         or cfg.moe_dense_tp_size is not None
+diff --git a/python/sglang/srt/configs/moe_model_registry.py b/python/sglang/srt/configs/moe_model_registry.py
+index 916b4157..3e17f306 100644
+--- a/python/sglang/srt/configs/moe_model_registry.py
++++ b/python/sglang/srt/configs/moe_model_registry.py
+@@ -15,12 +15,13 @@ import msgspec
+ class _DeepEPv2ModelPolicy(msgspec.Struct, frozen=True):
+     silu_mul_keep_fp32: bool = False
+     prefill_dispatch_tokens: Callable[[Any, int], int] | None = None
++    prefill_dispatch_breaks_graph: bool = False
+ 
+ 
+ _DEEPEP_V2_MODELS: dict[str, _DeepEPv2ModelPolicy] = {
+     "DeepseekV3ForCausalLM": _DeepEPv2ModelPolicy(),
+     "DeepseekV4ForCausalLM": _DeepEPv2ModelPolicy(),
+-    "ErgoForCausalLM": _DeepEPv2ModelPolicy(),
++    "ErgoForCausalLM": _DeepEPv2ModelPolicy(prefill_dispatch_breaks_graph=True),
+     "Qwen3MoeForCausalLM": _DeepEPv2ModelPolicy(),
+     "Glm5NextForConditionalGeneration": _DeepEPv2ModelPolicy(),
+     "GlmMoeDsaForCausalLM": _DeepEPv2ModelPolicy(),
+@@ -34,6 +35,7 @@ def register_deepep_v2_model(
+     *,
+     silu_mul_keep_fp32: bool = False,
+     prefill_dispatch_tokens: Callable[[Any, int], int] | None = None,
++    prefill_dispatch_breaks_graph: bool = False,
+ ) -> None:
+     """Register a model architecture with validated DeepEP v2 semantics.
+ 
+@@ -42,11 +44,16 @@ def register_deepep_v2_model(
+     tokens one rank dispatches, without changing scheduler/buffer settings.
+     Omitting it keeps the default: the ceiling split across the ranks each
+     per-DP chunk is scattered over before dispatch.
++
++    ``prefill_dispatch_breaks_graph`` declares that the model runs its prefill
++    dispatch as an eager break of a breakable CUDA graph, which keeps prefill
++    graphs available to it.
+     """
+ 
+     policy = _DeepEPv2ModelPolicy(
+         silu_mul_keep_fp32=silu_mul_keep_fp32,
+         prefill_dispatch_tokens=prefill_dispatch_tokens,
++        prefill_dispatch_breaks_graph=prefill_dispatch_breaks_graph,
+     )
+     if architecture in _DEEPEP_V2_MODELS and _DEEPEP_V2_MODELS[architecture] != policy:
+         raise ValueError(f"Conflicting DeepEP v2 model policy for {architecture}")
+@@ -73,6 +80,14 @@ def model_requires_fp32_silu_mul(hf_config: Any) -> bool:
+     return policy is not None and policy.silu_mul_keep_fp32
+ 
+ 
++def model_deepep_v2_prefill_dispatch_breaks_graph(hf_config: Any) -> bool:
++    """Whether this model keeps its DeepEP v2 prefill dispatch out of the
++    captured segments of a breakable CUDA graph."""
++
++    policy = _policy_of(hf_config)
++    return policy is not None and policy.prefill_dispatch_breaks_graph
++
++
+ def model_deepep_v2_prefill_dispatch_tokens(
+     hf_config: Any, cfg: Any, *, ceiling: int, default_tokens: int
+ ) -> int:
+diff --git a/python/sglang/srt/distributed/device_communicators/custom_all_reduce_utils.py b/python/sglang/srt/distributed/device_communicators/custom_all_reduce_utils.py
+index beb75434..7773bca4 100644
+--- a/python/sglang/srt/distributed/device_communicators/custom_all_reduce_utils.py
++++ b/python/sglang/srt/distributed/device_communicators/custom_all_reduce_utils.py
+@@ -24,7 +24,10 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibra
+ from sglang.srt.distributed.parallel_state import in_the_same_node_as
+ from sglang.srt.environ import envs as sglang_envs
+ from sglang.srt.utils import is_cuda, is_hip, is_musa
+-from sglang.srt.utils.cuda_vmm_utils import _gpu_fabric_clique
++from sglang.srt.utils.cuda_vmm_utils import (
++    _gpu_fabric_clique,
++    resolve_physical_device_index,
++)
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -449,12 +452,7 @@ def gather_physical_device_ids(
+     """Every rank's physical GPU index (before CUDA_VISIBLE_DEVICES), gathered
+     over a CPU group."""
+     world_size = dist.get_world_size(group=group)
+-    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", None)
+-    if cuda_visible_devices:
+-        device_ids = list(map(int, cuda_visible_devices.split(",")))
+-    else:
+-        device_ids = list(range(torch.cuda.device_count()))
+-    physical_device_id = device_ids[device.index]
++    physical_device_id = resolve_physical_device_index(device)
+     tensor = torch.tensor([physical_device_id], dtype=torch.int, device="cpu")
+     gather_list = [
+         torch.tensor([0], dtype=torch.int, device="cpu") for _ in range(world_size)
+diff --git a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+index d5f02224..cdfc0a8b 100644
+--- a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
++++ b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+@@ -403,6 +403,7 @@ class FusedMoE(torch.nn.Module):
+         use_presharded_weights: bool = False,
+         inplace: bool = True,
+         no_combine: bool = False,
++        no_combine_rows: bool = False,
+         routed_scaling_factor: Optional[float] = None,
+         gemm1_alpha: Optional[float] = None,
+         gemm1_beta: Optional[float] = None,
+@@ -522,6 +523,7 @@ class FusedMoE(torch.nn.Module):
+             apply_router_weight_on_input=apply_router_weight_on_input,
+             inplace=inplace,
+             no_combine=no_combine,
++            no_combine_rows=no_combine_rows,
+             routed_scaling_factor=routed_scaling_factor,
+             gemm1_alpha=gemm1_alpha,
+             gemm1_beta=gemm1_beta,
+diff --git a/python/sglang/srt/layers/moe/moe_runner/base.py b/python/sglang/srt/layers/moe/moe_runner/base.py
+index 6b2d00c7..79f390e3 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/base.py
++++ b/python/sglang/srt/layers/moe/moe_runner/base.py
+@@ -59,6 +59,9 @@ class MoeRunnerConfig:
+     # With no_combine: still apply the router weight, leaving only the top-k sum to
+     # the caller (triton and marlin runners).
+     no_combine_keep_router_weight: bool = False
++    # With no_combine, preserve expert-sorted rows for indexed model finalization;
++    # route indices of -1 denote experts owned by another rank.
++    no_combine_rows: bool = False
+     routed_scaling_factor: Optional[float] = None
+     gemm1_alpha: Optional[float] = None
+     gemm1_beta: Optional[float] = None
+diff --git a/python/sglang/srt/layers/moe/moe_runner/deep_gemm.py b/python/sglang/srt/layers/moe/moe_runner/deep_gemm.py
+index dbd797ef..6dd3a5de 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/deep_gemm.py
++++ b/python/sglang/srt/layers/moe/moe_runner/deep_gemm.py
+@@ -1320,6 +1320,10 @@ def post_permute_deep_gemm_to_standard(
+     if runner_config.no_combine:
+         # Unweighted [tokens, top_k, hidden] routes; remote (-1) slots stay 0.
+         rows = runner_output.hidden_states.view(-1, hidden_states_shape[1])
++        if runner_config.no_combine_rows:
++            return StandardCombineInput(
++                hidden_states=rows, route_index=src2dst.view_as(topk_ids)
++            )
+         route_out = rows[src2dst.view(-1).clamp_min(0).to(torch.int64)].view(
+             *topk_ids.shape, hidden_states_shape[1]
+         )
+diff --git a/python/sglang/srt/layers/moe/token_dispatcher/deepep_v2.py b/python/sglang/srt/layers/moe/token_dispatcher/deepep_v2.py
+index ca1886c2..78d79a3e 100644
+--- a/python/sglang/srt/layers/moe/token_dispatcher/deepep_v2.py
++++ b/python/sglang/srt/layers/moe/token_dispatcher/deepep_v2.py
+@@ -120,11 +120,38 @@ def _ensure_fp8_quant_available() -> None:
+ 
+ 
+ def _get_allow_hybrid_mode() -> bool:
+-    # Multi-node is rejected with direct in server-args validation, so a hybrid
+-    # mode here already covers every multi-node run.
+     return get_exec().moe.deepep_v2_mode == "hybrid"
+ 
+ 
++def _validate_direct_mode_nvlink_domain(group: dist.ProcessGroup) -> None:
++    world_size = dist.get_world_size(group)
++    if world_size <= 1:
++        return
++    try:
++        tp_group = get_parallel().tp_group
++    except RuntimeError:
++        return
++    if tp_group is None or tp_group.device_group is not group:
++        return
++    cpu_group = tp_group.cpu_group
++    if cpu_group is None:
++        return
++    # Lazy import: custom_all_reduce_utils pulls CUDA/NVML helpers.
++    from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
++        in_one_nvlink_domain,
++    )
++
++    device = torch.device(
++        "cuda", torch.cuda.current_device() if torch.cuda.is_available() else 0
++    )
++    if not in_one_nvlink_domain(cpu_group, device):
++        raise ValueError(
++            "--deepep-v2-mode direct requires all ranks to share one NVLink "
++            f"domain (world_size={world_size}, rank={tp_group.rank_in_group}); "
++            "pass --deepep-v2-mode hybrid."
++        )
++
++
+ def _quantize_for_deepep_v2_dispatch(
+     hidden_states: torch.Tensor,
+     scale_format: DeepEPv2Fp8ScaleFormat,
+@@ -184,6 +211,9 @@ class DeepEPv2Buffer:
+         if state.buffer is not None and state.key == key:
+             return state.buffer
+ 
++        if not allow_hybrid_mode:
++            _validate_direct_mode_nvlink_domain(group)
++
+         # Native explicit teardown is unavailable unless explicitly_destroy=True.
+         cls.destroy()
+ 
+diff --git a/python/sglang/srt/layers/moe/token_dispatcher/standard.py b/python/sglang/srt/layers/moe/token_dispatcher/standard.py
+index 9d5529dc..0cf4aa91 100644
+--- a/python/sglang/srt/layers/moe/token_dispatcher/standard.py
++++ b/python/sglang/srt/layers/moe/token_dispatcher/standard.py
+@@ -79,6 +79,9 @@ class StandardCombineInput(NamedTuple):
+     """Standard combine input."""
+ 
+     hidden_states: torch.Tensor
++    # With no_combine_rows: hidden_states holds the runner's expert-sorted rows and
++    # this [num_tokens, top_k] int32 maps each route to its row (-1: not on this rank).
++    route_index: Optional[torch.Tensor] = None
+ 
+     @property
+     def format(self) -> CombineInputFormat:
+@@ -281,7 +284,7 @@ class StandardDispatcher(BaseDispatcher):
+         )
+ 
+     def combine(self, combine_input: StandardCombineInput) -> torch.Tensor:
+-        (hidden_states,) = combine_input
++        hidden_states = combine_input.hidden_states
+         if should_use_flashinfer_cutlass_moe_fp4_allgather():
+             hidden_states, global_hidden_states = (
+                 get_local_dp_buffer(get_parallel().tp_group),
+diff --git a/python/sglang/srt/models/ergo.py b/python/sglang/srt/models/ergo.py
+index 19d753af..4ae472e8 100644
+--- a/python/sglang/srt/models/ergo.py
++++ b/python/sglang/srt/models/ergo.py
+@@ -10,27 +10,44 @@ import torch.nn.functional as F
+ from torch import nn
+ 
+ from sglang.kernels.ops.activation.activation import relu2
++from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
+ from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
+ from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
+ from sglang.kernels.ops.moe import ep_moe_kernels as _ep
++from sglang.kernels.ops.moe.ergo import pack_shared_routed
+ from sglang.srt.configs.ergo import ErgoConfig
++from sglang.srt.distributed.device_communicators.pynccl_allocator import (
++    use_symmetric_memory,
++)
+ from sglang.srt.layers import linear as _lin
+ from sglang.srt.layers import vocab_parallel_embedding as _vpe
+ from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+ from sglang.srt.layers.logits_processor import LogitsProcessor
+ from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+-from sglang.srt.layers.moe.token_dispatcher import base as _td
++from sglang.srt.layers.moe.token_dispatcher.base import (
++    CombineInput,
++    DispatchOutput,
++    RoutewiseLayout,
++)
+ from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
+ from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
+ from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
+-from sglang.srt.layers.moe.utils import get_moe_runner_backend
++from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
+ from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+ from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
+ from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod, Mxfp4OnlineMoEMethod
+ from sglang.srt.layers.radix_attention import RadixAttention
+ from sglang.srt.layers.rotary_embedding import get_rope
+ from sglang.srt.layers.utils.common import add_prefix
+-from sglang.srt.runtime_context import get_parallel
++from sglang.srt.model_executor.forward_batch_info import ForwardBatch
++from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
++    eager_on_graph,
++    is_in_breakable_cuda_graph,
++)
++from sglang.srt.model_executor.runner_utils.prefill_graph import (
++    is_in_prefill_graph_scope,
++)
++from sglang.srt.runtime_context import get_forward, get_parallel
+ 
+ 
+ class ErgoModel(nn.Module):
+@@ -229,9 +246,22 @@ class ErgoMoEFeedForward(nn.Module):
+             raise ValueError("Ergo MoE requires --ep-size equal to --tp-size")
+         h, ne, self.rms_norm_eps = c.hidden_size, c.num_experts, c.rms_norm_eps
+         self.attn_tp_size, self.attn_tp_rank = p.attn_tp_size, p.attn_tp_rank
++        self.allreduce_ep = p.moe_ep_size > 1 and get_moe_a2a_backend().is_none()
++        if self.allreduce_ep and self.attn_tp_size != p.moe_ep_size:
++            raise ValueError(
++                "Ergo all-reduce EP (--moe-a2a-backend none) needs every EP rank "
++                "to hold all tokens: use attention TP over the whole EP group "
++                "(no attention DP)."
++            )
+         n_loc = ne // p.moe_ep_size
+         self.first_local_expert_id = p.moe_ep_rank * n_loc
+         self.end_local_expert_id = self.first_local_expert_id + n_loc
++        if get_moe_runner_backend().is_flashinfer_mxfp4():
++            raise ValueError(
++                "Ergo non-gated relu2 experts with per-expert RMSNorm are not "
++                "supported with --moe-runner-backend flashinfer_mxfp4; use "
++                f"--moe-runner-backend deep_gemm (layer_id={lid}, rank={p.moe_ep_rank})."
++            )
+         self.gate_kernel = nn.Parameter(torch.empty(ne, h, dtype=torch.bfloat16))
+         self.router_bias = nn.Parameter(torch.empty(ne, dtype=torch.float32))
+         tk = {"top_k": c.num_experts_per_tok, "layer_id": lid, "renormalize": True}
+@@ -251,9 +281,10 @@ class ErgoMoEFeedForward(nn.Module):
+         ex |= {"intermediate_size": c.moe_intermediate_size, "layer_id": lid}
+         ex |= {"quant_config": ex_qcfg, "prefix": pf("experts")}
+         ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
+-        self.experts = FusedMoE(**ex, no_combine=True)
++        self.experts = FusedMoE(**ex, no_combine=True, no_combine_rows=True)
+         self.expert_output_norm = ErgoNormScale((ne, h))
+         sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
++        self.shard_shared_expert = sh_tp
+         si = c.shared_intermediate_size
+         s_kw = {"bias": False, "parallel_group": "attn_tp" if sh_tp else "replicated"}
+         self.shared_up_proj = _lin.ColumnParallelLinear(
+@@ -263,56 +294,204 @@ class ErgoMoEFeedForward(nn.Module):
+         self.shared_down_proj = _lin.RowParallelLinear(si, h, **d_kw, **s_kw)
+         self.shared_expert_output_norm = ErgoNormScale((h,))
+ 
+-    def forward(self, x: torch.Tensor, fb) -> torch.Tensor:
+-        sh, _ = self.shared_up_proj(x)
+-        sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
+-        if self.attn_tp_size == 1:
+-            routed = self._run_routed_experts(x)
++    def _should_combine_shared(
++        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
++    ) -> bool:
++        if not self.shard_shared_expert:
++            return False
++        # Preserve prefill reduction order.
++        if not (
++            forward_batch.forward_mode.is_decode_or_idle()
++            or forward_batch.forward_mode.is_target_verify()
++        ):
++            return False
++        # Oversized packed buffers spill from custom all-reduce to NCCL.
++        packed_bytes = 2 * hidden_states.numel() * hidden_states.element_size()
++        return packed_bytes <= _packed_allreduce_max_bytes(get_parallel().attn_tp_group)
++
++    def forward(
++        self,
++        hidden_states: torch.Tensor,
++        forward_batch: ForwardBatch,
++    ) -> torch.Tensor:
++        combine_shared = self._should_combine_shared(hidden_states, forward_batch)
++        shared, _ = self.shared_up_proj(hidden_states)
++        shared, _ = self.shared_down_proj(
++            relu2(shared, fast_math=False), skip_all_reduce=combine_shared
++        )
++        if self.allreduce_ep:
++            routed = self._routed_experts(hidden_states)
++            shared, routed = self._reduce_allreduce_ep(
++                shared, routed, combine_shared=combine_shared
++            )
++        elif self.attn_tp_size == 1:
++            routed = self._routed_experts(hidden_states)
+         else:
+-            q, rem = divmod(n := x.shape[0], self.attn_tp_size)
+             # Match tensor_split so DeepEP v2 shards differ by at most one row.
+-            shard = x.tensor_split(self.attn_tp_size)[self.attn_tp_rank]
+-            r_sl, grp = self._run_routed_experts(shard), get_parallel().attn_tp_group
+-            if n == 0 or rem == 0:
+-                routed = r_sl if n == 0 else grp.all_gather(r_sl, dim=0)
+-            else:
+-                sz, h = q + 1, r_sl.shape[-1]
+-                pad = r_sl if r_sl.shape[0] == sz else r_sl.new_zeros((sz, h))
+-                if pad is not r_sl:
+-                    pad[: r_sl.shape[0]] = r_sl
+-                g = grp.all_gather(pad, dim=0).view(self.attn_tp_size, sz, h)
+-                head, tail = g[:rem].reshape(-1, h), g[rem:, :q].reshape(-1, h)
+-                routed = head if q == 0 else torch.cat((head, tail), 0)
+-        sh_sc = self.shared_expert_output_norm.scale
+-        sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
+-        return (routed.float() + sh_n.float()).to(x.dtype)
+-
+-    def _run_routed_experts(self, x: torch.Tensor) -> torch.Tensor:
+-        topk_out = self.topk_router(x, F.linear(x.float(), self.gate_kernel.float()))
+-        disp = self.experts.dispatcher
+-        d_out = disp.dispatch(hidden_states=x, topk_output=topk_out)
+-        routes = self.experts.run_moe_core(dispatch_output=d_out)
+-        return disp.combine(combine_input=self._finalize_routes(d_out, routes))
+-
+-    def _finalize_routes(self, d_out: _td.DispatchOutput, routes: _td.CombineInput):
+-        lo, hi = self.first_local_expert_id, self.end_local_expert_id
+-        sc, hs = self.expert_output_norm.scale[lo:hi], routes.hidden_states
+-        eps = self.rms_norm_eps
+-        is_std = isinstance(routes, StandardCombineInput)
+-        if is_std or routes.routewise_layout == _td.RoutewiseLayout.TOKEN_TOPK:
+-            ids = d_out.topk_output.topk_ids if is_std else d_out.topk_ids
+-            w = d_out.topk_output.topk_weights if is_std else routes.topk_weights
+-            out = _ep.expert_rmsnorm_weighted_sum(
+-                hs, ids.to(torch.int32), w.float(), sc, eps
++            routed_slice = self._routed_experts(
++                hidden_states.tensor_split(self.attn_tp_size)[self.attn_tp_rank]
++            )
++            shared, routed = self._gather_routed_slices(
++                shared,
++                routed_slice,
++                num_tokens=hidden_states.shape[0],
++                combine_shared=combine_shared,
++            )
++        shared_normed = _rms_norm_rows_(
++            shared, self.shared_expert_output_norm.scale, self.rms_norm_eps
++        )
++        return (routed.float() + shared_normed.float()).to(hidden_states.dtype)
++
++    def _allreduce_packed_shared_routed(
++        self,
++        group,
++        shared: torch.Tensor,
++        routed: torch.Tensor,
++        first_token: int,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        num_tokens = shared.shape[0]
++        with use_symmetric_memory(group):
++            combined = shared.new_empty((2 * num_tokens, shared.shape[-1]))
++        pack_shared_routed(combined, shared, routed, first_token)
++        combined = group.all_reduce(combined)
++        return combined[:num_tokens], combined[num_tokens:]
++
++    def _reduce_allreduce_ep(
++        self,
++        shared: torch.Tensor,
++        routed: torch.Tensor,
++        *,
++        combine_shared: bool,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        if routed.shape[0] == 0:
++            return shared, routed
++        group = get_parallel().attn_tp_group
++        if combine_shared:
++            return self._allreduce_packed_shared_routed(group, shared, routed, 0)
++        return shared, group.all_reduce(routed)
++
++    def _gather_routed_slices(
++        self,
++        shared: torch.Tensor,
++        routed_slice: torch.Tensor,
++        *,
++        num_tokens: int,
++        combine_shared: bool,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        if num_tokens == 0:
++            return shared, routed_slice
++        q, rem = divmod(num_tokens, self.attn_tp_size)
++        group = get_parallel().attn_tp_group
++        if combine_shared:
++            first_token = (
++                self.attn_tp_rank * (q + 1)
++                if self.attn_tp_rank < rem
++                else rem * (q + 1) + (self.attn_tp_rank - rem) * q
++            )
++            # Keep shared partials separate until after reduction: RMSNorm
++            # is nonlinear, while routed token slices have disjoint owners.
++            return self._allreduce_packed_shared_routed(
++                group, shared, routed_slice, first_token
++            )
++        if rem == 0:
++            return shared, group.all_gather(routed_slice, dim=0)
++        slice_size, h = q + 1, routed_slice.shape[-1]
++        if routed_slice.shape[0] == slice_size:
++            padded = routed_slice
++        else:
++            padded = routed_slice.new_zeros((slice_size, h))
++            padded[: routed_slice.shape[0]] = routed_slice
++        g = group.all_gather(padded, dim=0).view(self.attn_tp_size, slice_size, h)
++        head = g[:rem].reshape(-1, h)
++        routed = head if q == 0 else torch.cat((head, g[rem:, :q].reshape(-1, h)), 0)
++        return shared, routed
++
++    def _routed_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        # DeepEP v2 reads prefill receive counts on the host between graph segments.
++        if (
++            is_in_breakable_cuda_graph()
++            and is_in_prefill_graph_scope()
++            and get_moe_a2a_backend().is_deepep_v2()
++        ):
++            routed = torch.empty_like(hidden_states)
++            self._run_routed_experts_into(hidden_states, routed)
++            return routed
++        return self._run_routed_experts(hidden_states)
++
++    @eager_on_graph
++    def _run_routed_experts_into(
++        self, hidden_states: torch.Tensor, routed: torch.Tensor
++    ) -> None:
++        # Graph capture and warmup clear the extend flag the dispatcher reads.
++        with get_forward().scoped(is_extend_in_batch=True):
++            routed.copy_(self._run_routed_experts(hidden_states))
++
++    def compute_router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return linear_bf16_fp32(hidden_states, self.gate_kernel)
++
++    def _run_routed_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        router_logits = self.compute_router_logits(hidden_states)
++        topk_output = self.topk_router(hidden_states, router_logits)
++        dispatcher = self.experts.dispatcher
++        dispatch_output = dispatcher.dispatch(
++            hidden_states=hidden_states, topk_output=topk_output
++        )
++        routes = self.experts.run_moe_core(dispatch_output=dispatch_output)
++        return dispatcher.combine(
++            combine_input=self._finalize_routes(dispatch_output, routes)
++        )
++
++    def _finalize_routes(
++        self, d_out: DispatchOutput, routes: CombineInput
++    ) -> CombineInput:
++        scales = self.expert_output_norm.scale[
++            self.first_local_expert_id : self.end_local_expert_id
++        ]
++        if isinstance(routes, StandardCombineInput):
++            local_topk = d_out.topk_output
++            local_ids = local_topk.topk_ids.to(torch.int32)
++            if routes.route_index is not None:
++                return StandardCombineInput(
++                    hidden_states=_ep.expert_rmsnorm_weighted_sum_indexed(
++                        routes.hidden_states,
++                        routes.route_index,
++                        local_ids,
++                        local_topk.topk_weights.float(),
++                        scales,
++                        self.rms_norm_eps,
++                    )
++                )
++            return StandardCombineInput(
++                hidden_states=_ep.expert_rmsnorm_weighted_sum(
++                    routes.hidden_states,
++                    local_ids,
++                    local_topk.topk_weights.float(),
++                    scales,
++                    self.rms_norm_eps,
++                )
+             )
+-            cls = StandardCombineInput if is_std else DeepEPv2CombineInput
+-            return cls(out) if is_std else cls(out, routes.topk_weights)
+         assert isinstance(routes, DeepEPv2CombineInput)
+-        tp = min(32, max(8, -(-d_out.expected_m // 32)))
+-        rw, ends = routes.topk_weights.float(), d_out.psum_num_recv_tokens_per_expert
+-        kw = {"alignment": d_out.expert_alignment, "token_programs": tp}
+-        _ep.expert_rmsnorm_masked_inplace(hs, ends, sc, eps, **kw, route_weights=rw)
+-        return DeepEPv2CombineInput(hs, None)
++        if routes.routewise_layout == RoutewiseLayout.TOKEN_TOPK:
++            return DeepEPv2CombineInput(
++                _ep.expert_rmsnorm_weighted_sum(
++                    routes.hidden_states,
++                    d_out.topk_ids.to(torch.int32),
++                    routes.topk_weights.float(),
++                    scales,
++                    self.rms_norm_eps,
++                ),
++                routes.topk_weights,
++            )
++        _ep.expert_rmsnorm_masked_inplace(
++            routes.hidden_states,
++            d_out.psum_num_recv_tokens_per_expert,
++            scales,
++            self.rms_norm_eps,
++            alignment=d_out.expert_alignment,
++            token_programs=min(32, max(8, -(-d_out.expected_m // 32))),
++            route_weights=routes.topk_weights.float(),
++        )
++        return DeepEPv2CombineInput(routes.hidden_states, None)
+ 
+ 
+ class ErgoRMSNorm(nn.Module):
+@@ -355,6 +534,17 @@ class ErgoResidual(nn.Module):
+ 
+ 
+ _SHARED_EXPERT_WEIGHT_SUFFIXES = (".shared_up_proj.weight", ".shared_down_proj.weight")
++_DEFAULT_PACKED_ALLREDUCE_MAX_BYTES = 16 * 1024 * 1024
++
++
++def _packed_allreduce_max_bytes(group) -> int:
++    # ca_comm varies across v1, v2, aiter, and CPU test doubles.
++    ca_comm = getattr(group, "ca_comm", None)
++    if ca_comm is not None and not getattr(ca_comm, "disabled", True):
++        max_size = getattr(ca_comm, "max_size", None)
++        if max_size is not None and max_size > 0:
++            return max_size
++    return _DEFAULT_PACKED_ALLREDUCE_MAX_BYTES
+ 
+ 
+ def _blend(br, res, bn: ErgoRMSNorm, blend: ErgoResidual, nn_: ErgoRMSNorm):
+diff --git a/python/sglang/srt/utils/cuda_vmm_utils.py b/python/sglang/srt/utils/cuda_vmm_utils.py
+index 746a5fe2..10f8adb5 100644
+--- a/python/sglang/srt/utils/cuda_vmm_utils.py
++++ b/python/sglang/srt/utils/cuda_vmm_utils.py
+@@ -159,16 +159,108 @@ def make_rw_access_desc(device_id: int):
+     return desc
+ 
+ 
++def _cuda_visible_device_entry(logical_index: int) -> Optional[str]:
++    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
++    if not cuda_visible_devices:
++        return None
++    entries = [e.strip() for e in cuda_visible_devices.split(",") if e.strip()]
++    return entries[logical_index]
++
++
++def _resolve_nvml_handle_by_uuid(uuid_str: str, logical_index: int):
++    try:
++        handle = pynvml.nvmlDeviceGetHandleByUUID(uuid_str)
++        if uuid_str.startswith("MIG-") and hasattr(
++            pynvml, "nvmlDeviceGetDeviceHandleFromMigDeviceHandle"
++        ):
++            handle = pynvml.nvmlDeviceGetDeviceHandleFromMigDeviceHandle(handle)
++        return handle
++    except Exception:
++        pass
++
++    # Abbreviated UUID prefixes (e.g. "GPU-1234") are accepted by CUDA but not NVML.
++    if torch.cuda.is_available():
++        try:
++            props = torch.cuda.get_device_properties(logical_index)
++            props_uuid = getattr(props, "uuid", None)
++            if props_uuid is not None:
++                full_uuid = str(props_uuid)
++                if not full_uuid.startswith(("GPU-", "MIG-")):
++                    full_uuid = f"GPU-{full_uuid}"
++                handle = pynvml.nvmlDeviceGetHandleByUUID(full_uuid)
++                if full_uuid.startswith("MIG-") and hasattr(
++                    pynvml, "nvmlDeviceGetDeviceHandleFromMigDeviceHandle"
++                ):
++                    handle = pynvml.nvmlDeviceGetDeviceHandleFromMigDeviceHandle(handle)
++                return handle
++        except Exception:
++            pass
++
++    matches = []
++    for idx in range(pynvml.nvmlDeviceGetCount()):
++        handle = pynvml.nvmlDeviceGetHandleByIndex(idx)
++        dev_uuid = pynvml.nvmlDeviceGetUUID(handle)
++        if isinstance(dev_uuid, bytes):
++            dev_uuid = dev_uuid.decode("ascii")
++        if dev_uuid.startswith(uuid_str):
++            matches.append(handle)
++    if len(matches) == 1:
++        return matches[0]
++    raise ValueError(
++        f"Cannot resolve CUDA_VISIBLE_DEVICES entry {uuid_str!r} "
++        f"(logical_index={logical_index}) to a unique NVML device"
++    )
++
++
++def _logical_device_index(device: torch.device) -> int:
++    if device.index is not None:
++        return device.index
++    return torch.cuda.current_device() if torch.cuda.is_available() else 0
++
++
++def _nvml_handle_for_device(device: torch.device):
++    logical_index = _logical_device_index(device)
++    entry = _cuda_visible_device_entry(logical_index)
++    if entry is None:
++        return pynvml.nvmlDeviceGetHandleByIndex(logical_index)
++    try:
++        return pynvml.nvmlDeviceGetHandleByIndex(int(entry))
++    except ValueError:
++        return _resolve_nvml_handle_by_uuid(entry, logical_index)
++
++
++def resolve_physical_device_index(device: torch.device) -> int:
++    """Resolve a logical CUDA device to its physical GPU index, handling integer
++    indices and GPU-/MIG- UUIDs in CUDA_VISIBLE_DEVICES."""
++    logical_index = _logical_device_index(device)
++    entry = _cuda_visible_device_entry(logical_index)
++    if entry is None:
++        return logical_index
++    try:
++        return int(entry)
++    except ValueError:
++        pass
++    if pynvml is not None:
++        pynvml.nvmlInit()
++        try:
++            handle = _resolve_nvml_handle_by_uuid(entry, logical_index)
++            return int(pynvml.nvmlDeviceGetIndex(handle))
++        finally:
++            pynvml.nvmlShutdown()
++    getter = getattr(torch.cuda, "_get_nvml_device_index", None)
++    if getter is not None:
++        return int(getter(logical_index))
++    raise ValueError(
++        f"Cannot resolve non-integer CUDA_VISIBLE_DEVICES entry {entry!r} "
++        "without pynvml"
++    )
++
++
+ def _gpu_fabric_clique(device: torch.device):
+     """Return this GPU's NVLink fabric clique, or ``None`` if not joined."""
+     if pynvml is None:
+         return None
+-    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", None)
+-    if cuda_visible_devices:
+-        device_ids = list(map(int, cuda_visible_devices.split(",")))
+-    else:
+-        device_ids = list(range(torch.cuda.device_count()))
+-    handle = pynvml.nvmlDeviceGetHandleByIndex(device_ids[device.index])
++    handle = _nvml_handle_for_device(device)
+     if (
+         _NVML_GPU_FABRIC_INFO_V3_TYPE is not None
+         and _NVML_GPU_FABRIC_INFO_V3_VERSION is not None
+diff --git a/test/registered/unit/layers/moe/test_deepep_v2_buffer_lifecycle.py b/test/registered/unit/layers/moe/test_deepep_v2_buffer_lifecycle.py
+index 88463b3c..a67c4785 100644
+--- a/test/registered/unit/layers/moe/test_deepep_v2_buffer_lifecycle.py
++++ b/test/registered/unit/layers/moe/test_deepep_v2_buffer_lifecycle.py
+@@ -1,5 +1,6 @@
+ """CPU-only tests for the DeepEP v2 ElasticBuffer ownership facade."""
+ 
++import os
+ import unittest
+ from types import SimpleNamespace
+ from unittest.mock import patch
+@@ -181,6 +182,174 @@ class TestDeepEPv2BufferLifecycle(CustomTestCase):
+                     with patch.object(deepep_v2, "get_parallel", return_value=topology):
+                         self.assertEqual(impl._masked_token_capacity(160, 4), 4608)
+ 
++    def test_direct_mode_validates_nvlink_domain(self):
++        group = _FakeGroup()
++        cpu_group = _FakeGroup()
++        parallel = SimpleNamespace(
++            tp_group=SimpleNamespace(
++                device_group=group, cpu_group=cpu_group, rank_in_group=0
++            )
++        )
++        nvlink_target = (
++            "sglang.srt.distributed.device_communicators."
++            "custom_all_reduce_utils.in_one_nvlink_domain"
++        )
++        with (
++            patch.object(deepep_v2, "get_parallel", return_value=parallel),
++            patch(nvlink_target, return_value=False) as probe,
++        ):
++            with self.assertRaisesRegex(ValueError, "--deepep-v2-mode hybrid"):
++                self._get(group, allow_hybrid_mode=False)
++            self.assertEqual(probe.call_count, 1)
++            self.assertEqual(len(_FakeBuffer.instances), 0)
++            self.assertIsNone(
++                get_resources().buffers[deepep_v2.DeepEPv2Buffer._STATE_KEY].buffer
++            )
++
++            hybrid_buf = self._get(group, allow_hybrid_mode=True)
++            self.assertTrue(hybrid_buf.kwargs["allow_hybrid_mode"])
++            self.assertEqual(probe.call_count, 1)
++
++        deepep_v2.DeepEPv2Buffer.destroy()
++        with (
++            patch.object(deepep_v2, "get_parallel", return_value=parallel),
++            patch(nvlink_target, return_value=True) as probe,
++        ):
++            direct_buf = self._get(group, allow_hybrid_mode=False)
++            self.assertFalse(direct_buf.kwargs["allow_hybrid_mode"])
++            self.assertEqual(probe.call_count, 1)
++
++    def test_uuid_cuda_visible_devices_nvml_and_clique_resolution(self):
++        from sglang.srt.distributed.device_communicators import (
++            custom_all_reduce_utils as car_utils,
++        )
++        from sglang.srt.utils import cuda_vmm_utils as vmm_utils
++
++        uuid0 = "GPU-12345678-1111-2222-3333-444444444444"
++        uuid1 = "GPU-87654321-1111-2222-3333-444444444444"
++        mig0 = "MIG-aaaaaaaa-1111-2222-3333-444444444444"
++        idx_to_handle = {2: "h2", 5: "h5"}
++        handle_to_idx = {"h2": 2, "h5": 5}
++        uuid_to_handle = {uuid0: "h2", uuid1: "h5", mig0: "mig_h5"}
++        handle_to_uuid = {"h2": uuid0, "h5": uuid1}
++
++        class _FakeFabricInfo:
++            def __init__(self):
++                self.version = 0
++                self.clusterUuid = (1, 2, 3, 4)
++                self.cliqueId = 7
++                self.state = vmm_utils._NVML_GPU_FABRIC_STATE_COMPLETED
++
++        class _FakeNvml:
++            NVML_P2P_CAPS_INDEX_NVLINK = 0
++            NVML_P2P_STATUS_OK = 0
++            NVMLError = RuntimeError
++
++            def nvmlInit(self):
++                pass
++
++            def nvmlShutdown(self):
++                pass
++
++            def nvmlDeviceGetHandleByUUID(self, uuid_val):
++                if uuid_val not in uuid_to_handle:
++                    raise RuntimeError(f"not found: {uuid_val}")
++                return uuid_to_handle[uuid_val]
++
++            def nvmlDeviceGetDeviceHandleFromMigDeviceHandle(self, handle):
++                assert handle == "mig_h5"
++                return "h5"
++
++            def nvmlDeviceGetIndex(self, handle):
++                return handle_to_idx[handle]
++
++            def nvmlDeviceGetCount(self):
++                return 2
++
++            def nvmlDeviceGetHandleByIndex(self, idx):
++                return idx_to_handle[{0: 2, 1: 5}.get(idx, idx)]
++
++            def nvmlDeviceGetUUID(self, handle):
++                return handle_to_uuid[handle]
++
++            def nvmlDeviceGetGpuFabricInfoV(self, handle, info_ptr):
++                assert handle in ("h2", "h5")
++
++            def nvmlDeviceGetP2PStatus(self, _h1, _h2, _caps):
++                return self.NVML_P2P_STATUS_OK
++
++        fake_nvml = _FakeNvml()
++        with (
++            patch.object(vmm_utils, "pynvml", fake_nvml),
++            patch.object(vmm_utils, "_NVML_GPU_FABRIC_INFO_V3_TYPE", _FakeFabricInfo),
++            patch.object(vmm_utils, "_NVML_GPU_FABRIC_INFO_V3_VERSION", 3),
++            patch.object(vmm_utils.ctypes, "byref", lambda obj: obj),
++            patch.object(car_utils, "pynvml", fake_nvml, create=True),
++        ):
++            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": f"{uuid0},{uuid1}"}):
++                self.assertEqual(
++                    vmm_utils.resolve_physical_device_index(torch.device("cuda", 0)),
++                    2,
++                )
++                self.assertEqual(
++                    vmm_utils.resolve_physical_device_index(torch.device("cuda", 1)),
++                    5,
++                )
++                self.assertEqual(
++                    vmm_utils._gpu_fabric_clique(torch.device("cuda", 1)),
++                    (bytes((1, 2, 3, 4)), 7),
++                )
++
++                def _fake_all_gather(out_list, tensor, group=None):
++                    out_list[0].fill_(2)
++                    out_list[1].copy_(tensor)
++
++                def _fake_all_gather_object(out_list, obj, group=None):
++                    for i in range(len(out_list)):
++                        out_list[i] = obj
++
++                with (
++                    patch.object(car_utils.dist, "get_world_size", return_value=2),
++                    patch.object(
++                        car_utils.dist, "all_gather", side_effect=_fake_all_gather
++                    ),
++                    patch.object(
++                        car_utils.dist,
++                        "all_gather_object",
++                        side_effect=_fake_all_gather_object,
++                    ),
++                ):
++                    phys = car_utils.gather_physical_device_ids(
++                        _FakeGroup(), torch.device("cuda", 1)
++                    )
++                    self.assertEqual(phys, [2, 5])
++                    self.assertTrue(car_utils.is_full_nvlink(phys, 2))
++                    self.assertTrue(
++                        car_utils.is_one_nvlink_clique(
++                            _FakeGroup(), torch.device("cuda", 1)
++                        )
++                    )
++
++            with patch.dict(
++                os.environ, {"CUDA_VISIBLE_DEVICES": "GPU-12345678,GPU-87654321"}
++            ):
++                self.assertEqual(
++                    vmm_utils.resolve_physical_device_index(torch.device("cuda", 1)),
++                    5,
++                )
++
++            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": mig0}):
++                self.assertEqual(
++                    vmm_utils.resolve_physical_device_index(torch.device("cuda", 0)),
++                    5,
++                )
++
++            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3,1"}):
++                self.assertEqual(
++                    vmm_utils.resolve_physical_device_index(torch.device("cuda", 1)),
++                    1,
++                )
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/registered/unit/models/test_ergo_moe_cpu.py b/test/registered/unit/models/test_ergo_moe_cpu.py
+new file mode 100644
+index 00000000..9d04e78f
+--- /dev/null
++++ b/test/registered/unit/models/test_ergo_moe_cpu.py
+@@ -0,0 +1,503 @@
++"""CPU unit tests for Ergo MoE routing, breakable prefill gating, and collectives."""
++
++import datetime
++import os
++import sys
++import tempfile
++from contextlib import nullcontext
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++import torch
++import torch.distributed as dist
++import torch.multiprocessing as mp
++import torch.nn.functional as F
++
++from sglang.srt.configs.ergo import ErgoConfig
++from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
++from sglang.srt.layers.moe.moe_runner.deep_gemm import (
++    DeepGemmRunnerOutput,
++    post_permute_deep_gemm_to_standard,
++)
++from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
++from sglang.srt.model_executor.forward_mode import ForwardMode
++from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
++from sglang.srt.models import ergo as ergo_mod
++from sglang.srt.runtime_context import get_forward, get_parallel, reset_context
++from sglang.test.ci.ci_register import register_cpu_ci
++
++register_cpu_ci(est_time=10, suite="base-a-test-cpu")
++
++
++def _cpu_pack_shared_routed(
++    output: torch.Tensor,
++    shared: torch.Tensor,
++    routed: torch.Tensor,
++    first_token: int,
++) -> None:
++    num_tokens = shared.shape[0]
++    output[:num_tokens].copy_(shared)
++    output[num_tokens:].zero_()
++    if routed.shape[0] > 0:
++        output[
++            num_tokens + first_token : num_tokens + first_token + routed.shape[0]
++        ].copy_(routed)
++
++
++class _GlooGroupAdapter:
++    def __init__(self, group, ca_comm=None):
++        self._group = group
++        self.ca_comm = ca_comm
++        self.ops: list[tuple[str, tuple[int, ...]]] = []
++
++    def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
++        self.ops.append(("all_reduce", tuple(tensor.shape)))
++        out = tensor.clone()
++        dist.all_reduce(out, group=self._group)
++        return out
++
++    def all_gather(self, tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
++        self.ops.append(("all_gather", tuple(tensor.shape)))
++        world = dist.get_world_size(self._group)
++        bufs = [torch.empty_like(tensor) for _ in range(world)]
++        dist.all_gather(bufs, tensor.contiguous(), group=self._group)
++        return torch.cat(bufs, dim=dim)
++
++
++def _cpu_rms_norm_rows(
++    rows: torch.Tensor, scale: torch.Tensor, eps: float
++) -> torch.Tensor:
++    if rows.shape[0] == 0:
++        return rows
++    return F.rms_norm(rows.float(), scale.shape, scale, eps).to(rows.dtype)
++
++
++def _gloo_worker(rank: int, world_size: int, rendezvous_file: str) -> None:
++    dist.init_process_group(
++        backend="gloo",
++        init_method=f"file://{rendezvous_file}",
++        rank=rank,
++        world_size=world_size,
++        timeout=datetime.timedelta(seconds=30),
++    )
++    try:
++        adapter = _GlooGroupAdapter(dist.group.WORLD)
++        ffn = object.__new__(ergo_mod.ErgoMoEFeedForward)
++        ffn.attn_tp_size = world_size
++        ffn.attn_tp_rank = rank
++        ffn.shard_shared_expert = True
++        ffn.rms_norm_eps = 1e-6
++        parallel = SimpleNamespace(attn_tp_group=adapter)
++        pack_calls = 0
++
++        def counting_pack(
++            output: torch.Tensor,
++            shared: torch.Tensor,
++            routed: torch.Tensor,
++            first_token: int,
++        ) -> None:
++            nonlocal pack_calls
++            pack_calls += 1
++            _cpu_pack_shared_routed(output, shared, routed, first_token)
++
++        with (
++            patch.object(ergo_mod, "get_parallel", return_value=parallel),
++            patch.object(ergo_mod, "use_symmetric_memory", lambda _g: nullcontext()),
++            patch.object(ergo_mod, "pack_shared_routed", counting_pack),
++            patch.object(
++                ergo_mod, "relu2", lambda x, fast_math=False: F.relu(x).square()
++            ),
++            patch.object(ergo_mod, "_rms_norm_rows_", _cpu_rms_norm_rows),
++        ):
++            for num_tokens in (0, 2, 10):
++                hidden = 16
++                gen = torch.Generator().manual_seed(100 + num_tokens)
++                all_shared = torch.randn(
++                    (world_size, num_tokens, hidden), generator=gen
++                )
++                all_routed_full = torch.randn((num_tokens, hidden), generator=gen)
++                all_routed_partials = torch.randn(
++                    (world_size, num_tokens, hidden), generator=gen
++                )
++
++                local_shared = all_shared[rank]
++                local_slice = all_routed_full.tensor_split(world_size)[rank]
++                expected_shared = all_shared.sum(dim=0)
++
++                sh_comb, rt_comb = ffn._gather_routed_slices(
++                    local_shared,
++                    local_slice,
++                    num_tokens=num_tokens,
++                    combine_shared=True,
++                )
++                torch.testing.assert_close(sh_comb, expected_shared)
++                torch.testing.assert_close(rt_comb, all_routed_full)
++
++                sh_sep, rt_sep = ffn._gather_routed_slices(
++                    local_shared,
++                    local_slice,
++                    num_tokens=num_tokens,
++                    combine_shared=False,
++                )
++                torch.testing.assert_close(sh_sep, local_shared)
++                torch.testing.assert_close(rt_sep, all_routed_full)
++
++                ep_sh_comb, ep_rt_comb = ffn._reduce_allreduce_ep(
++                    local_shared,
++                    all_routed_partials[rank],
++                    combine_shared=True,
++                )
++                expected_ep_routed = all_routed_partials.sum(dim=0)
++                torch.testing.assert_close(ep_sh_comb, expected_shared)
++                torch.testing.assert_close(ep_rt_comb, expected_ep_routed)
++
++                ep_sh_sep, ep_rt_sep = ffn._reduce_allreduce_ep(
++                    local_shared,
++                    all_routed_partials[rank],
++                    combine_shared=False,
++                )
++                torch.testing.assert_close(ep_sh_sep, local_shared)
++                torch.testing.assert_close(ep_rt_sep, expected_ep_routed)
++
++            hidden = 16
++            dtype = torch.bfloat16
++            max_packed_tokens = 10
++            limit_bytes = (
++                2
++                * max_packed_tokens
++                * hidden
++                * torch.empty((), dtype=dtype).element_size()
++            )
++            verify_batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
++            norm_scale = torch.linspace(0.8, 1.2, hidden, dtype=torch.float32)
++            ffn.shared_expert_output_norm = SimpleNamespace(scale=norm_scale)
++
++            for allreduce_ep in (False, True):
++                ffn.allreduce_ep = allreduce_ep
++                for num_tokens in (6, 10, 11, 16):
++                    gen = torch.Generator().manual_seed(
++                        500 + 100 * int(allreduce_ep) + num_tokens
++                    )
++                    hidden_states = torch.randn(
++                        (num_tokens, hidden), generator=gen, dtype=dtype
++                    )
++                    # Quarter-step values keep 4-rank bf16 sums exact across ring chunks.
++                    all_shared = (
++                        torch.randint(
++                            -8, 9, (world_size, num_tokens, hidden), generator=gen
++                        ).to(dtype)
++                        * 0.25
++                    )
++                    all_routed_full = (
++                        torch.randint(-8, 9, (num_tokens, hidden), generator=gen).to(
++                            dtype
++                        )
++                        * 0.25
++                    )
++                    all_routed_partials = (
++                        torch.randint(
++                            -8, 9, (world_size, num_tokens, hidden), generator=gen
++                        ).to(dtype)
++                        * 0.25
++                    )
++                    local_shared = all_shared[rank]
++                    local_routed = (
++                        all_routed_partials[rank]
++                        if allreduce_ep
++                        else all_routed_full.tensor_split(world_size)[rank]
++                    )
++                    expected_shared = _cpu_rms_norm_rows(
++                        all_shared.sum(dim=0), norm_scale, ffn.rms_norm_eps
++                    )
++                    expected_routed = (
++                        all_routed_partials.sum(dim=0)
++                        if allreduce_ep
++                        else all_routed_full
++                    )
++                    expected = (expected_routed.float() + expected_shared.float()).to(
++                        dtype
++                    )
++
++                    ffn.shared_up_proj = lambda x: (x, None)
++
++                    def shared_down(
++                        _x: torch.Tensor,
++                        skip_all_reduce: bool = False,
++                        _local: torch.Tensor = local_shared,
++                    ):
++                        out = _local if skip_all_reduce else adapter.all_reduce(_local)
++                        return out, None
++
++                    ffn.shared_down_proj = shared_down
++                    ffn._routed_experts = lambda _x, _rt=local_routed: _rt
++
++                    adapter.ca_comm = SimpleNamespace(
++                        disabled=False, max_size=limit_bytes
++                    )
++                    adapter.ops.clear()
++                    pack_calls = 0
++                    actual = ffn.forward(hidden_states, verify_batch)
++                    actual_ops = list(adapter.ops)
++                    actual_pack_calls = pack_calls
++
++                    expect_packed = num_tokens <= max_packed_tokens
++                    if expect_packed:
++                        expected_ops = [("all_reduce", (2 * num_tokens, hidden))]
++                        assert actual_pack_calls == 1
++                    else:
++                        assert actual_pack_calls == 0
++                        if allreduce_ep:
++                            expected_ops = [
++                                ("all_reduce", (num_tokens, hidden)),
++                                ("all_reduce", (num_tokens, hidden)),
++                            ]
++                        else:
++                            q, rem = divmod(num_tokens, world_size)
++                            gather_rows = q + (1 if rem else 0)
++                            expected_ops = [
++                                ("all_reduce", (num_tokens, hidden)),
++                                ("all_gather", (gather_rows, hidden)),
++                            ]
++                    assert actual_ops == expected_ops
++
++                    gathered_ops = [None] * world_size
++                    dist.all_gather_object(
++                        gathered_ops, actual_ops, group=dist.group.WORLD
++                    )
++                    assert all(ops == actual_ops for ops in gathered_ops)
++
++                    adapter.ca_comm = SimpleNamespace(
++                        disabled=False, max_size=1 if expect_packed else 1 << 20
++                    )
++                    adapter.ops.clear()
++                    pack_calls = 0
++                    counterpart = ffn.forward(hidden_states, verify_batch)
++                    assert pack_calls == (0 if expect_packed else 1)
++                    assert torch.equal(actual, expected)
++                    assert torch.equal(actual, counterpart)
++
++                    all_rank_outputs = [
++                        torch.empty_like(actual) for _ in range(world_size)
++                    ]
++                    dist.all_gather(
++                        all_rank_outputs, actual.contiguous(), group=dist.group.WORLD
++                    )
++                    for peer_out in all_rank_outputs:
++                        assert torch.equal(actual, peer_out)
++    finally:
++        dist.destroy_process_group()
++
++
++def test_ergo_moe_rejects_flashinfer_mxfp4_in_init():
++    reset_context()
++    cfg = ErgoConfig(
++        hidden_size=64,
++        intermediate_size=128,
++        moe_intermediate_size=32,
++        shared_intermediate_size=32,
++        num_experts=8,
++        num_experts_per_tok=2,
++    )
++    with (
++        get_parallel().override(
++            moe_tp_size=1,
++            moe_ep_size=8,
++            moe_ep_rank=3,
++            attn_tp_size=8,
++            attn_tp_rank=3,
++        ),
++        patch.object(ergo_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend.NONE),
++        patch.object(
++            ergo_mod,
++            "get_moe_runner_backend",
++            return_value=MoeRunnerBackend.FLASHINFER_MXFP4,
++        ),
++    ):
++        with pytest.raises(ValueError, match="flashinfer_mxfp4.*layer_id=5, rank=3"):
++            ergo_mod.ErgoMoEFeedForward(cfg, lid=5, qcfg=None, prefix="model.layers.5")
++    reset_context()
++
++
++def test_breakable_graph_break_only_in_prefill_scope():
++    reset_context()
++    ffn = object.__new__(ergo_mod.ErgoMoEFeedForward)
++    calls = []
++
++    def fake_run(x: torch.Tensor) -> torch.Tensor:
++        calls.append(get_forward().is_extend_in_batch)
++        return x + 1.0
++
++    ffn._run_routed_experts = fake_run
++    x = torch.zeros((4, 8))
++
++    with (
++        patch.object(ergo_mod, "is_in_breakable_cuda_graph", return_value=True),
++        patch.object(
++            ergo_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend.DEEPEP_V2
++        ),
++    ):
++        # Decode / target-verify breakable graph stays outside prefill_graph_scope.
++        with get_forward().scoped(is_extend_in_batch=False):
++            out_decode = ffn._routed_experts(x)
++            assert calls == [False]
++            assert not get_forward().is_extend_in_batch
++        torch.testing.assert_close(out_decode, torch.ones_like(x))
++
++        # Prefill breakable graph enters prefill_graph_scope and forces extend flag.
++        with (
++            get_forward().scoped(is_extend_in_batch=False),
++            prefill_graph_scope(full_graph=False),
++        ):
++            out_prefill = ffn._routed_experts(x)
++            assert calls == [False, True]
++            assert not get_forward().is_extend_in_batch
++        torch.testing.assert_close(out_prefill, torch.ones_like(x))
++    reset_context()
++
++
++def test_eager_moe_short_circuits_before_prefill_scope_lookup():
++    reset_context()
++    ffn = object.__new__(ergo_mod.ErgoMoEFeedForward)
++    ffn._run_routed_experts = lambda x: x + 2.0
++    x = torch.zeros((4, 8))
++
++    def fail_scope_lookup():
++        raise AssertionError("is_in_prefill_graph_scope must not run on eager batches")
++
++    with (
++        patch.object(ergo_mod, "is_in_breakable_cuda_graph", return_value=False),
++        patch.object(
++            ergo_mod, "is_in_prefill_graph_scope", side_effect=fail_scope_lookup
++        ),
++    ):
++        out = ffn._routed_experts(x)
++    torch.testing.assert_close(out, torch.full_like(x, 2.0))
++    reset_context()
++
++
++def test_deep_gemm_no_combine_rows_reuses_src2dst_view():
++    rows = torch.arange(24, dtype=torch.bfloat16).reshape(6, 4)
++    topk_ids = torch.tensor([[0, -1], [-1, 2], [1, 0]], dtype=torch.int32)
++    topk_weights = torch.ones((3, 2), dtype=torch.float32)
++    runner_cfg = MoeRunnerConfig(
++        num_experts=8,
++        num_local_experts=4,
++        top_k=2,
++        no_combine=True,
++        no_combine_rows=True,
++    )
++    for src2dst in (
++        # Masked dispatch produces 1D int32 with -1 for remote routes.
++        torch.tensor([0, -1, -1, 4, 2, 1], dtype=torch.int32),
++        # Compact scatter produces 2D int32 with -1 for remote routes.
++        torch.tensor([[0, -1], [-1, 4], [2, 1]], dtype=torch.int32),
++    ):
++        running_state = {
++            "hidden_states_shape": (3, 4),
++            "hidden_states_dtype": torch.bfloat16,
++            "hidden_states_device": torch.device("cpu"),
++            "topk_ids": topk_ids,
++            "topk_weights": topk_weights,
++            "src2dst": src2dst,
++        }
++        out = post_permute_deep_gemm_to_standard(
++            DeepGemmRunnerOutput(hidden_states=rows),
++            quant_info=None,
++            runner_config=runner_cfg,
++            running_state=running_state,
++        )
++        assert out.route_index is not None
++        assert out.route_index.dtype == torch.int32
++        assert out.route_index.shape == topk_ids.shape
++        assert out.route_index.data_ptr() == src2dst.data_ptr()
++        torch.testing.assert_close(out.route_index, src2dst.view_as(topk_ids))
++
++
++def test_gather_routed_slices_skips_packed_allreduce_when_unsharded():
++    ffn = object.__new__(ergo_mod.ErgoMoEFeedForward)
++    ffn.attn_tp_size = 4
++    ffn.attn_tp_rank = 1
++
++    class _FakeGroup:
++        def __init__(self):
++            self.all_gather_calls = 0
++
++        def all_gather(self, x: torch.Tensor, dim: int = 0) -> torch.Tensor:
++            self.all_gather_calls += 1
++            return torch.cat([x] * 4, dim=dim)
++
++    group = _FakeGroup()
++    parallel = SimpleNamespace(attn_tp_group=group)
++
++    def fail_packed(*_args, **_kwargs):
++        raise AssertionError("packed all-reduce must not run when combine_shared=False")
++
++    ffn._allreduce_packed_shared_routed = fail_packed
++    with patch.object(ergo_mod, "get_parallel", return_value=parallel):
++        sh0 = torch.empty((0, 8))
++        rt0 = torch.empty((0, 8))
++        out_sh0, out_rt0 = ffn._gather_routed_slices(
++            sh0, rt0, num_tokens=0, combine_shared=False
++        )
++        assert out_sh0 is sh0 and out_rt0 is rt0
++        assert group.all_gather_calls == 0
++
++        for num_tokens, local_rows in ((8, 2), (10, 3)):
++            shared = torch.ones((num_tokens, 8))
++            routed_slice = torch.ones((local_rows, 8))
++            out_sh, out_rt = ffn._gather_routed_slices(
++                shared, routed_slice, num_tokens=num_tokens, combine_shared=False
++            )
++            assert out_sh is shared
++            assert out_rt.shape == (num_tokens, 8)
++        assert group.all_gather_calls == 2
++
++
++def test_should_combine_shared_respects_custom_allreduce_limit():
++    ffn = object.__new__(ergo_mod.ErgoMoEFeedForward)
++    ffn.shard_shared_expert = True
++    group = SimpleNamespace(ca_comm=None)
++    parallel = SimpleNamespace(attn_tp_group=group)
++    decode_fb = SimpleNamespace(forward_mode=ForwardMode.DECODE)
++    verify_fb = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
++    extend_fb = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
++
++    def hidden(num_tokens: int) -> torch.Tensor:
++        return torch.empty((num_tokens, 8192), dtype=torch.bfloat16, device="meta")
++
++    with patch.object(ergo_mod, "get_parallel", return_value=parallel):
++        assert ffn._should_combine_shared(hidden(256), decode_fb) is True
++        assert ffn._should_combine_shared(hidden(512), verify_fb) is True
++        assert ffn._should_combine_shared(hidden(513), verify_fb) is False
++        assert ffn._should_combine_shared(hidden(1024), verify_fb) is False
++        assert ffn._should_combine_shared(hidden(256), extend_fb) is False
++
++        group.ca_comm = SimpleNamespace(disabled=False, max_size=32 * 1024 * 1024)
++        assert ffn._should_combine_shared(hidden(1024), verify_fb) is True
++        assert ffn._should_combine_shared(hidden(1025), verify_fb) is False
++
++        group.ca_comm = SimpleNamespace(disabled=False, max_size=8 * 1024 * 1024)
++        assert ffn._should_combine_shared(hidden(256), verify_fb) is True
++        assert ffn._should_combine_shared(hidden(512), verify_fb) is False
++
++        group.ca_comm = SimpleNamespace(disabled=True, max_size=8 * 1024 * 1024)
++        assert ffn._should_combine_shared(hidden(512), verify_fb) is True
++        assert ffn._should_combine_shared(hidden(1024), verify_fb) is False
++
++        group.ca_comm = SimpleNamespace(disabled=False, max_size=0)
++        assert ffn._should_combine_shared(hidden(512), verify_fb) is True
++        assert ffn._should_combine_shared(hidden(1024), verify_fb) is False
++
++        ffn.shard_shared_expert = False
++        assert ffn._should_combine_shared(hidden(256), decode_fb) is False
++
++
++def test_ergo_collective_parity_4rank_gloo():
++    with tempfile.TemporaryDirectory(prefix="ergo_gloo_") as tmpdir:
++        rendezvous = os.path.join(tmpdir, "rendezvous")
++        mp.spawn(_gloo_worker, args=(4, rendezvous), nprocs=4, join=True)
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__]))
+diff --git a/test/registered/unit/server_args/test_server_args.py b/test/registered/unit/server_args/test_server_args.py
+index 55963f7b..23559df7 100644
+--- a/test/registered/unit/server_args/test_server_args.py
++++ b/test/registered/unit/server_args/test_server_args.py
+@@ -4042,11 +4042,11 @@ class TestDeepEPv2Args(CustomTestCase):
+         with self.assertRaisesRegex(ValueError, "instance connector"):
+             handle_a2a_moe(args)
+ 
+-    def test_direct_mode_rejected_across_nodes(self):
+-        # direct is NVLink-only; multi-node must ask for hybrid up front.
++    def test_direct_mode_warns_across_nodes(self):
+         args = self._args(moe_runner_backend="deep_gemm", nnodes=2)
+-        with self.assertRaisesRegex(ValueError, "--deepep-v2-mode hybrid"):
++        with self.assertLogs("sglang.srt.arg_groups.moe_hook", level="WARNING") as logs:
+             handle_a2a_moe(args)
++        self.assertTrue(any("one NVLink domain" in message for message in logs.output))
+         handle_a2a_moe(
+             self._args(
+                 moe_runner_backend="deep_gemm", nnodes=2, deepep_v2_mode="hybrid"
+@@ -4376,6 +4376,111 @@ class TestDeepEPv2Args(CustomTestCase):
+         with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(1):
+             validate_deepep_v2_dispatch_token_budget(args)
+ 
++    def test_breakable_prefill_graph_bucket_included_in_budget(self):
++        for prefill_cfg in (
++            PhaseConfig(backend=Backend.BREAKABLE, bs=[64, 2048], max_bs=2048),
++            PhaseConfig(backend=Backend.BREAKABLE, bs=None, max_bs=2048),
++        ):
++            with self.subTest(bs=prefill_cfg.bs):
++                args = self._args(
++                    tp_size=8,
++                    ep_size=8,
++                    attn_dp_size=1,
++                    chunked_prefill_size=1024,
++                    max_prefill_tokens=1024,
++                    max_running_requests=32,
++                )
++                args._model_config.hf_config.architectures = ["ErgoForCausalLM"]
++                args.cuda_graph_config = CudaGraphConfig(
++                    decode=PhaseConfig(backend=Backend.FULL, max_bs=32),
++                    prefill=prefill_cfg,
++                )
++                with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(
++                    128
++                ):
++                    with self.assertRaisesRegex(ValueError, "required=256"):
++                        validate_deepep_v2_dispatch_token_budget(args)
++                with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(
++                    256
++                ):
++                    validate_deepep_v2_dispatch_token_budget(args)
++
++        disabled_args = self._args(
++            tp_size=8,
++            ep_size=8,
++            attn_dp_size=1,
++            chunked_prefill_size=1024,
++            max_prefill_tokens=1024,
++            max_running_requests=32,
++        )
++        disabled_args._model_config.hf_config.architectures = ["ErgoForCausalLM"]
++        disabled_args.cuda_graph_config = CudaGraphConfig(
++            decode=PhaseConfig(backend=Backend.FULL, max_bs=32),
++            prefill=PhaseConfig(backend=Backend.DISABLED, bs=[64, 2048], max_bs=2048),
++        )
++        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128):
++            validate_deepep_v2_dispatch_token_budget(disabled_args)
++
++    def test_breakable_prefill_graph_filters_unreachable_buckets(self):
++        # 1 request slot * 1024 context_len discards 2048, leaving only 512 (64/rank).
++        args = self._args(
++            tp_size=8,
++            ep_size=8,
++            attn_dp_size=1,
++            chunked_prefill_size=1024,
++            max_prefill_tokens=1024,
++            max_running_requests=1,
++            context_length=1024,
++        )
++        args._model_config.hf_config.architectures = ["ErgoForCausalLM"]
++        args._model_config.context_len = 1024
++        args.cuda_graph_config = CudaGraphConfig(
++            decode=PhaseConfig(backend=Backend.FULL, max_bs=1),
++            prefill=PhaseConfig(backend=Backend.BREAKABLE, bs=[512, 2048], max_bs=2048),
++        )
++        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128):
++            validate_deepep_v2_dispatch_token_budget(args)
++
++        args_small_chunk = self._args(
++            tp_size=8,
++            ep_size=8,
++            attn_dp_size=1,
++            chunked_prefill_size=256,
++            max_prefill_tokens=256,
++            max_running_requests=1,
++            context_length=1024,
++        )
++        args_small_chunk._model_config.hf_config.architectures = ["ErgoForCausalLM"]
++        args_small_chunk._model_config.context_len = 1024
++        args_small_chunk.cuda_graph_config = CudaGraphConfig(
++            decode=PhaseConfig(backend=Backend.FULL, max_bs=1),
++            prefill=PhaseConfig(backend=Backend.BREAKABLE, bs=[512, 2048], max_bs=2048),
++        )
++        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(63):
++            with self.assertRaisesRegex(ValueError, "required=64"):
++                validate_deepep_v2_dispatch_token_budget(args_small_chunk)
++        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(64):
++            validate_deepep_v2_dispatch_token_budget(args_small_chunk)
++
++        args_two_slots = self._args(
++            tp_size=8,
++            ep_size=8,
++            attn_dp_size=1,
++            chunked_prefill_size=1024,
++            max_prefill_tokens=1024,
++            max_running_requests=2,
++            context_length=1024,
++        )
++        args_two_slots._model_config.hf_config.architectures = ["ErgoForCausalLM"]
++        args_two_slots._model_config.context_len = 1024
++        args_two_slots.cuda_graph_config = CudaGraphConfig(
++            decode=PhaseConfig(backend=Backend.FULL, max_bs=2),
++            prefill=PhaseConfig(backend=Backend.BREAKABLE, bs=[512, 2048], max_bs=2048),
++        )
++        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128):
++            with self.assertRaisesRegex(ValueError, "required=256"):
++                validate_deepep_v2_dispatch_token_budget(args_two_slots)
++
+ 
+ class TestHandleCrashDumpEnv(CustomTestCase):
+     _COREDUMP_ENV_KEYS = (
+diff --git a/test/registered/unit/test_model_overrides.py b/test/registered/unit/test_model_overrides.py
+index 7d45f0be..eea26599 100644
+--- a/test/registered/unit/test_model_overrides.py
++++ b/test/registered/unit/test_model_overrides.py
+@@ -4968,7 +4968,11 @@ class TestErgoServingBundle(CustomTestCase):
+                 patch(target, return_value=tok),
+             ):
+                 dkv = "fp8_e4m3" if ex else None
+-                kw = {"enable_strict_thinking": strict} if ex else {}
++                kw = (
++                    {"enable_strict_thinking": strict, "moe_a2a_backend": "none"}
++                    if ex
++                    else {}
++                )
+                 kw |= {"ep_size": 4, "speculative_algorithm": "DSPARK"}
+                 kw |= {"grammar_backend": gb, "speculative_draft_kv_cache_dtype": dkv}
+                 sa = ServerArgs(model_path="dummy", **kw)
+@@ -4977,9 +4981,55 @@ class TestErgoServingBundle(CustomTestCase):
+                 validate_declarations(sa, decls)
+                 sa._resolved_overrides.extend(decls)
+                 vals = ["ergo", "ergo", {"thinking": True}, gb or "xgrammar"]
+-                vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
++                vals += [expected_strict, "deep_gemm"]
++                vals += ["none" if ex else "deepep_v2", dkv or "bf16"]
+                 self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
+ 
++    def test_flashinfer_mxfp4_rejected(self):
++        from sglang.srt.configs.ergo import ErgoConfig
++        from sglang.srt.server_args import ServerArgs
++
++        routed_cfg = ErgoConfig(num_experts=8, num_hidden_layers=4, num_dense_blocks=1)
++        for kw in (
++            {
++                "ep_size": 8,
++                "moe_a2a_backend": "none",
++                "moe_runner_backend": "flashinfer_mxfp4",
++            },
++            {"ep_size": 1, "moe_runner_backend": "flashinfer_mxfp4"},
++        ):
++            with self.subTest(kind="routed", kw=kw):
++                sa = ServerArgs(model_path="dummy", skip_tokenizer_init=True, **kw)
++                sa.resolve_once()
++                with self.assertRaisesRegex(ValueError, "flashinfer_mxfp4"):
++                    collect_model_override_declarations(
++                        "ErgoForCausalLM", sa, routed_cfg
++                    )
++
++        for label, dense_cfg in (
++            ("num_experts=0", ErgoConfig(num_experts=0)),
++            (
++                "all_dense_blocks",
++                ErgoConfig(num_experts=8, num_hidden_layers=2, num_dense_blocks=2),
++            ),
++        ):
++            with self.subTest(kind=label):
++                sa = ServerArgs(
++                    model_path="dummy",
++                    skip_tokenizer_init=True,
++                    ep_size=1,
++                    moe_runner_backend="flashinfer_mxfp4",
++                )
++                sa.resolve_once()
++                decls = collect_model_override_declarations(
++                    "ErgoForCausalLM", sa, dense_cfg
++                )
++                validate_declarations(sa, decls)
++                sa._resolved_overrides.extend(decls)
++                self.assertEqual(
++                    resolution_result(sa, "moe_runner_backend"), "flashinfer_mxfp4"
++                )
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

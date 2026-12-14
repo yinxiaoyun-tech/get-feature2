@@ -1,0 +1,1560 @@
+diff --git a/python/sglang/kernels/jit/csrc/moe/megamoe_route_stage.cuh b/python/sglang/kernels/jit/csrc/moe/megamoe_route_stage.cuh
+new file mode 100644
+index 00000000..c3e023ae
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/moe/megamoe_route_stage.cuh
+@@ -0,0 +1,256 @@
++// MegaMoE decode front in one launch: the sigmoid + bias top-k of the router
++// logits and the NVFP4 staging of the hidden row, both written straight into
++// DeepGEMM's MegaMoE symmetric buffer (`x`, `x_sf`, `x_scales`, `topk_idx`,
++// `topk_weights`).
++//
++// It replaces `route_warp` + `mask_topk_ids` + `deep_gemm.mega_moe_pre_dispatch`
++// (nvfp4) with the same bytes:
++//   - an extra warp of each token's CTA runs `route_warp_token`, the routing body of
++//     `route_warp_kernel`, so ids, slot order and weights are bit-identical;
++//     padded rows keep their weights and get id -1, as `mask_topk_ids` leaves
++//     them;
++//   - every thread runs the pre-dispatch quantizer: 8 bf16 per thread, 16-wide
++//     groups (2 threads), UE4M3 group scales over a per-token fp32 outer scale.
++//     same expressions, IEEE division and reciprocal as the pre-dispatch build
++//     (checked byte for byte; this TU has no fast-math, which route_warp needs);
++//   - trailing CTAs fill topk rows [num_tokens, pad_rows) with (-1, 0).
++
++#pragma once
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/runtime.cuh>
++#include <sgl_kernel/utils.cuh>
++
++#include <sgl_kernel/distributed/ptx.cuh>
++
++#include <tvm/ffi/container/tensor.h>
++
++#include "route_warp.cuh"
++#include <cstdint>
++#include <cuda_fp16.h>
++#include <cuda_fp8.h>
++
++namespace sglang {
++
++namespace moe::megamoe_stage {
++
++struct StageParams {
++  const bf16_t* __restrict__ x;                // [T, H], row stride `x_stride`
++  uint32_t* __restrict__ buf_x;                // [P, H / 2] bytes: e2m1 pairs, low nibble = even column
++  uint8_t* __restrict__ buf_x_sf;              // [P, H / 16] UE4M3 group scales
++  float* __restrict__ buf_x_scales;            // [P] per-token outer scale
++  int64_t* __restrict__ buf_topk_idx;          // [P, K]
++  float* __restrict__ buf_topk_weights;        // [P, K]
++  const int32_t* __restrict__ num_non_padded;  // optional device scalar
++  int64_t x_stride;
++  uint32_t num_tokens;
++  uint32_t pad_rows;  // topk rows to fill with (-1, 0) past num_tokens
++};
++
++// E2M1 code of v, rounding at the midpoints with ties to the even code.
++SGL_DEVICE uint32_t e2m1_code(float v) {
++  const float ax = fminf(fabsf(v), 6.0f);
++  uint32_t code =
++      (ax > 0.25f) + (ax >= 0.75f) + (ax > 1.25f) + (ax >= 1.75f) + (ax > 2.5f) + (ax >= 3.5f) + (ax > 5.0f);
++  if (v < 0.0f && code != 0u) code |= 0x8u;
++  return code;
++}
++
++template <uint32_t kWidth>
++SGL_DEVICE float xor_max(float v) {
++#pragma unroll
++  for (uint32_t off = kWidth / 2; off > 0; off /= 2) {
++    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
++  }
++  return v;
++}
++
++// Quant threads: 8 bf16 (one 16 B load) each. One more warp routes beside them.
++// covered() in ops/moe/megamoe_route_stage.py bounds the hidden size with the same
++// three numbers (HIDDEN_PER_THREAD, ROUTE_THREADS, MAX_BLOCK_THREADS); its unit
++// test reads them from this file.
++inline constexpr uint32_t kHiddenPerThread = 8;
++inline constexpr uint32_t kRouteThreads = 32;
++inline constexpr uint32_t kMaxBlockThreads = 1024;
++template <uint32_t kHidden>
++inline constexpr uint32_t kQuantThreads = kHidden / kHiddenPerThread;
++template <uint32_t kHidden>
++inline constexpr uint32_t kBlockThreads = kQuantThreads<kHidden> + kRouteThreads;
++
++template <uint32_t E, uint32_t K, uint32_t kHidden, bool kUsePDL>
++__global__ __launch_bounds__(kBlockThreads<kHidden>) void megamoe_route_stage_kernel(
++    const __grid_constant__ route_warp::Params rp, const __grid_constant__ StageParams sp) {
++  using namespace device;
++  constexpr uint32_t kThreads = kQuantThreads<kHidden>;
++  constexpr uint32_t kNumWarps = kThreads / 32;  // quant warps
++  constexpr uint32_t kNumGroups = kHidden / 16;
++  constexpr uint32_t kPitch = route_warp::smem_pitch(E / 32);
++  static_assert(kHidden % 256 == 0 && kBlockThreads<kHidden> <= kMaxBlockThreads && K <= 32);
++  __shared__ float s_val[32 * kPitch];
++  __shared__ uint32_t s_key[32 * kPitch];
++  __shared__ float s_max[kNumWarps];
++
++  const uint32_t tid = threadIdx.x;
++  const uint32_t lane_id = tid % 32;
++  const uint32_t warp_id = tid / 32;
++
++  // Before any store too: the previous layer's MegaMoE kernel reads these buffer rows.
++  PDLWaitPrimary<kUsePDL>();
++  if (blockIdx.x >= sp.num_tokens) {
++    const uint64_t slot = static_cast<uint64_t>(sp.num_tokens) * K +
++                          static_cast<uint64_t>(blockIdx.x - sp.num_tokens) * kBlockThreads<kHidden> + tid;
++    if (slot < static_cast<uint64_t>(sp.pad_rows) * K) {
++      sp.buf_topk_idx[slot] = -1;
++      sp.buf_topk_weights[slot] = 0.0f;
++    }
++    return;
++  }
++  const uint32_t token = blockIdx.x;
++
++  if (warp_id == kNumWarps) {
++    // The routing warp: overlaps the quant warps, takes no part in their barrier.
++    const auto [expert, w] =
++        route_warp::route_warp_token<E, K, 1, 1, route_warp::Scoring::SIGMOID, fp32_t, fp32_t, true, false>(
++            rp, static_cast<const fp32_t*>(rp.bias), token, lane_id, s_val, s_key);
++    if (lane_id < K) {
++      const int32_t* num_non_padded = sp.num_non_padded;
++      const bool padded = num_non_padded != nullptr && token >= static_cast<uint32_t>(*assume_global(num_non_padded));
++      const uint64_t off = static_cast<uint64_t>(token) * K + lane_id;
++      sp.buf_topk_idx[off] = padded ? -1 : static_cast<int64_t>(expert);
++      sp.buf_topk_weights[off] = w;
++    }
++    return;
++  }
++
++  // ---- NVFP4: x ~= e2m1 * ue4m3(group scale) * pts, pts = row_absmax / (448 * 6) ----
++  // An explicit ld.global: after the PDL wait's memory clobber a load through a
++  // `__grid_constant__` pointer field is lowered to a generic LD.E, even from a local
++  // copy made before the wait. The inline PTX keeps the 128-bit LDG by construction.
++  uint4 in_bits;
++  device::ptx::ld_global_16B(in_bits, sp.x + static_cast<int64_t>(token) * sp.x_stride, tid);
++  const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&in_bits);
++  float vals[8];
++  float group_max = 0.0f;
++#pragma unroll
++  for (uint32_t i = 0; i < 4; ++i) {
++    const float2 f = __bfloat1622float2(pairs[i]);
++    vals[2 * i] = f.x;
++    vals[2 * i + 1] = f.y;
++    group_max = fmaxf(group_max, fmaxf(fabsf(f.x), fabsf(f.y)));
++  }
++  group_max = xor_max<2>(group_max);  // a 16-wide group is a thread pair
++
++  const float warp_max = xor_max<32>(group_max);
++  if (lane_id == 0) s_max[warp_id] = warp_max;
++  asm volatile("bar.sync 1, %0;" ::"r"(kThreads) : "memory");  // the quant warps only
++  const float row_max = fmaxf(xor_max<32>(lane_id < kNumWarps ? s_max[lane_id] : 0.0f), 1e-4f);
++
++  const float pts = row_max / (448.0f * 6.0f);
++  const __nv_fp8_storage_t sf = __nv_cvt_float_to_fp8(group_max / (6.0f * pts), __NV_SATFINITE, __NV_E4M3);
++  const __half_raw sf_half = __nv_cvt_fp8_to_halfraw(sf, __NV_E4M3);
++  const float sf_dec = __half2float(*reinterpret_cast<const __half*>(&sf_half));
++  const float inv_scale = sf_dec > 0.0f ? 1.0f / (sf_dec * pts) : 0.0f;
++
++  uint32_t packed = 0;
++#pragma unroll
++  for (uint32_t i = 0; i < 4; ++i) {
++    const uint32_t lo = e2m1_code(vals[2 * i] * inv_scale);
++    const uint32_t hi = e2m1_code(vals[2 * i + 1] * inv_scale);
++    packed |= (lo | (hi << 4)) << (8 * i);
++  }
++  sp.buf_x[static_cast<uint64_t>(token) * (kHidden / 8) + tid] = packed;
++  if (tid % 2 == 0) sp.buf_x_sf[static_cast<uint64_t>(token) * kNumGroups + tid / 2] = static_cast<uint8_t>(sf);
++  if (tid == 0) sp.buf_x_scales[token] = pts;
++}
++
++template <uint32_t E, uint32_t K, uint32_t kHidden, bool kUsePDL>
++struct RouteStageKernel {
++  static void
++  run(const tvm::ffi::TensorView logits,
++      const tvm::ffi::TensorView bias,
++      const tvm::ffi::TensorView x,
++      const tvm::ffi::TensorView buf_x,
++      const tvm::ffi::TensorView buf_x_sf,
++      const tvm::ffi::TensorView buf_x_scales,
++      const tvm::ffi::TensorView buf_topk_idx,
++      const tvm::ffi::TensorView buf_topk_weights,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> num_non_padded,
++      const int64_t pad_rows,
++      const double routed_scaling_factor,
++      const bool renormalize,
++      const bool apply_scale) {
++    using namespace host;
++    auto T_ = SymbolicSize{"num_tokens"};
++    auto P_ = SymbolicSize{"buffer_rows"};
++    auto device_sym = SymbolicDevice{};
++    device_sym.set_options<kDLCUDA>();
++    constexpr uint32_t kLaneBytes = route_warp::kVecSize<fp32_t, E / 32> * sizeof(fp32_t);
++    TensorMatcher({T_, E})
++        .with_strides({-1, 1})
++        .with_dtype<fp32_t>()
++        .with_device(device_sym)
++        .ensure_alignment(kLaneBytes)
++        .verify(logits);
++    TensorMatcher({E}).with_dtype<fp32_t>().with_device(device_sym).ensure_alignment(kLaneBytes).verify(bias);
++    TensorMatcher({T_, kHidden}).with_strides({-1, 1}).with_dtype<bf16_t>().with_device(device_sym).verify(x);
++    TensorMatcher({P_, kHidden / 2})
++        .with_strides({kHidden / 2, 1})
++        .with_dtype<uint8_t>()
++        .with_device(device_sym)
++        .verify(buf_x);
++    TensorMatcher({P_, kHidden / 16})
++        .with_strides({kHidden / 16, 1})
++        .with_dtype<uint8_t>()
++        .with_device(device_sym)
++        .verify(buf_x_sf);
++    TensorMatcher({P_}).with_dtype<fp32_t>().with_device(device_sym).verify(buf_x_scales);
++    TensorMatcher({P_, K}).with_strides({K, 1}).with_dtype<int64_t>().with_device(device_sym).verify(buf_topk_idx);
++    TensorMatcher({P_, K}).with_strides({K, 1}).with_dtype<fp32_t>().with_device(device_sym).verify(buf_topk_weights);
++    const auto num_tokens = static_cast<uint32_t>(T_.unwrap());
++    CHECK_HOST(num_tokens <= P_.unwrap() && pad_rows >= num_tokens && pad_rows <= P_.unwrap())
++        << "megamoe_route_stage: need num_tokens <= pad_rows <= buffer rows";
++    CHECK_HOST(x.stride(0) % 8 == 0 && reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0)
++        << "megamoe_route_stage: hidden rows must be 16 B aligned";
++
++    auto rp = route_warp::Params{};
++    rp.logits = logits.data_ptr();
++    rp.bias = bias.data_ptr();
++    rp.logits_stride = logits.stride(0);
++    rp.num_tokens = num_tokens;
++    rp.num_shared = 0;
++    rp.scale = static_cast<float>(routed_scaling_factor);
++    rp.shared_weight = 1.0f;
++    rp.renorm_eps = 0.0f;
++    rp.renormalize = renormalize;
++    rp.apply_scale = apply_scale;
++
++    auto sp = StageParams{};
++    sp.x = static_cast<const bf16_t*>(x.data_ptr());
++    sp.buf_x = static_cast<uint32_t*>(buf_x.data_ptr());
++    sp.buf_x_sf = static_cast<uint8_t*>(buf_x_sf.data_ptr());
++    sp.buf_x_scales = static_cast<float*>(buf_x_scales.data_ptr());
++    sp.buf_topk_idx = static_cast<int64_t*>(buf_topk_idx.data_ptr());
++    sp.buf_topk_weights = static_cast<float*>(buf_topk_weights.data_ptr());
++    if (num_non_padded.has_value()) {
++      const auto& n = num_non_padded.value();
++      CHECK_HOST(is_type<int32_t>(n.dtype()) && n.numel() == 1 && n.device().device_type == kDLCUDA);
++      sp.num_non_padded = static_cast<const int32_t*>(n.data_ptr());
++    }
++    sp.x_stride = x.stride(0);
++    sp.num_tokens = num_tokens;
++    sp.pad_rows = static_cast<uint32_t>(pad_rows);
++
++    constexpr uint32_t kThreads = kBlockThreads<kHidden>;
++    const uint32_t num_pad_ctas = div_ceil((static_cast<uint32_t>(pad_rows) - num_tokens) * K, kThreads);
++    const uint32_t num_blocks = num_tokens + num_pad_ctas;
++    if (num_blocks == 0) return;
++    LaunchKernel(num_blocks, kThreads, device_sym.unwrap())
++        .enable_pdl(kUsePDL)(megamoe_route_stage_kernel<E, K, kHidden, kUsePDL>, rp, sp);
++  }
++};
++
++}  // namespace moe::megamoe_stage
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/jit/csrc/moe/route_warp.cuh b/python/sglang/kernels/jit/csrc/moe/route_warp.cuh
+index f384a550..1458c7bc 100644
+--- a/python/sglang/kernels/jit/csrc/moe/route_warp.cuh
++++ b/python/sglang/kernels/jit/csrc/moe/route_warp.cuh
+@@ -114,6 +114,14 @@ inline constexpr uint32_t kVecSize = [] {
+   return v;
+ }();
+ 
++// One token's routing on one warp. Lane k < K + num_shared gets slot k: the
++// routed experts in ranking order, then the fused shared slots. `s_val` and
++// `s_key` are this warp's 32 * smem_pitch(E / 32) words of shared scratch.
++struct RouteSlot {
++  uint32_t expert;
++  float w;
++};
++
+ template <
+     uint32_t E,
+     uint32_t K,
+@@ -123,11 +131,9 @@ template <
+     typename T,
+     typename TB,
+     bool kBias,
+-    bool kUsePDL,
+-    bool kMuseSpark,
+-    bool kTokenBias,
+-    uint32_t kNumWarps>
+-__global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid_constant__ Params p) {
++    bool kMuseSpark>
++SGL_DEVICE RouteSlot route_warp_token(
++    const Params& p, const TB* bias, const uint32_t token, const uint32_t lane_id, float* s_val, uint32_t* s_key) {
+   using namespace device;
+   constexpr bool kSoftmax = kScoring == Scoring::SOFTMAX;
+   constexpr uint32_t L = E / 32;          // experts per lane
+@@ -137,48 +143,8 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
+   static_assert(E % 32 == 0 && L <= 16 && K >= 1 && K <= 32);
+   static_assert(!kMuseSpark || kScoring == Scoring::SIGMOID);
+   static_assert(kBias || kSoftmax);
+-  static_assert(!kTokenBias || (kBias && !kMuseSpark));
+-
+-  // Lane rows padded so 128-bit accesses stay conflict-free.
+   constexpr uint32_t kPitch = smem_pitch(L);
+-  __shared__ float s_val[kNumWarps][32 * kPitch];     // weights (sigmoid) or logits (softmax)
+-  __shared__ uint32_t s_key[kNumWarps][32 * kPitch];  // unsorted keys, for the id lookup
+-
+-  const uint32_t lane_id = threadIdx.x % 32;
+-  const uint32_t warp_id = threadIdx.x / 32;
+-  const uint32_t token = blockIdx.x * kNumWarps + warp_id;
+   const uint32_t base = lane_id * L;
+-  const uint32_t k_total = K + p.num_shared;
+-
+-  if (token >= p.num_tokens) return;
+-  auto bias = static_cast<const TB*>(p.bias);
+-  if constexpr (kTokenBias) {
+-    // Before the wait: input ids are written before the layer stack, never by a PDL predecessor.
+-    if (p.input_ids[token * p.input_ids_stride] == p.bias_alt_token_id) {
+-      bias = static_cast<const TB*>(p.bias_alt);
+-    }
+-  }
+-  PDLWaitPrimary<kUsePDL>();
+-
+-  const auto out_w = p.out_w + static_cast<int64_t>(token) * k_total;
+-  const auto out_i = p.out_i + static_cast<int64_t>(token) * k_total;
+-  bool padded = p.num_non_padded != nullptr && token >= static_cast<uint32_t>(*p.num_non_padded);
+-  if (p.dp_real_rows != nullptr) {
+-    const uint32_t rank = token / p.dp_rows_per_rank;
+-    const int64_t real = p.dp_real_rows_i64 ? static_cast<const int64_t*>(p.dp_real_rows)[rank]
+-                                            : static_cast<const int32_t*>(p.dp_real_rows)[rank];
+-    padded |= static_cast<int64_t>(token - rank * p.dp_rows_per_rank) >= real;
+-  }
+-  if (padded) {
+-    if (lane_id < k_total) {
+-      if constexpr (!kMuseSpark) out_w[lane_id] = 0.0f;
+-      out_i[lane_id] = -1;
+-      if (p.out_packed != nullptr) {
+-        p.out_packed[static_cast<int64_t>(token) * k_total + lane_id] = static_cast<int32_t>(0xffff0000u);
+-      }
+-    }
+-    return;
+-  }
+ 
+   // ---- load and score ----
+   const auto row =
+@@ -214,7 +180,7 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
+     // NaN ranks last (as DeepGEMM's mega-gate); + 0 turns -0 into +0.
+     biased[j] = (biased[j] == biased[j]) ? biased[j] + 0.0f : -1e30f;
+     key[j] = order_key(biased[j]);
+-    s_val[warp_id][lane_id * kPitch + j] = val[j];
++    s_val[lane_id * kPitch + j] = val[j];
+   }
+ 
+   // ---- group selection (noaux_tc): keep TG groups by the sum of their top two ----
+@@ -255,7 +221,7 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
+   // lane) and looks the expert id up after the loop.
+ #pragma unroll
+   for (uint32_t j = 0; j < L; ++j) {
+-    s_key[warp_id][lane_id * kPitch + j] = key[j];
++    s_key[lane_id * kPitch + j] = key[j];
+   }
+   merge_sort(key);
+   uint32_t my_key = 0, my_lane = 0, my_run = 0;
+@@ -286,7 +252,7 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
+     uint32_t hits = 0;
+ #pragma unroll
+     for (uint32_t j = 0; j < L; ++j) {
+-      hits |= (s_key[warp_id][my_lane * kPitch + j] == my_key ? 1u : 0u) << j;
++      hits |= (s_key[my_lane * kPitch + j] == my_key ? 1u : 0u) << j;
+     }
+     // Equal keys of one lane pop in id order.
+     for (uint32_t r = 0; r < my_run; ++r) {
+@@ -294,7 +260,7 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
+     }
+     const uint32_t j = __ffs(hits) - 1;
+     expert = my_lane * L + j;
+-    w = s_val[warp_id][my_lane * kPitch + j];
++    w = s_val[my_lane * kPitch + j];
+   }
+ 
+   // ---- weights ----
+@@ -329,6 +295,68 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
+     expert = E + (lane_id - K);
+     w = p.shared_weight;
+   }
++  return {expert, w};
++}
++
++template <
++    uint32_t E,
++    uint32_t K,
++    uint32_t G,
++    uint32_t TG,
++    Scoring kScoring,
++    typename T,
++    typename TB,
++    bool kBias,
++    bool kUsePDL,
++    bool kMuseSpark,
++    bool kTokenBias,
++    uint32_t kNumWarps>
++__global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid_constant__ Params p) {
++  using namespace device;
++  static_assert(!kTokenBias || (kBias && !kMuseSpark));
++
++  // Lane rows padded so 128-bit accesses stay conflict-free.
++  constexpr uint32_t kPitch = smem_pitch(E / 32);
++  __shared__ float s_val[kNumWarps][32 * kPitch];     // weights (sigmoid) or logits (softmax)
++  __shared__ uint32_t s_key[kNumWarps][32 * kPitch];  // unsorted keys, for the id lookup
++
++  const uint32_t lane_id = threadIdx.x % 32;
++  const uint32_t warp_id = threadIdx.x / 32;
++  const uint32_t token = blockIdx.x * kNumWarps + warp_id;
++  const uint32_t k_total = K + p.num_shared;
++
++  if (token >= p.num_tokens) return;
++  auto bias = static_cast<const TB*>(p.bias);
++  if constexpr (kTokenBias) {
++    // Before the wait: input ids are written before the layer stack, never by a PDL predecessor.
++    if (p.input_ids[token * p.input_ids_stride] == p.bias_alt_token_id) {
++      bias = static_cast<const TB*>(p.bias_alt);
++    }
++  }
++  PDLWaitPrimary<kUsePDL>();
++
++  const auto out_w = p.out_w + static_cast<int64_t>(token) * k_total;
++  const auto out_i = p.out_i + static_cast<int64_t>(token) * k_total;
++  bool padded = p.num_non_padded != nullptr && token >= static_cast<uint32_t>(*p.num_non_padded);
++  if (p.dp_real_rows != nullptr) {
++    const uint32_t rank = token / p.dp_rows_per_rank;
++    const int64_t real = p.dp_real_rows_i64 ? static_cast<const int64_t*>(p.dp_real_rows)[rank]
++                                            : static_cast<const int32_t*>(p.dp_real_rows)[rank];
++    padded |= static_cast<int64_t>(token - rank * p.dp_rows_per_rank) >= real;
++  }
++  if (padded) {
++    if (lane_id < k_total) {
++      if constexpr (!kMuseSpark) out_w[lane_id] = 0.0f;
++      out_i[lane_id] = -1;
++      if (p.out_packed != nullptr) {
++        p.out_packed[static_cast<int64_t>(token) * k_total + lane_id] = static_cast<int32_t>(0xffff0000u);
++      }
++    }
++    return;
++  }
++
++  const auto [expert, w] = route_warp_token<E, K, G, TG, kScoring, T, TB, kBias, kMuseSpark>(
++      p, bias, token, lane_id, s_val[warp_id], s_key[warp_id]);
+   if (lane_id < k_total) {
+     out_w[lane_id] = w;
+     out_i[lane_id] = static_cast<int32_t>(expert);
+diff --git a/python/sglang/kernels/ops/moe/__init__.py b/python/sglang/kernels/ops/moe/__init__.py
+index 9103c361..9d660802 100644
+--- a/python/sglang/kernels/ops/moe/__init__.py
++++ b/python/sglang/kernels/ops/moe/__init__.py
+@@ -336,6 +336,14 @@ register_kernel(
+         capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+     )
+ )
++register_kernel(
++    KernelSpec(
++        op="moe.megamoe_route_stage_nvfp4",
++        backend=KernelBackend.JIT,
++        target="sglang.kernels.ops.moe.megamoe_route_stage:route_and_stage_nvfp4",
++        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))}),
++    )
++)
+ register_kernel(
+     KernelSpec(
+         op="moe.silu_and_mul_masked_post_quant",
+diff --git a/python/sglang/kernels/ops/moe/megamoe_route_stage.py b/python/sglang/kernels/ops/moe/megamoe_route_stage.py
+new file mode 100644
+index 00000000..56bcaee9
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/megamoe_route_stage.py
+@@ -0,0 +1,121 @@
++"""MegaMoE decode front in one launch: sigmoid + bias top-k routing and NVFP4
++staging of the hidden rows, written straight into DeepGEMM's MegaMoE buffer.
++
++Replaces ``moe_route_warp`` + ``mask_topk_ids`` + ``deep_gemm.mega_moe_pre_dispatch``
++(``mma_type="nvfp4xnvfp4"``) with the same bytes in ``buf.x``, ``buf.x_sf``,
++``buf.x_scales``, ``buf.topk_idx`` and ``buf.topk_weights``: the routing is
++``route_warp``'s device code, the quantizer reproduces the pre-dispatch kernel's
++fast-math arithmetic. See ``moe/megamoe_route_stage.cuh``.
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING, Optional
++
++import torch
++
++from sglang.kernels.arch import current_arch
++from sglang.kernels.jit.utils import (
++    cache_once,
++    is_arch_support_pdl,
++    load_jit,
++    make_cpp_args,
++)
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++
++# The kernel's block: one quantization thread per 8 bf16 of the row (one 16 B
++# load) plus the routing warp, within CUDA's 1024-thread block limit. These are
++# kHiddenPerThread, kRouteThreads and kMaxBlockThreads in
++# moe/megamoe_route_stage.cuh (its static_assert); the unit test checks the two
++# stay equal.
++HIDDEN_PER_THREAD = 8
++ROUTE_THREADS = 32
++MAX_BLOCK_THREADS = 1024
++
++
++def block_threads(hidden: int) -> int:
++    """Threads per token CTA for a hidden size: the kernel's kBlockThreads."""
++    return hidden // HIDDEN_PER_THREAD + ROUTE_THREADS
++
++
++@cache_once
++def _jit_module(num_experts: int, top_k: int, hidden: int) -> Module:
++    args = make_cpp_args(num_experts, top_k, hidden, is_arch_support_pdl())
++    return load_jit(
++        "megamoe_route_stage",
++        *args,
++        cuda_files=["moe/megamoe_route_stage.cuh"],
++        cuda_wrappers=[
++            ("run", f"moe::megamoe_stage::RouteStageKernel<{args}>::run"),
++        ],
++    )
++
++
++def covered(
++    logits: torch.Tensor, bias: torch.Tensor, hidden_states: torch.Tensor, top_k: int
++) -> bool:
++    """[T, E] fp32 logits (E in route_warp's range), fp32 bias, [T, H] bf16 rows
++    with H a multiple of 256 whose block (H / 8 quantization threads plus the
++    routing warp) fits in 1024 threads, i.e. H <= 7936, on SM100."""
++    if not current_arch().is_sm_at_least(10):
++        return False
++    num_tokens, num_experts = logits.shape
++    hidden = hidden_states.shape[-1]
++    return (
++        logits.dtype == torch.float32
++        and logits.stride(1) == 1
++        and logits.data_ptr() % 16 == 0
++        and num_experts % 32 == 0
++        and 128 <= num_experts <= 512
++        and 0 < top_k <= 32
++        and bias.dtype == torch.float32
++        and bias.is_contiguous()
++        and bias.data_ptr() % 16 == 0
++        and hidden_states.dtype == torch.bfloat16
++        and hidden_states.shape[0] == num_tokens
++        and hidden_states.stride(1) == 1
++        and hidden_states.stride(0) % 8 == 0
++        and hidden_states.data_ptr() % 16 == 0
++        and hidden % 256 == 0
++        and block_threads(hidden) <= MAX_BLOCK_THREADS
++    )
++
++
++def route_and_stage_nvfp4(
++    logits: torch.Tensor,
++    bias: torch.Tensor,
++    hidden_states: torch.Tensor,
++    buf,
++    top_k: int,
++    *,
++    renormalize: bool,
++    routed_scaling_factor: float,
++    apply_routed_scaling_factor_on_output: bool,
++    num_token_non_padded: Optional[torch.Tensor] = None,
++    pad_rows: Optional[int] = None,
++) -> None:
++    """Route ``logits`` and stage ``hidden_states`` into ``buf`` (a DeepGEMM
++    nvfp4 MegaMoE ``SymmBuffer``). ``pad_rows`` (default: all of ``buf``'s
++    rows) is where the (-1, 0) top-k fill past the tokens stops, as the
++    pre-dispatch kernel's. Caller must have checked :func:`covered`."""
++    num_tokens, num_experts = logits.shape
++    hidden = hidden_states.shape[1]
++    rows = buf.topk_idx.shape[0]
++    _jit_module(num_experts, top_k, hidden).run(
++        logits,
++        bias,
++        hidden_states,
++        buf.x.view(torch.uint8).view(rows, hidden // 2),
++        buf.x_sf.view(torch.uint8).view(rows, hidden // 16),
++        buf.x_scales.view(rows),
++        buf.topk_idx,
++        buf.topk_weights,
++        num_token_non_padded,
++        rows if pad_rows is None else int(pad_rows),
++        float(routed_scaling_factor),
++        bool(renormalize),
++        bool(apply_routed_scaling_factor_on_output),
++    )
+diff --git a/python/sglang/srt/layers/moe/mega_moe.py b/python/sglang/srt/layers/moe/mega_moe.py
+index 89ff41e0..e74f1146 100644
+--- a/python/sglang/srt/layers/moe/mega_moe.py
++++ b/python/sglang/srt/layers/moe/mega_moe.py
+@@ -558,6 +558,38 @@ def _local_eplb_load_row(moe: DeepseekV2MoE) -> Optional[torch.Tensor]:
+     )
+ 
+ 
++def mega_moe_symm_buffer(
++    experts,
++    *,
++    hidden_size: int,
++    intermediate_size: int,
++    top_k: int,
++    activation: str = "swiglu",
++    num_shared_experts: int = 0,
++    num_max_tokens_per_rank: Optional[int] = None,
++    mma_type: Optional[str] = None,
++) -> SymmBuffer:
++    """The symmetric buffer `run_mega_routed_experts` uses for these experts.
++    Callers that already hold the token cap or the MMA type pass them in."""
++    from sglang.srt.runtime_context import get_parallel
++
++    if num_max_tokens_per_rank is None:
++        num_max_tokens_per_rank = (
++            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
++        )
++    return _get_mega_moe_symm_buffer(
++        get_parallel().moe_ep_group.device_group,
++        num_experts=experts.num_experts,
++        num_max_tokens_per_rank=num_max_tokens_per_rank,
++        num_topk=top_k,
++        hidden=hidden_size,
++        intermediate_hidden=intermediate_size,
++        num_shared_experts=num_shared_experts,
++        mma_type=mma_type or _mega_moe_mma_type(experts),
++        activation=activation,
++    )
++
++
+ def run_mega_routed_experts(
+     experts,
+     hidden_states: torch.Tensor,
+@@ -579,13 +611,14 @@ def run_mega_routed_experts(
+     eplb_load_row: Optional[torch.Tensor] = None,
+     min_reserved_num_sms: int = 0,
+     combine_epilogue=None,
++    inputs_staged: bool = False,
+ ) -> torch.Tensor:
+     # Rows are this rank's tokens; the returned rows are fully combined.
+     # min_reserved_num_sms: SMs to leave for kernels the caller overlaps on another stream.
++    # inputs_staged: the routing and the nvfp4 activations are already in `buf`
++    # (megamoe_route_stage), so the pre-dispatch is skipped.
+     import deep_gemm
+ 
+-    from sglang.srt.runtime_context import get_parallel
+-
+     num_max_tokens_per_rank = (
+         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+     )
+@@ -598,21 +631,23 @@ def run_mega_routed_experts(
+ 
+     mma_type = _mega_moe_mma_type(experts)
+     if buf is None:
+-        buf = _get_mega_moe_symm_buffer(
+-            get_parallel().moe_ep_group.device_group,
+-            num_experts=experts.num_experts,
+-            num_max_tokens_per_rank=num_max_tokens_per_rank,
+-            num_topk=top_k,
+-            hidden=hidden_size,
+-            intermediate_hidden=intermediate_size,
++        buf = mega_moe_symm_buffer(
++            experts,
++            hidden_size=hidden_size,
++            intermediate_size=intermediate_size,
++            top_k=top_k,
++            activation=activation,
+             num_shared_experts=num_shared_experts,
++            num_max_tokens_per_rank=num_max_tokens_per_rank,
+             mma_type=mma_type,
+-            activation=activation,
+         )
+ 
+     if routing_in_buffer:
+         assert num_tokens > 0 and _device_sm != 90 and mma_type == "fp8xfp4"
+         topk_ids_in = topk_weights_in = None
++    elif inputs_staged:
++        assert num_tokens > 0 and mma_type == "nvfp4xnvfp4"
++        topk_ids_in = topk_weights_in = None
+     elif num_tokens > 0:
+         topk_ids_in = topk_ids.to(torch.int32)
+         topk_weights_in = topk_weights.to(torch.float32)
+@@ -640,7 +675,7 @@ def run_mega_routed_experts(
+     # in-kernel; scaling here as well would apply it twice.
+     jit_pre_dispatch = mma_type in ("fp8xfp4", "fp8xfp8")
+     if routed_scaling_factor != 1.0:
+-        assert not routing_in_buffer
++        assert not routing_in_buffer and not inputs_staged
+         if not jit_pre_dispatch:
+             topk_weights_in = topk_weights_in * routed_scaling_factor
+ 
+@@ -649,19 +684,20 @@ def run_mega_routed_experts(
+     if mma_type == "nvfp4xnvfp4":
+         # Per-token outer scales go to buf.x_scales; the kernel folds them with
+         # the per-expert alphas in the L1 / L2 epilogues.
+-        deep_gemm.mega_moe_pre_dispatch(
+-            hidden_states,
+-            topk_ids_in,
+-            topk_weights_in,
+-            buf.x,
+-            buf.x_sf,
+-            buf.topk_idx,
+-            buf.topk_weights,
+-            num_tokens=num_tokens,
+-            group_size=16,
+-            mma_type=mma_type,
+-            buf_x_scales=buf.x_scales,
+-        )
++        if not inputs_staged:
++            deep_gemm.mega_moe_pre_dispatch(
++                hidden_states,
++                topk_ids_in,
++                topk_weights_in,
++                buf.x,
++                buf.x_sf,
++                buf.topk_idx,
++                buf.topk_weights,
++                num_tokens=num_tokens,
++                group_size=16,
++                mma_type=mma_type,
++                buf_x_scales=buf.x_scales,
++            )
+         mega_kwargs = {
+             "recipe": (1, 1, 16),
+             "use_x_scales": True,
+diff --git a/python/sglang/srt/models/minimax_m3.py b/python/sglang/srt/models/minimax_m3.py
+index 929b843d..c4a4b3c4 100644
+--- a/python/sglang/srt/models/minimax_m3.py
++++ b/python/sglang/srt/models/minimax_m3.py
+@@ -497,6 +497,14 @@ class MiniMaxM3MoE(nn.Module):
+             self.shared_experts = None
+ 
+         self.bf16_router_gemm = envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM.get()
++        # MegaMoE routes and stages its inputs in one launch wherever the layer
++        # allows it, else runs the top-k kernel, its padding mask and the
++        # pre-dispatch. None: allowed, pending the expert format, which is known
++        # once the weights are processed (the first MegaMoE forward resolves it).
++        # _route_and_stage_mega_moe checks the per-batch inputs.
++        self.mega_moe_fused_routing = (
++            None if self._mega_moe_fused_routing_supported() else False
++        )
+         self.gate = ReplicatedLinear(
+             config.hidden_size,
+             config.num_local_experts,
+@@ -573,6 +581,7 @@ class MiniMaxM3MoE(nn.Module):
+         next_attn_mxfp8_layout: Optional[str] = None,
+     ):
+         from sglang.srt.layers.moe.mega_moe import (
++            _mega_moe_mma_type,
+             is_mega_moe_experts_ready,
+             run_mega_routed_experts,
+         )
+@@ -599,11 +608,26 @@ class MiniMaxM3MoE(nn.Module):
+                 shared = self._forward_shared_experts(hidden_states)
+         else:
+             shared = self._forward_shared_experts(hidden_states) if num_tokens else None
++        trtllm_decode = (
++            self.trtllm_decode_with_mega_moe and forward_batch.forward_mode.is_decode()
++        )
+         topk_ids = topk_weights = None
++        staged_buf = None
+         if num_tokens:
++            router_logits = self._compute_router_logits(hidden_states)
++            fused_routing = self.mega_moe_fused_routing
++            if fused_routing is None:
++                fused_routing = self.mega_moe_fused_routing = (
++                    _mega_moe_mma_type(self.experts) == "nvfp4xnvfp4"
++                )
++            if fused_routing and not trtllm_decode:
++                staged_buf = self._route_and_stage_mega_moe(
++                    hidden_states, router_logits, forward_batch
++                )
++        if num_tokens and staged_buf is None:
+             output = self.topk(
+                 hidden_states,
+-                self._compute_router_logits(hidden_states),
++                router_logits,
+                 num_token_non_padded=forward_batch.num_token_non_padded,
+                 expert_location_dispatch_info=(
+                     ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
+@@ -612,7 +636,7 @@ class MiniMaxM3MoE(nn.Module):
+                 ),
+             )
+             topk_ids, topk_weights = output.topk_ids, output.topk_weights
+-        if self.trtllm_decode_with_mega_moe and forward_batch.forward_mode.is_decode():
++        if trtllm_decode:
+             if not num_tokens:
+                 return hidden_states, None
+             output = self._forward_trtllm_decode(hidden_states, topk_ids, topk_weights)
+@@ -652,6 +676,8 @@ class MiniMaxM3MoE(nn.Module):
+                 _SHARED_OVERLAP_RESERVED_SMS if reserve_shared_sms else 0
+             ),
+             combine_epilogue=combine_epilogue,
++            buf=staged_buf,
++            inputs_staged=staged_buf is not None,
+         )
+         if combine_epilogue is not None:
+             if y_sf is not None:
+@@ -734,6 +760,109 @@ class MiniMaxM3MoE(nn.Module):
+             torch.cuda.current_stream().wait_stream(self.alt_stream)
+         return output + shared if shared is not None else output
+ 
++    _fused_routing_logged = False
++
++    def _mega_moe_fused_routing_supported(self) -> bool:
++        """Whether this layer can route and stage its MegaMoE inputs in one
++        launch, from what is fixed once it is built: SM10x (where the nvfp4
++        MegaMoE kernels run), a sigmoid + bias top-k the routing warp covers, and
++        no EPLB, expert dispatch, routed-experts capture or routing simulation."""
++        from sglang.srt.layers.moe.topk import routing_simulation_enabled
++
++        config = self.topk.topk_config
++        exec_config = get_exec()
++        return not (
++            not get_moe_a2a_backend().is_megamoe()
++            or not get_platform().is_sm100
++            or self.e_score_correction_bias is None
++            or config.scoring_func != "sigmoid"
++            or not config.renormalize
++            or config.use_grouped_topk
++            or config.num_shared_topk_slots
++            or config.custom_routing_function is not None
++            or config.torch_native
++            or getattr(self.topk, "enable_waterfill", False)
++            or exec_config.moe.enable_eplb
++            or (
++                exec_config.moe.ep_dispatch_algorithm is not None
++                and not self.topk.is_draft
++            )
++            or (
++                config.allow_routed_experts_capture
++                and exec_config.features.enable_return_routed_experts
++            )
++            or routing_simulation_enabled()
++        )
++
++    def _route_and_stage_mega_moe(
++        self,
++        hidden_states: torch.Tensor,
++        router_logits: torch.Tensor,
++        forward_batch: ForwardBatch,
++    ):
++        """Select the top-k and stage the nvfp4 MegaMoE inputs in one launch,
++        with the bytes of the top-k kernel, its padding mask and the
++        pre-dispatch. Returns the staged symmetric buffer, or None, with nothing
++        launched, where the batch's inputs are not covered.
++
++        Only called when self.mega_moe_fused_routing holds. A forced fused-op
++        backend (SGLANG_FORCE_FUSED_OP_BACKEND, e.g. torch for a numerical
++        bisect) keeps self.topk: TopK only marks itself torch-native once its
++        forward_native has run, so the load-time check cannot see it."""
++        from sglang.kernels.fused_op import get_fused_op_backend
++        from sglang.kernels.ops.moe import megamoe_route_stage
++        from sglang.srt.layers.moe.mega_moe import mega_moe_symm_buffer
++        from sglang.srt.layers.moe.topk import resolve_routing_inputs
++
++        if get_fused_op_backend() is not None:
++            return None
++        config = self.topk.topk_config
++        num_token_non_padded, dispatch_info = resolve_routing_inputs(
++            layer_id=self.layer_id,
++            is_draft=self.topk.is_draft,
++            num_token_non_padded=forward_batch.num_token_non_padded,
++        )
++        bias = self.e_score_correction_bias.data
++        if dispatch_info is not None or not megamoe_route_stage.covered(
++            router_logits, bias, hidden_states, config.top_k
++        ):
++            return None
++        buf = mega_moe_symm_buffer(
++            self.experts,
++            hidden_size=self.config.hidden_size,
++            intermediate_size=self.config.intermediate_size,
++            top_k=self.config.num_experts_per_tok,
++            activation=self.experts._minimax_activation,
++            mma_type="nvfp4xnvfp4",
++        )
++        megamoe_route_stage.route_and_stage_nvfp4(
++            router_logits,
++            bias,
++            hidden_states,
++            buf,
++            config.top_k,
++            renormalize=config.renormalize,
++            routed_scaling_factor=(
++                1.0
++                if config.routed_scaling_factor is None
++                else config.routed_scaling_factor
++            ),
++            apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
++            num_token_non_padded=num_token_non_padded,
++        )
++        get_global_expert_distribution_recorder().on_select_experts(
++            topk_ids=buf.topk_idx[: hidden_states.shape[0]]
++        )
++        if not MiniMaxM3MoE._fused_routing_logged:
++            MiniMaxM3MoE._fused_routing_logged = True
++            logger.info(
++                "MiniMax-M3 MegaMoE routes and stages its inputs in one launch "
++                "(first: layer %s, %d rows)",
++                self.layer_id,
++                hidden_states.shape[0],
++            )
++        return buf
++
+     def _forward_trtllm_decode(
+         self,
+         hidden_states: torch.Tensor,
+diff --git a/test/registered/kernels/ops/moe/test_megamoe_route_stage.py b/test/registered/kernels/ops/moe/test_megamoe_route_stage.py
+new file mode 100644
+index 00000000..8b6313b4
+--- /dev/null
++++ b/test/registered/kernels/ops/moe/test_megamoe_route_stage.py
+@@ -0,0 +1,189 @@
++"""megamoe_route_stage against the chain it replaces: moe_fused_gate (sigmoid,
++route_warp), the padded-row id mask, deep_gemm.mega_moe_pre_dispatch (nvfp4).
++Every byte of the staged buffer must match."""
++
++import unittest
++from types import SimpleNamespace
++
++import torch
++
++from sglang.kernels.ops.moe import megamoe_route_stage
++from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
++
++HIDDEN, NUM_EXPERTS, TOP_K, RSF = 6144, 128, 4, 2.0
++ROWS = 256  # buffer rows (num_max_tokens_per_rank)
++
++
++def _buffer(device):
++    return SimpleNamespace(
++        x=torch.full((ROWS, HIDDEN // 2), 0x5A, dtype=torch.uint8, device=device),
++        x_sf=torch.full(
++            (ROWS, HIDDEN // 64), 0x3C3C3C3C, dtype=torch.int32, device=device
++        ),
++        x_scales=torch.full((ROWS,), 7.0, device=device),
++        topk_idx=torch.full((ROWS, TOP_K), 77, dtype=torch.int64, device=device),
++        topk_weights=torch.full((ROWS, TOP_K), 3.0, device=device),
++    )
++
++
++def _inputs(num_tokens, seed, device):
++    gen = torch.Generator(device=device).manual_seed(seed)
++    scale = torch.logspace(-3, 2, num_tokens, device=device)[:, None]
++    hidden = (
++        torch.randn(num_tokens, HIDDEN, device=device, generator=gen) * scale
++    ).bfloat16()
++    logits = torch.randn(num_tokens, NUM_EXPERTS, device=device, generator=gen) * 2
++    if num_tokens >= 8:
++        hidden[1] = 0  # all-zero row: clamped outer scale
++        hidden[2, :16] = 1e-38  # subnormal group
++        hidden[3, 100] = 3.0e38  # one huge value
++        logits[4] = (
++            torch.randint(-3, 4, (NUM_EXPERTS,), device=device, generator=gen) * 0.5
++        )  # ties
++        logits[5, :7] = float("nan")
++        logits[6, ::3] = -float("inf")
++    bias = torch.randn(NUM_EXPERTS, device=device, generator=gen) * 0.05
++    bias[1:4] = bias[0]  # tied biases
++    return logits, bias, hidden
++
++
++def _stock(logits, bias, hidden, non_padded, buf):
++    import deep_gemm
++
++    weights, ids = moe_fused_gate(
++        logits,
++        bias,
++        TOP_K,
++        scoring_func="sigmoid",
++        renormalize=True,
++        routed_scaling_factor=RSF,
++        apply_routed_scaling_factor_on_output=True,
++    )
++    if non_padded is not None:
++        rows = torch.arange(ids.shape[0], device=ids.device)[:, None]
++        ids = torch.where(rows < non_padded, ids, -1)
++    deep_gemm.mega_moe_pre_dispatch(
++        hidden,
++        ids,
++        weights,
++        buf.x,
++        buf.x_sf,
++        buf.topk_idx,
++        buf.topk_weights,
++        num_tokens=hidden.shape[0],
++        group_size=16,
++        mma_type="nvfp4xnvfp4",
++        buf_x_scales=buf.x_scales,
++    )
++
++
++def _fused(logits, bias, hidden, non_padded, buf):
++    megamoe_route_stage.route_and_stage_nvfp4(
++        logits,
++        bias,
++        hidden,
++        buf,
++        TOP_K,
++        renormalize=True,
++        routed_scaling_factor=RSF,
++        apply_routed_scaling_factor_on_output=True,
++        num_token_non_padded=non_padded,
++    )
++
++
++class TestMegaMoERouteStage(CustomTestCase):
++    @classmethod
++    def setUpClass(cls):
++        super().setUpClass()
++        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
++            raise unittest.SkipTest("NVFP4 MegaMoE staging needs SM10x")
++        try:
++            import deep_gemm  # noqa: F401
++        except ImportError:
++            raise unittest.SkipTest("needs deep_gemm for the reference pre-dispatch")
++
++    def _assert_same_bytes(self, got, ref, num_tokens):
++        n = num_tokens
++        torch.testing.assert_close(got.topk_idx, ref.topk_idx, rtol=0, atol=0)
++        self.assertTrue(
++            torch.equal(
++                got.topk_weights.view(torch.int32), ref.topk_weights.view(torch.int32)
++            )
++        )
++        self.assertTrue(
++            torch.equal(
++                got.x_scales[:n].view(torch.int32), ref.x_scales[:n].view(torch.int32)
++            )
++        )
++        self.assertTrue(torch.equal(got.x_sf[:n], ref.x_sf[:n]), "group scales")
++        self.assertTrue(torch.equal(got.x[:n], ref.x[:n]), "e2m1 payload")
++
++    def test_matches_stock_chain(self):
++        device = torch.device("cuda")
++        for num_tokens in (1, 7, 48, 64, 80, 160, ROWS):
++            for pad in (None, max(num_tokens - 3, 0)):
++                with self.subTest(num_tokens=num_tokens, pad=pad):
++                    logits, bias, hidden = _inputs(num_tokens, num_tokens, device)
++                    self.assertTrue(
++                        megamoe_route_stage.covered(logits, bias, hidden, TOP_K)
++                    )
++                    non_padded = (
++                        None
++                        if pad is None
++                        else torch.tensor([pad], dtype=torch.int32, device=device)
++                    )
++                    ref, got = _buffer(device), _buffer(device)
++                    _stock(logits, bias, hidden, non_padded, ref)
++                    _fused(logits, bias, hidden, non_padded, got)
++                    torch.cuda.synchronize()
++                    self._assert_same_bytes(got, ref, num_tokens)
++
++    def test_routing_against_fp64(self):
++        # The stock router is itself the reference above; this pins the semantics.
++        device = torch.device("cuda")
++        logits, bias, hidden = _inputs(64, 1, device)
++        logits = logits.nan_to_num(nan=0.0, neginf=-30.0)
++        buf = _buffer(device)
++        _fused(logits, bias, hidden, None, buf)
++        scores = logits.double().sigmoid()
++        ids = (scores + bias.double()).topk(TOP_K, dim=-1).indices
++        weights = scores.gather(1, ids)
++        weights = weights / weights.sum(-1, keepdim=True) * RSF
++        got_ids, order = buf.topk_idx[:64].sort(dim=-1)
++        ref_ids, ref_order = ids.sort(dim=-1)
++        torch.testing.assert_close(got_ids, ref_ids)
++        torch.testing.assert_close(
++            buf.topk_weights[:64].gather(1, order).double(),
++            weights.gather(1, ref_order),
++            rtol=1e-5,
++            atol=1e-6,
++        )
++
++    def test_cuda_graph_replay(self):
++        device = torch.device("cuda")
++        num_tokens = 48
++        logits, bias, hidden = _inputs(num_tokens, 3, device)
++        non_padded = torch.tensor([num_tokens], dtype=torch.int32, device=device)
++        got = _buffer(device)
++        _fused(logits, bias, hidden, non_padded, got)  # JIT outside capture
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            _fused(logits, bias, hidden, non_padded, got)
++        for seed, bound in ((5, 48), (6, 40), (7, 1)):
++            new_logits, _, new_hidden = _inputs(num_tokens, seed, device)
++            logits.copy_(new_logits)
++            hidden.copy_(new_hidden)
++            non_padded.fill_(bound)
++            graph.replay()
++            ref = _buffer(device)
++            _stock(logits, bias, hidden, non_padded, ref)
++            torch.cuda.synchronize()
++            self._assert_same_bytes(got, ref, num_tokens)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/models/test_minimax_m3_megamoe_fused_routing.py b/test/registered/unit/models/test_minimax_m3_megamoe_fused_routing.py
+new file mode 100644
+index 00000000..c61a9bf5
+--- /dev/null
++++ b/test/registered/unit/models/test_minimax_m3_megamoe_fused_routing.py
+@@ -0,0 +1,445 @@
++"""Unit tests for when MiniMax-M3 MegaMoE routes and stages its inputs in one
++launch -- no server, no model loading, no kernel."""
++
++from sglang.test.ci.ci_register import register_cpu_ci
++
++register_cpu_ci(est_time=5, suite="base-a-test-cpu")
++
++import re
++import unittest
++from pathlib import Path
++from types import SimpleNamespace
++from unittest import mock
++
++import torch
++
++from sglang.kernels.ops.moe import megamoe_route_stage
++from sglang.kernels.spec import KernelBackend
++from sglang.srt.environ import envs
++from sglang.srt.layers.moe import mega_moe
++from sglang.srt.models import minimax_m3
++from sglang.srt.models.minimax_m3 import MiniMaxM3MoE
++from sglang.test.test_utils import CustomTestCase
++
++ROWS, EXPERTS, HIDDEN, TOP_K = 4, 128, 512, 4
++
++
++def _exec(**moe_overrides):
++    moe = dict(enable_eplb=False, ep_dispatch_algorithm=None)
++    moe.update(moe_overrides)
++    return SimpleNamespace(
++        moe=SimpleNamespace(**moe),
++        features=SimpleNamespace(enable_return_routed_experts=False),
++    )
++
++
++def _moe(**topk_overrides):
++    topk_config = SimpleNamespace(
++        top_k=TOP_K,
++        scoring_func="sigmoid",
++        renormalize=True,
++        use_grouped_topk=False,
++        num_shared_topk_slots=0,
++        custom_routing_function=None,
++        torch_native=False,
++        allow_routed_experts_capture=True,
++        routed_scaling_factor=None,
++        apply_routed_scaling_factor_on_output=True,
++    )
++    for key, value in topk_overrides.items():
++        setattr(topk_config, key, value)
++    return SimpleNamespace(
++        layer_id=3,
++        e_score_correction_bias=SimpleNamespace(data=torch.zeros(EXPERTS)),
++        experts=SimpleNamespace(
++            _mega_moe_nvfp4=True,
++            _mega_moe_w4a4=False,
++            _minimax_activation="swigluoai",
++        ),
++        topk=SimpleNamespace(topk_config=topk_config, is_draft=False),
++        config=SimpleNamespace(
++            hidden_size=HIDDEN, intermediate_size=2 * HIDDEN, num_experts_per_tok=TOP_K
++        ),
++    )
++
++
++class _StructurePatches:
++    """SM100, the MegaMoE a2a backend and default server args: a layer the
++    fused path supports unless a test changes one of them."""
++
++    def _patch_structure(self):
++        self.exec = _exec()
++        self.platform = SimpleNamespace(is_sm100=True)
++        self.a2a = SimpleNamespace(is_megamoe=lambda: True)
++        patches = [
++            mock.patch.object(minimax_m3, "get_exec", side_effect=lambda: self.exec),
++            mock.patch.object(
++                minimax_m3, "get_platform", side_effect=lambda: self.platform
++            ),
++            mock.patch.object(
++                minimax_m3, "get_moe_a2a_backend", side_effect=lambda: self.a2a
++            ),
++        ]
++        for patch in patches:
++            patch.start()
++            self.addCleanup(patch.stop)
++
++    def _supported(self, moe):
++        # What __init__ stores (None: supported, pending the expert format).
++        return MiniMaxM3MoE._mega_moe_fused_routing_supported(moe)
++
++
++class TestMegaMoEFusedRoutingGate(_StructurePatches, CustomTestCase):
++    """The load-time gate: on for a supported layer, off for each condition
++    the fused kernel does not cover."""
++
++    def setUp(self):
++        self._patch_structure()
++
++    def test_on_when_supported(self):
++        self.assertTrue(self._supported(_moe()))
++
++    def test_off_without_the_hardware_or_megamoe(self):
++        self.platform = SimpleNamespace(is_sm100=False)
++        self.assertFalse(self._supported(_moe()))
++        self.platform = SimpleNamespace(is_sm100=True)
++        self.a2a = SimpleNamespace(is_megamoe=lambda: False)
++        self.assertFalse(self._supported(_moe()))
++
++    def test_off_for_routing_the_kernel_does_not_cover(self):
++        for overrides in (
++            dict(scoring_func="softmax"),
++            dict(renormalize=False),
++            dict(use_grouped_topk=True),
++            dict(num_shared_topk_slots=1),
++            dict(custom_routing_function=lambda *a: None),
++            dict(torch_native=True),
++        ):
++            with self.subTest(**{k: str(v) for k, v in overrides.items()}):
++                self.assertFalse(self._supported(_moe(**overrides)))
++        moe = _moe()
++        moe.e_score_correction_bias = None
++        self.assertFalse(self._supported(moe))
++        moe = _moe()
++        moe.topk.enable_waterfill = True
++        self.assertFalse(self._supported(moe))
++
++    def test_off_with_eplb_or_expert_dispatch(self):
++        self.exec = _exec(enable_eplb=True)
++        self.assertFalse(self._supported(_moe()))
++        self.exec = _exec(ep_dispatch_algorithm="static")
++        self.assertFalse(self._supported(_moe()))
++        # A draft layer never dispatches through the expert placement.
++        moe = _moe()
++        moe.topk.is_draft = True
++        self.assertTrue(self._supported(moe))
++
++    def test_off_with_routed_experts_capture(self):
++        self.exec.features.enable_return_routed_experts = True
++        self.assertFalse(self._supported(_moe()))
++        # A layer that never captures is not held back by the server setting.
++        self.assertTrue(self._supported(_moe(allow_routed_experts_capture=False)))
++
++    def test_off_with_routing_simulation(self):
++        with envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.override(True):
++            self.assertFalse(self._supported(_moe()))
++        with envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.override(True):
++            self.assertFalse(self._supported(_moe()))
++
++
++class TestRouteAndStage(CustomTestCase):
++    """The per-batch step of a supported layer."""
++
++    def setUp(self):
++        self.hidden = torch.zeros(ROWS, HIDDEN, dtype=torch.bfloat16)
++        self.logits = torch.zeros(ROWS, EXPERTS)
++        self.batch = SimpleNamespace(num_token_non_padded=None)
++        self.buf = SimpleNamespace(topk_idx=torch.zeros(16, TOP_K, dtype=torch.int32))
++        self.recorder = mock.Mock()
++        self.stage = mock.Mock()
++        patches = [
++            mock.patch.object(
++                minimax_m3,
++                "get_global_expert_distribution_recorder",
++                return_value=self.recorder,
++            ),
++            mock.patch.object(mega_moe, "mega_moe_symm_buffer", return_value=self.buf),
++            mock.patch.object(megamoe_route_stage, "covered", return_value=True),
++            mock.patch.object(megamoe_route_stage, "route_and_stage_nvfp4", self.stage),
++            mock.patch(
++                "sglang.srt.layers.moe.topk.resolve_routing_inputs",
++                return_value=(None, None),
++            ),
++        ]
++        for patch in patches:
++            patch.start()
++            self.addCleanup(patch.stop)
++
++    def _run(self, moe):
++        return MiniMaxM3MoE._route_and_stage_mega_moe(
++            moe, self.hidden, self.logits, self.batch
++        )
++
++    def test_stages_and_records_the_selection(self):
++        self.assertIs(self._run(_moe()), self.buf)
++        self.stage.assert_called_once()
++        args, kwargs = self.stage.call_args
++        self.assertIs(args[0], self.logits)
++        self.assertIs(args[2], self.hidden)
++        self.assertIs(args[3], self.buf)
++        self.assertEqual(args[4], TOP_K)
++        self.assertEqual(kwargs["routed_scaling_factor"], 1.0)
++        self.assertTrue(kwargs["renormalize"])
++        self.assertTrue(kwargs["apply_routed_scaling_factor_on_output"])
++        self.assertEqual(
++            mega_moe.mega_moe_symm_buffer.call_args.kwargs["mma_type"], "nvfp4xnvfp4"
++        )
++        # The recorder sees the ids the kernel stored for this rank's rows.
++        recorded = self.recorder.on_select_experts.call_args.kwargs["topk_ids"]
++        self.assertEqual(tuple(recorded.shape), (ROWS, TOP_K))
++
++    def test_forced_fused_op_backend_keeps_the_router(self):
++        for backend in (KernelBackend.TORCH, KernelBackend.TRITON):
++            with (
++                self.subTest(backend=backend.value),
++                mock.patch(
++                    "sglang.kernels.fused_op.get_fused_op_backend", return_value=backend
++                ),
++            ):
++                self.assertIsNone(self._run(_moe()))
++        self.stage.assert_not_called()
++        with mock.patch(
++            "sglang.kernels.fused_op.get_fused_op_backend", return_value=None
++        ):
++            self.assertIs(self._run(_moe()), self.buf)
++
++    def test_expert_placement_and_uncovered_inputs(self):
++        with mock.patch(
++            "sglang.srt.layers.moe.topk.resolve_routing_inputs",
++            return_value=(None, object()),
++        ):
++            self.assertIsNone(self._run(_moe()))
++        with mock.patch.object(megamoe_route_stage, "covered", return_value=False):
++            self.assertIsNone(self._run(_moe()))
++        self.stage.assert_not_called()
++
++
++class TestForwardMegaMoEStaging(CustomTestCase):
++    """forward_mega_moe resolves the expert format once, hands the staged
++    buffer to the runner, and keeps the stock chain everywhere else."""
++
++    def setUp(self):
++        self.hidden = torch.zeros(ROWS, HIDDEN, dtype=torch.bfloat16)
++        self.batch = self._batch(decode=True)
++        self.runner = mock.Mock(return_value=torch.ones(ROWS, HIDDEN))
++        patches = [
++            mock.patch.object(mega_moe, "is_mega_moe_experts_ready", return_value=True),
++            mock.patch.object(mega_moe, "run_mega_routed_experts", self.runner),
++            mock.patch.object(minimax_m3, "get_is_capture_mode", return_value=False),
++            mock.patch.object(minimax_m3, "get_exec", return_value=_exec()),
++        ]
++        for patch in patches:
++            patch.start()
++            self.addCleanup(patch.stop)
++
++    @staticmethod
++    def _batch(decode):
++        return SimpleNamespace(
++            num_token_non_padded=None,
++            forward_mode=SimpleNamespace(is_decode=lambda: decode),
++        )
++
++    def _moe(self, fused_routing, staged, *, trtllm_decode=False):
++        moe = _moe()
++        moe.mega_moe_fused_routing = fused_routing
++        moe.alt_stream = None
++        moe.shared_experts = None
++        moe.trtllm_decode_with_mega_moe = trtllm_decode
++        moe.config.swiglu_limit = None
++        moe._forward_shared_experts = lambda h: None
++        moe._compute_router_logits = lambda h: torch.zeros(ROWS, EXPERTS)
++        moe._add_shared = lambda out, shared, forked: out
++        moe._forward_trtllm_decode = mock.Mock(return_value=torch.ones(ROWS, HIDDEN))
++        moe._route_and_stage_mega_moe = mock.Mock(return_value=staged)
++        moe.topk = mock.Mock(
++            return_value=SimpleNamespace(
++                topk_ids=torch.zeros(ROWS, TOP_K, dtype=torch.int32),
++                topk_weights=torch.zeros(ROWS, TOP_K),
++            )
++        )
++        return moe
++
++    def _forward(self, moe, batch=None):
++        MiniMaxM3MoE.forward_mega_moe(moe, self.hidden, batch or self.batch)
++
++    def _assert_stock(self, moe):
++        moe._route_and_stage_mega_moe.assert_not_called()
++        moe.topk.assert_called_once()
++        kwargs = self.runner.call_args.kwargs
++        self.assertIsNone(kwargs["buf"])
++        self.assertFalse(kwargs["inputs_staged"])
++
++    def test_unsupported_layer_does_not_call_the_staging_method(self):
++        moe = self._moe(fused_routing=False, staged=object())
++        self._forward(moe)
++        self._assert_stock(moe)
++
++    def test_nvfp4_experts_turn_it_on_once(self):
++        buf = object()
++        moe = self._moe(fused_routing=None, staged=buf)
++        self._forward(moe)
++        self.assertIs(moe.mega_moe_fused_routing, True)
++        moe._route_and_stage_mega_moe.assert_called_once()
++        moe.topk.assert_not_called()
++        args, kwargs = self.runner.call_args
++        self.assertIsNone(args[2])
++        self.assertIs(kwargs["buf"], buf)
++        self.assertTrue(kwargs["inputs_staged"])
++        # Resolved once: a later change to the experts is not read again.
++        moe.experts._mega_moe_nvfp4 = False
++        self._forward(moe)
++        self.assertEqual(moe._route_and_stage_mega_moe.call_count, 2)
++
++    def test_other_expert_formats_keep_the_stock_chain(self):
++        moe = self._moe(fused_routing=None, staged=object())
++        moe.experts._mega_moe_nvfp4 = False
++        moe.experts._mega_moe_w4a4 = True
++        self._forward(moe)
++        self.assertIs(moe.mega_moe_fused_routing, False)
++        self._assert_stock(moe)
++
++    def test_trtllm_decode_keeps_the_stock_router(self):
++        moe = self._moe(fused_routing=True, staged=object(), trtllm_decode=True)
++        self._forward(moe)
++        moe._route_and_stage_mega_moe.assert_not_called()
++        moe.topk.assert_called_once()
++        moe._forward_trtllm_decode.assert_called_once()
++        # Its prefill still runs MegaMoE, so it still takes the fused path.
++        moe = self._moe(fused_routing=True, staged=object(), trtllm_decode=True)
++        self._forward(moe, self._batch(decode=False))
++        moe._route_and_stage_mega_moe.assert_called_once()
++
++    def test_fallback_when_not_staged(self):
++        moe = self._moe(fused_routing=True, staged=None)
++        self._forward(moe)
++        moe.topk.assert_called_once()
++        kwargs = self.runner.call_args.kwargs
++        self.assertIsNone(kwargs["buf"])
++        self.assertFalse(kwargs["inputs_staged"])
++
++
++class TestMegaMoESymmBufferArgs(CustomTestCase):
++    def _call(self, **kwargs):
++        experts = SimpleNamespace(
++            num_experts=EXPERTS, _mega_moe_nvfp4=True, _mega_moe_w4a4=False
++        )
++        parallel = SimpleNamespace(moe_ep_group=SimpleNamespace(device_group="g"))
++        with (
++            mock.patch.object(mega_moe, "_get_mega_moe_symm_buffer") as get_buf,
++            mock.patch(
++                "sglang.srt.runtime_context.get_parallel", return_value=parallel
++            ),
++        ):
++            mega_moe.mega_moe_symm_buffer(
++                experts,
++                hidden_size=HIDDEN,
++                intermediate_size=2 * HIDDEN,
++                top_k=TOP_K,
++                **kwargs,
++            )
++        return get_buf.call_args.kwargs
++
++    def test_caller_values_are_used(self):
++        kwargs = self._call(num_max_tokens_per_rank=7, mma_type="fp8xfp4")
++        self.assertEqual(kwargs["num_max_tokens_per_rank"], 7)
++        self.assertEqual(kwargs["mma_type"], "fp8xfp4")
++
++    def test_defaults_resolve_from_env_and_experts(self):
++        with envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(9):
++            kwargs = self._call()
++        self.assertEqual(kwargs["num_max_tokens_per_rank"], 9)
++        self.assertEqual(kwargs["mma_type"], "nvfp4xnvfp4")
++
++
++class TestCovered(CustomTestCase):
++    def _covered(self, logits, bias, hidden, top_k=TOP_K, *, sm=10):
++        arch = SimpleNamespace(is_sm_at_least=lambda major: sm >= major)
++        with mock.patch.object(megamoe_route_stage, "current_arch", return_value=arch):
++            return megamoe_route_stage.covered(logits, bias, hidden, top_k)
++
++    def test_shapes_and_dtypes(self):
++        logits = torch.zeros(ROWS, EXPERTS)
++        bias = torch.zeros(EXPERTS)
++        hidden = torch.zeros(ROWS, HIDDEN, dtype=torch.bfloat16)
++        self.assertTrue(self._covered(logits, bias, hidden))
++        self.assertFalse(self._covered(logits, bias, hidden, sm=9))
++        self.assertFalse(self._covered(logits, bias, hidden, top_k=33))
++        self.assertFalse(self._covered(logits.double(), bias, hidden))
++        self.assertFalse(self._covered(logits, bias.half(), hidden))
++        self.assertFalse(self._covered(logits, bias, hidden.float()))
++        # Expert counts outside the routing kernel's range.
++        self.assertFalse(self._covered(torch.zeros(ROWS, 96), torch.zeros(96), hidden))
++        self.assertFalse(
++            self._covered(torch.zeros(ROWS, 1024), torch.zeros(1024), hidden)
++        )
++        # Hidden sizes the quantizer's row layout does not take.
++        for width in (384, 8448):
++            self.assertFalse(
++                self._covered(
++                    logits, bias, torch.zeros(ROWS, width, dtype=torch.bfloat16)
++                )
++            )
++        self.assertFalse(
++            self._covered(
++                logits, bias, torch.zeros(ROWS + 1, HIDDEN, dtype=torch.bfloat16)
++            )
++        )
++
++    def _covered_hidden(self, width):
++        return self._covered(
++            torch.zeros(ROWS, EXPERTS),
++            torch.zeros(EXPERTS),
++            torch.zeros(ROWS, width, dtype=torch.bfloat16),
++        )
++
++    def test_hidden_size_bound_is_the_block_size(self):
++        # 8192 needs 1024 quantization threads plus the routing warp: stock path.
++        self.assertGreater(
++            megamoe_route_stage.block_threads(8192),
++            megamoe_route_stage.MAX_BLOCK_THREADS,
++        )
++        self.assertFalse(self._covered_hidden(8192))
++        # The largest multiple of 256 whose block fits, and common model widths.
++        self.assertEqual(megamoe_route_stage.block_threads(7936), 1024)
++        for width in (256, 3072, 4096, 6144, 7168, 7936):
++            with self.subTest(hidden=width):
++                self.assertTrue(self._covered_hidden(width))
++
++    def test_block_constants_match_the_kernel(self):
++        cuh = (
++            Path(megamoe_route_stage.__file__).resolve().parents[2]
++            / "jit/csrc/moe/megamoe_route_stage.cuh"
++        ).read_text()
++
++        def kernel_constant(name):
++            match = re.search(rf"constexpr uint32_t {name} = (\d+);", cuh)
++            self.assertIsNotNone(match, name)
++            return int(match.group(1))
++
++        self.assertEqual(
++            kernel_constant("kHiddenPerThread"), megamoe_route_stage.HIDDEN_PER_THREAD
++        )
++        self.assertEqual(
++            kernel_constant("kRouteThreads"), megamoe_route_stage.ROUTE_THREADS
++        )
++        self.assertEqual(
++            kernel_constant("kMaxBlockThreads"), megamoe_route_stage.MAX_BLOCK_THREADS
++        )
++        # The block the kernel launches and bounds is built from those constants.
++        self.assertIn("kBlockThreads = kQuantThreads<kHidden> + kRouteThreads;", cuh)
++        self.assertIn("kQuantThreads = kHidden / kHiddenPerThread;", cuh)
++        self.assertIn("kBlockThreads<kHidden> <= kMaxBlockThreads", cuh)
++
++
++if __name__ == "__main__":
++    unittest.main()
