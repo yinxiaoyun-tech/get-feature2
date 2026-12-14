@@ -578,7 +578,7 @@ def adaptation_summary(features, classification_version=None, *, show_feature_de
                 "模型侧 Attention、算子侧 Attention计算的二级分类直接写 MHA/GQA/MLA/DSA/GDN/KDA 等具体类别；"
                 "模型名、后端与 Prefill/Decode 阶段在特性名称或说明中补充。", "",
                 "算子语言/DSL 与目标平台在算子侧分类后用括号注明，依据本 PR 修改的 kernel 或 PyTorch 组合计算；"
-                "仅接通已有后端的 PR 归框架侧或模型侧。FlashInfer/AITER/CANN 为库，"
+                "仅为具体模型接通已有能力时只标模型侧，同时修改通用框架逻辑时可加框架侧。FlashInfer/AITER/CANN 为库，"
                 "CUDA Graph/AclGraph 为执行机制，均不作为语言。完整范围见技能的 "
                 "[三侧特性分类](../../.agents/skills/upstream-feature-radar/references/feature-taxonomy.md)。", "",
             ]

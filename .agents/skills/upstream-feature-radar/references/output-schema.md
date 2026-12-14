@@ -191,7 +191,7 @@ Markdown 默认以独立的「特性 PR 适配分级汇总」章节输出按等�
 ```
 
 - `feature_types` 为 1～2 项字符串列表，第一项为主分类，第二项为次分类。每项使用「框架侧：一级分类 / 二级分类」「模型侧：一级分类 / 二级分类」或「算子侧：一级分类 / 二级分类」，完整范围与判断边界见 [三侧特性分类](feature-taxonomy.md)。模型侧 Attention、算子侧 Attention计算的二级直接写具体 Attention 类别，例如 `DSA、KDA`；后端、阶段和数据格式另行说明。
-- 具体模型名保留在特性名称/说明。只有本 PR 实际新增/修改计算实现才归算子侧；仅转发已有 argmax、增加 LoRA 映射、接通 FlashInfer/AITER 等路径按框架侧或模型侧归类。
+- 具体模型名保留在特性名称/说明。具体模型仅转发已有 argmax、增加 LoRA 映射、接通 FlashInfer/AITER 等已有能力时只标模型侧。上例的双标签适用于同时修改模型 MTP head 和框架通用 MTP 执行流程的情况。只有本 PR 实际新增或修改计算实现才归算子侧。
 - `operator_implementations` 仅用于算子侧 PR，必须为非空列表，每项含非空 `language`、`target`、`scope` 和非空 `evidence` 链接列表。分别表示实际修改的实现语言/DSL、目标平台、对应计算逻辑及代码依据。生成器将语言/平台附在对应算子侧分类后并保留代码链接，`scope` 留在结构化数据中；非算子侧不填写或填空列表，也不显示语言注释。不能从 Python 包装层推断底层语言；未改动的既有 kernel 不作为本 PR 新增语言证据。
 - `performance.metrics` 包含且仅包含 `ttft`、`tpot`、`tps_per_device`、`memory` 四项。每项填写一组有证据的对照，或用非空文本写明未测、缺少可比对照或不适用的原因。
 - 对照项保留 `source`（`上游实测` 或 `目标环境实测`）、非空 `scenario` 和非空 `evidence`。填 `baseline`、`current` 和 `unit` 时，生成器按指标计算改善率。TPS 对照填每卡每秒 Token 数，单位 `tok/s/卡`。只有来源直接给出百分比时填 `improvement_pct`，用数值 `12` 表示 +12% 改善，用 `-12` 表示 12% 退化。旧值须大于零，源数据须可比。
