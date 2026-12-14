@@ -1,6 +1,6 @@
 ---
 name: adaptation-tracking
-description: 从 get-feature2 日报离线预览或经 Git 批量推送用户选定的 vLLM、SGLang PR 到组织仓库立项，查询批次、恢复失败或待确认请求，同步组织审核的适配闭环结果。不负责生成日报、人员指派或项目进度管理。
+description: 从 get-feature2 日报预览或批量推送用户选定的 vLLM、SGLang PR 到组织项目，核验回执并刷新本地看板。用于查询批次、补齐已立项状态、恢复失败请求和同步审核后的闭环结果。
 ---
 
 # 适配追踪同步
@@ -10,9 +10,9 @@ description: 从 get-feature2 日报离线预览或经 Git 批量推送用户选
 ## 选择操作
 
 - 预览指定 PR 用 `submit --dry-run`。只读本地文件，不取凭证、不联网、不写入。展示投影后停下。
-- 正式推送用 `submit --pr`。只推送用户明确选定的 PR。按语境补全仓库名，来源有歧义时先询问，禁止自动推送整份日报。默认异步，返回批次和运行编号。只报告已调度，不能当成立项成功。用户要求等待结果时加 `--wait`。
-- 查询结果用 `status`，默认查询最近一次 Git 批次。可用 `--batch-id UUID` 指定批次，`--wait` 等待完成。只查询、核验和保存结果，不上传、不触发。尚在处理时说明待确认数量。
-- 用户明确要求重试时用 `retry`，可指定 `--batch-id UUID`。先恢复原上传或核对原运行，已取得完整回执时只为失败且未确认的 PR 建新批次。保留原请求编号。单独重试已失败的子集可用 `submit --pr`。不要循环重试。
+- 正式推送用 `submit --pr`。只推送用户明确选定的 PR。按语境补全仓库名，来源有歧义时先询问，禁止自动推送整份日报。默认等待正式回执并刷新本地看板。只有用户要求异步或只调度时才加 `--no-wait`，此时只报告已调度、批次、运行编号和待确认数量。
+- 查询结果用 `status`，默认查询最近一次 Git 批次。可用 `--batch-id UUID` 指定批次，`--wait` 等待完成。只查询、核验和保存结果，不上传、不触发。尚在处理时说明待确认数量。等待超时或中断时用 `status --batch-id UUID --wait` 继续核对原批次，禁止重复推送。
+- 用户明确要求重试时用 `retry`，可指定 `--batch-id UUID`。先恢复原上传或核对原运行，已取得完整回执时只为失败且未确认的 PR 建新批次。保留原请求编号。重试默认等待核验，Git 批次支持 `--no-wait`。单独重试已失败的子集可用 `submit --pr`。不要循环重试。
 - 调度响应丢失时先用 `status` 按批次与 SHA 核对。没有匹配运行或终态回执无法核验时，先排查，只有用户确认重新调度后才用 `retry --redispatch`。重新调度复用原提交。
 - 原单条协议用 `submit --legacy`，逐条等待回执。旧版 last-batch 列表仍用 `retry` 恢复。不要在 Git 失败时自动降级。
 - 同步审核结论用 `sync`。只读取 main 的闭环快照，不触发立项。
@@ -21,8 +21,8 @@ description: 从 get-feature2 日报离线预览或经 Git 批量推送用户选
 $tracking = ".agents/skills/adaptation-tracking/scripts/tracking.py"
 python $tracking submit --pr "vllm-project/vllm#72925" "sgl-project/sglang#51065" --dry-run
 python $tracking submit --pr "vllm-project/vllm#72925" "sgl-project/sglang#51065"
+# 仅在需要继续核验时查询原批次
 python $tracking status --wait
-python $tracking retry --wait
 python $tracking sync
 ```
 
@@ -44,8 +44,18 @@ python $tracking sync
 
 同步汇报新增、更新、撤销和未变化数量。`tracking/closed-results.json` 独立保存已合入、已覆盖、不适配三种结果。只按显式撤销键移除，不改日报、评分和立项记录。人员分配及进度由组织仓库管理。
 
-## 看板状态
+## 看板状态与核验
 
-核验成功的回执保留提交时间和结果。批次只调度时不改变看板，需用 status 获取回执，也可在提交时加 --wait。对已有正式回执的批次再执行 status 可离线补齐同一时间的旧记录，不会重发。
+按 `仓库#编号` 关联回执和日报。核验后脚本自动生成 `analysis-dashboard/tracking-data.js`，同步闭环后也会刷新。状态只影响看板的列表、详情、搜索、筛选和统计，保留原始日报、历史和评分。
 
-成功立项和同步闭环后自动更新 analysis-dashboard/tracking-data.js。仅 created 能将待评估推进到评估中，existing 不推断进度，closed 需通过 sync 获得审核结论。撤销后不猜测当前阶段。看板刷新失败时运行 python analysis-dashboard/build_archive.py 重建，无需重发。发布看板时包含生成的状态文件，禁止提交 tracking/.local/。
+| 结果 | 本地看板处理 |
+| --- | --- |
+| 已调度、处理中、回执未核验或 `failed` | 保持原状态，不计入成功立项 |
+| `created` | 组织侧已确认初始状态，仅将「待评估」推进到「评估中」，保留更晚的日报状态及已有进度 |
+| `existing` | 已有组织任务，保留现有进度 |
+| `closed` | 通过 `sync` 获取已审核结论，快照尚未发布时说明待同步 |
+| 显式撤销闭环 | 移除该条看板覆盖，恢复日报状态，不推断重新开启后的阶段 |
+
+若已推送的 PR 仍显示「待评估」，先对原批次运行 `status --batch-id UUID`。已保存的正式回执会离线复核并补齐提交时间匹配的旧记录。只有时间戳的记录不能推断为新建。若看板文件更新失败，运行 `python analysis-dashboard/build_archive.py` 重建，无需重新立项。
+
+汇报批次、运行编号、新建、已有、已闭环、失败和待确认数量，单独说明本地看板刷新结果。已确认的立项不因本地展示失败而重发。线上看板需发布更新后的文件才会变化。组织项目中的其他中间阶段暂不实时同步。

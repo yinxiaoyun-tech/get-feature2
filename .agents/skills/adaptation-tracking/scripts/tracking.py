@@ -180,7 +180,10 @@ def submitted():
 
 def refresh_dashboard():
     try:
-        write_dashboard_status(DATA)
+        if write_dashboard_status(DATA):
+            print("已刷新本地看板状态")
+        else:
+            print("未找到 analysis-dashboard 目录，已跳过看板刷新", file=sys.stderr)
     except (Problem, OSError, ValueError, TypeError, RecursionError):
         print("追踪数据已保存，看板更新失败。请检查 tracking 文件并运行 "
               "python analysis-dashboard/build_archive.py，无需重新推送。", file=sys.stderr)
@@ -388,8 +391,9 @@ def advance(job, client, args):
             raise
         del job["dispatching"]
         save(path, job)
+        print(f"已调度 {uid}，运行 {job['run_id']}，待确认 {len(rows)}", flush=True)
         if not args.wait:
-            print(f"已调度 {uid}，运行 {job['run_id']}，待确认 {len(rows)}")
+            print(f"后续核验请用 status --batch-id {uid} --wait")
             return 0
     run = job["run_id"]
     if "receipt" not in job:
@@ -424,20 +428,24 @@ def advance(job, client, args):
     else:
         record_batch(job["receipt"])
     refreshed = refresh_dashboard()
+    counts = Counter(row["result"] for row in job["receipt"]["items"])
     failed = set()
     for result in job["receipt"]["items"]:
         key = result["tracking_key"]
         if result["result"] == "failed":
             failed.add(key)
         print(key, result["result"], result.get("error", ""))
-    print(f"批次 {uid}，成功 {len(rows) - len(failed)}，失败 {len(failed)}")
+    print(f"批次 {uid}，运行 {run}，新建 {counts['created']}，已有 {counts['existing']}，"
+          f"已闭环 {counts['closed']}，失败 {len(failed)}")
+    if counts["closed"]:
+        print("闭环结论请通过 sync 确认")
     if retry and failed:
         known = submitted()["items"]
         remaining = [r for r in rows if r["tracking_key"] in failed and r["tracking_key"] not in known]
         if remaining:
             args.command = "submit"
-            return start_job(remaining, args)
-        return 0
+            return max(int(not refreshed), start_job(remaining, args))
+        return int(not refreshed)
     return int(bool(failed) or not refreshed)
 
 
@@ -493,10 +501,14 @@ def main(argv=None):
     status = commands.add_parser("status", help="查询并核验批量回执，不调度", allow_abbrev=False)
     for parser_ in (retry, status):
         parser_.add_argument("--batch-id", help="指定已有批次 UUID，默认最近一次")
-    for parser_ in (submit, retry, status):
-        parser_.add_argument("--wait", action="store_true", help="等待批次完成并核验回执")
+    for parser_ in (submit, retry):
+        parser_.add_argument("--wait", action=argparse.BooleanOptionalAction, default=True,
+                             help="默认等待正式回执并刷新本地看板，--no-wait 仅调度 Git 批次")
+    status.add_argument("--wait", action="store_true", help="持续等待批次完成，默认只查一次")
     commands.add_parser("sync", help="只同步经审核的适配闭环")
     args = parser.parse_args(argv)
+    if args.command == "submit" and args.legacy and not args.wait:
+        parser.error("逐条协议需要等待回执，不能与 --no-wait 一起使用")
     try:
         if getattr(args, "dry_run", False):
             return route(args)

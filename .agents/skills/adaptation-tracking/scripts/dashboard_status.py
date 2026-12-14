@@ -24,7 +24,7 @@ def load_submitted(data_dir):
 def write_dashboard_status(data_dir):
     directory = data_dir.parent / "analysis-dashboard"
     if not directory.is_dir():
-        return
+        return False
     output = directory / "tracking-data.js"
     statuses = {
         key: {"status": "评估中", "at": record["submitted_at"]}
@@ -44,7 +44,7 @@ def write_dashboard_status(data_dir):
     payload = json.dumps(statuses, ensure_ascii=False, sort_keys=True, indent=2)
     content = "globalThis.analysisDashboardTracking = " + payload + ";\n"
     if output.exists() and output.read_text(encoding="utf-8") == content:
-        return
+        return True
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
         temporary = Path(stream.name)
         try:
@@ -53,3 +53,4 @@ def write_dashboard_status(data_dir):
             temporary.replace(output)
         finally:
             temporary.unlink(missing_ok=True)
+    return True

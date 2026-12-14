@@ -126,8 +126,39 @@ class Batch(unittest.TestCase):
         self.assertNotIn("sensitive", out.getvalue())
         return out.getvalue()
 
-    def test_async_then_status_and_replay(self):
+    def test_default_submit_waits_and_refreshes_dashboard(self):
         self.cli("submit", "--pr", V, S, V)
+        self.client.wait_run.assert_called_once_with(123, batch=True, wait=True)
+        self.client.receipt.assert_called_once_with(123, 2, batch=True)
+        self.assertEqual(set(t.submitted()["items"]), {V, S})
+        data = json.loads(self.overlay.read_text(encoding="utf-8").split(" = ", 1)[1].strip().removesuffix(";"))
+        self.assertEqual({k: v["status"] for k, v in data.items()}, {V: "评估中", S: "评估中"})
+        self.publish.assert_called_once()
+
+    def test_wait_timeout_resumes_same_run(self):
+        self.client.wait_run.side_effect = p.Problem("工作流等待超时")
+        self.cli("submit", "--pr", V, code=1)
+        self.assertFalse(t.submitted()["items"])
+        self.assertFalse(self.overlay.exists())
+        self.client.wait_run.side_effect = None
+        self.cli("status", "--wait")
+        self.assertIn(V, t.submitted()["items"])
+        self.assertTrue(self.overlay.exists())
+        self.client.dispatch_batch.assert_called_once()
+        self.publish.assert_called_once()
+
+    def test_dashboard_failure_does_not_resubmit(self):
+        with patch.object(t, "write_dashboard_status", side_effect=OSError):
+            self.cli("submit", "--pr", V, code=1)
+        self.assertIn(V, t.submitted()["items"])
+        self.cli("status")
+        self.assertTrue(self.overlay.exists())
+        self.client.receipt.assert_called_once()
+        self.client.dispatch_batch.assert_called_once()
+        self.publish.assert_called_once()
+
+    def test_async_then_status_and_replay(self):
+        self.cli("submit", "--pr", V, S, V, "--no-wait")
         uid = self.publish.call_args.args[0]["batch_id"]
         self.client.dispatch_batch.assert_called_once_with(uid, SHA, 2)
         self.client.wait_run.assert_not_called()
@@ -135,6 +166,7 @@ class Batch(unittest.TestCase):
         self.cli("submit", "--legacy", "--pr", S, code=1)
         self.client.wait_run.return_value = None
         self.cli("status")
+        self.client.wait_run.assert_called_once_with(123, batch=True, wait=False)
         self.assertFalse(t.submitted()["items"])
         self.assertFalse(self.overlay.exists())
         self.client.wait_run.return_value = (3, "success")
@@ -162,7 +194,7 @@ class Batch(unittest.TestCase):
         self.assertEqual(t.submitted()["items"][S], old[S])
 
     def test_failed_submission_save_keeps_overlap_protection(self):
-        self.cli("submit", "--pr", V)
+        self.cli("submit", "--pr", V, "--no-wait")
         with patch.object(t, "record_batch", side_effect=OSError):
             self.cli("status", code=1)
         self.assertFalse(self.overlay.exists())
@@ -178,7 +210,8 @@ class Batch(unittest.TestCase):
         self.assertEqual(set(t.submitted()["items"]), {V})
         first = self.publish.call_args.args[0]
         self.failed.clear()
-        self.cli("retry", "--wait")
+        self.cli("retry")
+        self.client.wait_run.assert_called_with(123, batch=True, wait=True)
         second = self.publish.call_args.args[0]
         self.assertNotEqual(first["batch_id"], second["batch_id"])
         self.assertEqual(second["items"], [first["items"][1]])
@@ -219,13 +252,13 @@ class Batch(unittest.TestCase):
         self.cli("submit", "--pr", V, "--wait", code=1)
         self.cli("retry", code=1)
         self.client.dispatch_batch.assert_called_once()
-        self.cli("retry", "--redispatch")
+        self.cli("retry", "--redispatch", "--no-wait")
         self.assertEqual(self.client.dispatch_batch.call_count, 2)
         self.publish.assert_called_once()
         self.assertFalse(t.submitted()["items"])
 
     def test_validate_all_before_marking_any(self):
-        self.cli("submit", "--pr", V, S)
+        self.cli("submit", "--pr", V, S, "--no-wait")
         r = self.receipt(123, 2, True)
         for change in [dict(commit_sha="b" * 40), dict(batch_id="bad"), dict(items=r["items"][:1]),
                        dict(items=[r["items"][0]] * 2), dict(schema_version=True)]:
@@ -236,7 +269,7 @@ class Batch(unittest.TestCase):
         self.client.dispatch_batch.assert_called_once()
 
     def test_transport_failure_fetching_receipt_does_not_repost(self):
-        self.cli("submit", "--pr", V)
+        self.cli("submit", "--pr", V, "--no-wait")
         self.client.receipt.side_effect = p.Problem("rate limited")
         self.cli("retry", "--redispatch", code=1)
         self.client.dispatch_batch.assert_called_once()
