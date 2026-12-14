@@ -1,25 +1,26 @@
 # 适配优先级评分
 
-以当日报告的 vLLM-Ascend 基线评估每条 PR。先核对资格，再为候选评分。资格和分数写入 `prs[].adaptation_priority`，追踪进度仍由 `status` 管理。
+先按[适配工作流](adaptation-workflow.md#初始状态与持续更新)确定追踪范围，再用报告当日的 vLLM-Ascend 基线评估各分项。评分写入 `prs[].adaptation_priority`，不改变 `status`、状态历史或技术结论。
 
-## 候选资格
+## 计分范围
 
-1. 追踪状态为「已覆盖」时，将 PR 标为 `excluded`。重算时清除其旧适配优先级分数和排名，保留评分证据与独立的性能提升评分。
-2. 类别仅限新增特性 `feature` 和特性优化 `performance`。
-3. 核对 diff 的主次分类和完整实现。涉及新增或修改算子、kernel 特化或分块调优，或在 Ascend 落地必须新增/修改算子时，整条 PR 排除。仅调用已有算子、透传参数或调整框架调度可参与。若算子改动未体现在既有分类中，用 `review.operator_change` 写明 `reason` 和 `evidence`。
-4. `applicable_models` 中至少一项属于 DeepSeek、Qwen、GLM、Kimi、MiniMax、Step 系列，或为「通用」。按标准化系列名匹配，Step 系列的 StepFun 模型使用 `Step / 具体型号`。共享实现是否通用按实际路径判断，框架侧分类和上游测试模型都不能替代适用范围证据。仅有范围外型号且无未知范围时排除。未命中系列或通用，且范围含「待确认」时待复核。
-5. 上游改动可在 NPU 路径执行或可跨设备运行时，目标基线已有等价能力与仅随配套 vLLM 升版即可取得完整能力均可判为「无需适配」。升版场景须确认无需修改 vLLM-Ascend 源码、单独补丁或补齐运行时依赖。「无法适配（原实现）」从排序中排除，Ascend 的独立等价路径记在技术评估里。适配难度待复核时暂缓评分。评分复查如发现原难度未覆盖完整落地成本，在 `review.difficulty` 保存复核后的 `grade`、`reason` 和 `evidence`。原修改的 NPU 兼容性有新证据时，先更新 `adaptation.grade`，再重算评分。
-6. 性能收益以 `review.performance.grade` 为准，未填写复核时读取 `performance.grade`。有上游正收益的候选须完成 Ascend 适用性复核后才计分。评为「无直接收益」或「负收益」时标为 `excluded`。通过其他资格筛选且性能收益评为「待验证」或「收益混合」的 PR 继续待评估，优先级记为 `pending`，保留现有追踪状态。只有 Ascend 侧评为「高收益」「中收益」或「低收益」且符合前述条件的候选参与计分和排名。保留独立的性能提升评分。
+- 默认追踪状态为「待评估」的 PR 全部计分并排名，包括原实现无法适配、难度待复核、模型范围待确认、仅涉及关注系列之外模型的框架改动，以及缺少正向性能收益的条目。类别、算子改动、模型范围由工作流统一判断，评分阶段不再独立筛选。
+- 已有管理决定优先。当前为「待评估」的条目（含重新开启）一律计分。进入评估中、待适配、适配中、验证中或待合入后，默认属于待评估范围的条目继续计分。已覆盖、已合入、不适配、暂缓追踪和暂不追踪清除分数与排名，保留证据。
+- 使用 `build_report.default_pr_status` 和归档的 `pr_status_schema` 判断默认范围。不要按历史首条状态猜测，也不要为了评分改写追踪状态。发现算子改动时按工作流记录实现或 `review.operator_change` 证据。
 
 ## 分数与排名
 
-三项均为 10 分制，总分也为 10 分制。总分按 `适配难度 × 0.60 + 性能收益 × 0.25 + 模型验证规模 × 0.15` 计算，最多保留两位小数。按加权总分降序排列，同分并列，后续名次跳过并列占用的名次。
+三项均为 10 分制。最终总分 = `适配难度 × 0.60 + 性能收益 × 0.25 + 模型验证规模 × 0.15 − 扣分`，最多保留两位小数。按最终总分降序排列，同分并列，后续名次跳过并列占用的名次。
+
+**总分扣分规则**：读取 PR 原始性能等级 `prs[].performance.grade`。「无直接收益」或「负收益」在加权后一次扣 7 分，其余等级扣 0 分。扣分不乘权重，不按 0 分截断。仅 Ascend 复核为上述等级时不触发扣分。原始等级与复核等级同时命中也只扣一次。加权分为 4.2 的「无直接收益」PR 最终得 −2.8 分。
 
 | 评分项 | 权重 | 分值 | 证据要求 |
 | --- | ---: | --- | --- |
-| 适配难度 | 0.60 | 无需适配 10，低 7，中 4，高 1 | 有难度复核时使用 `review.difficulty.grade`。`adaptation.grade` 为「无法适配（原实现）」时直接按该结论排除。 |
-| 性能收益 | 0.25 | 高 10，中 6，低 3 | 阈值沿用 [性能收益分级](performance-assessment.md)。按 Ascend 基线核对收益机制和对照。优先使用目标实测，能映射到目标相同瓶颈的有效上游对照可作为预估，注明指标、平台和适用条件。 |
+| 适配难度 | 0.60 | 无需适配 10，低 7，中 4，高 1，待复核或无法适配（原实现）0 | 优先使用有依据的 `review.difficulty.grade`。原实现无法适配时保留该结论，若有新兼容性证据，先更新 `adaptation.grade`。 |
+| 性能收益 | 0.25 | 高 10，中 6，低 3，待验证、收益混合、无直接收益或负收益 0 | 按 [性能收益分级](performance-assessment.md) 核实目标增量。优先使用目标实测，能映射到相同瓶颈的有效上游对照可作为预估，注明指标、平台和适用条件。 |
 | 模型验证规模 | 0.15 | 0～10 | 按下表为受影响路径的真实模型验证计分。 |
+
+性能分项优先采用 `review.performance.grade`。上游为正收益但尚未复核 Ascend 适用性时，适配评分按「待验证」计 0 分，保留独立的上游等级和 `performance.score`。其他未复核项沿用原性能等级。零分表示该分项不加分，保留具体原因。总分为 0 或负数也必须排名。
 
 ### 模型验证规模
 
@@ -50,7 +51,6 @@
 
 ## 数据与执行
 
-- `adaptation_priority_schema` 由脚本写入，版本为 4，包含范围、`excluded_statuses`、`excluded_performance_grades`、`pending_performance_grades`、`max_score`、`weights`、`small_model_validation_tiers`、其他分值与状态计数。
-- 每条 `adaptation_priority` 含 `state` 和 `reason`。`eligible` 有 `difficulty_grade`、`performance_grade`、三项 10 分制原始 `points`、加权 `score` 和 `rank`。`pending` 和 `excluded` 无分数或排名。
-- 在 `adaptation_priority.review` 写入评分证据。`small_model_validation` 字段含 `model`、`total_parameters_b`、`result` 和 `evidence`，旧版既有记录可直接重算。已有上游正收益的候选必须填 `performance`，其中 `grade`、`reason` 和 `evidence` 说明该收益对 Ascend 的可用性。其他候选如有额外性能证据也可填写。`evidence` 使用输出契约的 `label` 和 HTTPS `url` 格式。
-- 填完证据后运行 `python <skill>/scripts/score_priorities.py reports/YYYY-MM-DD/analysis.json`。PR 转入或退出「已覆盖」时，重新运行脚本更新整份报告的资格、分数和排名。脚本同时写入 [性能提升评分](performance-assessment.md#性能提升评分)。两项评分分别排序，适配优先级的性能加分仍按目标 Ascend 基线可取得的增量登记。复跑保留已有 `review` 和性能证据。
+- 脚本写入 `adaptation_priority_schema.version: 6`，记录默认追踪状态、模型范围、排除状态、权重、各档分值、扣分表 `pr_performance_penalties`、分数范围（−7 至 10）及计数。每条 `adaptation_priority` 含 `state` 和 `reason`。计分项以 `eligible` 保存难度、收益等级、三项 `points`、扣分 `penalty`、最终 `score` 和当日报告内的 `rank`。其余为 `excluded`，不写分数和排名。旧版 `pending` 仅用于兼容，重算后计数为 0。
+- 在 `adaptation_priority.review` 记录证据。难度和性能复核分别用 `difficulty` 和 `performance`，包含 `grade`、`reason` 和 `evidence`。模型验证用 `small_model_validation`，包含 `model`、`total_parameters_b`、`result` 和 `evidence`。证据链接使用 `label` 和 HTTPS `url`。缺乏验证时省略对应复核，禁止编造证据。
+- 运行 `python <skill>/scripts/score_priorities.py reports/YYYY-MM-DD/analysis.json`。追踪状态或评分证据变化时重算该日报，保留已有复核记录。独立的[性能提升评分](performance-assessment.md#性能提升评分)继续按上游等级换算。批量重算后运行 `python analysis-dashboard/build_archive.py` 更新看板。

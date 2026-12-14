@@ -233,8 +233,19 @@ class Offline(unittest.TestCase):
             self.assertFalse({"body", "diff_path", "labels"} & payload["source"].keys())
             self.assertNotIn("private", p.compact(payload))
             self.assertEqual(set(payload["analysis"]["performance"]), {"grade", "summary"})
+        row["performance"]["grade"] = "待验证"
         for score in (True, -1, 11, "0"):
             row["adaptation_priority"]["score"] = score
+            with self.assertRaises(p.Problem):
+                p.project(V, day, sources[0], row, base)
+        for grade in ("无直接收益", "负收益"):
+            row["performance"]["grade"] = grade
+            for score in (-7, -2.8):
+                row["adaptation_priority"] = {"state": "eligible", "score": score}
+                payload = p.project(V, day, sources[0], row, base)
+                p.check_saved(payload, V)
+                self.assertEqual(payload["analysis"]["adaptation_priority"]["score"], score)
+            row["adaptation_priority"]["score"] = -7.01
             with self.assertRaises(p.Problem):
                 p.project(V, day, sources[0], row, base)
 

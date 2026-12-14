@@ -118,7 +118,9 @@ def project(key, day, source, row, baseline, request_id=None):
         subset = select(row[name], names)
         for field, value in subset.items():
             if field == "score":
-                require(type(value) in (int, float) and 0 <= value <= 10, "评分超出范围")
+                grade = analysis.get("performance", {}).get("grade")
+                minimum = -7 if grade in ("无直接收益", "负收益") else 0
+                require(type(value) in (int, float) and minimum <= value <= 10, "评分超出范围")
             elif field == "max_score":
                 require(value == 10, "评分上限须为 10")
             else:

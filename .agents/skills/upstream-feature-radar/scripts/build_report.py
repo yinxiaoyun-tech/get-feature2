@@ -31,6 +31,7 @@ PERFORMANCE_SCORES = {
 }
 PERFORMANCE_GRADES = tuple(PERFORMANCE_SCORES)
 PERFORMANCE_SCORE_SCHEMA = {"version": 1, "grade_scores": PERFORMANCE_SCORES}
+PRIORITY_PENALTIES = {"无直接收益": 7, "负收益": 7}
 PERFORMANCE_METRICS = {
     "ttft": "TTFT",
     "tpot": "TPOT",
@@ -356,7 +357,9 @@ def validate(capture, analysis):
     scored = "performance_score_schema" in analysis
     if scored and analysis["performance_score_schema"] != PERFORMANCE_SCORE_SCHEMA:
         raise ValueError("unsupported performance_score_schema")
-    priority_max = analysis.get("adaptation_priority_schema", {}).get("max_score", 100)
+    priority_schema = analysis.get("adaptation_priority_schema", {})
+    priority_version = priority_schema.get("version")
+    priority_max = priority_schema.get("max_score", 100)
     priority_score_types = (int, float) if priority_max == 10 else (int,)
     contract = metadata_contract(analysis)
     captured = {}
@@ -382,6 +385,15 @@ def validate(capture, analysis):
             text_list(steps, f"adaptation_record for {key}")
         if contract is not None:
             validate_pr_metadata(row, key, contract)
+        penalty = 0
+        if priority_version == 6 and isinstance(row.get("performance"), dict):
+            penalty = PRIORITY_PENALTIES.get(row["performance"].get("grade"), 0)
+        if priority_version in (5, 6) and row.get("status") == "待评估":
+            priority = row.get("adaptation_priority") or {}
+            score, rank = priority.get("score"), priority.get("rank")
+            if (priority.get("state") != "eligible" or type(score) not in (int, float)
+                    or not -penalty <= score <= 10 - penalty or type(rank) is not int or rank < 1):
+                raise ValueError(f"待评估 PR 必须有适配优先级分数和排名: {key}")
         features = row.get("features", [])
         if not isinstance(features, list) or bool(features) != (category == "feature"):
             raise ValueError(f"feature assessments must match the category for {key}")
@@ -430,8 +442,11 @@ def validate(capture, analysis):
                         raise ValueError(f"missing adaptation priority decision for {key}")
                     priority_score = priority.get("score")
                     if priority["state"] == "eligible":
-                        if type(priority_score) not in priority_score_types or not 0 <= priority_score <= priority_max:
+                        if (type(priority_score) not in priority_score_types
+                                or not -penalty <= priority_score <= priority_max - penalty):
                             raise ValueError(f"missing or invalid adaptation priority score for {key}")
+                        if priority_version == 6 and priority.get("penalty") != penalty:
+                            raise ValueError(f"adaptation penalty must match the PR performance grade for {key}")
                     elif priority_score is not None:
                         raise ValueError(f"adaptation score requires eligibility for {key}")
         for feature in features:

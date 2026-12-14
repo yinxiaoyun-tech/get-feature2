@@ -88,8 +88,8 @@ function recorded(value) {
   return typeof value === "string" && value ? value : UNRECORDED;
 }
 
-function recordedScore(value, maxScore = 100) {
-  return Number.isFinite(value) && value >= 0 && value <= maxScore ? value : null;
+function recordedScore(value, maxScore = 100, minScore = 0) {
+  return Number.isFinite(value) && value >= minScore && value <= maxScore ? value : null;
 }
 
 function timestamp(value) {
@@ -109,7 +109,7 @@ function normalize(report, record) {
   const grade = recorded(analysis.adaptation?.grade);
   const gradeIndex = gradeOrder.indexOf(grade);
   const performanceGrade = recorded(analysis.performance?.grade);
-  const priorityScore = recordedScore(analysis.adaptation_priority?.score, report.priorityMax);
+  const priorityScore = recordedScore(analysis.adaptation_priority?.score, report.priorityMax, report.priorityMin);
   const unscoredPriority = analysis.adaptation_priority?.state === "pending" ? "待评估" : "未评分";
   const status = recorded(analysis.status);
   const featureTypes = textValues(analysis.feature_types);
@@ -775,6 +775,7 @@ function prepareReport({ id, analysis, titles = {}, mergeTimes = {} }) {
     baseline: analysis.baseline,
     compactPerformance: analysis.compact_performance === true,
     hasPriorityAssessment: Boolean(analysis.adaptation_priority_schema),
+    priorityMin: analysis.adaptation_priority_schema?.version === 6 ? -7 : 0,
     priorityMax: analysis.adaptation_priority_schema?.max_score === 10 ? 10 : 100,
     prs: analysis.prs.map((row) => {
       const key = `${row.repo}#${row.number}`;

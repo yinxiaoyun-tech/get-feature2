@@ -139,9 +139,9 @@
 
 新报告在 `analysis.json` 保存 `adaptation_priority_schema` 和每条 PR 的 `adaptation_priority`，字段、评分证据与运行方式见 [适配优先级评分](adaptation-priority.md)。旧归档可省略此扩展。
 
-版本 4 的 `points` 保留三项 10 分制原始分值，`score` 保存对应权重的加权总分，允许小数。`adaptation_priority_schema` 保存 `max_score` 和 `weights` 以供排序及核对。
+版本 6 的 `points` 保留三项 10 分制原始分值，`penalty` 按 PR 的 `performance.grade` 记录扣分值（无直接收益、负收益为 7，其余为 0）。`score` 保存加权后减去扣分的最终总分。`adaptation_priority_schema` 保存 `min_score`（−7）、`max_score`（10）、`weights` 和 `pr_performance_penalties`。
 
-评估完成后运行评分脚本，同时生成 `performance_score_schema.version: 1` 及 `grade_scores` 映射。两个数值分别写入 `prs[].performance.score` 和 `prs[].adaptation_priority.score`，供看板排序。性能评分覆盖新增特性和特性优化 PR，待验证时写 `null`。适配优先级评分仅为 `eligible` 的候选填写。 [性能提升评分](performance-assessment.md#性能提升评分)
+评估完成后运行评分脚本，同时生成 `performance_score_schema.version: 1` 及 `grade_scores` 映射。两个数值分别写入 `prs[].performance.score` 和 `prs[].adaptation_priority.score`，供看板排序。性能评分覆盖新增特性和特性优化 PR，待验证时写 `null`。适配优先级 v6 要求所有「待评估」条目均为 `eligible`，具有数值分数（含 0 和负数）及正整数排名。 [性能提升评分](performance-assessment.md#性能提升评分)
 
 ## 特性 PR 分级汇总
 
