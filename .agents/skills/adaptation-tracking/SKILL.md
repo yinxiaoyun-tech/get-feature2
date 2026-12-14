@@ -1,6 +1,6 @@
 ---
 name: adaptation-tracking
-description: 从 get-feature2 日报预览或批量推送用户选定的 vLLM、SGLang PR 到组织项目，核验回执并刷新本地看板。用于查询批次、补齐已立项状态、恢复失败请求和同步审核后的闭环结果。
+description: 从 get-feature2 日报预览或批量推送用户选定的 vLLM、SGLang PR 到组织项目，核验回执并刷新本地看板。用于查询批次、补齐已立项状态、恢复失败请求和同步项目确认的闭环结果。
 ---
 
 # 适配追踪同步
@@ -15,7 +15,7 @@ description: 从 get-feature2 日报预览或批量推送用户选定的 vLLM、
 - 用户明确要求重试时用 `retry`，可指定 `--batch-id UUID`。先恢复原上传或核对原运行，已取得完整回执时只为失败且未确认的 PR 建新批次。保留原请求编号。重试默认等待核验，Git 批次支持 `--no-wait`。单独重试已失败的子集可用 `submit --pr`。不要循环重试。
 - 调度响应丢失时先用 `status` 按批次与 SHA 核对。没有匹配运行或终态回执无法核验时，先排查，只有用户确认重新调度后才用 `retry --redispatch`。重新调度复用原提交。
 - 原单条协议用 `submit --legacy`，逐条等待回执。旧版 last-batch 列表仍用 `retry` 恢复。不要在 Git 失败时自动降级。
-- 同步审核结论用 `sync`。只读取 main 的闭环快照，不触发立项。
+- 同步闭环状态用 `sync`。只读取 main 的闭环快照，不触发立项。
 
 ```powershell
 $tracking = ".agents/skills/adaptation-tracking/scripts/tracking.py"
@@ -42,7 +42,7 @@ python $tracking sync
 
 按运行 ID、尝试次数、批次、提交和每条请求核验正式回执。仅成功运行的 created、existing、closed 写入 `tracking/submitted.json`。按 PR 汇报结果并汇总，closed 的具体结论通过 sync 确认。保留 `tracking/.local/jobs/` 的请求、进度和脱敏回执，不提交该目录。权限和格式问题先排查，再由用户决定重试。
 
-同步汇报新增、更新、撤销和未变化数量。`tracking/closed-results.json` 独立保存已合入、已覆盖、不适配三种结果。只按显式撤销键移除，不改日报、评分和立项记录。人员分配及进度由组织仓库管理。
+同步汇报新增、更新、撤销和未变化数量。`tracking/closed-results.json` 记录组织项目选择的「已闭环」，兼容旧版已合入、已覆盖、不适配三种结论。只按显式撤销键移除，不改日报、评分和立项记录。人员分配及进度由组织仓库管理。
 
 ## 看板状态与核验
 
@@ -53,7 +53,7 @@ python $tracking sync
 | 已调度、处理中、回执未核验或 `failed` | 保持原状态，不计入成功立项 |
 | `created` | 组织侧已确认初始状态，仅将「待评估」推进到「评估中」，保留更晚的日报状态及已有进度 |
 | `existing` | 已有组织任务，保留现有进度 |
-| `closed` | 通过 `sync` 获取已审核结论，快照尚未发布时说明待同步 |
+| `closed` | 通过 `sync` 获取项目确认的闭环状态，快照尚未发布时说明待同步 |
 | 显式撤销闭环 | 移除该条看板覆盖，恢复日报状态，不推断重新开启后的阶段 |
 
 若已推送的 PR 仍显示「待评估」，先对原批次运行 `status --batch-id UUID`。已保存的正式回执会离线复核并补齐提交时间匹配的旧记录。只有时间戳的记录不能推断为新建。若看板文件更新失败，运行 `python analysis-dashboard/build_archive.py` 重建，无需重新立项。

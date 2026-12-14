@@ -177,12 +177,17 @@ def check_batch_receipt(obj, doc, commit):
     return obj
 
 
-# Mirror the publisher's public-text policy and status-specific evidence checks.
+# 旧版快照可能包含详细证据，继续限制可接收的公开数据。
 SAFE_REASON = re.compile(r"[\u4e00-\u9fffA-Za-z0-9 ，。；、：（）《》“”＋%-]{8,300}")
 PRIVATE = re.compile(r"内部|私有|负责人|排期|阻塞|工号|电话|邮箱|讨论|https?|www|token|secret|github|密码|密钥|[0-9]{7}", re.I)
 
 
 def check_item(item, generated):
+    if isinstance(item, dict) and item.get("status") == "已闭环":
+        fields(item, "status closed_at updated_at")
+        require(timestamp(item["closed_at"]) <= timestamp(item["updated_at"]) <= generated,
+                "闭环时间与更新时间或快照时间冲突")
+        return
     extra = {"已合入": "full_scope_accepted", "已覆盖": "target_baseline_sha", "不适配": ""}
     require(isinstance(item, dict) and isinstance(item.get("status"), str)
             and item["status"] in extra, "非法闭环状态")

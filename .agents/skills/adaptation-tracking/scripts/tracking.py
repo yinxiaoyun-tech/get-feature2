@@ -505,7 +505,7 @@ def main(argv=None):
         parser_.add_argument("--wait", action=argparse.BooleanOptionalAction, default=True,
                              help="默认等待正式回执并刷新本地看板，--no-wait 仅调度 Git 批次")
     status.add_argument("--wait", action="store_true", help="持续等待批次完成，默认只查一次")
-    commands.add_parser("sync", help="只同步经审核的适配闭环")
+    commands.add_parser("sync", help="只同步组织项目已确认的闭环")
     args = parser.parse_args(argv)
     if args.command == "submit" and args.legacy and not args.wait:
         parser.error("逐条协议需要等待回执，不能与 --no-wait 一起使用")

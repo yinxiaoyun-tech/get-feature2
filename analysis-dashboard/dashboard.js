@@ -423,7 +423,7 @@ function renderRows(visible) {
       const cell = element("td");
       const badge = element("span", fieldLabel(field, value), "tag");
       if (value === UNRECORDED) badge.classList.add("unrecorded");
-      if (value === "feature" || value === "已覆盖") badge.classList.add("tag-green");
+      if (value === "feature" || value === "已覆盖" || value === "已闭环") badge.classList.add("tag-green");
       if (value === "performance") badge.classList.add("tag-blue");
       if (value === "待评估") badge.classList.add("tag-amber");
       cell.append(badge);

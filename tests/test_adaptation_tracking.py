@@ -382,6 +382,26 @@ class Offline(unittest.TestCase):
         self.cli("sync")
         self.assertEqual(statuses(), {V2: "已覆盖", S: "不适配"})
 
+    def test_project_closure_without_evidence(self):
+        overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
+        overlay.parent.mkdir()
+        record = dict(status="已闭环", closed_at=T0, updated_at=T0)
+        self.incoming["items"][V] = record
+        self.cli("sync")
+        self.assertIn("已闭环", overlay.read_text("utf8"))
+        self.assertEqual(t.read(self.closed)["items"][V], record)
+        for bad in [dict(reason="内部记录"), dict(assignee="private"), dict(updated_at=T2)]:
+            self.incoming["items"][V] = record | bad
+            self.cli("sync", code=1)
+        self.incoming = dict(schema_version=1, generated_at=T1, items={}, revoked_keys=[V])
+        self.cli("sync")
+        self.assertNotIn(V, t.read(self.closed)["items"])
+        self.assertNotIn("已闭环", overlay.read_text("utf8"))
+        self.incoming = dict(schema_version=1, generated_at=T2,
+                             items={V: dict(record, closed_at=T2, updated_at=T2)})
+        self.cli("sync")
+        self.assertIn("已闭环", overlay.read_text("utf8"))
+
     def test_sync_idempotent_update_empty_revoke_reclose(self):
         self.assertIn("新增 3", self.cli("sync"))
         self.assertEqual(t.read(self.closed), self.incoming)
