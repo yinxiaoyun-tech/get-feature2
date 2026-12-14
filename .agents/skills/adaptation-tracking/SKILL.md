@@ -42,4 +42,10 @@ python $tracking sync
 
 按运行 ID、尝试次数、批次、提交和每条请求核验正式回执。仅成功运行的 created、existing、closed 写入 `tracking/submitted.json`。按 PR 汇报结果并汇总，closed 的具体结论通过 sync 确认。保留 `tracking/.local/jobs/` 的请求、进度和脱敏回执，不提交该目录。权限和格式问题先排查，再由用户决定重试。
 
-同步汇报新增、更新、撤销和未变化数量。`tracking/closed-results.json` 独立保存已合入、已覆盖、不适配三种结果。只按显式撤销键移除，不改日报、评分、看板和立项记录。人员分配及进度由组织仓库管理。
+同步汇报新增、更新、撤销和未变化数量。`tracking/closed-results.json` 独立保存已合入、已覆盖、不适配三种结果。只按显式撤销键移除，不改日报、评分和立项记录。人员分配及进度由组织仓库管理。
+
+## 看板状态
+
+核验成功的回执保留提交时间和结果。批次只调度时不改变看板，需用 status 获取回执，也可在提交时加 --wait。对已有正式回执的批次再执行 status 可离线补齐同一时间的旧记录，不会重发。
+
+成功立项和同步闭环后自动更新 analysis-dashboard/tracking-data.js。仅 created 能将待评估推进到评估中，existing 不推断进度，closed 需通过 sync 获得审核结论。撤销后不猜测当前阶段。看板刷新失败时运行 python analysis-dashboard/build_archive.py 重建，无需重发。发布看板时包含生成的状态文件，禁止提交 tracking/.local/。

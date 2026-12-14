@@ -101,6 +101,17 @@ function textValues(values) {
   return array(values).filter((value) => typeof value === "string" && value);
 }
 
+function trackingStatus(analysis) {
+  const original = recorded(analysis.status);
+  const update = globalThis.analysisDashboardTracking?.[`${analysis.repo}#${analysis.number}`];
+  if (!update) return original;
+  const eventTime = timestamp(update.at);
+  const reportTime = timestamp(analysis.status_updated_at);
+  if (eventTime === null || (reportTime !== null && reportTime > eventTime)) return original;
+  if (update.status === "评估中" && original !== "待评估") return original;
+  return update.status;
+}
+
 function normalize(report, record) {
   const analysis = record.analysis;
   const repo = analysis.repo;
@@ -111,7 +122,7 @@ function normalize(report, record) {
   const performanceGrade = recorded(analysis.performance?.grade);
   const priorityScore = recordedScore(analysis.adaptation_priority?.score, report.priorityMax, report.priorityMin);
   const unscoredPriority = analysis.adaptation_priority?.state === "pending" ? "待评估" : "未评分";
-  const status = recorded(analysis.status);
+  const status = trackingStatus(analysis);
   const featureTypes = textValues(analysis.feature_types);
   const platform = textValues(analysis.applicable_platforms);
   const model = textValues(analysis.applicable_models);
@@ -658,7 +669,7 @@ function showDetail(record) {
   if (link) body.append(link);
   appendSection(body, fieldLabel("category", record.category), [record.summary || "未记录"]);
   appendSection(body, "Ascend 适配", [row.adaptation?.grade, row.adaptation?.reason]);
-  appendSection(body, "追踪状态", [row.status]);
+  appendSection(body, "追踪状态", [record.status === UNRECORDED ? null : record.status]);
   appendSection(body, "适用范围", [
     displayTags(row.applicable_platforms, "适用的平台") || "适用的平台 · 未记录",
     `适用的模型 · ${applicableModels(row)}`,

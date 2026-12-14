@@ -12,9 +12,10 @@ from uuid import uuid4
 # Keep offline previews read-only even when importing sibling modules.
 sys.dont_write_bytecode = True
 import inbox
+from dashboard_status import load_submitted, write_dashboard_status
 from github_api import DispatchRejected, GitHub, MissingReceipt, SNAPSHOT
 from protocol import (Problem, check_batch_receipt, compact, sha, check_receipt, check_saved, fields, key_parts, loads,
-                      merge_snapshot, positive, project, require, timestamp)
+                      merge_snapshot, positive, project, require)
 
 ROOT = Path(__file__).resolve().parents[4]
 REPORTS = ROOT / "reports"
@@ -174,14 +175,37 @@ def deliver(client, state):
 
 
 def submitted():
-    data = read(DATA / "submitted.json", {"schema_version": 1, "items": {}})
-    fields(data, "schema_version items")
-    require(isinstance(data["items"], dict))
-    for key, record in data["items"].items():
-        key_parts(key)
-        fields(record, "submitted_at")
-        timestamp(record["submitted_at"])
-    return data
+    return load_submitted(DATA)
+
+
+def refresh_dashboard():
+    try:
+        write_dashboard_status(DATA)
+    except (Problem, OSError, ValueError, TypeError, RecursionError):
+        print("追踪数据已保存，看板更新失败。请检查 tracking 文件并运行 "
+              "python analysis-dashboard/build_archive.py，无需重新推送。", file=sys.stderr)
+        return False
+    return True
+
+
+def submission(receipt):
+    return {field: receipt[field] for field in ("submitted_at", "result")}
+
+
+def record_batch(receipt):
+    # Cached, validated receipts can enrich old timestamp-only records offline.
+    data = submitted()
+    changed = False
+    for row in receipt["items"]:
+        if row["result"] == "failed":
+            continue
+        key = row["tracking_key"]
+        current = data["items"].get(key)
+        if current is None or current == {"submitted_at": row["submitted_at"]}:
+            data["items"][key] = submission(row)
+            changed = True
+    if changed:
+        save(DATA / "submitted.json", data)
 
 
 def batch(args):
@@ -231,7 +255,7 @@ def batch(args):
                 client = GitHub()
             sending = True
             receipt = deliver(client, state)
-            record = {"submitted_at": receipt["submitted_at"]}
+            record = submission(receipt)
             updated = {"schema_version": 1, "items": {**known["items"], key: record}}
             save(DATA / "submitted.json", updated)
             known = updated
@@ -251,6 +275,8 @@ def batch(args):
             print(key, status, message)
     print(f"汇总：去重 {len(keys) - len(unique)}，" +
           "，".join(f"{name} {counts[name]}" for name in ("成功", "失败", "待确认", "跳过", "预览")))
+    if counts["成功"] and not refresh_dashboard():
+        return 1
     return int(bool(counts["失败"] or counts["待确认"]))
 
 
@@ -391,13 +417,13 @@ def advance(job, client, args):
             args.command = "submit"
             args.redispatch = False
             return advance(job, client, args)
-        data = submitted()
-        for row in receipt["items"]:
-            if row["result"] != "failed":
-                data["items"].setdefault(row["tracking_key"], {"submitted_at": row["submitted_at"]})
-        save(DATA / "submitted.json", data)
+        # Keep overlap protection active until deduplication data is durable.
+        record_batch(receipt)
         job["receipt"] = receipt
         save(path, job)
+    else:
+        record_batch(job["receipt"])
+    refreshed = refresh_dashboard()
     failed = set()
     for result in job["receipt"]["items"]:
         key = result["tracking_key"]
@@ -412,7 +438,7 @@ def advance(job, client, args):
             args.command = "submit"
             return start_job(remaining, args)
         return 0
-    return int(bool(failed))
+    return int(bool(failed) or not refreshed)
 
 
 def route(args):
@@ -451,7 +477,7 @@ def sync():
     if result != previous:
         save(path, result)
     print("闭环同步：新增 {}，更新 {}，撤销 {}，未变化 {}".format(*stats))
-    return 0
+    return int(not refresh_dashboard())
 
 
 def main(argv=None):

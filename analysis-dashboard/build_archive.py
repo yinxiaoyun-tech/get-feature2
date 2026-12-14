@@ -1,6 +1,7 @@
 """Refresh the data loaded by the dashboard's local HTML file."""
 
 import json
+import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -8,6 +9,9 @@ from tempfile import NamedTemporaryFile
 PROJECT = Path(__file__).resolve().parent
 REPORTS = PROJECT.parent / "reports"
 OUTPUT = PROJECT / "archive-data.js"
+
+sys.path.insert(0, str(PROJECT.parent / ".agents/skills/adaptation-tracking/scripts"))
+from dashboard_status import write_dashboard_status
 
 
 def read_json(path):
@@ -56,6 +60,7 @@ def main():
     if not archives:
         raise SystemExit(f"No analysis.json files found in {REPORTS}")
 
+    write_dashboard_status(PROJECT.parent / "tracking")
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=PROJECT, delete=False) as stream:
         temporary = Path(stream.name)
         try:

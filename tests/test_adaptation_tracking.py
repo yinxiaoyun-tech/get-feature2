@@ -147,7 +147,7 @@ class Offline(unittest.TestCase):
 
     def test_single_and_skip(self):
         self.cli("submit", "--pr", V)
-        self.assertEqual(t.read(self.sent), dict(schema_version=1, items={V: {"submitted_at": T0}}))
+        self.assertEqual(t.read(self.sent), dict(schema_version=1, items={V: {"submitted_at": T0, "result": "created"}}))
         self.assertIn("跳过 1", self.cli("submit", "--pr", V))
         self.assertEqual(len(self.payloads), 1)
         self.assertEqual(len(list((t.LOCAL / "receipts").glob("*/*.json"))), 1)
@@ -364,6 +364,23 @@ class Offline(unittest.TestCase):
         with self.assertRaises(p.Problem):
             api.GitHub().fetch("/actions/artifacts/1/zip", artifact=True)
         self.assertEqual(self.opener.open.call_count, 1)
+
+    def test_dashboard_tracks_only_confirmed_initial_and_published_statuses(self):
+        overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
+        overlay.parent.mkdir()
+
+        def statuses():
+            rows = json.loads(overlay.read_text(encoding="utf-8").split(" = ", 1)[1].rstrip(";\n"))
+            return {key: row["status"] for key, row in rows.items()}
+
+        self.outcomes = {V2: ("existing", "success"), S: ("closed", "success")}
+        self.cli("submit", "--pr", V, V2, S)
+        self.assertEqual(statuses(), {V: "评估中"})
+        self.cli("sync")
+        self.assertEqual(statuses(), {V: "已合入", V2: "已覆盖", S: "不适配"})
+        self.incoming = dict(schema_version=1, generated_at=T2, items={}, revoked_keys=[V])
+        self.cli("sync")
+        self.assertEqual(statuses(), {V2: "已覆盖", S: "不适配"})
 
     def test_sync_idempotent_update_empty_revoke_reclose(self):
         self.assertIn("新增 3", self.cli("sync"))

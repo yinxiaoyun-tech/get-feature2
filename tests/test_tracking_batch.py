@@ -91,7 +91,9 @@ class Batch(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "tracking"
+        self.overlay = root.parent / "analysis-dashboard" / "tracking-data.js"
+        self.overlay.parent.mkdir()
         stack.enter_context(patch.multiple(t, LOCAL=root / ".local", DATA=root))
         stack.enter_context(patch.object(t, "find_reports", return_value=self.matches))
         self.manager = stack.enter_context(patch.object(creds, "from_manager", return_value=None))
@@ -134,12 +136,41 @@ class Batch(unittest.TestCase):
         self.client.wait_run.return_value = None
         self.cli("status")
         self.assertFalse(t.submitted()["items"])
+        self.assertFalse(self.overlay.exists())
         self.client.wait_run.return_value = (3, "success")
         self.cli("status", "--batch-id", uid, "--wait")
         self.cli("retry")
         self.client.receipt.assert_called_once_with(123, 3, batch=True)
         self.assertEqual(set(t.submitted()["items"]), {V, S})
         self.publish.assert_called_once()
+
+    def test_restore_created_status_from_cached_receipt_only(self):
+        self.failed.add(S)
+        self.cli("submit", "--pr", V, S, "--wait", code=1)
+        before = self.overlay.read_bytes()
+        at = t.submitted()["items"][V]["submitted_at"]
+        old = {key: {"submitted_at": at} for key in (V, S)}
+        t.save(t.DATA / "submitted.json", dict(schema_version=1, items=old))
+        self.overlay.unlink()
+        self.factory.reset_mock()
+        self.cli("status", code=1)
+        self.factory.assert_not_called()
+        self.publish.assert_called_once()
+        self.assertEqual(self.overlay.read_bytes(), before)
+        data = json.loads(before.decode().split(" = ", 1)[1].strip().removesuffix(";"))
+        self.assertEqual(data, {V: {"status": "评估中", "at": at}})
+        self.assertEqual(t.submitted()["items"][S], old[S])
+
+    def test_failed_submission_save_keeps_overlap_protection(self):
+        self.cli("submit", "--pr", V)
+        with patch.object(t, "record_batch", side_effect=OSError):
+            self.cli("status", code=1)
+        self.assertFalse(self.overlay.exists())
+        self.cli("submit", "--pr", V, code=1)
+        self.cli("status")
+        self.assertIn(V, t.submitted()["items"])
+        self.publish.assert_called_once()
+        self.client.dispatch_batch.assert_called_once()
 
     def test_partial_success_retries_failed_only(self):
         self.failed.add(S)
