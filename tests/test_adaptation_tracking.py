@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".agents/skills/ada
 import github_api as api
 import protocol as p
 import tracking as t
+import tracking_credentials as creds
 
 V = "vllm-project/vllm#72925"
 V2 = "vllm-project/vllm#72950"
@@ -64,7 +65,8 @@ class Offline(unittest.TestCase):
         self.closed = self.data / "closed-results.json"
         self.sent = self.data / "submitted.json"
         self.env = {"ADAPTATION_TRACKING_TOKEN": "mock-actions", "ADAPTATION_TRACKING_READ_TOKEN": "mock-read"}
-        stack.enter_context(patch.object(api.os, "environ", self.env))
+        stack.enter_context(patch.object(creds.os, "environ", self.env))
+        stack.enter_context(patch.object(creds, "from_manager", return_value=None))
         stack.enter_context(patch.multiple(t, DATA=self.data, LOCAL=self.data / ".local"))
         stack.enter_context(patch.object(t, "find_reports", return_value=self.real))
         self.sleep = stack.enter_context(patch.object(api.time, "sleep"))
@@ -131,6 +133,9 @@ class Offline(unittest.TestCase):
         return response(dict(artifacts=entries))
 
     def cli(self, *args, code=0):
+        # This suite exercises the original per-PR wire protocol.
+        if args[0] == "submit":
+            args = (*args, "--legacy")
         output = io.StringIO()
         with redirect_stdout(output), redirect_stderr(output):
             actual = t.main(list(args))
@@ -188,7 +193,8 @@ class Offline(unittest.TestCase):
                     raise AssertionError("credential lookup")
                 return super().get(name, default)
 
-        with patch.object(api.os, "environ", NoTokens()), \
+        with patch.object(creds.os, "environ", NoTokens()), \
+                patch.object(creds, "from_manager", side_effect=AssertionError), \
                 patch.object(t, "save", side_effect=AssertionError):
             out = self.cli("submit", "--pr", V, S, "--dry-run")
         self.assertIn("预览 2", out)

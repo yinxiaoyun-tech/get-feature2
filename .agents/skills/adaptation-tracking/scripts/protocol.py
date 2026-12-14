@@ -162,6 +162,21 @@ def check_receipt(obj, payload):
     return obj
 
 
+def check_batch_receipt(obj, doc, commit):
+    fields(obj, "schema_version batch_id commit_sha items")
+    require(obj["batch_id"] == doc["batch_id"] and obj["commit_sha"] == commit,
+            "回执批次或提交不匹配")
+    expected = {row["tracking_key"]: row for row in doc["items"]}
+    require(isinstance(obj["items"], list) and len(obj["items"]) == len(expected),
+            "回执数量不匹配")
+    for result in obj["items"]:
+        require(isinstance(result, dict) and isinstance(result.get("tracking_key"), str))
+        payload = expected.pop(result["tracking_key"], None)
+        require(payload is not None, "回执包含重复或未知 PR")
+        check_receipt(result, payload)
+    return obj
+
+
 # Mirror the publisher's public-text policy and status-specific evidence checks.
 SAFE_REASON = re.compile(r"[\u4e00-\u9fffA-Za-z0-9 ，。；、：（）《》“”＋%-]{8,300}")
 PRIVATE = re.compile(r"内部|私有|负责人|排期|阻塞|工号|电话|邮箱|讨论|https?|www|token|secret|github|密码|密钥|[0-9]{7}", re.I)

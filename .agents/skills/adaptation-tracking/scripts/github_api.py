@@ -1,6 +1,5 @@
 """Narrow GitHub REST client for the organization tracker."""
 import io
-import os
 import time
 import zipfile
 from email.utils import parsedate_to_datetime
@@ -11,8 +10,11 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from protocol import Problem, compact, loads, positive, require
 
-API = "https://api.github.com/repos/ascend-feature-tracking/adaptation-tracker"
+from tracking_credentials import REPO, resolve
+
+API = f"https://api.github.com/repos/{REPO}"
 DISPATCH = "/actions/workflows/receive-pr.yml/dispatches"
+BATCH_WORKFLOW = "/actions/workflows/receive-batch.yml"
 SNAPSHOT = "/contents/data/closed-results.json?ref=main"
 ZIP_LIMIT = 1024 * 1024
 RECEIPT_LIMIT = 16 * 1024
@@ -21,6 +23,10 @@ RECEIPT_LIMIT = 16 * 1024
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+class DispatchRejected(Problem):
+    pass
 
 
 class MissingReceipt(Problem):
@@ -33,14 +39,16 @@ def read_limited(response, limit):
     return data
 
 
-def unpack(raw):
+def unpack(raw, batch=False):
+    filename = "batch-receipt.json" if batch else "tracking-receipt.json"
+    limit = ZIP_LIMIT if batch else RECEIPT_LIMIT
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             entries = archive.infolist()
-            require(len(entries) == 1 and entries[0].orig_filename == "tracking-receipt.json"
-                    and entries[0].file_size <= RECEIPT_LIMIT, "回执 ZIP 内容或大小无效")
+            require(len(entries) == 1 and entries[0].orig_filename == filename
+                    and entries[0].file_size <= limit, "回执 ZIP 内容或大小无效")
             with archive.open(entries[0]) as stream:
-                return loads(read_limited(stream, RECEIPT_LIMIT))
+                return loads(read_limited(stream, limit))
     except Problem:
         raise
     except Exception:
@@ -67,9 +75,8 @@ def rate_delay(headers):
 
 class GitHub:
     def __init__(self, read_only=False):
-        token = os.environ.get("ADAPTATION_TRACKING_READ_TOKEN") if read_only else None
-        self.token = token or os.environ.get("ADAPTATION_TRACKING_TOKEN")
-        require(self.token, "未配置适配追踪凭证，请检查运行环境变量")
+        self.token = (resolve("ADAPTATION_TRACKING_READ_TOKEN", "ADAPTATION_TRACKING_TOKEN")
+                      if read_only else resolve("ADAPTATION_TRACKING_TOKEN"))
         self.opener = build_opener(NoRedirect())
         self.resume_at = 0
 
@@ -133,24 +140,59 @@ class GitHub:
                 "未获得 workflow_run_id，无法确认调度")
         return reply["workflow_run_id"]
 
-    def wait_run(self, run_id):
-        # Maximum 15 minutes of polling, with a separate cap on individual requests.
-        deadline = time.monotonic() + 900
-        for poll in range(33):
+    def dispatch_batch(self, uid, sha, count):
+        inputs = dict(batch_id=uid, commit_sha=sha, expected_count=str(count))
+        body = compact({"ref": "main", "inputs": inputs}).encode()
+        # Never replay a POST on timeout. Reconcile by the unique run-name.
+        try:
+            raw = self._once(BATCH_WORKFLOW + "/dispatches", body, False)
+        except HTTPError as exc:
+            exc.close()
+            if exc.code in (400, 401, 403, 404, 422, 429):
+                raise DispatchRejected(f"批次调度被拒绝 HTTP {exc.code}，检查权限、工作流或限流后重试") from None
+            raise Problem("调度结果未知，请用 status 核对") from None
+        except (OSError, HTTPException):
+            raise Problem("调度响应丢失，请用 status 核对") from None
+        reply = loads(raw)
+        require(isinstance(reply, dict) and positive(reply.get("workflow_run_id")),
+                "未取得运行编号，请用 status 核对")
+        return reply["workflow_run_id"]
+
+    def find_batch(self, uid, sha):
+        for page in range(1, 11):
+            path = BATCH_WORKFLOW + f"/runs?branch=main&event=workflow_dispatch&per_page=100&page={page}"
+            response = loads(self.fetch(path))
+            require(isinstance(response, dict) and isinstance(response.get("workflow_runs"), list))
+            rows = response["workflow_runs"]
+            for row in rows:
+                require(isinstance(row, dict))
+                if row.get("display_title") == f"tracking {uid} {sha}" and positive(row.get("id")):
+                    return row["id"]
+            if len(rows) < 100:
+                return None
+        raise Problem("超过可核对的运行范围，请人工确认")
+
+    def wait_run(self, run_id, *, wait=True, batch=False):
+        deadline = time.monotonic() + (2100 if batch else 900)
+        polls = 150 if batch else 33
+        for poll in range(polls):
             run = loads(self.fetch(f"/actions/runs/{run_id}"))
             require(isinstance(run, dict) and run.get("id") == run_id and positive(run["id"]),
                     "工作流运行编号不匹配")
             if run.get("status") == "completed":
                 require(positive(run.get("run_attempt")), "缺少有效的运行尝试次数")
                 return run["run_attempt"], run.get("conclusion")
-            delay = min(5 * 2 ** poll, 30)
-            if poll == 32 or time.monotonic() + delay > deadline:
+            if not wait:
+                return None
+            delay = (5 if poll < 12 else 15) if batch else min(5 * 2 ** poll, 30)
+            if poll + 1 == polls or time.monotonic() + delay > deadline:
                 break
             time.sleep(delay)
         raise Problem("工作流等待超时，下次先查询原运行")
 
-    def receipt(self, run_id, attempt):
-        name = f"tracking-receipt-{run_id}-{attempt}"
+    def receipt(self, run_id, attempt, *, batch=False):
+        prefix = "batch" if batch else "tracking"
+        name = f"{prefix}-receipt-{run_id}-{attempt}"
         matches = []
         for page in range(1, 101):
             path = f"/actions/runs/{run_id}/artifacts?per_page=100&page={page}"
@@ -182,6 +224,6 @@ class GitHub:
                     and artifact["workflow_run"].get("id") == run_id, "Artifact 运行编号不匹配")
         raw = self.fetch(f"/actions/artifacts/{artifact['id']}/zip", artifact=True)
         try:
-            return unpack(raw)
+            return unpack(raw, batch)
         except Problem as exc:
             raise MissingReceipt(str(exc)) from None

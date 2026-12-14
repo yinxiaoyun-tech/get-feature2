@@ -7,11 +7,13 @@ import tempfile
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 # Keep offline previews read-only even when importing sibling modules.
 sys.dont_write_bytecode = True
-from github_api import GitHub, MissingReceipt, SNAPSHOT
-from protocol import (Problem, check_receipt, check_saved, fields, key_parts, loads,
+import inbox
+from github_api import DispatchRejected, GitHub, MissingReceipt, SNAPSHOT
+from protocol import (Problem, check_batch_receipt, compact, sha, check_receipt, check_saved, fields, key_parts, loads,
                       merge_snapshot, positive, project, require, timestamp)
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -252,6 +254,194 @@ def batch(args):
     return int(bool(counts["失败"] or counts["待确认"]))
 
 
+
+def job_path(uid):
+    return LOCAL / "jobs" / (inbox.batch_id(uid) + ".json")
+
+
+def load_job(uid):
+    job = read(job_path(uid))
+    require(job is not None, "找不到指定批次")
+    fields(job, "request", "commit_sha dispatching run_id run_attempt receipt")
+    doc = job["request"]
+    fields(doc, "schema_version batch_id items")
+    rows = doc["items"]
+    require(doc["batch_id"] == uid and isinstance(rows, list) and 1 <= len(rows) <= 500)
+    for row in rows:
+        require(isinstance(row, dict) and isinstance(row.get("tracking_key"), str))
+        check_saved(row, row["tracking_key"])
+    for field in ("tracking_key", "request_id"):
+        require(len({row[field] for row in rows}) == len(rows), "批次包含重复请求")
+    if "commit_sha" in job:
+        sha(job["commit_sha"])
+    if "dispatching" in job:
+        require(job["dispatching"] is True and "commit_sha" in job and "run_id" not in job)
+    if "run_id" in job:
+        require(positive(job["run_id"]) and "commit_sha" in job)
+    if "run_attempt" in job:
+        require(positive(job["run_attempt"]) and "run_id" in job)
+    if "receipt" in job:
+        require("run_attempt" in job)
+        check_batch_receipt(job["receipt"], doc, job["commit_sha"])
+    return job
+
+
+def check_overlap(keys):
+    for path in (LOCAL / "jobs").glob("*.json"):
+        job = read(path)
+        require(isinstance(job, dict), "批次文件损坏")
+        if "receipt" not in job:
+            job = load_job(path.stem)
+            if any(row["tracking_key"] in keys for row in job["request"]["items"]):
+                raise Problem("存在尚未确认的请求，请先用 status 或 retry --batch-id " + path.stem)
+
+
+def start_job(rows, args):
+    require(1 <= len(rows) <= 500, "单批最多 500 条，请拆分提交")
+    for row in rows:
+        key = row["tracking_key"]
+        require(not pending_path(key).exists(), "存在旧版待处理请求，请用 submit --legacy 恢复 " + key)
+    check_overlap({r["tracking_key"] for r in rows})
+    if args.dry_run:
+        for row in rows:
+            print(row["tracking_key"], "预览", compact(row))
+        print("预览", len(rows))
+        return 0
+    client = GitHub()
+    uid = str(uuid4())
+    job = dict(request=dict(schema_version=1, batch_id=uid, items=rows))
+    save(job_path(uid), job)
+    save(LOCAL / "last-batch.json", {"batch_id": uid})
+    print("批次", uid, "共", len(rows), "条", flush=True)
+    return advance(job, client, args)
+
+
+def submit_job(args):
+    keys = list(dict.fromkeys(args.pr))
+    known = submitted()["items"]
+    for key in keys:
+        key_parts(key)
+    needed = [key for key in keys if key not in known]
+    print(f"去重 {len(args.pr) - len(keys)}，跳过 {len(keys) - len(needed)}")
+    if not needed:
+        return 0
+    matches = find_reports(set(needed))
+    return start_job([from_report(key, matches) for key in needed], args)
+
+
+def advance(job, client, args):
+    """Persist before each uncertain side effect. status never pushes or dispatches."""
+    doc = job["request"]
+    uid, rows = doc["batch_id"], doc["items"]
+    path = job_path(uid)
+    status = args.command == "status"
+    retry = args.command == "retry"
+    if "commit_sha" not in job:
+        require(not status, "上传未确认，请用 retry 恢复")
+        job["commit_sha"] = inbox.publish(doc)
+        save(path, job)
+    commit = job["commit_sha"]
+    if job.get("dispatching"):
+        run = client.find_batch(uid, commit)
+        if run:
+            job["run_id"] = run
+            del job["dispatching"]
+            save(path, job)
+        else:
+            require(retry and args.redispatch, "未查到匹配运行，请稍后查询。确认未调度后可用 retry --redispatch")
+    if "run_id" not in job:
+        require(not status, "数据已上传，尚未触发，请用 retry 恢复")
+        retry = False
+        job["dispatching"] = True
+        save(path, job)
+        try:
+            job["run_id"] = client.dispatch_batch(uid, commit, len(rows))
+        except DispatchRejected:
+            del job["dispatching"]
+            save(path, job)
+            raise
+        del job["dispatching"]
+        save(path, job)
+        if not args.wait:
+            print(f"已调度 {uid}，运行 {job['run_id']}，待确认 {len(rows)}")
+            return 0
+    run = job["run_id"]
+    if "receipt" not in job:
+        done = client.wait_run(run, batch=True, wait=args.wait)
+        if not done:
+            print(f"批次 {uid} 运行 {run} 处理中，待确认 {len(rows)}")
+            return 0
+        attempt, conclusion = done
+        job["run_attempt"] = attempt
+        save(path, job)
+        try:
+            if conclusion != "success":
+                raise MissingReceipt("工作流未成功，请排查后用 retry --redispatch")
+            raw = client.receipt(run, attempt, batch=True)
+            try:
+                receipt = check_batch_receipt(raw, doc, commit)
+            except Problem as exc:
+                raise MissingReceipt(str(exc)) from None
+        except MissingReceipt:
+            if not retry or not args.redispatch:
+                raise
+            # A terminal run with no usable result. Never repeat a running request.
+            for field in ("run_id", "run_attempt"):
+                del job[field]
+            args.command = "submit"
+            args.redispatch = False
+            return advance(job, client, args)
+        data = submitted()
+        for row in receipt["items"]:
+            if row["result"] != "failed":
+                data["items"].setdefault(row["tracking_key"], {"submitted_at": row["submitted_at"]})
+        save(DATA / "submitted.json", data)
+        job["receipt"] = receipt
+        save(path, job)
+    failed = set()
+    for result in job["receipt"]["items"]:
+        key = result["tracking_key"]
+        if result["result"] == "failed":
+            failed.add(key)
+        print(key, result["result"], result.get("error", ""))
+    print(f"批次 {uid}，成功 {len(rows) - len(failed)}，失败 {len(failed)}")
+    if retry and failed:
+        known = submitted()["items"]
+        remaining = [r for r in rows if r["tracking_key"] in failed and r["tracking_key"] not in known]
+        if remaining:
+            args.command = "submit"
+            return start_job(remaining, args)
+        return 0
+    return int(bool(failed))
+
+
+def route(args):
+    if args.command == "sync":
+        return sync()
+    if args.command == "submit":
+        if args.legacy:
+            check_overlap(set(args.pr))
+            return batch(args)
+        return submit_job(args)
+    if args.batch_id:
+        uid = args.batch_id
+    else:
+        last = read(LOCAL / "last-batch.json")
+        if isinstance(last, list) and args.command == "retry":
+            check_overlap(set(last))
+            return batch(args)
+        require(isinstance(last, dict), "没有可恢复的 Git 批次")
+        uid = last.get("batch_id")
+    job = load_job(uid)
+    if getattr(args, "dry_run", False):
+        known = submitted()["items"]
+        for row in job["request"]["items"]:
+            if row["tracking_key"] not in known:
+                print(row["tracking_key"], "预览", compact(row))
+        return 0
+    return advance(job, GitHub() if "receipt" not in job else None, args)
+
+
 def sync():
     path = DATA / "closed-results.json"
     previous = read(path)
@@ -270,15 +460,22 @@ def main(argv=None):
     submit = commands.add_parser("submit", help="只推送明确指定的上游 PR", allow_abbrev=False)
     submit.add_argument("--pr", required=True, action="extend", nargs="+", metavar="OWNER/REPO#N")
     submit.add_argument("--dry-run", action="store_true", help="仅离线预览")
+    submit.add_argument("--legacy", action="store_true", help="兼容原有逐条调度")
     retry = commands.add_parser("retry", help="恢复上一批失败或未确认的 PR", allow_abbrev=False)
     retry.add_argument("--dry-run", action="store_true", help="仅离线预览上批待处理项")
+    retry.add_argument("--redispatch", action="store_true", help="核对运行后允许重发无法确认的批次")
+    status = commands.add_parser("status", help="查询并核验批量回执，不调度", allow_abbrev=False)
+    for parser_ in (retry, status):
+        parser_.add_argument("--batch-id", help="指定已有批次 UUID，默认最近一次")
+    for parser_ in (submit, retry, status):
+        parser_.add_argument("--wait", action="store_true", help="等待批次完成并核验回执")
     commands.add_parser("sync", help="只同步经审核的适配闭环")
     args = parser.parse_args(argv)
     try:
         if getattr(args, "dry_run", False):
-            return batch(args)
+            return route(args)
         with writer():
-            return sync() if args.command == "sync" else batch(args)
+            return route(args)
     except Problem as exc:
         print("操作失败，" + str(exc), file=sys.stderr)
     except (OSError, ValueError, TypeError, RecursionError):
