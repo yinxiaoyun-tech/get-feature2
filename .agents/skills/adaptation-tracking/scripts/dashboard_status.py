@@ -3,7 +3,8 @@ import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from protocol import SUCCESS, fields, key_parts, loads, require, timestamp, validate_snapshot
+from project_status import load_closed_snapshot
+from protocol import SUCCESS, fields, key_parts, loads, require, timestamp
 
 
 def load_submitted(data_dir):
@@ -31,12 +32,10 @@ def write_dashboard_status(data_dir):
         for key, record in load_submitted(data_dir)["items"].items()
         if record.get("result") == "created"
     }
-    closed = data_dir / "closed-results.json"
-    if closed.exists():
-        snapshot = loads(closed.read_bytes())
-        validate_snapshot(snapshot)
-        for key, item in snapshot["items"].items():
-            statuses[key] = {"status": item["status"], "at": item["updated_at"]}
+    snapshot = load_closed_snapshot(data_dir)
+    if snapshot is not None:
+        for key in snapshot["items"]:
+            statuses.setdefault(key, {})["closed"] = True
         # A withdrawal gives no information about the reopened task's phase.
         for key in snapshot.get("revoked_keys", []):
             statuses.pop(key, None)

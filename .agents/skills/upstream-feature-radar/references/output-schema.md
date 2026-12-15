@@ -29,6 +29,7 @@
       "number": 1,
       "category": "feature",
       "status": "待评估",
+      "project_status_synced": "否",
       "status_reason": "属于关注范围，尚需核对目标基线覆盖和适配价值。",
       "status_updated_at": "2026-12-07T10:00:00+08:00",
       "owner": null,
@@ -108,6 +109,7 @@
 | `applicability_notes` | 对象，`platforms` 与 `models` 均为非空文本，记录架构、后端、dtype、shape、checkpoint、模式和排除条件。 |
 | `applicability_evidence` | 非空证据列表，每项含 `label` 和 HTTPS `url`。优先引用合入 SHA 固定的 diff/源码；必要时补充 PR Files、测试及官方资料，原始证据保留在采集记录和 diff 缓存。 |
 | `status` | 新状态契约 v4 取待评估、评估中、待适配、适配中、验证中、待合入、已合入、已覆盖、暂缓追踪、暂不追踪、不适配，按 [适配工作流](adaptation-workflow.md) 初始化并持续管理。 |
+| `project_status_synced` | 字符串「是」或「否」。生成日报和同步闭环时依据本地组织快照填写，默认「否」，快照中有该 PR 的闭环或撤销记录时为「是」。 |
 
 平台标签统一为**无空格的「厂商-硬件类型」**，保留品牌规范大小写，GPU、NPU、TPU、CPU、PPU、MLU 等硬件缩写全部大写：
 

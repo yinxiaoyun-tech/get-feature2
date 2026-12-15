@@ -3,12 +3,18 @@
 
 import argparse
 import json
+import sys
 from collections import Counter
 from datetime import datetime
 from math import inf
 from pathlib import Path
 
-from collect_prs import write_atomic
+from collect_prs import write_atomic, write_json
+
+ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT / ".agents/skills/adaptation-tracking/scripts"))
+from project_status import apply_project_status_flags, load_closed_snapshot
+from protocol import Problem
 
 CATEGORIES = {
     "feature": "特性", "performance": "特性优化", "bugfix": "修复",
@@ -754,15 +760,18 @@ def main():
     parser.add_argument("analysis", type=Path)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
+    out = args.out or args.capture.with_name("report.md")
+    if out.resolve() in (args.capture.resolve(), args.analysis.resolve()):
+        parser.error("report output must differ from its inputs")
     try:
         capture = json.loads(args.capture.read_text(encoding="utf-8-sig"))
         analysis = json.loads(args.analysis.read_text(encoding="utf-8-sig"))
         report = render(capture, analysis)
-    except (OSError, KeyError, TypeError, ValueError) as exc:
+        snapshot = load_closed_snapshot(ROOT / "tracking")
+        if apply_project_status_flags(analysis, snapshot):
+            write_json(args.analysis, analysis)
+    except (OSError, KeyError, TypeError, ValueError, Problem) as exc:
         parser.error(str(exc))
-    out = args.out or args.capture.with_name("report.md")
-    if out.resolve() in (args.capture.resolve(), args.analysis.resolve()):
-        parser.error("report output must differ from its inputs")
     write_atomic(out, report.encode())
     print(out)
 

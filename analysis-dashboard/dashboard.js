@@ -41,12 +41,14 @@ const filterLabels = {
   platform: "全部平台",
   model: "全部模型",
   status: "全部状态",
+  closure: "全部闭环状态",
   grade: "全部难度",
   "performance-grade": "全部收益等级",
 };
 const defaultFilterMatches = {
   "adaptation-priority": (value) => value === "已评分" || value === "待评估",
   category: (value) => ["feature", "performance"].includes(value),
+  closure: (value) => value === "未闭环",
 };
 const fields = Object.keys(filterLabels);
 const filters = fields.filter((field) => field !== "archive");
@@ -101,15 +103,16 @@ function textValues(values) {
   return array(values).filter((value) => typeof value === "string" && value);
 }
 
-function trackingStatus(analysis) {
+function trackingState(analysis) {
   const original = recorded(analysis.status);
   const update = globalThis.analysisDashboardTracking?.[`${analysis.repo}#${analysis.number}`];
-  if (!update) return original;
-  const eventTime = timestamp(update.at);
+  // Older tracking files used the overlay's status to represent closure.
+  const closed = update?.closed === true || ["已闭环", "已合入", "已覆盖", "不适配"].includes(update?.status);
+  const eventTime = timestamp(update?.at);
   const reportTime = timestamp(analysis.status_updated_at);
-  if (eventTime === null || (reportTime !== null && reportTime > eventTime)) return original;
-  if (update.status === "评估中" && original !== "待评估") return original;
-  return update.status;
+  const useInitial = update?.status === "评估中" && original === "待评估"
+    && eventTime !== null && (reportTime === null || eventTime >= reportTime);
+  return { status: useInitial ? update.status : original, closure: closed ? "已闭环" : "未闭环" };
 }
 
 function normalize(report, record) {
@@ -122,7 +125,7 @@ function normalize(report, record) {
   const performanceGrade = recorded(analysis.performance?.grade);
   const priorityScore = recordedScore(analysis.adaptation_priority?.score, report.priorityMax, report.priorityMin);
   const unscoredPriority = analysis.adaptation_priority?.state === "pending" ? "待评估" : "未评分";
-  const status = trackingStatus(analysis);
+  const { status, closure } = trackingState(analysis);
   const featureTypes = textValues(analysis.feature_types);
   const platform = textValues(analysis.applicable_platforms);
   const model = textValues(analysis.applicable_models);
@@ -133,7 +136,7 @@ function normalize(report, record) {
     featureTypes, platform, model,
     array(analysis.features).map((feature) => feature?.name),
   ].flat().filter(Boolean).join(" ").toLocaleLowerCase();
-  return { ...record, archive: report.id, repo, summary, category, grade, status,
+  return { ...record, archive: report.id, repo, summary, category, grade, status, closure,
     "performance-grade": performanceGrade, "feature-type": featureTypes, platform, model, searchTerms,
     "adaptation-priority": priorityScore === null ? unscoredPriority : "已评分",
     compactPerformance: report.compactPerformance,
@@ -198,15 +201,17 @@ function renderBars(field, entries, emptyText) {
 }
 
 function renderOverview() {
-  const categoryCounts = countBy(records, "category");
-  const gradeCounts = countBy(records, "grade");
+  const closure = selections.get("closure");
+  const scope = closure.size ? records.filter((record) => closure.has(record.closure)) : records;
+  const categoryCounts = countBy(scope, "category");
+  const gradeCounts = countBy(scope, "grade");
   gradeCounts.delete(UNRECORDED);
   const gradeEntries = [
     ...gradeOrder.filter((grade) => gradeCounts.has(grade)),
     ...Array.from(gradeCounts.keys()).filter((grade) => !gradeOrder.includes(grade)).sort(nameOrder.compare),
   ].map((grade) => [grade, gradeCounts.get(grade)]);
   const graded = gradeEntries.reduce((sum, [, count]) => sum + count, 0);
-  $("category-note").textContent = `范围共 ${number.format(records.length)} 条`;
+  $("category-note").textContent = `范围共 ${number.format(scope.length)} 条`;
   $("grade-note").textContent = `${number.format(graded)} 条已分级`;
   const categoryEntries = Array.from(categoryCounts).sort((a, b) => b[1] - a[1]);
   renderBars("category", categoryEntries, "当前范围暂无 PR。");
@@ -305,7 +310,10 @@ function syncFilterMenu(field) {
 function updateFilter(field) {
   syncFilterMenu(field);
   if (field === "archive") renderArchive();
-  else applyFilters();
+  else {
+    if (field === "closure") renderOverview();
+    applyFilters();
+  }
 }
 
 function setFilterSelection(field, values, checked) {
@@ -388,7 +396,7 @@ function fillFilters() {
     if (field === "adaptation-priority" && reports.some((report) => report.hasPriorityAssessment)) {
       available.add("已评分");
     }
-    const values = [...available].sort(nameOrder.compare);
+    const values = field === "closure" ? ["未闭环", "已闭环"] : [...available].sort(nameOrder.compare);
     const matchesDefault = defaultFilterMatches[field];
     if (matchesDefault) {
       const selected = selections.get(field);
@@ -423,7 +431,7 @@ function renderRows(visible) {
       const cell = element("td");
       const badge = element("span", fieldLabel(field, value), "tag");
       if (value === UNRECORDED) badge.classList.add("unrecorded");
-      if (value === "feature" || value === "已覆盖" || value === "已闭环") badge.classList.add("tag-green");
+      if (value === "feature" || value === "已覆盖") badge.classList.add("tag-green");
       if (value === "performance") badge.classList.add("tag-blue");
       if (value === "待评估") badge.classList.add("tag-amber");
       cell.append(badge);
@@ -669,7 +677,7 @@ function showDetail(record) {
   if (link) body.append(link);
   appendSection(body, fieldLabel("category", record.category), [record.summary || "未记录"]);
   appendSection(body, "Ascend 适配", [row.adaptation?.grade, row.adaptation?.reason]);
-  appendSection(body, "追踪状态", [record.status === UNRECORDED ? null : record.status]);
+  appendTrackingStatus(body, record);
   appendSection(body, "适用范围", [
     displayTags(row.applicable_platforms, "适用的平台") || "适用的平台 · 未记录",
     `适用的模型 · ${applicableModels(row)}`,
@@ -695,6 +703,17 @@ function showDetail(record) {
   }
   body.append(adaptationRecord);
   $("detail").showModal();
+}
+
+function appendTrackingStatus(container, record) {
+  const closed = record.closure === "已闭环";
+  if (!closed && record.status === UNRECORDED) return;
+  const section = element("section");
+  const heading = element("h3", "追踪状态");
+  if (closed) heading.append(" ", element("span", record.closure, "tag tag-green closure-badge"));
+  section.append(heading);
+  if (record.status !== UNRECORDED) section.append(element("p", record.status));
+  container.append(section);
 }
 
 function renderBaseline(reports) {

@@ -61,13 +61,14 @@ class Offline(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.reports = root / "reports"
         self.data = root / "tracking"
         self.closed = self.data / "closed-results.json"
         self.sent = self.data / "submitted.json"
         self.env = {"ADAPTATION_TRACKING_TOKEN": "mock-actions", "ADAPTATION_TRACKING_READ_TOKEN": "mock-read"}
         stack.enter_context(patch.object(creds.os, "environ", self.env))
         stack.enter_context(patch.object(creds, "from_manager", return_value=None))
-        stack.enter_context(patch.multiple(t, DATA=self.data, LOCAL=self.data / ".local"))
+        stack.enter_context(patch.multiple(t, DATA=self.data, LOCAL=self.data / ".local", REPORTS=self.reports))
         stack.enter_context(patch.object(t, "find_reports", return_value=self.real))
         self.sleep = stack.enter_context(patch.object(api.time, "sleep"))
         self.opener = stack.enter_context(patch.object(api, "build_opener")).return_value
@@ -370,17 +371,43 @@ class Offline(unittest.TestCase):
         overlay.parent.mkdir()
 
         def statuses():
-            rows = json.loads(overlay.read_text(encoding="utf-8").split(" = ", 1)[1].rstrip(";\n"))
-            return {key: row["status"] for key, row in rows.items()}
+            return json.loads(overlay.read_text(encoding="utf-8").split(" = ", 1)[1].rstrip(";\n"))
 
         self.outcomes = {V2: ("existing", "success"), S: ("closed", "success")}
         self.cli("submit", "--pr", V, V2, S)
-        self.assertEqual(statuses(), {V: "评估中"})
+        initial = {"status": "评估中", "at": T0}
+        self.assertEqual(statuses(), {V: initial})
         self.cli("sync")
-        self.assertEqual(statuses(), {V: "已合入", V2: "已覆盖", S: "不适配"})
+        closed = {"closed": True}
+        self.assertEqual(statuses(), {V: initial | closed, V2: closed, S: closed})
         self.incoming = dict(schema_version=1, generated_at=T2, items={}, revoked_keys=[V])
         self.cli("sync")
-        self.assertEqual(statuses(), {V2: "已覆盖", S: "不适配"})
+        self.assertEqual(statuses(), {V2: closed, S: closed})
+
+    def test_sync_marks_all_report_occurrences_using_only_the_snapshot(self):
+        def row(key):
+            repo, number = p.key_parts(key)
+            return dict(repo=repo, number=number, status="待评估", reason="原评估")
+
+        # The receipt has a project outcome but no synchronized status. The same
+        # PR can appear in multiple archives, and different repos can reuse numbers.
+        t.save(self.sent, dict(schema_version=1, items={SAME[0]: dict(submitted_at=T0, result="created")}))
+        original = {self.reports / "day" / "analysis.json": [row(V), row(SAME[0]), row(SAME[1])],
+                    self.reports / "nested" / "day" / "analysis.json": [row(V)]}
+        for path, rows in original.items():
+            t.save(path, {"prs": rows}, sort_keys=False)
+        closed = dict(status="已闭环", closed_at=T0, updated_at=T0)
+        self.incoming = dict(schema_version=1, generated_at=T0, items={V: closed, SAME[1]: closed})
+        self.cli("sync")
+        for path, rows in original.items():
+            expected = [item | {"project_status_synced": "否" if item == row(SAME[0]) else "是"} for item in rows]
+            self.assertEqual(t.read(path)["prs"], expected)
+        self.incoming = dict(schema_version=1, generated_at=T2, items={}, revoked_keys=[V])
+        self.cli("sync")
+        with patch.object(t, "save", side_effect=AssertionError):
+            self.cli("sync")
+        for path in original:
+            self.assertEqual(t.read(path)["prs"][0]["project_status_synced"], "是")
 
     def test_project_closure_without_evidence(self):
         overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
@@ -388,7 +415,7 @@ class Offline(unittest.TestCase):
         record = dict(status="已闭环", closed_at=T0, updated_at=T0)
         self.incoming["items"][V] = record
         self.cli("sync")
-        self.assertIn("已闭环", overlay.read_text("utf8"))
+        self.assertIn(V, overlay.read_text("utf8"))
         self.assertEqual(t.read(self.closed)["items"][V], record)
         for bad in [dict(reason="内部记录"), dict(assignee="private"), dict(updated_at=T2)]:
             self.incoming["items"][V] = record | bad
@@ -396,11 +423,11 @@ class Offline(unittest.TestCase):
         self.incoming = dict(schema_version=1, generated_at=T1, items={}, revoked_keys=[V])
         self.cli("sync")
         self.assertNotIn(V, t.read(self.closed)["items"])
-        self.assertNotIn("已闭环", overlay.read_text("utf8"))
+        self.assertNotIn(V, overlay.read_text("utf8"))
         self.incoming = dict(schema_version=1, generated_at=T2,
                              items={V: dict(record, closed_at=T2, updated_at=T2)})
         self.cli("sync")
-        self.assertIn("已闭环", overlay.read_text("utf8"))
+        self.assertIn(V, overlay.read_text("utf8"))
 
     def test_sync_idempotent_update_empty_revoke_reclose(self):
         self.assertIn("新增 3", self.cli("sync"))

@@ -14,6 +14,7 @@ sys.dont_write_bytecode = True
 import inbox
 from dashboard_status import load_submitted, write_dashboard_status
 from github_api import DispatchRejected, GitHub, MissingReceipt, SNAPSHOT
+from project_status import apply_project_status_flags
 from protocol import (Problem, check_batch_receipt, compact, sha, check_receipt, check_saved, fields, key_parts, loads,
                       merge_snapshot, positive, project, require)
 
@@ -30,14 +31,14 @@ def read(path, default=None):
         return default
 
 
-def save(path, value):
+def save(path, value, *, sort_keys=True):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
                                       dir=path.parent, delete=False)
     name = Path(tmp.name)
     try:
         with tmp:
-            json.dump(value, tmp, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
+            json.dump(value, tmp, ensure_ascii=False, indent=2, sort_keys=sort_keys, allow_nan=False)
             tmp.write("\n")
             tmp.flush()
             os.fsync(tmp.fileno())
@@ -485,7 +486,18 @@ def sync():
     if result != previous:
         save(path, result)
     print("闭环同步：新增 {}，更新 {}，撤销 {}，未变化 {}".format(*stats))
+    update_report_project_status(result)
     return int(not refresh_dashboard())
+
+
+def update_report_project_status(snapshot):
+    for path in sorted(REPORTS.rglob("analysis.json")):
+        try:
+            analysis = read(path)
+            if apply_project_status_flags(analysis, snapshot):
+                save(path, analysis, sort_keys=False)
+        except (Problem, OSError) as exc:
+            raise Problem(f"无法更新 {path.relative_to(REPORTS)} 的组织项目同步标记，请检查文件后重试 sync") from exc
 
 
 def main(argv=None):

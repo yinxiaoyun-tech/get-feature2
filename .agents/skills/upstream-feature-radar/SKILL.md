@@ -28,7 +28,7 @@ description: Summarize merged GitHub PRs from vLLM, SGLang, and configurable inf
 
 1. **PR 类型**。以 `category` 对应的中文类型作为区块标题，例如「新增特性」或「特性优化」。正文只显示 `reason` 中的 PR 简述。
 2. **Ascend 适配**。显示 `adaptation.grade` 和 `adaptation.reason`。
-3. **追踪状态**。只显示当前 `status`。
+3. **追踪状态**。显示当前追踪状态，组织快照中已闭环的 PR 在标题旁附加「已闭环」标记。
 4. **适用范围**。固定显示「适用的平台」「适用的模型」「特性分类」，分别取 `applicable_platforms`、`applicable_models` 和 `feature_types`。投机推理按组合显示原模型和草稿模型，已核实的组合写入 `speculative_model_pairs`，每项含 `target` 和 `draft`。内置草稿注明所属模型和策略。通用路径保留「通用」范围，测试配对标为示例，草稿随策略配置变化时直接注明。
 5. **性能评估**。保留收益等级、具体提升数据、评估结论和证据链接。具体提升数据和证据链接为必需项，证据集中在本区块。只列原 PR 有依据的指标和场景，例如只报告 TTFT 或端到端时延时，只展示这些指标。无可比提升数据时，简短注明并保留评估。结论分别概括原 PR 的提升和 Ascend 侧预估，交代预估适用条件。启用简洁展示的归档设置 `compact_performance: true`，用 `performance.compact` 的 `data`、`conclusion`、`ascend` 提供精简内容，合并成两段正文，无小标题，证据取 `performance.evidence`。
 6. **PR 分析**。有特性分析或证据时展示。每项特性用一段简短文字呈现名称和核心结论，缺少结论时用特性价值补充。集中显示 `features[].evidence` 和 PR 级 `evidence`。
