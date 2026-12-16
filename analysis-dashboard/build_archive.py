@@ -10,7 +10,7 @@ PROJECT = Path(__file__).resolve().parent
 REPORTS = PROJECT.parent / "reports"
 OUTPUT = PROJECT / "archive-data.js"
 
-sys.path.insert(0, str(PROJECT.parent / ".agents/skills/adaptation-tracking/scripts"))
+sys.path.insert(0, str(PROJECT.parent / "tracking/lib"))
 from dashboard_status import write_dashboard_status
 
 

@@ -11,11 +11,18 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".agents/skills/adaptation-tracking/scripts"))
+ROOT = Path(__file__).resolve().parents[1]
+for folder in ("tracking/lib", ".agents/skills/adaptation-send/scripts",
+               ".agents/skills/adaptation-accept/scripts"):
+    sys.path.insert(0, str(ROOT / folder))
+import accept as a
 import github_api as api
+import jobs
 import protocol as p
-import tracking as t
+import send as s
 import tracking_credentials as creds
+
+_find_reports = s.find_reports
 
 V = "vllm-project/vllm#72925"
 V2 = "vllm-project/vllm#72950"
@@ -55,7 +62,7 @@ def snapshot():
 class Offline(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.real = t.find_reports({V, V2, S, *SAME})
+        cls.real = s.find_reports({V, V2, S, *SAME})
 
     def setUp(self):
         stack = ExitStack()
@@ -68,8 +75,8 @@ class Offline(unittest.TestCase):
         self.env = {"ADAPTATION_TRACKING_TOKEN": "mock-actions", "ADAPTATION_TRACKING_READ_TOKEN": "mock-read"}
         stack.enter_context(patch.object(creds.os, "environ", self.env))
         stack.enter_context(patch.object(creds, "from_manager", return_value=None))
-        stack.enter_context(patch.multiple(t, DATA=self.data, LOCAL=self.data / ".local", REPORTS=self.reports))
-        stack.enter_context(patch.object(t, "find_reports", return_value=self.real))
+        stack.enter_context(patch.multiple(jobs, DATA=self.data, LOCAL=self.data / ".local", REPORTS=self.reports))
+        stack.enter_context(patch.object(s, "find_reports", return_value=self.real))
         self.sleep = stack.enter_context(patch.object(api.time, "sleep"))
         self.opener = stack.enter_context(patch.object(api, "build_opener")).return_value
         self.opener.open.side_effect = self.request
@@ -137,9 +144,10 @@ class Offline(unittest.TestCase):
         # This suite exercises the original per-PR wire protocol.
         if args[0] == "submit":
             args = (*args, "--legacy")
+        entry = a.main if args[0] in ("sync", "status") else s.main
         output = io.StringIO()
         with redirect_stdout(output), redirect_stderr(output):
-            actual = t.main(list(args))
+            actual = entry(list(args))
         text = output.getvalue()
         self.assertEqual(actual, code, text)
         for secret in ("mock-actions", "mock-read", "signature=private", "sensitive remote failure"):
@@ -148,15 +156,15 @@ class Offline(unittest.TestCase):
 
     def test_single_and_skip(self):
         self.cli("submit", "--pr", V)
-        self.assertEqual(t.read(self.sent), dict(schema_version=1, items={V: {"submitted_at": T0, "result": "created"}}))
+        self.assertEqual(jobs.read(self.sent), dict(schema_version=1, items={V: {"submitted_at": T0, "result": "created"}}))
         self.assertIn("跳过 1", self.cli("submit", "--pr", V))
         self.assertEqual(len(self.payloads), 1)
-        self.assertEqual(len(list((t.LOCAL / "receipts").glob("*/*.json"))), 1)
+        self.assertEqual(len(list((jobs.LOCAL / "receipts").glob("*/*.json"))), 1)
 
     def test_same_repo_dedup(self):
         out = self.cli("submit", "--pr", V, V, "--pr", V2)
         self.assertIn("去重 1", out)
-        self.assertEqual(set(t.read(self.sent)["items"]), {V, V2})
+        self.assertEqual(set(jobs.read(self.sent)["items"]), {V, V2})
 
     def test_mixed_batch_same_number_across_dates(self):
         self.outcomes = {SAME[0]: ("existing", "success"), SAME[1]: ("closed", "success")}
@@ -167,14 +175,14 @@ class Offline(unittest.TestCase):
         self.assertEqual([x["analysis"]["report_date"] for x in self.payloads.values()],
                          ["2026-12-06", "2026-12-09", "2026-12-09"])
         self.assertEqual(len({x["request_id"] for x in self.payloads.values()}), 3)
-        self.assertEqual(set(t.read(self.sent)["items"]), {*SAME, S})
+        self.assertEqual(set(jobs.read(self.sent)["items"]), {*SAME, S})
 
     def test_failure_isolation_and_retry(self):
         self.outcomes = {V: ("failed", "failure")}
         out = self.cli("submit", "--pr", V, S, "sgl-project/sglang#2147483647", "x/y#1", code=1)
         self.assertIn("失败 3", out)
-        self.assertEqual(set(t.read(self.sent)["items"]), {S})
-        self.assertNotIn("sensitive", next((t.LOCAL / "receipts").glob("*/101-2.json")).read_text())
+        self.assertEqual(set(jobs.read(self.sent)["items"]), {S})
+        self.assertNotIn("sensitive", next((jobs.LOCAL / "receipts").glob("*/101-2.json")).read_text("utf-8"))
         prior = self.request
 
         def replay(req, timeout):
@@ -185,7 +193,7 @@ class Offline(unittest.TestCase):
         self.opener.open.side_effect = replay
         self.cli("retry", code=1)  # The nonexistent key is still unresolved.
         self.assertEqual(self.payloads[101], self.payloads[103])
-        self.assertEqual(set(t.read(self.sent)["items"]), {S, V})
+        self.assertEqual(set(jobs.read(self.sent)["items"]), {S, V})
 
     def test_dry_run_reads_no_credentials_writes_nothing(self):
         class NoTokens(dict):
@@ -196,11 +204,47 @@ class Offline(unittest.TestCase):
 
         with patch.object(creds.os, "environ", NoTokens()), \
                 patch.object(creds, "from_manager", side_effect=AssertionError), \
-                patch.object(t, "save", side_effect=AssertionError):
+                patch.object(jobs, "save", side_effect=AssertionError):
             out = self.cli("submit", "--pr", V, S, "--dry-run")
         self.assertIn("预览 2", out)
         self.assertFalse(self.data.exists())
         self.opener.open.assert_not_called()
+
+    def test_export_projects_selection_without_credentials_or_network(self):
+        target = self.reports.parent / "requests.json"
+        with patch.object(creds, "from_manager", side_effect=AssertionError):
+            out = self.cli("export", "--pr", V, S, V, "--out", str(target))
+        self.opener.open.assert_not_called()
+        self.assertIn("已导出 2 条请求", out)
+        self.assertFalse(self.data.exists())
+        doc = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(set(doc), {"schema_version", "batch_id", "items"})
+        self.assertEqual([row["tracking_key"] for row in doc["items"]], [V, S])
+        for row in doc["items"]:
+            expected = s.from_report(row["tracking_key"], self.real)
+            self.assertNotEqual(row["request_id"], expected["request_id"])
+            without_id = {name: value for name, value in row.items() if name != "request_id"}
+            self.assertEqual(without_id, {k: v for k, v in expected.items() if k != "request_id"})
+
+    def test_export_date_reads_only_that_report(self):
+        day, sources, row, base = self.real[V][0]
+        report = {"prs": [row], "baseline": base}
+        capture = {"repositories": [{"repo": V.split("#")[0], "prs": sources}]}
+        for archive in (day, "2026-01-01"):
+            jobs.save(self.reports / archive / "analysis.json", report)
+            jobs.save(self.reports / archive / "capture.json", capture)
+        target = self.reports.parent / "day.json"
+        with patch.object(s, "find_reports", _find_reports):
+            self.cli("export", "--date", day, "--out", str(target))
+            self.assertEqual([x["tracking_key"] for x in json.loads(target.read_text("utf-8"))["items"]], [V])
+            exported = target.read_bytes()
+            # The second archive makes an unscoped lookup ambiguous.
+            self.cli("export", "--pr", V, "--out", str(target), code=1)
+            for missing in ("2026-01-02", "../tracking", "20260101"):
+                self.cli("export", "--date", missing, "--out", str(target), code=1)
+        self.assertEqual(target.read_bytes(), exported)
+        self.opener.open.assert_not_called()
+        self.assertFalse(self.data.exists())
 
     def test_no_credentials(self):
         self.env.clear()
@@ -209,23 +253,23 @@ class Offline(unittest.TestCase):
 
     def test_no_implicit_selection_and_exclusive_writer(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            t.main(["submit"])
+            s.main(["submit"])
         self.cli("retry", code=1)
-        with t.writer():
+        with jobs.writer():
             self.assertIn("正在写入", self.cli("submit", "--pr", V, code=1))
         self.opener.open.assert_not_called()
-        self.assertFalse((t.LOCAL / "last-batch.json").exists())
+        self.assertFalse((jobs.LOCAL / "last-batch.json").exists())
 
     def test_previous_batch_survives_preview(self):
         self.artifact = "simulation"
         self.cli("submit", "--pr", V, code=1)
-        original = {f: f.read_bytes() for f in t.LOCAL.rglob("*") if f.is_file()}
+        original = {f: f.read_bytes() for f in jobs.LOCAL.rglob("*") if f.is_file()}
         self.cli("submit", "--pr", S, "--dry-run")
         self.cli("retry", "--dry-run")
-        self.assertEqual(original, {f: f.read_bytes() for f in t.LOCAL.rglob("*") if f.is_file()})
+        self.assertEqual(original, {f: f.read_bytes() for f in jobs.LOCAL.rglob("*") if f.is_file()})
         self.artifact = "formal"
         self.cli("retry")
-        self.assertEqual(set(t.read(self.sent)["items"]), {V})
+        self.assertEqual(set(jobs.read(self.sent)["items"]), {V})
 
     def test_projection_and_scores(self):
         day, sources, row, base = deepcopy(self.real[V][0])
@@ -261,23 +305,23 @@ class Offline(unittest.TestCase):
         src = {k: v for k, v in sources[0].items() if k != "merge_sha"}
         self.assertEqual(p.project(V, day, src, {}, {})["analysis"], {"report_date": day})
         with self.assertRaises(p.Problem):
-            t.from_report(V, {V: self.real[V] * 2})
+            s.from_report(V, {V: self.real[V] * 2})
         with self.assertRaises(p.Problem):
-            t.from_report(V, {V: [(day, sources * 2, {"number": 72925}, None)]})
+            s.from_report(V, {V: [(day, sources * 2, {"number": 72925}, None)]})
         with self.assertRaises(p.Problem):
             p.project(V, day, src | {"repo": p.SOURCES[1]}, {}, {})
 
     def test_pending_allowlist_is_rechecked(self):
-        payload = t.from_report(V, self.real)
+        payload = s.from_report(V, self.real)
         payload["source"]["body"] = "private"
-        t.save(t.pending_path(V), dict(payload=payload))
+        jobs.save(s.pending_path(V), dict(payload=payload))
         self.cli("submit", "--pr", V, code=1)
         self.opener.open.assert_not_called()
 
     def test_timeout_then_resume_without_redispatch(self):
         self.waiting = True
         self.assertIn("等待超时", self.cli("submit", "--pr", V, code=1))
-        self.assertEqual(t.load_pending(V)["workflow_run_id"], 101)
+        self.assertEqual(s.load_pending(V)["workflow_run_id"], 101)
         self.assertLessEqual(self.sleep.call_count, 33)
         self.waiting = False
         self.cli("retry")
@@ -288,7 +332,7 @@ class Offline(unittest.TestCase):
             self.artifact = mode
             self.cli("submit", "--pr", key, code=1)
             self.assertFalse(self.sent.exists())
-            self.assertEqual(t.load_pending(key)["run_attempt"], 2)
+            self.assertEqual(s.load_pending(key)["run_attempt"], 2)
         self.assertFalse(any("/zip" in url for url in self.calls))
 
     def test_wrong_receipt_ids_and_extra_fields(self):
@@ -300,7 +344,7 @@ class Offline(unittest.TestCase):
         self.change = {}
         self.cli("retry")
         self.assertEqual(len(self.payloads), 3)  # Recovered the original attempt.
-        self.assertEqual(set(t.read(self.sent)["items"]), {V2})
+        self.assertEqual(set(jobs.read(self.sent)["items"]), {V2})
 
     def test_cancel_and_bad_conclusion(self):
         self.outcomes[V] = ("created", "cancelled")
@@ -311,7 +355,7 @@ class Offline(unittest.TestCase):
     def test_network_retry_same_body_and_rate_limit(self):
         rate = HTTPError("https://invalid", 429, "", {"Retry-After": "4"}, None)
         self.opener.open.side_effect = [TimeoutError(), rate, response({"workflow_run_id": 42})]
-        self.assertEqual(api.GitHub().dispatch(t.from_report(V, self.real)), 42)
+        self.assertEqual(api.GitHub().dispatch(s.from_report(V, self.real)), 42)
         self.assertEqual(len({call.args[0].data for call in self.opener.open.call_args_list}), 1)
         self.sleep.assert_called_with(4)
 
@@ -319,7 +363,7 @@ class Offline(unittest.TestCase):
         self.opener.open.side_effect = [io.BytesIO(b"")]
         self.cli("submit", "--pr", V, code=1)
         self.assertEqual(self.opener.open.call_count, 1)
-        state = t.load_pending(V)
+        state = s.load_pending(V)
         self.assertNotIn("workflow_run_id", state)
         self.opener.open.side_effect = self.request
         self.cli("retry")
@@ -330,7 +374,7 @@ class Offline(unittest.TestCase):
         self.assertIn("待确认 2", self.cli("submit", "--pr", V, S, code=1))
         self.opener.open.assert_called_once()
         self.sleep.assert_not_called()
-        pending = [t.load_pending(key)["payload"] for key in (V, S)]
+        pending = [s.load_pending(key)["payload"] for key in (V, S)]
         self.opener.open.side_effect = self.request
         self.cli("retry")
         self.assertEqual(pending, list(self.payloads.values()))
@@ -347,7 +391,7 @@ class Offline(unittest.TestCase):
         self.cli("retry")
         self.assertEqual(self.calls.count(api.API + "/actions/runs/101"), 2)
         self.assertEqual(self.payloads[101], self.payloads[102])
-        self.assertEqual(set(t.read(self.sent)["items"]), {V})
+        self.assertEqual(set(jobs.read(self.sent)["items"]), {V})
 
     def test_paginated_artifact_lookup(self):
         first = dict(artifacts=[{"name": "other"}] * 100, total_count=101)
@@ -391,23 +435,23 @@ class Offline(unittest.TestCase):
 
         # The receipt has a project outcome but no synchronized status. The same
         # PR can appear in multiple archives, and different repos can reuse numbers.
-        t.save(self.sent, dict(schema_version=1, items={SAME[0]: dict(submitted_at=T0, result="created")}))
+        jobs.save(self.sent, dict(schema_version=1, items={SAME[0]: dict(submitted_at=T0, result="created")}))
         original = {self.reports / "day" / "analysis.json": [row(V), row(SAME[0]), row(SAME[1])],
                     self.reports / "nested" / "day" / "analysis.json": [row(V)]}
         for path, rows in original.items():
-            t.save(path, {"prs": rows}, sort_keys=False)
+            jobs.save(path, {"prs": rows}, sort_keys=False)
         closed = dict(status="已闭环", closed_at=T0, updated_at=T0)
         self.incoming = dict(schema_version=1, generated_at=T0, items={V: closed, SAME[1]: closed})
         self.cli("sync")
         for path, rows in original.items():
             expected = [item | {"project_status_synced": "否" if item == row(SAME[0]) else "是"} for item in rows]
-            self.assertEqual(t.read(path)["prs"], expected)
+            self.assertEqual(jobs.read(path)["prs"], expected)
         self.incoming = dict(schema_version=1, generated_at=T2, items={}, revoked_keys=[V])
         self.cli("sync")
-        with patch.object(t, "save", side_effect=AssertionError):
+        with patch.object(jobs, "save", side_effect=AssertionError):
             self.cli("sync")
         for path in original:
-            self.assertEqual(t.read(path)["prs"][0]["project_status_synced"], "是")
+            self.assertEqual(jobs.read(path)["prs"][0]["project_status_synced"], "是")
 
     def test_project_closure_without_evidence(self):
         overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
@@ -416,13 +460,13 @@ class Offline(unittest.TestCase):
         self.incoming["items"][V] = record
         self.cli("sync")
         self.assertIn(V, overlay.read_text("utf8"))
-        self.assertEqual(t.read(self.closed)["items"][V], record)
+        self.assertEqual(jobs.read(self.closed)["items"][V], record)
         for bad in [dict(reason="内部记录"), dict(assignee="private"), dict(updated_at=T2)]:
             self.incoming["items"][V] = record | bad
             self.cli("sync", code=1)
         self.incoming = dict(schema_version=1, generated_at=T1, items={}, revoked_keys=[V])
         self.cli("sync")
-        self.assertNotIn(V, t.read(self.closed)["items"])
+        self.assertNotIn(V, jobs.read(self.closed)["items"])
         self.assertNotIn(V, overlay.read_text("utf8"))
         self.incoming = dict(schema_version=1, generated_at=T2,
                              items={V: dict(record, closed_at=T2, updated_at=T2)})
@@ -431,25 +475,25 @@ class Offline(unittest.TestCase):
 
     def test_sync_idempotent_update_empty_revoke_reclose(self):
         self.assertIn("新增 3", self.cli("sync"))
-        self.assertEqual(t.read(self.closed), self.incoming)
-        with patch.object(t, "save", side_effect=AssertionError):
+        self.assertEqual(jobs.read(self.closed), self.incoming)
+        with patch.object(jobs, "save", side_effect=AssertionError):
             self.assertIn("未变化 3", self.cli("sync"))
         self.incoming["generated_at"] = T1
         self.incoming["items"][V].update(updated_at=T1, reason="已完成全部场景的回归验证。")
         self.assertIn("更新 1", self.cli("sync"))
         self.incoming = dict(schema_version=1, generated_at=T2, items={}, revoked_keys=[V])
         self.assertIn("撤销 1", self.cli("sync"))
-        self.assertEqual(set(t.read(self.closed)["items"]), {V2, S})
+        self.assertEqual(set(jobs.read(self.closed)["items"]), {V2, S})
         self.incoming = dict(schema_version=1, generated_at=T3, items={})
         self.cli("sync")
-        self.assertEqual(t.read(self.closed)["revoked_keys"], [V])
-        self.assertEqual(set(t.read(self.closed)["items"]), {V2, S})
+        self.assertEqual(jobs.read(self.closed)["revoked_keys"], [V])
+        self.assertEqual(set(jobs.read(self.closed)["items"]), {V2, S})
         self.incoming.update(generated_at="2025-12-09T12:00:00+08:00",
                              items={V: snapshot()["items"][V]})
         self.cli("sync", code=1)
         self.incoming["items"][V]["updated_at"] = self.incoming["generated_at"]
         self.assertIn("新增 1", self.cli("sync"))
-        self.assertEqual(t.read(self.closed)["revoked_keys"], [])
+        self.assertEqual(jobs.read(self.closed)["revoked_keys"], [])
 
     def test_reject_invalid_or_old_snapshot_atomically(self):
         self.cli("sync")
@@ -490,7 +534,7 @@ class Offline(unittest.TestCase):
         self.cli("sync")
         prior = self.closed.read_bytes()
         self.incoming["generated_at"] = T1
-        with patch.object(t.os, "replace", side_effect=OSError()):
+        with patch.object(jobs.os, "replace", side_effect=OSError()):
             self.cli("sync", code=1)
         self.assertEqual(prior, self.closed.read_bytes())
         self.opener.open.side_effect = [io.BytesIO(b'{"schema_version":1,"schema_version":1}')]

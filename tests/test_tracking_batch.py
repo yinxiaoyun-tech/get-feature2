@@ -13,11 +13,16 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".agents/skills/adaptation-tracking/scripts"))
+ROOT = Path(__file__).resolve().parents[1]
+for folder in ("tracking/lib", ".agents/skills/adaptation-send/scripts",
+               ".agents/skills/adaptation-accept/scripts"):
+    sys.path.insert(0, str(ROOT / folder))
+import accept as a
 import github_api as api
 import inbox
+import jobs
 import protocol as p
-import tracking as t
+import send as s
 import tracking_credentials as creds
 
 V, S = "vllm-project/vllm#72925", "sgl-project/sglang#51065"
@@ -86,7 +91,7 @@ class GitTransport(unittest.TestCase):
 class Batch(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.matches = t.find_reports({V, S})
+        cls.matches = s.find_reports({V, S})
 
     def setUp(self):
         stack = ExitStack()
@@ -94,11 +99,12 @@ class Batch(unittest.TestCase):
         root = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "tracking"
         self.overlay = root.parent / "analysis-dashboard" / "tracking-data.js"
         self.overlay.parent.mkdir()
-        stack.enter_context(patch.multiple(t, LOCAL=root / ".local", DATA=root))
-        stack.enter_context(patch.object(t, "find_reports", return_value=self.matches))
+        stack.enter_context(patch.multiple(jobs, LOCAL=root / ".local", DATA=root))
+        stack.enter_context(patch.object(s, "find_reports", return_value=self.matches))
         self.manager = stack.enter_context(patch.object(creds, "from_manager", return_value=None))
         self.publish = stack.enter_context(patch.object(inbox, "publish", return_value=SHA))
-        self.factory = stack.enter_context(patch.object(t, "GitHub"))
+        self.factory = stack.enter_context(patch.object(s, "GitHub"))
+        stack.enter_context(patch.object(a, "GitHub", self.factory))
         self.client = self.factory.return_value
         self.client.dispatch_batch.return_value = 123
         self.client.wait_run.return_value = (2, "success")
@@ -121,7 +127,7 @@ class Batch(unittest.TestCase):
     def cli(self, *args, code=0):
         out = io.StringIO()
         with redirect_stderr(out), redirect_stdout(out):
-            status = t.main(args)
+            status = (a.main if args[0] == "status" else s.main)(args)
         self.assertEqual(status, code, out.getvalue())
         self.assertNotIn("sensitive", out.getvalue())
         return out.getvalue()
@@ -130,7 +136,7 @@ class Batch(unittest.TestCase):
         self.cli("submit", "--pr", V, S, V)
         self.client.wait_run.assert_called_once_with(123, batch=True, wait=True)
         self.client.receipt.assert_called_once_with(123, 2, batch=True)
-        self.assertEqual(set(t.submitted()["items"]), {V, S})
+        self.assertEqual(set(jobs.submitted()["items"]), {V, S})
         data = json.loads(self.overlay.read_text(encoding="utf-8").split(" = ", 1)[1].strip().removesuffix(";"))
         self.assertEqual({k: v["status"] for k, v in data.items()}, {V: "评估中", S: "评估中"})
         self.publish.assert_called_once()
@@ -138,19 +144,19 @@ class Batch(unittest.TestCase):
     def test_wait_timeout_resumes_same_run(self):
         self.client.wait_run.side_effect = p.Problem("工作流等待超时")
         self.cli("submit", "--pr", V, code=1)
-        self.assertFalse(t.submitted()["items"])
+        self.assertFalse(jobs.submitted()["items"])
         self.assertFalse(self.overlay.exists())
         self.client.wait_run.side_effect = None
         self.cli("status", "--wait")
-        self.assertIn(V, t.submitted()["items"])
+        self.assertIn(V, jobs.submitted()["items"])
         self.assertTrue(self.overlay.exists())
         self.client.dispatch_batch.assert_called_once()
         self.publish.assert_called_once()
 
     def test_dashboard_failure_does_not_resubmit(self):
-        with patch.object(t, "write_dashboard_status", side_effect=OSError):
+        with patch.object(jobs, "write_dashboard_status", side_effect=OSError):
             self.cli("submit", "--pr", V, code=1)
-        self.assertIn(V, t.submitted()["items"])
+        self.assertIn(V, jobs.submitted()["items"])
         self.cli("status")
         self.assertTrue(self.overlay.exists())
         self.client.receipt.assert_called_once()
@@ -167,22 +173,22 @@ class Batch(unittest.TestCase):
         self.client.wait_run.return_value = None
         self.cli("status")
         self.client.wait_run.assert_called_once_with(123, batch=True, wait=False)
-        self.assertFalse(t.submitted()["items"])
+        self.assertFalse(jobs.submitted()["items"])
         self.assertFalse(self.overlay.exists())
         self.client.wait_run.return_value = (3, "success")
         self.cli("status", "--batch-id", uid, "--wait")
         self.cli("retry")
         self.client.receipt.assert_called_once_with(123, 3, batch=True)
-        self.assertEqual(set(t.submitted()["items"]), {V, S})
+        self.assertEqual(set(jobs.submitted()["items"]), {V, S})
         self.publish.assert_called_once()
 
     def test_restore_created_status_from_cached_receipt_only(self):
         self.failed.add(S)
         self.cli("submit", "--pr", V, S, "--wait", code=1)
         before = self.overlay.read_bytes()
-        at = t.submitted()["items"][V]["submitted_at"]
+        at = jobs.submitted()["items"][V]["submitted_at"]
         old = {key: {"submitted_at": at} for key in (V, S)}
-        t.save(t.DATA / "submitted.json", dict(schema_version=1, items=old))
+        jobs.save(jobs.DATA / "submitted.json", dict(schema_version=1, items=old))
         self.overlay.unlink()
         self.factory.reset_mock()
         self.cli("status", code=1)
@@ -191,23 +197,23 @@ class Batch(unittest.TestCase):
         self.assertEqual(self.overlay.read_bytes(), before)
         data = json.loads(before.decode().split(" = ", 1)[1].strip().removesuffix(";"))
         self.assertEqual(data, {V: {"status": "评估中", "at": at}})
-        self.assertEqual(t.submitted()["items"][S], old[S])
+        self.assertEqual(jobs.submitted()["items"][S], old[S])
 
     def test_failed_submission_save_keeps_overlap_protection(self):
         self.cli("submit", "--pr", V, "--no-wait")
-        with patch.object(t, "record_batch", side_effect=OSError):
+        with patch.object(jobs, "record_batch", side_effect=OSError):
             self.cli("status", code=1)
         self.assertFalse(self.overlay.exists())
         self.cli("submit", "--pr", V, code=1)
         self.cli("status")
-        self.assertIn(V, t.submitted()["items"])
+        self.assertIn(V, jobs.submitted()["items"])
         self.publish.assert_called_once()
         self.client.dispatch_batch.assert_called_once()
 
     def test_partial_success_retries_failed_only(self):
         self.failed.add(S)
         self.cli("submit", "--pr", V, S, "--wait", code=1)
-        self.assertEqual(set(t.submitted()["items"]), {V})
+        self.assertEqual(set(jobs.submitted()["items"]), {V})
         first = self.publish.call_args.args[0]
         self.failed.clear()
         self.cli("retry")
@@ -215,14 +221,14 @@ class Batch(unittest.TestCase):
         second = self.publish.call_args.args[0]
         self.assertNotEqual(first["batch_id"], second["batch_id"])
         self.assertEqual(second["items"], [first["items"][1]])
-        self.assertEqual(set(t.submitted()["items"]), {V, S})
+        self.assertEqual(set(jobs.submitted()["items"]), {V, S})
 
     def test_dry_run(self):
         self.cli("submit", "--pr", V, S, "--dry-run")
         self.manager.assert_not_called()
         self.factory.assert_not_called()
         self.publish.assert_not_called()
-        self.assertFalse(t.LOCAL.exists())
+        self.assertFalse(jobs.LOCAL.exists())
 
     def test_upload_failure_then_resume_and_dispatch_rejection(self):
         self.publish.side_effect = [p.Problem("push"), SHA]
@@ -234,7 +240,7 @@ class Batch(unittest.TestCase):
         self.cli("retry", "--wait")
         self.assertEqual(self.publish.call_count, 2)
         self.assertEqual(self.publish.call_args_list[0], self.publish.call_args_list[1])
-        self.assertIn(V, t.submitted()["items"])
+        self.assertIn(V, jobs.submitted()["items"])
 
     def test_lost_dispatch_recovered_without_post(self):
         self.client.dispatch_batch.side_effect = p.Problem("lost")
@@ -245,7 +251,7 @@ class Batch(unittest.TestCase):
         self.cli("status")
         self.client.dispatch_batch.assert_called_once()
         self.publish.assert_called_once()
-        self.assertIn(V, t.submitted()["items"])
+        self.assertIn(V, jobs.submitted()["items"])
 
     def test_cancelled_run_and_explicit_redispatch(self):
         self.client.wait_run.return_value = (1, "cancelled")
@@ -255,7 +261,7 @@ class Batch(unittest.TestCase):
         self.cli("retry", "--redispatch", "--no-wait")
         self.assertEqual(self.client.dispatch_batch.call_count, 2)
         self.publish.assert_called_once()
-        self.assertFalse(t.submitted()["items"])
+        self.assertFalse(jobs.submitted()["items"])
 
     def test_validate_all_before_marking_any(self):
         self.cli("submit", "--pr", V, S, "--no-wait")
@@ -265,7 +271,7 @@ class Batch(unittest.TestCase):
             self.client.receipt.side_effect = None
             self.client.receipt.return_value = r | change
             self.cli("status", code=1)
-            self.assertFalse(t.submitted()["items"])
+            self.assertFalse(jobs.submitted()["items"])
         self.client.dispatch_batch.assert_called_once()
 
     def test_transport_failure_fetching_receipt_does_not_repost(self):
@@ -273,15 +279,15 @@ class Batch(unittest.TestCase):
         self.client.receipt.side_effect = p.Problem("rate limited")
         self.cli("retry", "--redispatch", code=1)
         self.client.dispatch_batch.assert_called_once()
-        self.assertFalse(t.submitted()["items"])
+        self.assertFalse(jobs.submitted()["items"])
 
     def test_resume_rechecks_payload(self):
         self.publish.side_effect = p.Problem("push")
         self.cli("submit", "--pr", V, code=1)
         uid = self.publish.call_args.args[0]["batch_id"]
-        job = deepcopy(t.load_job(uid))
+        job = deepcopy(jobs.load_job(uid))
         job["request"]["items"][0]["source"]["private"] = "private"
-        t.save(t.job_path(uid), job)
+        jobs.save(jobs.job_path(uid), job)
         self.cli("retry", code=1)
         self.publish.assert_called_once()
 

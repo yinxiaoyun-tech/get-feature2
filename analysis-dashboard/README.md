@@ -4,7 +4,7 @@
 
 双击 [index.html](index.html) 即可在浏览器本地打开，页面会一次加载随附的全部分析归档。HTML、CSS 和 JavaScript 文件放在同一个目录。
 
-看板通过 `tracking-data.js` 按仓库和 PR 编号关联立项与闭环记录。正式推送默认等待回执并刷新本地看板。若使用 `--no-wait` 异步提交，可运行 `python .agents/skills/adaptation-tracking/scripts/tracking.py status --wait` 核验最近批次，或加 `--batch-id UUID` 指定批次。核验和闭环同步后刷新页面即可。在线版需发布更新后的看板文件。
+看板通过 `tracking-data.js` 按仓库和 PR 编号关联立项与闭环记录。正式推送默认等待回执并刷新本地看板。若使用 `--no-wait` 异步提交，可运行 `python .agents/skills/adaptation-accept/scripts/accept.py status --wait` 核验最近批次，或加 `--batch-id UUID` 指定批次。核验和闭环同步后刷新页面即可。在线版需发布更新后的看板文件。
 
 新建成功的任务从「待评估」进入「评估中」，较新的日报状态优先。同步组织端快照后，PR 可按「是否闭环」筛选。已闭环 PR 在详情的「追踪状态」标题旁显示「已闭环」标记。授权撤销后，再次同步会恢复归档状态。这些规则也适用于手动导入的归档。
 
