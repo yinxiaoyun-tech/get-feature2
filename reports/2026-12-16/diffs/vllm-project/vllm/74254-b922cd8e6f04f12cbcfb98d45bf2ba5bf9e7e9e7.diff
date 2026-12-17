@@ -1,0 +1,928 @@
+diff --git a/docs/serving/expert_parallel_deployment.md b/docs/serving/expert_parallel_deployment.md
+index 62dc52b6..3622e602 100644
+--- a/docs/serving/expert_parallel_deployment.md
++++ b/docs/serving/expert_parallel_deployment.md
+@@ -293,7 +293,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
+ | `num_redundant_experts` | Additional experts needed to make the total divisible by EP size; computed when unset | `auto` |
+ | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
+ | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
+-| `policy` | The policy type for expert parallel load balancing | `"default"` |
++| `policy` | The policy type for expert parallel load balancing: `"default"` or `"lpt_2d"` (see [Decode and prefill aware incremental policy](#decode-and-prefill-aware-incremental-policy)) | `"default"` |
+ | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
+ | `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
+ | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
+@@ -329,6 +329,16 @@ vllm serve <target-moe-model> \
+   --speculative-config '{"method":"draft_model","model":"<draft-moe-model>","num_speculative_tokens":5}'
+ ```
+ 
++### Decode and prefill aware incremental policy
++
++`"policy": "lpt_2d"` balances, per MoE layer, the expert load of decode steps and that of steps that schedule prefill tokens as two objectives: the two kinds of steps route tokens to different experts, and each step waits for its busiest rank. A layer far from balance (as at startup) is placed from scratch; afterwards each rearrangement moves at most a few replicas per layer, and a new placement is kept only if the imbalance of the decode and the prefill load, counted apart, drops by at least 1%. Use it with redundant experts and a short `step_interval`, since every rearrangement moves little:
++
++```bash
++vllm serve <moe-model> \
++  --enable-eplb \
++  --eplb-config '{"policy":"lpt_2d","num_redundant_experts":8,"window_size":1000,"step_interval":1000}'
++```
++
+ ### Static expert placement
+ 
+ Instead of rebalancing at runtime, the experts can be placed once, from the
+diff --git a/tests/distributed/test_eplb_algo.py b/tests/distributed/test_eplb_algo.py
+index ab9dea87..5750b41a 100644
+--- a/tests/distributed/test_eplb_algo.py
++++ b/tests/distributed/test_eplb_algo.py
+@@ -20,7 +20,7 @@ from vllm.distributed.eplb.eplb_state import (
+     _compute_eplb_load_stats,  # pyright: ignore[reportPrivateUsage]
+     compute_logical_maps,
+ )
+-from vllm.distributed.eplb.policy import EplbStats
++from vllm.distributed.eplb.policy import EplbStats, Lpt2dEplbPolicy, PhasedEplbStats
+ from vllm.distributed.eplb.policy.default import DefaultEplbPolicy
+ from vllm.distributed.eplb.policy_process import (
+     EplbPolicyProcess,
+@@ -825,3 +825,141 @@ def test_preserve_intragpu_slots(
+         num_ranks,
+         slots_per_gpu,
+     )
++
++
++def _gpu_loads(load: torch.Tensor, phy2log: torch.Tensor, num_gpus: int):
++    """[layers, gpus] load of each GPU, a replicated expert's load split evenly."""
++    logcnt = torch.stack([torch.bincount(r, minlength=load.shape[1]) for r in phy2log])
++    per_slot = load.gather(1, phy2log) / logcnt.gather(1, phy2log)
++    return per_slot.reshape(phy2log.shape[0], num_gpus, -1).sum(-1)
++
++
++def _imbalance(load, phy2log, num_gpus):
++    per_gpu = _gpu_loads(load.double(), phy2log, num_gpus)
++    return per_gpu.max(1).values / per_gpu.mean(1)
++
++
++def _check_placement(phy2log, num_experts, num_gpus):
++    spg = phy2log.shape[1] // num_gpus
++    for row in phy2log:
++        assert set(row.tolist()) == set(range(num_experts))
++        for g in range(num_gpus):
++            assert len(set(row[g * spg : (g + 1) * spg].tolist())) == spg
++
++
++def _replicas_changing_gpu(old, new, num_gpus):
++    spg = old.shape[1] // num_gpus
++    moved = []
++    for a, b in zip(old, new):
++        n = int(max(a.max(), b.max())) + 1
++        moved.append(
++            sum(
++                int(
++                    (
++                        torch.bincount(b[g * spg : (g + 1) * spg], minlength=n)
++                        - torch.bincount(a[g * spg : (g + 1) * spg], minlength=n)
++                    )
++                    .clamp(min=0)
++                    .sum()
++                )
++                for g in range(num_gpus)
++            )
++        )
++    return moved
++
++
++def _phased_loads(num_layers=3, num_experts=64, seed=0):
++    """Decode and prefill-carrying steps that favor different hot experts."""
++    g = torch.Generator().manual_seed(seed)
++    decode = (torch.rand(num_layers, num_experts, generator=g) ** 4) * 1000
++    prefill = (torch.rand(num_layers, num_experts, generator=g) ** 4) * 1000
++    return (decode + prefill).round(), prefill.round()
++
++
++def test_lpt_2d_plans_both_step_kinds_from_scratch():
++    """Without a current placement, the plan balances the decode and the
++    prefill load each, not just their sum."""
++    num_gpus, num_replicas = 8, 72
++    total, prefill = _phased_loads()
++    phy2log = Lpt2dEplbPolicy().rebalance_experts(
++        PhasedEplbStats(total, num_replicas, 1, 1, num_gpus, prefill)
++    )
++    assert phy2log.shape == (3, num_replicas)
++    _check_placement(phy2log, 64, num_gpus)
++    assert (_imbalance(total - prefill, phy2log, num_gpus) < 1.05).all()
++    assert (_imbalance(prefill, phy2log, num_gpus) < 1.05).all()
++
++
++def test_lpt_2d_moves_few_replicas_near_balance():
++    """A placement planned on slightly different load is tuned in place: at most
++    `max_moved_replicas_per_layer` replicas change GPU per layer, and the
++    result is no worse than the current placement."""
++    num_gpus, num_replicas = 8, 72
++    policy = Lpt2dEplbPolicy()
++    total, prefill = _phased_loads()
++    old = policy.rebalance_experts(
++        PhasedEplbStats(total, num_replicas, 1, 1, num_gpus, prefill)
++    )
++    drifted, drifted_prefill = _phased_loads(seed=1)
++    total2 = 0.8 * total + 0.2 * drifted
++    prefill2 = 0.8 * prefill + 0.2 * drifted_prefill
++    new = policy.rebalance_experts(
++        PhasedEplbStats(total2, num_replicas, 1, 1, num_gpus, prefill2), old
++    )
++    _check_placement(new, 64, num_gpus)
++    assert max(_replicas_changing_gpu(old, new, num_gpus)) <= (
++        policy.max_moved_replicas_per_layer
++    )
++    for load in (total2 - prefill2, prefill2):
++        assert (
++            _imbalance(load, new, num_gpus) <= _imbalance(load, old, num_gpus) + 1e-9
++        ).all()
++
++
++def test_lpt_2d_keeps_a_placement_without_material_gain():
++    num_gpus, num_replicas = 8, 72
++    policy = Lpt2dEplbPolicy()
++    total, prefill = _phased_loads()
++    stats = PhasedEplbStats(total, num_replicas, 1, 1, num_gpus, prefill)
++    old = policy.rebalance_experts(stats)
++    assert torch.equal(policy.rebalance_experts(stats, old), old)
++
++
++def test_lpt_2d_replans_a_far_from_balanced_layer():
++    """The checkpoint order on skewed load is re-planned from scratch, beyond
++    the incremental move budget; plain EplbStats count as decode load."""
++    num_gpus, num_replicas, num_experts = 8, 72, 64
++    total, _ = _phased_loads()
++    old = (torch.arange(num_replicas) % num_experts).repeat(3, 1)
++    policy = Lpt2dEplbPolicy()
++    new = policy.rebalance_experts(EplbStats(total, num_replicas, 1, 1, num_gpus), old)
++    _check_placement(new, num_experts, num_gpus)
++    assert max(_replicas_changing_gpu(old, new, num_gpus)) > (
++        policy.max_moved_replicas_per_layer
++    )
++    assert (_imbalance(total, new, num_gpus) < 1.05).all()
++
++
++def test_lpt_2d_replans_when_decode_and_prefill_peak_on_different_gpus():
++    """Decode load only on GPUs 0-3 and prefill load only on GPUs 4-7 of the
++    checkpoint order: every GPU's larger load and summed load are equal, yet
++    each step kind is 2x imbalanced, so the layer is re-planned from scratch
++    and the new placement is kept."""
++    num_gpus, num_replicas, num_experts = 8, 72, 64
++    old = (torch.arange(num_replicas) % num_experts).repeat(3, 1)
++    # Experts 8-35 sit only on GPUs 0-3 and experts 36-63 only on GPUs 4-7; the
++    # GPU 0 / GPU 7 expert carries the load of a full 9-slot GPU.
++    decode = torch.zeros(3, num_experts)
++    decode[:, 8:36] = 1000
++    decode[:, 8] = 9000
++    prefill = torch.zeros(3, num_experts)
++    prefill[:, 36:] = 1000
++    prefill[:, 63] = 9000
++    policy = Lpt2dEplbPolicy()
++    new = policy.rebalance_experts(
++        PhasedEplbStats(decode + prefill, num_replicas, 1, 1, num_gpus, prefill), old
++    )
++    _check_placement(new, num_experts, num_gpus)
++    for load in (decode, prefill):
++        assert (_imbalance(load, old, num_gpus) == 2).all()
++        assert (_imbalance(load, new, num_gpus) < 1.2).all()
+diff --git a/tests/distributed/test_eplb_utils.py b/tests/distributed/test_eplb_utils.py
+index 63ba2f8e..1541e40a 100644
+--- a/tests/distributed/test_eplb_utils.py
++++ b/tests/distributed/test_eplb_utils.py
+@@ -23,7 +23,11 @@ from vllm.distributed.eplb.eplb_state import (
+     EplbState,
+ )
+ from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
+-from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
++from vllm.distributed.eplb.policy import (
++    AbstractEplbPolicy,
++    EplbStats,
++    PhasedEplbStats,
++)
+ from vllm.distributed.eplb.rebalance_execute import (
+     AsyncEplbLayerResult,
+     TransferMetadata,
+@@ -650,19 +654,33 @@ class _SwapMiddleExpertsPolicy(AbstractEplbPolicy):
+         return old_global_expert_indices[:, [0, 2, 1, 3]]
+ 
+ 
+-@pytest.mark.parametrize(
+-    ("layer_loads", "expect_rearrange"),
+-    [
+-        # Each layer is 3:1 between the ranks, but the hot rank alternates, so
+-        # the layer-summed rank loads are equal. The swap balances every layer.
+-        ([[3, 3, 1, 1], [1, 1, 3, 3]], True),
+-        # Already balanced in every layer: the swap gains nothing.
+-        ([[3, 1, 3, 1], [1, 3, 1, 3]], False),
+-    ],
+-)
+-def test_rocm_rearrange_gate_uses_per_layer_imbalance(
+-    monkeypatch, layer_loads, expect_rearrange
+-):
++class _SelfGatedSwapPolicy(_SwapMiddleExpertsPolicy):
++    gates_itself = True
++
++
++class _PhaseRecordingPolicy(AbstractEplbPolicy):
++    """Keeps the placement and records the stats it was planned from."""
++
++    needs_prefill_load = True
++    gates_itself = True
++
++    def __init__(self):
++        self.stats: list[EplbStats] = []
++
++    def rebalance_experts(
++        self,
++        stats: EplbStats,
++        old_global_expert_indices: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        self.stats.append(stats)
++        assert old_global_expert_indices is not None
++        return old_global_expert_indices
++
++
++def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
++    """A synchronous EPLB state on ROCm over two ranks with one two-layer,
++    four-expert model; returns the state, its model state and the mocked
++    weight rearrangement."""
+     monkeypatch.setattr(
+         parallel_config_module.current_platform, "supports_eplb", lambda: True
+     )
+@@ -701,8 +719,29 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
+     ]
+     model_config = _EplbTestModelConfig("target")
+     state.add_model(model, model_config)
+-    state.policy = _SwapMiddleExpertsPolicy()
++    state.policy = policy
+     model_state = state.model_states[hash_config_cached(model_config)]
++    return state, model_state, rearrange_weights
++
++
++@pytest.mark.parametrize(
++    ("policy_cls", "layer_loads", "expect_rearrange"),
++    [
++        # Each layer is 3:1 between the ranks, but the hot rank alternates, so
++        # the layer-summed rank loads are equal. The swap balances every layer.
++        (_SwapMiddleExpertsPolicy, [[3, 3, 1, 1], [1, 1, 3, 3]], True),
++        # Already balanced in every layer: the swap gains nothing.
++        (_SwapMiddleExpertsPolicy, [[3, 1, 3, 1], [1, 3, 1, 3]], False),
++        # A policy that gates itself decides alone.
++        (_SelfGatedSwapPolicy, [[3, 1, 3, 1], [1, 3, 1, 3]], True),
++    ],
++)
++def test_rocm_rearrange_gate_uses_per_layer_imbalance(
++    monkeypatch, policy_cls, layer_loads, expect_rearrange
++):
++    state, model_state, rearrange_weights = _two_layer_rocm_state(
++        monkeypatch, policy_cls()
++    )
+     model_state.expert_load_window[0] = torch.tensor(layer_loads)
+ 
+     state.rearrange()
+@@ -710,6 +749,29 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
+     assert rearrange_weights.called == expect_rearrange
+ 
+ 
++def test_rearrange_hands_prefill_load_apart(monkeypatch):
++    """The load of steps that scheduled prefill reaches the policy apart from
++    the total, through the window that `step` records; an unchanged placement
++    moves no weights."""
++    policy = _PhaseRecordingPolicy()
++    state, model_state, rearrange_weights = _two_layer_rocm_state(monkeypatch, policy)
++    prefill_load = torch.tensor([[5, 0, 0, 1], [0, 2, 0, 0]], dtype=torch.int32)
++    decode_load = torch.tensor([[0, 1, 3, 0], [1, 0, 0, 4]], dtype=torch.int32)
++    # The window opens two steps before the rearrangement at step 8.
++    for has_prefill, load in ((True, prefill_load), (False, decode_load)):
++        model_state.expert_load_pass.copy_(load)
++        state.set_step_kind(has_prefill)
++        state.step()
++
++    (stats,) = policy.stats
++    assert isinstance(stats, PhasedEplbStats)
++    torch.testing.assert_close(
++        stats.global_expert_load_window, (prefill_load + decode_load).long()
++    )
++    torch.testing.assert_close(stats.prefill_expert_load_window, prefill_load.long())
++    assert not rearrange_weights.called
++
++
+ class _PlannedEplbTestModel(_EplbTestModel):
+     """Two MoE layers whose weights were loaded in a per-layer placement."""
+ 
+diff --git a/vllm/config/parallel.py b/vllm/config/parallel.py
+index 1ef03fc2..e6ad831c 100644
+--- a/vllm/config/parallel.py
++++ b/vllm/config/parallel.py
+@@ -44,7 +44,7 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
+ ExpertPlacementStrategy = Literal["linear", "round_robin"]
+ DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
+ DataParallelBackend = Literal["ray", "mp"]
+-EPLBPolicyOption = Literal["default"]
++EPLBPolicyOption = Literal["default", "lpt_2d"]
+ DCPCommBackend = Literal["ag_rs", "a2a", "flashinfer_a2a_fused"]
+ DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
+ EPLBCommunicatorBackend = Literal[
+@@ -222,7 +222,10 @@ class EPLBConfig:
+ 
+     policy: EPLBPolicyOption | str | None = None
+     """Built-in or platform-defined policy name. None selects the platform default
+-    ("default" on built-in platforms). Validated by the platform.
++    ("default" on built-in platforms). Validated by the platform. "lpt_2d"
++    balances the expert load of decode steps and of prefill-carrying steps as
++    two objectives and, once a layer is close to balanced, moves only a few
++    replicas per rearrangement.
+     """
+ 
+     communicator: EPLBCommunicatorBackend | str | None = None
+diff --git a/vllm/distributed/eplb/async_worker.py b/vllm/distributed/eplb/async_worker.py
+index 665882e4..a8e3aba2 100644
+--- a/vllm/distributed/eplb/async_worker.py
++++ b/vllm/distributed/eplb/async_worker.py
+@@ -14,6 +14,7 @@ from vllm.logger import init_logger
+ 
+ from .eplb_utils import CpuGpuEvent, device_stream
+ from .migration_scheduler import schedule_migration_batches_for_layers
++from .policy import PhasedEplbStats
+ from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
+ from .rebalance_execute import AsyncEplbLayerResult, transfer_layer
+ 
+@@ -76,6 +77,10 @@ def run_rebalance_experts(
+         eplb_stats.global_expert_load_window = (
+             eplb_stats.global_expert_load_window.cpu()
+         )
++        if isinstance(eplb_stats, PhasedEplbStats):
++            eplb_stats.prefill_expert_load_window = (
++                eplb_stats.prefill_expert_load_window.cpu()
++            )
+     # Compute new expert mappings for the model
+     policy = eplb_state.policy_process or eplb_state.policy
+     new_physical_to_logical_map = policy.rebalance_experts(
+diff --git a/vllm/distributed/eplb/eplb_state.py b/vllm/distributed/eplb/eplb_state.py
+index 72aae55b..f22f9ed4 100644
+--- a/vllm/distributed/eplb/eplb_state.py
++++ b/vllm/distributed/eplb/eplb_state.py
+@@ -54,7 +54,7 @@ from vllm.utils.torch_utils import PIN_MEMORY
+ from .async_worker import start_async_worker
+ from .eplb_communicator import EplbCommunicator, create_eplb_communicator
+ from .eplb_utils import CpuGpuEvent
+-from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats
++from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats, PhasedEplbStats
+ from .policy_process import EplbPolicyProcess
+ from .rebalance_execute import (
+     AsyncEplbLayerResult,
+@@ -109,6 +109,17 @@ def _rank_load_imbalance(
+     return (loads_per_rank.max(dim=1).values.sum() / mean_load).item()
+ 
+ 
++def _planning_stats(
++    window: torch.Tensor,
++    topology: tuple[int, int, int, int],
++    prefill: torch.Tensor | None,
++) -> EplbStats:
++    """Planning input; `topology` is (replicas, groups, nodes, GPUs)."""
++    if prefill is None:
++        return EplbStats(window, *topology)
++    return PhasedEplbStats(window, *topology, prefill)
++
++
+ def _initial_physical_to_logical_map(model: MixtureOfExperts) -> torch.Tensor | None:
+     """The placement the model loaded its weights in, if it is not the default.
+ 
+@@ -405,7 +416,11 @@ class EplbState:
+         Different from `expert_rearrangement_step`, 
+         each EP rank may have its own `expert_load_window_step`.
+         """
+-        self.expert_load_window_size: int = 0
++        eplb_config = parallel_config.eplb_config
++        # Only rearrangement reads the window; a static placement keeps one step.
++        self.expert_load_window_size: int = (
++            eplb_config.window_size if eplb_config.rebalance else 1
++        )
+         """
+         Size of the expert load sliding window.
+         This is a constant and is taken from the config.
+@@ -435,6 +450,13 @@ class EplbState:
+         """
+         self._should_record_value: bool | None = None
+         """Last value written to `should_record_tensor`."""
++        self.step_has_prefill: bool = False
++        """Whether the coming step schedules prefill tokens on this rank."""
++        self.expert_load_window_has_prefill = torch.zeros(
++            self.expert_load_window_size, dtype=torch.bool
++        )
++        """Per load-window slot, whether its step scheduled prefill tokens on
++        this rank (CPU)."""
+         self._pending_balancedness: deque[
+             tuple[int, torch.Event, list[tuple[str, str, torch.Tensor]]]
+         ] = deque()
+@@ -650,12 +672,6 @@ class EplbState:
+             device=self.device,
+         )
+         expert_load_pass = expert_load_pass_buffer[:, : model.num_physical_experts]
+-        # Only rearrangement reads the window; a static placement keeps one step.
+-        self.expert_load_window_size = (
+-            self.parallel_config.eplb_config.window_size
+-            if self.parallel_config.eplb_config.rebalance
+-            else 1
+-        )
+         expert_load_window = torch.zeros(
+             (
+                 self.expert_load_window_size,
+@@ -772,6 +788,10 @@ class EplbState:
+                 val = max(0, min(num_unpadded_tokens, ts.stop) - ts.start)
+                 tensors[i].fill_(val)
+ 
++    def set_step_kind(self, has_prefill: bool) -> None:
++        """Record whether the coming step schedules prefill tokens on this rank."""
++        self.step_has_prefill = has_prefill
++
+     def step(
+         self,
+         is_dummy: bool = False,
+@@ -884,6 +904,9 @@ class EplbState:
+                     eplb_model_state.expert_load_pass.zero_()
+ 
+             if should_record:
++                self.expert_load_window_has_prefill[self.expert_load_window_step] = (
++                    self.step_has_prefill
++                )
+                 self.expert_load_window_step += 1
+                 if self.expert_load_window_step >= self.expert_load_window_size:
+                     self.expert_load_window_step = 0
+@@ -1090,6 +1113,8 @@ class EplbState:
+ 
+         # Map the physical expert load to global logical experts
+         global_expert_load_windows = []
++        phased = self.policy.needs_prefill_load and not use_last_expert_load
++        prefill_expert_load_windows = []
+         for eplb_model_state in self.model_states.values():
+             if use_last_expert_load:
+                 # Distribute rank 0's saved counts through the existing all-reduce.
+@@ -1121,8 +1146,20 @@ class EplbState:
+ 
+             global_expert_load_window = logical_expert_load_window[..., :-1].sum(dim=0)
+             global_expert_load_windows.append(global_expert_load_window)
++            if phased:
++                with gpu_sync_allowed():
++                    has_prefill = self.expert_load_window_has_prefill.to(
++                        self.device, logical_expert_load_window.dtype
++                    ).view(-1, 1, 1)
++                prefill_expert_load_windows.append(
++                    (logical_expert_load_window[..., :-1] * has_prefill).sum(dim=0)
++                )
+         # Perform all-reduce to get the expert load across all ranks for each model
+         global_expert_load_windows = self._allreduce_list(global_expert_load_windows)
++        if phased:
++            prefill_expert_load_windows = self._allreduce_list(
++                prefill_expert_load_windows
++            )
+ 
+         # TODO(bowen): Treat differently for prefill and decode nodes
+         if rank_mapping is not None and len(rank_mapping) == ep_group.size():
+@@ -1147,8 +1184,8 @@ class EplbState:
+             )
+ 
+         # Get new expert mappings
+-        for eplb_model_state, global_expert_load_window in zip(
+-            self.model_states.values(), global_expert_load_windows
++        for i, (eplb_model_state, global_expert_load_window) in enumerate(
++            zip(self.model_states.values(), global_expert_load_windows)
+         ):
+             model = eplb_model_state.model
+             num_replicas = model.num_physical_experts
+@@ -1156,6 +1193,7 @@ class EplbState:
+             if rank_mapping is not None and len(rank_mapping) == ep_group.size():
+                 num_replicas = num_replicas // ep_group.size() * num_gpus
+ 
++            topology = (num_replicas, num_groups, num_nodes, num_gpus)
+             if not is_profile:
+                 eplb_model_state.last_expert_load = global_expert_load_window
+             if not self.is_async or is_profile:
+@@ -1163,23 +1201,24 @@ class EplbState:
+                 # host, so the load window and current map have to come back.
+                 with gpu_sync_allowed():
+                     load_window_cpu = global_expert_load_window.cpu()
++                    prefill_cpu = (
++                        prefill_expert_load_windows[i].cpu() if phased else None
++                    )
+                     old_physical_to_logical_map = (
+                         eplb_model_state.physical_to_logical_map.cpu()
+                     )
+                 new_physical_to_logical_map = self.policy.rebalance_experts(
+-                    EplbStats(
+-                        global_expert_load_window=load_window_cpu,
+-                        num_replicas=num_replicas,
+-                        num_groups=num_groups,
+-                        num_nodes=num_nodes,
+-                        num_gpus=num_gpus,
+-                    ),
++                    _planning_stats(load_window_cpu, topology, prefill_cpu),
+                     old_physical_to_logical_map,
+                 )
+ 
+-                skip_rearrange = False
++                skip_rearrange = not is_profile and torch.equal(
++                    new_physical_to_logical_map, old_physical_to_logical_map
++                )
+                 if (
+-                    current_platform.is_rocm()
++                    not skip_rearrange
++                    and not self.policy.gates_itself
++                    and current_platform.is_rocm()
+                     and not is_profile
+                     and rank_mapping is None
+                     and bool((old_physical_to_logical_map >= 0).all())
+@@ -1227,21 +1266,26 @@ class EplbState:
+                     end_event.record()
+                     end_event.synchronize()
+                     gpu_elapsed = start_event.elapsed_time(end_event) / 1000.0
++                    new_map = new_physical_to_logical_map
++                    old_map = old_physical_to_logical_map
++                    changed = 0
++                    if not (skip_rearrange or is_profile) and (
++                        new_map.shape == old_map.shape
++                    ):
++                        changed = int((new_map != old_map).sum())
+                     logger.info(
+-                        "Rearranged experts %s in %.2f s.",
++                        "Rearranged experts %s in %.2f s (%d slots changed).",
+                         " (profile) " if is_profile else " ",
+                         gpu_elapsed,
++                        changed,
+                     )
+             else:
+-                eplb_model_state.eplb_stats = EplbStats(
+-                    # We copy the tensor to snapshot the global_expert_load_window
+-                    # on the main thread so that async worker can access it safely
+-                    # while the main thread is running.
+-                    global_expert_load_window=global_expert_load_window.clone(),
+-                    num_replicas=num_replicas,
+-                    num_groups=num_groups,
+-                    num_nodes=num_nodes,
+-                    num_gpus=num_gpus,
++                # Snapshot the windows on the main thread so that the async
++                # worker can read them safely while the main thread runs.
++                eplb_model_state.eplb_stats = _planning_stats(
++                    global_expert_load_window.clone(),
++                    topology,
++                    prefill_expert_load_windows[i].clone() if phased else None,
+                 )
+                 eplb_model_state.num_committed_layers = 0
+                 eplb_model_state.worker_progress = -1
+diff --git a/vllm/distributed/eplb/policy/__init__.py b/vllm/distributed/eplb/policy/__init__.py
+index a5385741..67102291 100644
+--- a/vllm/distributed/eplb/policy/__init__.py
++++ b/vllm/distributed/eplb/policy/__init__.py
+@@ -4,10 +4,11 @@ from typing import get_args
+ 
+ from vllm.config.parallel import EPLBPolicyOption
+ 
+-from .abstract import AbstractEplbPolicy, EplbStats
++from .abstract import AbstractEplbPolicy, EplbStats, PhasedEplbStats
+ from .default import DefaultEplbPolicy
++from .lpt_2d import Lpt2dEplbPolicy
+ 
+-EPLB_POLICIES = {"default": DefaultEplbPolicy}
++EPLB_POLICIES = {"default": DefaultEplbPolicy, "lpt_2d": Lpt2dEplbPolicy}
+ 
+ # Ensure that the EPLB_POLICIES keys match the EPLBPolicyOption values
+ assert set(EPLB_POLICIES.keys()) == set(get_args(EPLBPolicyOption))
+@@ -15,6 +16,8 @@ assert set(EPLB_POLICIES.keys()) == set(get_args(EPLBPolicyOption))
+ __all__ = [
+     "AbstractEplbPolicy",
+     "EplbStats",
++    "PhasedEplbStats",
++    "Lpt2dEplbPolicy",
+     "DefaultEplbPolicy",
+     "EPLB_POLICIES",
+ ]
+diff --git a/vllm/distributed/eplb/policy/abstract.py b/vllm/distributed/eplb/policy/abstract.py
+index bfdc8d17..05cd7e6a 100644
+--- a/vllm/distributed/eplb/policy/abstract.py
++++ b/vllm/distributed/eplb/policy/abstract.py
+@@ -36,7 +36,22 @@ class EplbStats:
+     """
+ 
+ 
++@dataclass(slots=True)
++class PhasedEplbStats(EplbStats):
++    """`EplbStats` with the load of the prefill-carrying steps apart."""
++
++    prefill_expert_load_window: torch.Tensor
++    """The part of `global_expert_load_window` recorded in steps that scheduled
++    prefill tokens on the recording rank; same shape, on CPU."""
++
++
+ class AbstractEplbPolicy(ABC):
++    needs_prefill_load: bool = False
++    """Plan from `PhasedEplbStats` (synchronous and async rearrangements)."""
++    gates_itself: bool = False
++    """The policy returns the old map when moving is not worth it, so no
++    platform gate is applied on top."""
++
+     @abstractmethod
+     def rebalance_experts(
+         self,
+diff --git a/vllm/distributed/eplb/policy/lpt_2d.py b/vllm/distributed/eplb/policy/lpt_2d.py
+new file mode 100644
+index 00000000..2175af16
+--- /dev/null
++++ b/vllm/distributed/eplb/policy/lpt_2d.py
+@@ -0,0 +1,266 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Two-objective LPT expert placement with incremental re-placement.
++
++Per layer, the expert load of decode steps and that of prefill-carrying steps
++(`PhasedEplbStats`) are two objectives, each normalised to sum 1; a GPU's cost
++is the larger of its two loads. A layer whose largest cost exceeds
++`full_replan_imbalance` times the balanced load `1 / num_gpus` (the mean of
++the costs underrates it when the two objectives peak on different GPUs) is
++planned from scratch (replicas to the largest peak per-replica shares, then
++vector LPT), its GPU blocks matched to the old ones; any other layer moves at
++most `max_moved_replicas_per_layer` replicas by greedy swaps and replica
++retargets that lower a smooth max of the GPU costs. The result is kept only if
++the imbalance of the decode and the prefill load, each step kind counted as
++its own set of layers, drops by `min_improvement`. All GPUs form one pool (no
++group / node hierarchy).
++"""
++
++import numpy as np
++import torch
++
++from .abstract import AbstractEplbPolicy, EplbStats, PhasedEplbStats
++from .default import DefaultEplbPolicy
++
++_SMOOTH_MAX_POWER = 8
++_RETARGET_HOT_EXPERTS = 16
++
++
++def _gpu_loads(V: np.ndarray, row: np.ndarray, num_gpus: int) -> np.ndarray:
++    """`[G, K]` objective loads of the GPUs under placement `row`."""
++    nrep = np.bincount(row, minlength=V.shape[1])
++    per_slot = V[:, row] / nrep[row]
++    return per_slot.reshape(V.shape[0], num_gpus, -1).sum(2).T
++
++
++def _plan_layer(V: np.ndarray, num_slots: int, num_gpus: int) -> np.ndarray:
++    """Placement row of one layer from scratch (replicas, then vector LPT)."""
++    num_experts = V.shape[1]
++    peak = V.max(0)
++    nrep = np.ones(num_experts, dtype=np.int64)
++    for _ in range(num_slots - num_experts):
++        share = np.where(nrep < num_gpus, peak / nrep, -1.0)
++        nrep[int(np.argmax(share))] += 1
++    slots_per_gpu = num_slots // num_gpus
++    order = sorted(
++        (-peak[e] / nrep[e], e) for e in range(num_experts) for _ in range(nrep[e])
++    )
++    load = np.zeros((num_gpus, V.shape[0]))
++    held: list[list[int]] = [[] for _ in range(num_gpus)]
++    for _, e in order:
++        w = V[:, e] / nrep[e]
++        best, best_key = -1, None
++        for g in range(num_gpus):
++            if len(held[g]) < slots_per_gpu and e not in held[g]:
++                key = ((load[g] + w).max(), (load[g] + w).sum())
++                if best_key is None or key < best_key:
++                    best, best_key = g, key
++        held[best].append(e)
++        load[best] += w
++    return np.array([e for h in held for e in sorted(h)], dtype=np.int64)
++
++
++def _match_gpus(row: np.ndarray, old_row: np.ndarray, num_gpus: int) -> np.ndarray:
++    """Permute the GPU blocks of `row` so that many replicas keep their GPU
++    (greedy max-overlap matching); the balance does not change."""
++    spg = len(row) // num_gpus
++    n = int(max(row.max(), old_row.max())) + 1
++    new_c = np.stack(
++        [
++            np.bincount(row[g * spg : (g + 1) * spg], minlength=n)
++            for g in range(num_gpus)
++        ]
++    )
++    old_c = np.stack(
++        [
++            np.bincount(old_row[g * spg : (g + 1) * spg], minlength=n)
++            for g in range(num_gpus)
++        ]
++    )
++    overlap = np.minimum(new_c[:, None, :], old_c[None, :, :]).sum(2)
++    out = np.empty_like(row)
++    free_new, free_old = set(range(num_gpus)), set(range(num_gpus))
++    for flat in np.argsort(-overlap, axis=None, kind="stable"):
++        a, b = divmod(int(flat), num_gpus)
++        if a in free_new and b in free_old:
++            out[b * spg : (b + 1) * spg] = row[a * spg : (a + 1) * spg]
++            free_new.discard(a)
++            free_old.discard(b)
++    return out
++
++
++def _best_swap(V, row, loads, gpu, num_gpus):
++    """Best swap of a replica on the busiest GPU with one elsewhere:
++    (change of the smooth max, (slot a, slot b))."""
++    p = _SMOOTH_MAX_POWER
++    nrep = np.bincount(row, minlength=V.shape[1])
++    cost = loads.max(1)
++    h = int(np.argmax(cost))
++    a_slots = np.flatnonzero(gpu == h)
++    b_slots = np.flatnonzero(gpu != h)
++    w_a = (V[:, row[a_slots]] / nrep[row[a_slots]]).T
++    w_b = (V[:, row[b_slots]] / nrep[row[b_slots]]).T
++    g_b = gpu[b_slots]
++    # Elementwise max over the (few) objectives: much faster than a max
++    # reduction along a length-K last axis.
++    new_h = np.maximum.reduce(
++        [loads[h, k] - w_a[:, k, None] + w_b[None, :, k] for k in range(V.shape[0])]
++    )
++    new_g = np.maximum.reduce(
++        [
++            loads[g_b, k][None] - w_b[None, :, k] + w_a[:, k, None]
++            for k in range(V.shape[0])
++        ]
++    )
++    delta = new_h**p + new_g**p - cost[h] ** p - (cost[g_b] ** p)[None]
++    on_gpu = np.zeros((num_gpus, V.shape[1]), dtype=bool)
++    on_gpu[gpu, row] = True
++    e_a, e_b = row[a_slots][:, None], row[b_slots][None]
++    invalid = (e_a == e_b) | on_gpu[h][e_b] | on_gpu[g_b[None], e_a]
++    delta = np.where(invalid, np.inf, delta)
++    i, j = np.unravel_index(int(np.argmin(delta)), delta.shape)
++    return float(delta[i, j]), (int(a_slots[i]), int(b_slots[j]))
++
++
++def _best_retarget(V, row, loads, gpu, num_gpus):
++    """Best change of a redundant replica into a replica of a hot expert:
++    (change of the smooth max, (slot, new expert))."""
++    p = _SMOOTH_MAX_POWER
++    num_experts = V.shape[1]
++    nrep = np.bincount(row, minlength=num_experts)
++    slots = np.flatnonzero(nrep[row] >= 2)
++    share = (V / np.maximum(nrep, 1)).max(0)
++    hot = np.argsort(-share)[:_RETARGET_HOT_EXPERTS]
++    hot = hot[nrep[hot] < num_gpus]
++    if len(slots) == 0 or len(hot) == 0:
++        return np.inf, None
++    on_gpu = np.zeros((num_experts, num_gpus))
++    np.add.at(on_gpu, (row, gpu), 1.0)
++    s = np.repeat(slots, len(hot))
++    y = np.tile(hot, len(slots))
++    x, r = row[s], gpu[s]
++    ok = (y != x) & (on_gpu[y, r] == 0)
++    s, y, x, r = s[ok], y[ok], x[ok], r[ok]
++    if len(s) == 0:
++        return np.inf, None
++    vx, vy = V[:, x].T, V[:, y].T
++    nx, ny = nrep[x][:, None], nrep[y][:, None]
++    new = (
++        loads[None]
++        + on_gpu[x][:, :, None] * (vx / (nx - 1) - vx / nx)[:, None]
++        + on_gpu[y][:, :, None] * (vy / (ny + 1) - vy / ny)[:, None]
++    )
++    idx = np.arange(len(s))
++    new[idx, r] += vy / (ny + 1) - vx / (nx - 1)
++    delta = (new.max(2) ** p).sum(1) - (loads.max(1) ** p).sum()
++    best = int(np.argmin(delta))
++    return float(delta[best]), (int(s[best]), int(y[best]))
++
++
++def _improve_layer(V, row, num_gpus, budget, eps=1e-4):
++    """Greedy swaps / retargets on one layer's placement row, moving at most
++    `budget` replicas."""
++    row = row.copy()
++    gpu = np.arange(len(row)) // (len(row) // num_gpus)
++    moved = 0
++    while moved < budget:
++        loads = _gpu_loads(V, row, num_gpus)
++        total = float((loads.max(1) ** _SMOOTH_MAX_POWER).sum())
++        swap = _best_swap(V, row, loads, gpu, num_gpus) if budget - moved >= 2 else None
++        retarget = _best_retarget(V, row, loads, gpu, num_gpus)
++        options = [(retarget[0], "retarget", retarget[1])]
++        if swap is not None:
++            options.append((swap[0] / 2, "swap", swap[1]))
++        gain, kind, op = min(options, key=lambda t: t[0])
++        if op is None or not gain < -eps * total:
++            break
++        if kind == "swap":
++            a, b = op
++            row[a], row[b] = row[b], row[a]
++            moved += 2
++        else:
++            slot, expert = op
++            row[slot] = expert
++            moved += 1
++    return row
++
++
++def _summed_imbalance(load: np.ndarray, p2l: np.ndarray, num_gpus: int) -> float:
++    """Sum over layers of the max GPU load / sum of the mean GPU load."""
++    nrep = np.stack([np.bincount(r, minlength=load.shape[1]) for r in p2l])
++    per_slot = np.take_along_axis(load, p2l, 1) / np.take_along_axis(nrep, p2l, 1)
++    per_gpu = per_slot.reshape(p2l.shape[0], num_gpus, -1).sum(2)
++    mean = per_gpu.mean(1).sum()
++    return float(per_gpu.max(1).sum() / mean) if mean > 0 else 1.0
++
++
++class Lpt2dEplbPolicy(AbstractEplbPolicy):
++    """Two-objective (decode / prefill) LPT placement with incremental moves."""
++
++    needs_prefill_load = True
++    gates_itself = True
++
++    full_replan_imbalance: float = 1.3
++    """A layer whose decode or prefill imbalance exceeds this is planned from
++    scratch."""
++    max_moved_replicas_per_layer: int = 8
++    """Replicas an incremental re-placement may move per layer."""
++    min_improvement: float = 0.01
++    """Relative drop of the decode-and-prefill imbalance a new placement must
++    reach."""
++
++    def rebalance_experts(
++        self,
++        stats: EplbStats,
++        old_global_expert_indices: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        total = stats.global_expert_load_window.double().cpu().numpy()
++        prefill = np.zeros_like(total)
++        if isinstance(stats, PhasedEplbStats):
++            prefill = stats.prefill_expert_load_window.double().cpu().numpy()
++        decode = np.maximum(total - prefill, 0.0)
++        num_layers, num_experts = total.shape
++        num_slots, num_gpus = stats.num_replicas, stats.num_gpus
++        if (
++            num_slots % num_gpus
++            or not num_experts <= num_slots <= num_gpus * num_experts
++        ):
++            raise ValueError(
++                f"lpt_2d needs {num_experts} <= replicas ({num_slots}) <= "
++                f"{num_gpus} * experts, split evenly over {num_gpus} GPUs"
++            )
++        old = None
++        if old_global_expert_indices is not None:
++            old = old_global_expert_indices.cpu().numpy().astype(np.int64)
++            if old.shape != (num_layers, num_slots) or (old < 0).any():
++                old = None
++
++        rows = []
++        for layer in range(num_layers):
++            loads = [v / v.sum() for v in (decode[layer], prefill[layer]) if v.sum()]
++            prev = None if old is None else old[layer]
++            if not loads:
++                fallback = np.arange(num_slots, dtype=np.int64) % num_experts
++                rows.append(fallback if prev is None else prev)
++                continue
++            V = np.stack(loads)
++            if prev is None:
++                rows.append(_plan_layer(V, num_slots, num_gpus))
++                continue
++            cost = _gpu_loads(V, prev, num_gpus).max(1)
++            if cost.max() * num_gpus > self.full_replan_imbalance:
++                new = _plan_layer(V, num_slots, num_gpus)
++                rows.append(_match_gpus(new, prev, num_gpus))
++            else:
++                budget = self.max_moved_replicas_per_layer
++                rows.append(_improve_layer(V, prev, num_gpus, budget))
++        new_map = np.stack(rows)
++        if old is not None:
++            new_map = DefaultEplbPolicy.preserve_intragpu_slots(new_map, num_gpus, old)
++            # Decode and prefill steps each wait for their own busiest rank.
++            phases = np.concatenate([decode, prefill])
++            before = _summed_imbalance(phases, np.vstack([old, old]), num_gpus)
++            after = _summed_imbalance(phases, np.vstack([new_map, new_map]), num_gpus)
++            if before <= 0 or (before - after) / before < self.min_improvement:
++                new_map = old
++        return torch.from_numpy(new_map)
+diff --git a/vllm/v1/worker/gpu/eplb_utils.py b/vllm/v1/worker/gpu/eplb_utils.py
+index 6d36173e..0e00bfc2 100644
+--- a/vllm/v1/worker/gpu/eplb_utils.py
++++ b/vllm/v1/worker/gpu/eplb_utils.py
+@@ -204,9 +204,11 @@ class EPLBController:
+         model_config: ModelConfig,
+         num_unpadded_tokens: int,
+         ubatch_slices: list | None = None,
++        has_prefill: bool = False,
+     ) -> None:
+         if self.state is None or not self.parallel_config.enable_eplb:
+             return
++        self.state.set_step_kind(has_prefill)
+         self.state.prepare_forward(model_config, num_unpadded_tokens, ubatch_slices)
+ 
+     def setup_from_mapping(
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 104570f6..245bf54e 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -2262,7 +2262,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         # Update the EPLB meta.
+         ubatch_slices = ubatch_state.slices if ubatch_state is not None else None
+         self.eplb.prepare_forward(
+-            self.model_config, input_batch.num_tokens, ubatch_slices
++            self.model_config,
++            input_batch.num_tokens,
++            ubatch_slices,
++            input_batch.has_prefill,
+         )
+ 
+         self.step_timing.record_batch(

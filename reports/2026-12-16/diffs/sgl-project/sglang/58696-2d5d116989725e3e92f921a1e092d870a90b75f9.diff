@@ -1,0 +1,200 @@
+diff --git a/python/sglang/kernels/ops/moe/ergo.py b/python/sglang/kernels/ops/moe/ergo.py
+index e0a7976d..5961f603 100644
+--- a/python/sglang/kernels/ops/moe/ergo.py
++++ b/python/sglang/kernels/ops/moe/ergo.py
+@@ -4,6 +4,80 @@ import triton
+ import triton.language as tl
+ 
+ 
++@triton.jit
++def _ergo_finalize_local_kernel(
++    rows,
++    ids,
++    weights,
++    scales,
++    out,
++    first_expert,
++    eps,
++    H: tl.constexpr,
++    TOP_K: tl.constexpr,
++    LOCAL_EXPERTS: tl.constexpr,
++    BLOCK_C: tl.constexpr,
++):
++    token = tl.program_id(0).to(tl.int64)
++    cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
++    acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
++    for slot in tl.static_range(TOP_K):
++        route = token * TOP_K + slot
++        expert = tl.load(ids + route).to(tl.int32) - first_expert
++        weight = tl.load(weights + route).to(tl.float32)
++        # Uniform across the workgroup: skip even the row loads for remote
++        # experts. A token may have no local routes, in which case we store 0.
++        if (expert >= 0) & (expert < LOCAL_EXPERTS):
++            row = rows + route * H
++            # Split only the output columns. Each workgroup computes the same
++            # full-row RMS as the unsplit kernel, with no cross-CTA reduction.
++            x = tl.load(row + tl.arange(0, H)).to(tl.float32)
++            rstd = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
++            if BLOCK_C < H:
++                x = tl.load(row + cols).to(tl.float32)
++            scale = tl.load(scales + expert * H + cols).to(tl.float32)
++            # Match the BF16 store between norm and the ordered FP32 sum.
++            value = (x * rstd * scale).to(tl.bfloat16).to(tl.float32)
++            acc += value * weight
++    tl.store(out + token * H + cols, acc)
++
++
++def finalize_local_routes(
++    rows: torch.Tensor,
++    ids: torch.Tensor,
++    weights: torch.Tensor,
++    scales: torch.Tensor,
++    first_expert: int,
++    eps: float,
++) -> torch.Tensor:
++    """Combine token-major BF16 routes. Use first_expert=0 for local IDs."""
++    tokens, top_k, hidden = rows.shape
++    assert hidden == 8192 and top_k == 8 and rows.dtype == torch.bfloat16
++    assert ids.shape == weights.shape == (tokens, top_k)
++    assert scales.ndim == 2 and scales.shape[1] == hidden
++    assert rows.is_contiguous() and scales.is_contiguous()
++    out = rows.new_empty((tokens, hidden))
++    if tokens:
++        # Target one workgroup per gfx950 CU, keeping at least one output
++        # element per lane (16 waves x 64 lanes). Large prefills read rows once.
++        splits = min(8, triton.next_power_of_2(triton.cdiv(256, tokens)))
++        _ergo_finalize_local_kernel[(tokens, splits)](
++            rows,
++            ids.contiguous(),
++            weights.contiguous(),
++            scales,
++            out,
++            first_expert,
++            eps,
++            hidden,
++            top_k,
++            scales.shape[0],
++            hidden // splits,
++            num_warps=16,
++        )
++    return out
++
++
+ @triton.jit
+ def _pack_shared_routed_kernel(
+     output_ptr,
+diff --git a/python/sglang/srt/models/ergo.py b/python/sglang/srt/models/ergo.py
+index 453f0ebc..9e69faba 100644
+--- a/python/sglang/srt/models/ergo.py
++++ b/python/sglang/srt/models/ergo.py
+@@ -14,7 +14,7 @@ from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
+ from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
+ from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
+ from sglang.kernels.ops.moe import ep_moe_kernels as _ep
+-from sglang.kernels.ops.moe.ergo import pack_shared_routed
++from sglang.kernels.ops.moe.ergo import finalize_local_routes, pack_shared_routed
+ from sglang.srt.configs.ergo import ErgoConfig
+ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+     use_symmetric_memory,
+@@ -497,6 +497,31 @@ class ErgoMoEFeedForward(nn.Module):
+         ]
+         if isinstance(routes, StandardCombineInput):
+             local_topk = d_out.topk_output
++            rows = routes.hidden_states
++            if (
++                _is_gfx95
++                and self.allreduce_ep
++                and routes.route_index is None
++                and rows.shape[1:] == (8, 8192)
++                and rows.dtype == torch.bfloat16
++                and rows.is_contiguous()
++                and scales.is_contiguous()
++            ):
++                # AITER retains global IDs. Already-local IDs (remote = -1)
++                # must index this rank's scale slice without another offset.
++                first_expert = (
++                    self.first_local_expert_id if self.keeps_global_expert_ids else 0
++                )
++                return StandardCombineInput(
++                    hidden_states=finalize_local_routes(
++                        rows,
++                        local_topk.topk_ids,
++                        local_topk.topk_weights,
++                        scales,
++                        first_expert,
++                        self.rms_norm_eps,
++                    )
++                )
+             local_ids = self._local_expert_ids(local_topk.topk_ids)
+             if routes.route_index is not None:
+                 return StandardCombineInput(
+diff --git a/test/registered/kernels/ops/moe/test_ergo_relu2_routes.py b/test/registered/kernels/ops/moe/test_ergo_relu2_routes.py
+index 914dfc07..82849278 100644
+--- a/test/registered/kernels/ops/moe/test_ergo_relu2_routes.py
++++ b/test/registered/kernels/ops/moe/test_ergo_relu2_routes.py
+@@ -8,6 +8,7 @@ evaluation: ranks that do not start at expert 0, local and remote ids in one bat
+ 
+ import unittest
+ from types import SimpleNamespace
++from unittest.mock import patch
+ 
+ import torch
+ 
+@@ -100,6 +101,57 @@ class TestErgoFinalizeLocalIds(CustomTestCase):
+             torch.equal(ErgoMoEFeedForward._local_expert_ids(layer, ids), ids.int())
+         )
+ 
++    @unittest.skipUnless(is_gfx95_supported(), "needs gfx950")
++    def test_token_major_finalize(self):
++        from sglang.kernels.ops.moe import ep_moe_kernels as ep
++        from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
++        from sglang.srt.models import ergo
++
++        torch.manual_seed(137)
++        first, end = 64, 96
++        scales = torch.randn(256, H, device="cuda")
++        layer = SimpleNamespace(
++            allreduce_ep=True,
++            first_local_expert_id=first,
++            end_local_expert_id=end,
++            expert_output_norm=SimpleNamespace(scale=scales),
++            rms_norm_eps=EPS,
++        )
++        # Cover empty, decode, verify and all column split widths on a nonzero rank.
++        for n in (0, 1, 9, 64, 128, 256):
++            ids = torch.rand(n, 256, device="cuda").topk(TOPK).indices.int()
++            weights = torch.rand(n, TOPK, device="cuda")
++            if n:
++                ids[0] = torch.tensor([63, 64, 65, 83, 95, 96, 127, 255], device="cuda")
++            if n > 1:
++                ids[-1].fill_(-1)
++                ids[-2].fill_(first)
++                weights[-2].zero_()
++            local = torch.where((ids >= first) & (ids < end), ids - first, -1)
++            rows = torch.randn(n, TOPK, H, device="cuda", dtype=torch.bfloat16)
++            rows.masked_fill_((local < 0).unsqueeze(-1), float("nan"))
++            ref = ep.expert_rmsnorm_weighted_sum(
++                rows.clone(), local, weights, scales[first:end], EPS
++            )
++            for global_ids in (True, False):
++                layer.keeps_global_expert_ids = global_ids
++                topk = SimpleNamespace(
++                    topk_ids=ids if global_ids else local, topk_weights=weights
++                )
++                with (
++                    self.subTest(n=n, global_ids=global_ids),
++                    patch.object(
++                        ergo, "finalize_local_routes", wraps=ergo.finalize_local_routes
++                    ) as fused,
++                ):
++                    got = ergo.ErgoMoEFeedForward._finalize_routes(
++                        layer,
++                        SimpleNamespace(topk_output=topk),
++                        StandardCombineInput(rows),
++                    )
++                    fused.assert_called_once()
++                    torch.testing.assert_close(got.hidden_states, ref, atol=0, rtol=0)
++
+ 
+ @unittest.skipUnless(is_hip() and is_gfx95_supported(), "needs gfx950 (MI350X/MI355X)")
+ class TestErgoRelu2Routes(CustomTestCase):

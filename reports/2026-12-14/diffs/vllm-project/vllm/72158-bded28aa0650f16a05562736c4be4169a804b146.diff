@@ -1,0 +1,1417 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 98215633..d7870290 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -888,6 +888,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
+     COMPILE_OPTIONS --fmad=false
+   )
+ 
++  # Ergo's all-reduce fused with its sublayer boundary uses NVLink multicast.
++  optional_cuda_sources(ergo
++    ARCHS 9.0a 10.0af 10.3af
++    SRCS "csrc/ergo/allreduce_norm.cu"
++    DEFINES VLLM_ENABLE_ERGO_KERNELS=1
++  )
++
+   # Inkling2's fused all-reduce uses NVLink multicast and thread-block
+   # clusters. The mixes and norms of its kernels must not contract into FMAs.
+   optional_cuda_sources(inkling2
+diff --git a/csrc/ergo/allreduce_norm.cu b/csrc/ergo/allreduce_norm.cu
+new file mode 100644
+index 00000000..fd7815ac
+--- /dev/null
++++ b/csrc/ergo/allreduce_norm.cu
+@@ -0,0 +1,518 @@
++// Ergo's TP all-reduce fused with its sublayer boundary: the MNNVL Lamport
++// all-reduce of the branch (and the shared expert's) partial rows, then the
++// shared-expert norm, the branch post-norm, the gated FP32 residual mix and
++// the next projection's input norm, optionally also quantized to MXFP8.
++// One-shot reduces every token on every rank; two-shot reduces each token on
++// its owner rank, multicasts it and runs the boundary in a second kernel. A
++// token's row spans a thread-block cluster (launch geometry follows
++// FlashInfer's MNNVL all-reduce).
++
++#include "../torch_utils.h"
++#include "../mnnvl_lamport.cuh"
++
++#include <cuda_fp8.h>
++#include <torch/headeronly/core/ScalarType.h>
++
++namespace vllm {
++namespace ergo {
++
++namespace ar = vllm::mnnvl;
++namespace cg = cooperative_groups;
++using T = __nv_bfloat16;
++using Vec = ar::utils::PackedVec<float4, T>;
++constexpr int kElts = 8;
++
++struct Params {
++  T const* branch;
++  T const* shared;
++  float const* sharedScale;
++  float const* postWeight;
++  float const* branchCoef;
++  float const* residualCoef;
++  float const* residual;
++  float const* nextWeight;
++  float* residualOut;
++  T* nextInput;
++  uint8_t* nextQ;
++  uint8_t* nextScale;
++  uint8_t* nextScaleSwizzled;
++  T** inputPtrs;
++  T* mcastPtr;
++  T* localPtr;
++  uint32_t* flags;
++  int world;
++  int rank;
++  int numTokens;
++  int dim;
++  float eps;
++};
++
++struct Floats {
++  float v[kElts];
++};
++
++__device__ Floats loadFloats(float const* ptr) {
++  Floats f;
++  *reinterpret_cast<float4*>(f.v) = reinterpret_cast<float4 const*>(ptr)[0];
++  *reinterpret_cast<float4*>(f.v + 4) = reinterpret_cast<float4 const*>(ptr)[1];
++  return f;
++}
++
++// The approximate division and square roots of the unfused Triton boundary.
++__device__ float divFull(float a, float b) {
++  float r;
++  asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
++  return r;
++}
++
++__device__ float sqrtApprox(float a) {
++  float r;
++  asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
++  return r;
++}
++
++__device__ float rsqrtApprox(float a) {
++  float r;
++  asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
++  return r;
++}
++
++// FlashInfer's MXFP8 quantization: a UE8M0 scale per 32 columns, rounded up
++// from amax / 448, and saturating E4M3 values. The four threads of a 32-column
++// block share its amax.
++__device__ uint32_t toUe8m0(float v) {
++  uint32_t const bits = __float_as_uint(v);
++  uint32_t const exponent = (bits >> 23) & 0xff, mantissa = bits & 0x7fffff;
++  bool const bump = mantissa != 0 && !(exponent == 0 && mantissa <= 0x400000);
++  return v <= 0.f ? 0 : min(exponent + bump, 254u);
++}
++
++__device__ void storeMxfp8(Params const& p, Vec const& v, int token, int col,
++                           int64_t offset) {
++  float x[kElts], amax = 0.f;
++#pragma unroll
++  for (int i = 0; i < kElts; ++i) {
++    x[i] = ar::utils::toFloat<T>(v.elements[i]);
++    amax = fmaxf(amax, fabsf(x[i]));
++  }
++  amax = fmaxf(amax, __shfl_xor_sync(~0u, amax, 1));
++  amax = fmaxf(amax, __shfl_xor_sync(~0u, amax, 2));
++  uint32_t const scale = toUe8m0(amax * static_cast<float>(1.0 / 448.0));
++  float const inv =
++      scale == 0 ? 0.f
++                 : __uint_as_float(uint32_t(max(254 - int(scale), 0)) << 23);
++  __nv_fp8x2_storage_t q[kElts / 2];
++#pragma unroll
++  for (int i = 0; i < kElts / 2; ++i) {
++    float2 const f{fmaxf(fminf(x[2 * i] * inv, 448.f), -448.f),
++                   fmaxf(fminf(x[2 * i + 1] * inv, 448.f), -448.f)};
++    q[i] = __nv_cvt_float2_to_fp8x2(f, __NV_SATFINITE, __NV_E4M3);
++  }
++  *reinterpret_cast<uint2*>(p.nextQ + offset) = *reinterpret_cast<uint2*>(q);
++  if (col % 32) return;
++  int const k = col / 32, cols = p.dim / 32;
++  p.nextScale[int64_t(token) * cols + k] = scale;
++  // FlashInfer's 128x4 swizzled layout.
++  if (p.nextScaleSwizzled)
++    p.nextScaleSwizzled[int64_t(token / 128) * 128 * cols + k / 4 * 512 +
++                        token % 32 * 16 + token % 128 / 32 * 4 + k % 4] = scale;
++}
++
++template <bool UseCGA>
++__device__ int packedIndex() {
++  if constexpr (UseCGA) return cg::this_cluster().thread_rank();
++  return threadIdx.x;
++}
++
++// Each call site needs its own `Stage` for the cluster partials.
++template <bool UseCGA, int Stage>
++__device__ float rowSumSquares(float const (&v)[kElts]) {
++  float sum = 0.f;
++#pragma unroll
++  for (int i = 0; i < kElts; ++i) sum += v[i] * v[i];
++  sum = ar::utils::blockReduceSum<float, true>(sum);
++  if constexpr (UseCGA) {
++    auto cluster = cg::this_cluster();
++    __shared__ float partial[ar::utils::kMaxClusterSize];
++    if (threadIdx.x < cluster.num_blocks())
++      cluster.map_shared_rank(partial, threadIdx.x)[cluster.block_rank()] = sum;
++    cluster.sync();
++    sum = 0.f;
++    for (int i = 0; i < cluster.num_blocks(); ++i) sum += partial[i];
++  }
++  // The block reduction's shared memory is reused by the next call.
++  __syncthreads();
++  return sum;
++}
++
++// The boundary of one token, one thread per 8 columns of its row.
++template <bool HasShared, bool UseCGA>
++struct Boundary {
++  Floats sharedScale, postWeight, branchCoef, residualCoef, nextWeight,
++      residual;
++
++  // Issued before the reduced rows are awaited to overlap their latency.
++  __device__ void load(Params const& p, int64_t offset, int col) {
++    if constexpr (HasShared) sharedScale = loadFloats(p.sharedScale + col);
++    postWeight = loadFloats(p.postWeight + col);
++    branchCoef = loadFloats(p.branchCoef + col);
++    residualCoef = loadFloats(p.residualCoef + col);
++    nextWeight = loadFloats(p.nextWeight + col);
++    residual = loadFloats(p.residual + offset);
++  }
++
++  __device__ void store(Params const& p, Vec const& branch, Vec const& shared,
++                        int token, int col) {
++    int64_t const offset = int64_t(token) * p.dim + col;
++    float x[kElts];
++#pragma unroll
++    for (int i = 0; i < kElts; ++i)
++      x[i] = ar::utils::toFloat<T>(branch.elements[i]);
++    if constexpr (HasShared) {
++      float s[kElts];
++#pragma unroll
++      for (int i = 0; i < kElts; ++i)
++        s[i] = ar::utils::toFloat<T>(shared.elements[i]);
++      float const rms =
++          sqrtApprox(divFull(rowSumSquares<UseCGA, 0>(s), p.dim) + p.eps);
++#pragma unroll
++      for (int i = 0; i < kElts; ++i) {
++        float const sn = ar::utils::toFloat<T>(
++            ar::utils::fromFloat<T>(divFull(s[i], rms) * sharedScale.v[i]));
++        x[i] = ar::utils::toFloat<T>(ar::utils::fromFloat<T>(x[i] + sn));
++      }
++    }
++    float rstd =
++        rsqrtApprox(divFull(rowSumSquares<UseCGA, 1>(x), p.dim) + p.eps);
++#pragma unroll
++    for (int i = 0; i < kElts; ++i)
++      residual.v[i] = branchCoef.v[i] * (x[i] * rstd * postWeight.v[i]) +
++                      residualCoef.v[i] * residual.v[i];
++    reinterpret_cast<float4*>(p.residualOut + offset)[0] =
++        *reinterpret_cast<float4*>(residual.v);
++    reinterpret_cast<float4*>(p.residualOut + offset)[1] =
++        *reinterpret_cast<float4*>(residual.v + 4);
++    rstd = rsqrtApprox(divFull(rowSumSquares<UseCGA, 2>(residual.v), p.dim) +
++                       p.eps);
++    Vec out;
++#pragma unroll
++    for (int i = 0; i < kElts; ++i)
++      out.elements[i] =
++          ar::utils::fromFloat<T>(residual.v[i] * rstd * nextWeight.v[i]);
++    reinterpret_cast<float4*>(p.nextInput + offset)[0] = out.packed;
++    if (p.nextQ) storeMxfp8(p, out, token, col, offset);
++  }
++};
++
++template <int World, int Rank, int Rows>
++__device__ Vec reduceRow(Vec value, T* buffer, int token, int dim,
++                         int packedIdx) {
++  Vec remote[World];
++  ar::utils::waitOneshotRemoteRanks<World, Rank, T, float4, kElts>(
++      remote, buffer, token, Rows * dim, packedIdx);
++  return ar::utils::reduceOneshotDeterministic<World, Rank, T, float4, kElts>(
++      remote, value);
++}
++
++// A cluster splits a row over at least two blocks, so at most 512 threads.
++constexpr int maxThreads(bool useCGA) { return useCGA ? 512 : 1024; }
++
++template <int World, bool HasShared, bool UseCGA>
++__global__ void __launch_bounds__(maxThreads(UseCGA)) oneshot(Params p) {
++  constexpr int Rows = HasShared ? 2 : 1;
++  int const packedIdx = packedIndex<UseCGA>();
++  int const token = blockIdx.x;
++  int const col = packedIdx * kElts;
++  int64_t const offset = int64_t(token) * p.dim + col;
++  int const stride = Rows * p.dim;
++  cudaGridDependencySynchronize();
++  ar::utils::LamportFlags<float4, UseCGA> flag(p.flags, 1);
++  auto multicast = static_cast<T*>(flag.getCurLamportBuf(p.mcastPtr, 0)) +
++                   int64_t(token) * stride * World + p.rank * stride;
++  auto local = static_cast<T*>(flag.getCurLamportBuf(p.inputPtrs[p.rank], 0));
++
++  Vec branch, shared;
++  branch.packed = ar::utils::loadPacked<float4>(p.branch + offset);
++  ar::utils::sanitizeLamportPayload<float4, T>(branch);
++  reinterpret_cast<float4*>(multicast)[packedIdx] = branch.packed;
++  if constexpr (HasShared) {
++    shared.packed = ar::utils::loadPacked<float4>(p.shared + offset);
++    ar::utils::sanitizeLamportPayload<float4, T>(shared);
++    reinterpret_cast<float4*>(multicast + p.dim)[packedIdx] = shared.packed;
++  }
++  Boundary<HasShared, UseCGA> epilogue;
++  epilogue.load(p, offset, col);
++  flag.ctaArrive();
++  // Both stages, as the previous call may have been two-shot. Constant
++  // indices keep the Lamport state out of local memory.
++  flag.clearDirtyLamportBuf(p.inputPtrs[p.rank], 0);
++  flag.clearDirtyLamportBuf(p.inputPtrs[p.rank], 1);
++
++  int const sharedIdx = packedIdx + p.dim / kElts;
++#define REDUCE(R)                                                              \
++  case R:                                                                      \
++    if constexpr (World > R) {                                                 \
++      branch =                                                                 \
++          reduceRow<World, R, Rows>(branch, local, token, p.dim, packedIdx);   \
++      if constexpr (HasShared)                                                 \
++        shared =                                                               \
++            reduceRow<World, R, Rows>(shared, local, token, p.dim, sharedIdx); \
++    }                                                                          \
++    break
++  switch (p.rank) {
++    REDUCE(0);
++    REDUCE(1);
++    REDUCE(2);
++    REDUCE(3);
++    REDUCE(4);
++    REDUCE(5);
++    REDUCE(6);
++    REDUCE(7);
++  }
++#undef REDUCE
++  cudaTriggerProgrammaticLaunchCompletion();
++  epilogue.store(p, branch, shared, token, col);
++
++  flag.waitAndUpdate(
++      {static_cast<uint32_t>(p.numTokens * stride * World * sizeof(T)), 0, 0,
++       0});
++}
++
++// Two-shot stage 1: each token's rows go to their owner rank (token % World),
++// which reduces them in rank order and multicasts the sums.
++template <int World, bool HasShared>
++__global__ void __launch_bounds__(128) scatter(Params p) {
++  constexpr int Rows = HasShared ? 2 : 1;
++  int const tokenDim = Rows * p.dim;
++  int const packedIdx = blockIdx.y * blockDim.x + threadIdx.x;
++  int const token = blockIdx.x;
++  int const col = packedIdx * kElts;
++  bool const inBounds = col < tokenDim;
++  int const destRank = token % World;
++  int const localToken = token / World;
++  cudaGridDependencySynchronize();
++  ar::utils::LamportFlags<float4> flag(p.flags, ar::NUM_STAGES);
++  auto local =
++      static_cast<T*>(flag.getCurLamportBuf(p.inputPtrs[p.rank], ar::SCATTER));
++  auto dest = static_cast<T*>(
++      flag.getCurLamportBuf(p.inputPtrs[destRank], ar::SCATTER));
++  auto broadcast =
++      static_cast<T*>(flag.getCurLamportBuf(p.mcastPtr, ar::BROADCAST));
++  if (inBounds) {
++    T const* src = col < p.dim
++                       ? p.branch + int64_t(token) * p.dim + col
++                       : p.shared + int64_t(token) * p.dim + col - p.dim;
++    Vec value;
++    value.packed = ar::utils::loadPacked<float4>(src);
++    ar::utils::sanitizeLamportPayload<float4, T>(value);
++    reinterpret_cast<float4*>(dest + int64_t(localToken) * tokenDim * World +
++                              p.rank * tokenDim)[packedIdx] = value.packed;
++  }
++  cudaTriggerProgrammaticLaunchCompletion();
++  flag.clearDirtyLamportBuf(p.inputPtrs[p.rank], ar::SCATTER);
++  if (inBounds && destRank == p.rank) {
++    Vec value =
++        ar::utils::reduceLamportRanksChunked<World, World, T, float4, kElts>(
++            local, localToken, tokenDim, col);
++    // A sum can round to the sentinel.
++    ar::utils::sanitizeLamportPayload<float4, T>(value);
++    reinterpret_cast<float4*>(
++        broadcast + int64_t(token) * tokenDim)[packedIdx] = value.packed;
++  }
++  flag.clearDirtyLamportBuf(p.inputPtrs[p.rank], ar::BROADCAST);
++}
++
++__device__ Vec awaitRow(T const* ptr) {
++  auto loaded = ar::utils::loadPackedVolatile<float4>(ptr);
++  while (ar::utils::isLamportDirty(loaded))
++    loaded = ar::utils::loadPackedVolatile<float4>(ptr);
++  return Vec{.packed = loaded.packed};
++}
++
++// Two-shot stage 2: the boundary of each multicast token.
++template <bool HasShared, bool UseCGA>
++__global__ void __launch_bounds__(maxThreads(UseCGA)) finishTwoshot(Params p) {
++  constexpr int Rows = HasShared ? 2 : 1;
++  int const tokenDim = Rows * p.dim;
++  int const token = blockIdx.x;
++  int const col = packedIndex<UseCGA>() * kElts;
++  int64_t const offset = int64_t(token) * p.dim + col;
++  cudaTriggerProgrammaticLaunchCompletion();
++  ar::utils::LamportFlags<float4, UseCGA> flag(p.flags, ar::NUM_STAGES);
++  auto input =
++      static_cast<T*>(flag.getCurLamportBuf(p.localPtr, ar::BROADCAST)) +
++      int64_t(token) * tokenDim + col;
++  Boundary<HasShared, UseCGA> epilogue;
++  epilogue.load(p, offset, col);
++  flag.ctaArrive();
++  Vec const branch = awaitRow(input);
++  Vec shared;
++  if constexpr (HasShared) shared = awaitRow(input + p.dim);
++  epilogue.store(p, branch, shared, token, col);
++  cudaGridDependencySynchronize();
++  flag.waitAndUpdate({static_cast<uint32_t>(ar::round_up(p.numTokens, p.world) *
++                                            tokenDim * sizeof(T)),
++                      static_cast<uint32_t>(p.numTokens * tokenDim * sizeof(T)),
++                      0, 0});
++}
++
++void checkCuda(cudaError_t status) {
++  STD_TORCH_CHECK(status == cudaSuccess, cudaGetErrorString(status));
++}
++
++float const* floatPtr(torch::stable::Tensor const& t, int64_t numel) {
++  STD_TORCH_CHECK(t.scalar_type() == torch::headeronly::ScalarType::Float &&
++                      t.is_contiguous() && t.numel() == numel,
++                  "Ergo all-reduce norm: expected a contiguous fp32 tensor");
++  return static_cast<float const*>(t.data_ptr());
++}
++
++template <int World, bool HasShared, bool UseCGA>
++void launch(cudaLaunchConfig_t const& config,
++            cudaLaunchConfig_t const& scatterConfig, Params const& p,
++            bool oneShot) {
++  if (oneShot) {
++    checkCuda(
++        cudaLaunchKernelEx(&config, &oneshot<World, HasShared, UseCGA>, p));
++    return;
++  }
++  checkCuda(cudaLaunchKernelEx(&scatterConfig, &scatter<World, HasShared>, p));
++  checkCuda(cudaLaunchKernelEx(&config, &finishTwoshot<HasShared, UseCGA>, p));
++}
++
++template <int World>
++void launch(cudaLaunchConfig_t const& config,
++            cudaLaunchConfig_t const& scatterConfig, Params const& p,
++            bool oneShot, bool useCGA) {
++  if (p.shared)
++    useCGA ? launch<World, true, true>(config, scatterConfig, p, oneShot)
++           : launch<World, true, false>(config, scatterConfig, p, oneShot);
++  else
++    useCGA ? launch<World, false, true>(config, scatterConfig, p, oneShot)
++           : launch<World, false, false>(config, scatterConfig, p, oneShot);
++}
++
++}  // namespace ergo
++}  // namespace vllm
++
++void ergo_allreduce_norm(
++    torch::stable::Tensor const& branch,
++    std::optional<torch::stable::Tensor> shared,
++    std::optional<torch::stable::Tensor> shared_scale,
++    torch::stable::Tensor const& post_weight,
++    torch::stable::Tensor const& branch_coef,
++    torch::stable::Tensor const& residual_coef,
++    torch::stable::Tensor const& residual,
++    torch::stable::Tensor const& next_weight, double eps,
++    torch::stable::Tensor& residual_out, torch::stable::Tensor& next_input,
++    std::optional<torch::stable::Tensor> next_q,
++    std::optional<torch::stable::Tensor> next_scale,
++    std::optional<torch::stable::Tensor> next_scale_swizzled,
++    int64_t buffer_ptrs, torch::stable::Tensor& flags, int64_t multicast_ptr,
++    int64_t local_ptr, int64_t world, int64_t rank, bool one_shot) {
++  using namespace vllm::ergo;
++  STD_TORCH_CHECK(
++      branch.scalar_type() == torch::headeronly::ScalarType::BFloat16 &&
++          branch.dim() == 2 && branch.is_contiguous(),
++      "Ergo all-reduce norm requires a contiguous BF16 [tokens, hidden] input");
++  int64_t const tokens = branch.size(0), dim = branch.size(1);
++  STD_TORCH_CHECK(dim % (kElts * 32) == 0 && dim / kElts <= 1024,
++                  "Ergo all-reduce norm: unsupported hidden size");
++  STD_TORCH_CHECK(world == 2 || world == 4 || world == 8,
++                  "Ergo all-reduce norm supports TP2/4/8");
++  STD_TORCH_CHECK(shared.has_value() == shared_scale.has_value());
++  int const device = branch.get_device_index();
++  torch::stable::accelerator::DeviceGuard const device_guard(device);
++  Params p{};
++  p.branch = static_cast<T const*>(branch.data_ptr());
++  if (shared.has_value()) {
++    STD_TORCH_CHECK(shared->scalar_type() == branch.scalar_type() &&
++                    shared->is_contiguous() &&
++                    shared->numel() == branch.numel());
++    p.shared = static_cast<T const*>(shared->data_ptr());
++    p.sharedScale = floatPtr(*shared_scale, dim);
++  }
++  p.postWeight = floatPtr(post_weight, dim);
++  p.branchCoef = floatPtr(branch_coef, dim);
++  p.residualCoef = floatPtr(residual_coef, dim);
++  p.nextWeight = floatPtr(next_weight, dim);
++  p.residual = floatPtr(residual, tokens * dim);
++  STD_TORCH_CHECK(
++      residual_out.scalar_type() == torch::headeronly::ScalarType::Float &&
++          residual_out.is_contiguous() && residual_out.numel() == tokens * dim,
++      "Ergo all-reduce norm: bad residual_out");
++  STD_TORCH_CHECK(next_input.scalar_type() == branch.scalar_type() &&
++                      next_input.is_contiguous() &&
++                      next_input.numel() == tokens * dim,
++                  "Ergo all-reduce norm: bad next_input");
++  p.residualOut = static_cast<float*>(residual_out.data_ptr());
++  p.nextInput = static_cast<T*>(next_input.data_ptr());
++  STD_TORCH_CHECK(next_q.has_value() == next_scale.has_value() &&
++                  (next_q.has_value() || !next_scale_swizzled.has_value()));
++  if (next_q.has_value()) {
++    STD_TORCH_CHECK(
++        next_q->scalar_type() == torch::headeronly::ScalarType::Float8_e4m3fn &&
++            next_q->is_contiguous() && next_q->numel() == tokens * dim,
++        "Ergo all-reduce norm: bad next_q");
++    STD_TORCH_CHECK(next_scale->element_size() == 1 &&
++                        next_scale->is_contiguous() &&
++                        next_scale->numel() == tokens * dim / 32,
++                    "Ergo all-reduce norm: bad next_scale");
++    p.nextQ = static_cast<uint8_t*>(next_q->data_ptr());
++    p.nextScale = static_cast<uint8_t*>(next_scale->data_ptr());
++  }
++  if (next_scale_swizzled.has_value()) {
++    STD_TORCH_CHECK(
++        next_scale_swizzled->element_size() == 1 &&
++            next_scale_swizzled->is_contiguous() &&
++            next_scale_swizzled->numel() >=
++                vllm::mnnvl::round_up(tokens, int64_t(128)) * dim / 32,
++        "Ergo all-reduce norm: bad next_scale_swizzled");
++    p.nextScaleSwizzled =
++        static_cast<uint8_t*>(next_scale_swizzled->data_ptr());
++  }
++  p.inputPtrs = reinterpret_cast<T**>(buffer_ptrs);
++  p.mcastPtr = reinterpret_cast<T*>(multicast_ptr);
++  p.localPtr = reinterpret_cast<T*>(local_ptr);
++  p.flags = static_cast<uint32_t*>(flags.data_ptr());
++  p.world = world;
++  p.rank = rank;
++  p.numTokens = tokens;
++  p.dim = dim;
++  p.eps = eps;
++  if (tokens == 0) return;
++  auto [threads, clusters, loads] = vllm::mnnvl::utils::adjustGridConfig(
++      tokens, dim, kElts, true, get_device_prop()->multiProcessorCount);
++  STD_TORCH_CHECK(loads == 1 && threads * clusters * kElts == dim,
++                  "Ergo all-reduce norm: unsupported launch geometry");
++  cudaStream_t const stream = get_current_cuda_stream(device);
++  cudaLaunchAttribute attrs[2]{};
++  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
++  attrs[0].val.programmaticStreamSerializationAllowed = 1;
++  attrs[1].id = cudaLaunchAttributeClusterDimension;
++  attrs[1].val.clusterDim = {1, static_cast<unsigned>(clusters), 1};
++  cudaLaunchConfig_t config{};
++  config.gridDim = dim3(tokens, clusters);
++  config.blockDim = dim3(threads);
++  config.stream = stream;
++  config.attrs = attrs;
++  config.numAttrs = clusters > 1 ? 2 : 1;
++  cudaLaunchConfig_t scatterConfig = config;
++  scatterConfig.gridDim = dim3(
++      tokens,
++      vllm::mnnvl::ceil_div((p.shared ? 2 : 1) * dim / kElts, int64_t(128)));
++  scatterConfig.blockDim = dim3(128);
++  scatterConfig.numAttrs = 1;
++  bool const useCGA = clusters > 1;
++  switch (world) {
++    case 2:
++      launch<2>(config, scatterConfig, p, one_shot, useCGA);
++      break;
++    case 4:
++      launch<4>(config, scatterConfig, p, one_shot, useCGA);
++      break;
++    case 8:
++      launch<8>(config, scatterConfig, p, one_shot, useCGA);
++      break;
++  }
++}
+diff --git a/csrc/ops.h b/csrc/ops.h
+index 70c0f9b6..84d0d985 100644
+--- a/csrc/ops.h
++++ b/csrc/ops.h
+@@ -518,6 +518,24 @@ void beam_allreduce(torch::stable::Tensor const& input,
+                     int64_t world, int64_t rank);
+ #endif
+ 
++#ifdef VLLM_ENABLE_ERGO_KERNELS
++void ergo_allreduce_norm(
++    torch::stable::Tensor const& branch,
++    std::optional<torch::stable::Tensor> shared,
++    std::optional<torch::stable::Tensor> shared_scale,
++    torch::stable::Tensor const& post_weight,
++    torch::stable::Tensor const& branch_coef,
++    torch::stable::Tensor const& residual_coef,
++    torch::stable::Tensor const& residual,
++    torch::stable::Tensor const& next_weight, double eps,
++    torch::stable::Tensor& residual_out, torch::stable::Tensor& next_input,
++    std::optional<torch::stable::Tensor> next_q,
++    std::optional<torch::stable::Tensor> next_scale,
++    std::optional<torch::stable::Tensor> next_scale_swizzled,
++    int64_t buffer_ptrs, torch::stable::Tensor& flags, int64_t multicast_ptr,
++    int64_t local_ptr, int64_t world, int64_t rank, bool one_shot);
++#endif
++
+ #ifdef VLLM_ENABLE_INKLING2_KERNELS
+ void inkling2_allreduce_conv_mix(
+     std::optional<torch::stable::Tensor> x,
+diff --git a/csrc/torch_bindings.cpp b/csrc/torch_bindings.cpp
+index 0bd991af..b9d6f1c8 100644
+--- a/csrc/torch_bindings.cpp
++++ b/csrc/torch_bindings.cpp
+@@ -626,6 +626,18 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
+       "Tensor! flags, int multicast_ptr, int world, int rank) -> ()");
+ #endif
+ 
++#ifdef VLLM_ENABLE_ERGO_KERNELS
++  // Ergo's MNNVL all-reduce fused with its sublayer boundary.
++  ops.def(
++      "ergo_allreduce_norm(Tensor branch, Tensor? shared, "
++      "Tensor? shared_scale, Tensor post_weight, Tensor branch_coef, "
++      "Tensor residual_coef, Tensor residual, Tensor next_weight, float eps, "
++      "Tensor! residual_out, Tensor! next_input, Tensor!? next_q, "
++      "Tensor!? next_scale, Tensor!? next_scale_swizzled, int buffer_ptrs, "
++      "Tensor! flags, int multicast_ptr, int local_ptr, int world, int rank, "
++      "bool one_shot) -> ()");
++#endif
++
+ #ifdef VLLM_ENABLE_INKLING2_KERNELS
+   // Inkling2's MNNVL all-reduce fused with its short conv and AttnRes mix.
+   ops.def(
+@@ -966,6 +978,9 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
+   ops.impl("beam_allreduce_norm", TORCH_BOX(&beam_allreduce_norm));
+   ops.impl("beam_allreduce", TORCH_BOX(&beam_allreduce));
+ #endif
++#ifdef VLLM_ENABLE_ERGO_KERNELS
++  ops.impl("ergo_allreduce_norm", TORCH_BOX(&ergo_allreduce_norm));
++#endif
+ #ifdef VLLM_ENABLE_INKLING2_KERNELS
+   ops.impl("inkling2_allreduce_conv_mix",
+            TORCH_BOX(&inkling2_allreduce_conv_mix));
+diff --git a/tests/kernels/test_ergo_allreduce_norm.py b/tests/kernels/test_ergo_allreduce_norm.py
+new file mode 100644
+index 00000000..8b98e7c9
+--- /dev/null
++++ b/tests/kernels/test_ergo_allreduce_norm.py
+@@ -0,0 +1,155 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Ergo's MNNVL all-reduce fused with its sublayer boundary."""
++
++import pytest
++import torch
++
++from vllm.platforms import current_platform
++
++MAX_TOKENS = 300
++
++
++def _worker(rank, world_size, port, hidden_size):
++    import torch.distributed as dist
++
++    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
++        mxfp8_e4m3_quantize,
++    )
++    from vllm.models.ergo.nvidia.ops.allreduce_norm import (
++        ErgoAllReduceWorkspace,
++        allreduce_residual_norm,
++    )
++    from vllm.models.ergo.nvidia.ops.norm import residual_norm
++
++    torch.accelerator.set_device_index(rank)
++    dist.init_process_group(
++        "nccl",
++        init_method=f"tcp://127.0.0.1:{port}",
++        rank=rank,
++        world_size=world_size,
++    )
++    workspace = ErgoAllReduceWorkspace(
++        dist.new_group(backend="gloo"), hidden_size, MAX_TOKENS
++    )
++    f32 = lambda *shape: torch.rand(*shape, device="cuda") + 0.5  # noqa: E731
++
++    def reduce(x):
++        # Every rank sums the partial rows in rank order in fp32.
++        rows = [torch.empty_like(x) for _ in range(world_size)]
++        dist.all_gather(rows, x)
++        acc = torch.zeros_like(x, dtype=torch.float32)
++        for r in rows:
++            acc += r.float()
++        return acc.bfloat16()
++
++    def check_mxfp8(next_input, quantized, swizzled):
++        # Bit-exact with quantizing the kernel's own bf16 output.
++        data, scale = mxfp8_e4m3_quantize(next_input)
++        assert torch.equal(quantized.data.view(torch.uint8), data.view(torch.uint8))
++        assert torch.equal(quantized.scale, scale)
++        if not swizzled:
++            assert quantized.scale_swizzled is None
++            return
++        tokens, cols = scale.shape
++        t = torch.arange(tokens, device="cuda")[:, None]
++        k = torch.arange(cols, device="cuda")[None]
++        # FlashInfer's 128x4 layout; rows past `tokens` are padding.
++        index = (
++            t // 128 * 128 * cols + k // 4 * 512 + t % 32 * 16 + t % 128 // 32 * 4
++        ) + k % 4
++        assert torch.equal(quantized.scale_swizzled[index], scale)
++        ref_swizzled = mxfp8_e4m3_quantize(next_input, True)[1]
++        assert torch.equal(ref_swizzled[index], scale)
++
++    def check(result, branch, residual, weights, shared, quant):
++        *result, quantized = result
++        if quant is None:
++            assert quantized is None
++        else:
++            check_mxfp8(result[1], quantized, quant == "swizzled")
++        post_weight, branch_coef, residual_coef, next_weight, shared_scale = weights
++        expected = residual_norm(
++            reduce(branch),
++            residual,
++            post_weight,
++            branch_coef,
++            residual_coef,
++            next_weight,
++            1e-6,
++            shared=None if shared is None else reduce(shared),
++            shared_scale=None if shared is None else shared_scale,
++        )
++        # The shared and branch sums are rounded to bf16, so a reduction
++        # ordered differently from the unfused kernel flips rare ties by one
++        # bf16 ulp; stale or misplaced rows would differ everywhere.
++        for out, ref, tol in zip(result, expected, (1e-4, 2**-7)):
++            far = (out.float() - ref.float()).abs() > tol * (1 + ref.abs())
++            assert far.sum() <= out.numel() // 10_000
++        for out in result:
++            gathered = [torch.empty_like(out) for _ in range(world_size)]
++            dist.all_gather(gathered, out)
++            assert all(torch.equal(g, gathered[0]) for g in gathered)
++
++    # Token counts below, at and not divisible by the world size, up to the
++    # workspace capacity, with and without the shared expert's rows and the
++    # MXFP8 next input.
++    cases = [
++        (1, False, "swizzled"),
++        (1, True, None),
++        (world_size, True, "linear"),
++        (3, False, None),
++        (MAX_TOKENS - 1, True, "swizzled"),
++        (MAX_TOKENS, False, "linear"),
++        (2, True, "swizzled"),
++    ]
++    for iteration, (tokens, with_shared, quant) in enumerate(cases):
++        torch.manual_seed(iteration)
++        weights = tuple(f32(hidden_size) for _ in range(5))
++        residual = torch.randn(tokens, hidden_size, device="cuda")
++        torch.manual_seed(1000 * iteration + rank)
++        branch, shared = (
++            torch.randn(tokens, hidden_size, device="cuda", dtype=torch.bfloat16)
++            for _ in range(2)
++        )
++        branch[:, ::7] = -0.0
++        if not with_shared:
++            shared = None
++        args = (branch, residual, *weights[:4], 1e-6, workspace)
++        kwargs = {
++            "shared": shared,
++            "shared_scale": weights[4] if with_shared else None,
++            "mxfp8": quant is not None,
++            "mxfp8_swizzled": quant == "swizzled",
++        }
++        checked = (branch, residual, weights, shared, quant)
++
++        check(allreduce_residual_norm(*args, **kwargs), *checked)
++        torch.accelerator.synchronize()
++        dist.barrier()
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            captured = allreduce_residual_norm(*args, **kwargs)
++        for _ in range(3):
++            branch.mul_(0.5)
++            graph.replay()
++            check(captured, *checked)
++        graph.reset()
++    dist.barrier()
++    dist.destroy_process_group()
++
++
++@pytest.mark.parametrize("world_size", [2, 4, 8])
++@pytest.mark.parametrize("hidden_size", [4096, 8192])
++def test_allreduce_residual_norm_matches_unfused(world_size, hidden_size):
++    from torch.multiprocessing import spawn
++
++    from vllm.utils.network_utils import get_open_port
++
++    if torch.accelerator.device_count() < world_size:
++        pytest.skip(f"Requires {world_size} GPUs")
++    if not (
++        current_platform.is_cuda() and hasattr(torch.ops._C, "ergo_allreduce_norm")
++    ):
++        pytest.skip("Requires the Ergo all-reduce kernel")
++    spawn(_worker, args=(world_size, get_open_port(), hidden_size), nprocs=world_size)
+diff --git a/vllm/models/ergo/nvidia/attention.py b/vllm/models/ergo/nvidia/attention.py
+index 7af503c9..8bd6acbc 100644
+--- a/vllm/models/ergo/nvidia/attention.py
++++ b/vllm/models/ergo/nvidia/attention.py
+@@ -8,7 +8,6 @@ from torch import nn
+ 
+ from vllm import _custom_ops as ops
+ from vllm.config import CacheConfig, get_current_vllm_config
+-from vllm.distributed import tensor_model_parallel_all_reduce
+ from vllm.model_executor.layers.attention import Attention
+ from vllm.model_executor.layers.attention.attention import get_attention_context
+ from vllm.model_executor.layers.layernorm import RMSNorm
+@@ -34,14 +33,12 @@ class ErgoAttention(nn.Module):
+         cache_config: CacheConfig | None,
+         quant_config: QuantizationConfig | None,
+         prefix: str,
+-        sequence_parallel: bool = False,
+         gemm_rs: bool = False,
+     ) -> None:
+         """With `gemm_rs`, `wo` runs fused with the sequence-parallel
+         reduce-scatter when the GEMM-RS kernel can run it."""
+         super().__init__()
+         self.head_dim = config.head_dim
+-        self.sequence_parallel = sequence_parallel
+         self.eps = config.rms_norm_eps
+         is_local = config.is_local_layer(layer_id)
+         self.wqkv = QKVParallelLinear(
+@@ -57,7 +54,8 @@ class ErgoAttention(nn.Module):
+             config.num_attention_heads * config.head_dim,
+             config.hidden_size,
+             bias=False,
+-            reduce_results=not sequence_parallel,
++            # Reduced at the block boundary, or reduce-scattered.
++            reduce_results=False,
+             quant_config=quant_config,
+             prefix=f"{prefix}.wo",
+         )
+@@ -130,7 +128,8 @@ class ErgoAttention(nn.Module):
+     def forward(
+         self, positions: torch.Tensor, x: torch.Tensor, sequence_parallel: bool
+     ) -> torch.Tensor:
+-        """Under sequence parallelism `x` and the output are token shards."""
++        """Under sequence parallelism `x` and the output are token shards;
++        otherwise the output is TP-partial."""
+         if sequence_parallel:
+             x = sp_all_gather(x)[: positions.shape[0]]
+         qkv, _ = self.wqkv(x)
+@@ -162,14 +161,7 @@ class ErgoAttention(nn.Module):
+         ):
+             return self.gemm_rs.apply(output, self.wo)
+         output, _ = self.wo(output)
+-        if sequence_parallel:
+-            return sp_reduce_scatter(output)
+-        # `wo` leaves the reduction to us when sequence parallelism may run.
+-        return (
+-            tensor_model_parallel_all_reduce(output)
+-            if self.sequence_parallel
+-            else output
+-        )
++        return sp_reduce_scatter(output) if sequence_parallel else output
+ 
+     def _qk_norm_rope_kv_insert(
+         self, qkv: torch.Tensor, positions: torch.Tensor
+diff --git a/vllm/models/ergo/nvidia/mega_moe.py b/vllm/models/ergo/nvidia/mega_moe.py
+index ef7b8fb0..1deecd2a 100644
+--- a/vllm/models/ergo/nvidia/mega_moe.py
++++ b/vllm/models/ergo/nvidia/mega_moe.py
+@@ -15,7 +15,6 @@ from vllm.config import VllmConfig
+ from vllm.distributed import (
+     get_ep_group,
+     get_tensor_model_parallel_world_size,
+-    tensor_model_parallel_all_reduce,
+ )
+ from vllm.model_executor.layers.fused_moe import RoutedExperts
+ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+@@ -47,6 +46,7 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+     fused_topk_bias,
+ )
+ from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
++from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+ from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+ from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+@@ -59,7 +59,10 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+     mxfp8_e4m3_quantize,
+ )
+-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Static
++from vllm.model_executor.layers.quantization.utils.quant_utils import (
++    kMxfp8Dynamic,
++    kMxfp8Static,
++)
+ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
+@@ -67,6 +70,7 @@ from vllm.utils.torch_utils import aux_stream
+ 
+ from ..configs import ErgoConfig
+ from .moe import ErgoSharedExpert
++from .ops.allreduce_norm import Mxfp8Input
+ 
+ # Total tokens of a step up to which TRT-LLM beats MegaMoE: on B300 at TEP4 and
+ # TEP8 with DSpark k=8, TRT-LLM wins at 32 requests (288 tokens) and MegaMoE at
+@@ -327,6 +331,7 @@ class ErgoHybridMoEExperts(ErgoMegaMoEExperts):
+         hidden_states: torch.Tensor,
+         topk_weights: torch.Tensor,
+         topk_ids: torch.Tensor,
++        hidden_states_mxfp8: Mxfp8Input | None = None,
+     ) -> torch.Tensor:
+         """This rank's experts' share of the routed output of replicated
+         tokens, unreduced."""
+@@ -334,7 +339,10 @@ class ErgoHybridMoEExperts(ErgoMegaMoEExperts):
+ 
+         num_tokens = hidden_states.shape[0]
+         topk_ids = topk_ids.to(torch.int32)
+-        x, x_scale = mxfp8_e4m3_quantize(hidden_states, False, 256)
++        if hidden_states_mxfp8 is None:
++            x, x_scale = mxfp8_e4m3_quantize(hidden_states, False, 256)
++        else:
++            x, x_scale, _ = hidden_states_mxfp8
+         raw = trtllm_fp4_block_scale_routed_moe(
+             topk_ids=(topk_ids, topk_weights),
+             routing_bias=None,
+@@ -480,6 +488,12 @@ class ErgoMegaMoE(nn.Module):
+                 prefix=f"{prefix}.shared_expert",
+                 reduce_results=False,
+             )
++            kernel = getattr(self.shared_expert.up_proj.quant_method, "kernel", None)
++            # Whether the shared expert takes an MXFP8 input with FlashInfer's
++            # swizzled scales.
++            self.mxfp8_shared_expert = (
++                kernel is not None and kernel.input_quant_key() == kMxfp8Dynamic
++            )
+             self._aux_stream = (
+                 None if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM else aux_stream()
+             )
+@@ -508,25 +522,33 @@ class ErgoMegaMoE(nn.Module):
+         return loaded
+ 
+     def forward(
+-        self, x: torch.Tensor, sequence_parallel: bool = True
++        self,
++        x: torch.Tensor,
++        sequence_parallel: bool = True,
++        x_mxfp8: Mxfp8Input | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+         """MegaMoE: the routed plus normed shared output. TRT-LLM (hybrid,
+-        small replicated batches): the routed output and the shared expert's
+-        before its norm."""
++        small replicated batches, optionally with `x` also quantized): the
++        TP-partial routed output and shared expert's before its norm, which
++        the block boundary reduces."""
+         experts = self.experts
+         if not sequence_parallel and isinstance(experts, ErgoHybridMoEExperts):
+             overlap = x.shape[0] <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+-            routed, shared = maybe_execute_in_parallel(
+-                lambda: experts.forward_trtllm(x, *self._route(x)),
+-                lambda: self.shared_expert(x),
++            shared_x: torch.Tensor | QuantizedActivation = x
++            if x_mxfp8 is not None and x_mxfp8.scale_swizzled is not None:
++                shared_x = QuantizedActivation(
++                    x_mxfp8.data,
++                    x_mxfp8.scale_swizzled,
++                    x.dtype,
++                    x.shape,
++                    kMxfp8Dynamic,
++                )
++            return maybe_execute_in_parallel(
++                lambda: experts.forward_trtllm(x, *self._route(x), x_mxfp8),
++                lambda: self.shared_expert(shared_x),
+                 *self._events,
+                 self._aux_stream if overlap else None,
+             )
+-            # One 2-D all-reduce sums both partial outputs.
+-            routed, shared = tensor_model_parallel_all_reduce(
+-                torch.cat((routed, shared))
+-            ).chunk(2)
+-            return routed, shared
+         return experts(x, *self._route(x)), None
+ 
+     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+diff --git a/vllm/models/ergo/nvidia/model.py b/vllm/models/ergo/nvidia/model.py
+index 2bcda793..e4013d5f 100644
+--- a/vllm/models/ergo/nvidia/model.py
++++ b/vllm/models/ergo/nvidia/model.py
+@@ -13,6 +13,7 @@ their output; the norms, residual mixes and MoE layers run on the shard. With
+ """
+ 
+ from collections.abc import Iterable
++from functools import partial
+ from typing import TYPE_CHECKING
+ 
+ import torch
+@@ -20,6 +21,7 @@ from torch import nn
+ 
+ import vllm.envs as envs
+ from vllm.config import VllmConfig
++from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+ from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+@@ -46,6 +48,7 @@ from .attention import ErgoAttention
+ from .mega_moe import ErgoMegaMoE, trtllm_max_tokens
+ from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
+ from .norm import ErgoResidual
++from .ops.allreduce_norm import ErgoAllReduceWorkspace, allreduce_residual_norm
+ from .ops.norm import residual_norm
+ from .specialized_decode import specialized_decode_config
+ 
+@@ -72,8 +75,8 @@ class ErgoDecoderLayer(nn.Module):
+         vllm_config: VllmConfig,
+         layer_id: int,
+         prefix: str,
+-        sequence_parallel: bool,
+         gemm_rs: bool,
++        allreduce_workspace: ErgoAllReduceWorkspace | None,
+     ) -> None:
+         super().__init__()
+         config: ErgoConfig = vllm_config.model_config.hf_config
+@@ -88,7 +91,6 @@ class ErgoDecoderLayer(nn.Module):
+             vllm_config.cache_config,
+             linear_quant_config,
+             prefix=f"{prefix}.attention",
+-            sequence_parallel=sequence_parallel,
+             gemm_rs=gemm_rs,
+         )
+         self.post_attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
+@@ -102,7 +104,6 @@ class ErgoDecoderLayer(nn.Module):
+                 config,
+                 linear_quant_config,
+                 prefix=f"{prefix}.feed_forward",
+-                sequence_parallel=sequence_parallel,
+             )
+         elif vllm_config.kernel_config.moe_backend != "deep_gemm_mega_moe":
+             self.feed_forward = ErgoMoE(
+@@ -116,6 +117,18 @@ class ErgoDecoderLayer(nn.Module):
+             )
+         self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
+         self.post_ffn_residual = ErgoResidual(hidden_size)
++        # Reduces a TP-partial branch at the boundary.
++        self.reduce_boundary = partial(
++            allreduce_residual_norm, workspace=allreduce_workspace
++        )
++        # Replicated hybrid MoE steps take their MXFP8 input from it.
++        ffn = self.feed_forward
++        mxfp8 = isinstance(ffn, ErgoMegaMoE) and ffn.use_hybrid_moe
++        self.reduce_attention_boundary = partial(
++            self.reduce_boundary,
++            mxfp8=mxfp8,
++            mxfp8_swizzled=mxfp8 and ffn.mxfp8_shared_expert,
++        )
+ 
+     def forward(
+         self,
+@@ -128,8 +141,8 @@ class ErgoDecoderLayer(nn.Module):
+         """Takes the normed attention input, returns the new residual and the
+         input of `next_norm`'s projection (the next block or the head); all
+         three are token shards under sequence parallelism."""
+-        residual, ffn_input = residual_norm(
+-            self.attention(positions, attention_input, sequence_parallel),
++        attention_output = self.attention(positions, attention_input, sequence_parallel)
++        args = (
+             residual,
+             self.post_attention_norm.weight,
+             self.post_attention_residual.branch_coefficient,
+@@ -137,27 +150,45 @@ class ErgoDecoderLayer(nn.Module):
+             self.ffn_norm.weight,
+             self.post_attention_norm.variance_epsilon,
+         )
++        ffn_input_mxfp8 = None
++        if sequence_parallel:
++            residual, ffn_input = residual_norm(attention_output, *args)
++        else:
++            residual, ffn_input, ffn_input_mxfp8 = self.reduce_attention_boundary(
++                attention_output, *args
++            )
+         shared = shared_scale = None
+         if isinstance(self.feed_forward, ErgoMoE):
+             ffn_output, shared = self.feed_forward(ffn_input)
+             shared_scale = self.feed_forward.shared_expert_output_norm.scale
++            partial_outputs = self.feed_forward.partial_outputs
+         elif isinstance(self.feed_forward, ErgoMegaMoE):
+-            ffn_output, shared = self.feed_forward(ffn_input, sequence_parallel)
+-            if shared is not None:
++            ffn_output, shared = self.feed_forward(
++                ffn_input, sequence_parallel, ffn_input_mxfp8
++            )
++            # Only its TRT-LLM steps leave partial rows, the shared expert's too.
++            partial_outputs = shared is not None
++            if partial_outputs:
+                 shared_scale = self.feed_forward.experts.shared_post_expert_norm_scale
+         else:
+             ffn_output = self.feed_forward(ffn_input, sequence_parallel)
+-        return residual_norm(
+-            ffn_output,
++            partial_outputs = not sequence_parallel
++        args = (
+             residual,
+             self.post_ffn_norm.weight,
+             self.post_ffn_residual.branch_coefficient,
+             self.post_ffn_residual.residual_coefficient,
+             next_norm.weight,
+             self.post_ffn_norm.variance_epsilon,
+-            shared=shared,
+-            shared_scale=shared_scale,
+         )
++        if not partial_outputs:
++            return residual_norm(
++                ffn_output, *args, shared=shared, shared_scale=shared_scale
++            )
++        residual, next_input, _ = self.reduce_boundary(
++            ffn_output, *args, shared=shared, shared_scale=shared_scale
++        )
++        return residual, next_input
+ 
+ 
+ class ErgoModel(nn.Module, EagleModelMixin):
+@@ -181,6 +212,18 @@ class ErgoModel(nn.Module, EagleModelMixin):
+             gemm_rs = maybe_init_gemm_rs_ar(
+                 vllm_config, N=config.hidden_size, all_reduce=False
+             )
++        # Collective: replicated steps reduce their boundaries through it.
++        self.allreduce_workspace = (
++            ErgoAllReduceWorkspace.create(
++                get_tp_group().cpu_group,
++                config.hidden_size,
++                self.sp_min_tokens - 1
++                if self.sequence_parallel
++                else vllm_config.scheduler_config.max_num_batched_tokens,
++            )
++            if get_tensor_model_parallel_world_size() > 1
++            else None
++        )
+         self.embed_tokens = VocabParallelEmbedding(
+             config.vocab_size,
+             config.hidden_size,
+@@ -192,8 +235,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
+                 vllm_config,
+                 layer_id,
+                 prefix=f"{prefix}.layers.{layer_id}",
+-                sequence_parallel=self.sequence_parallel,
+                 gemm_rs=gemm_rs,
++                allreduce_workspace=self.allreduce_workspace,
+             )
+             for layer_id in range(config.num_hidden_layers)
+         )
+diff --git a/vllm/models/ergo/nvidia/moe.py b/vllm/models/ergo/nvidia/moe.py
+index 9fdfc3d1..2cd160d9 100644
+--- a/vllm/models/ergo/nvidia/moe.py
++++ b/vllm/models/ergo/nvidia/moe.py
+@@ -38,6 +38,7 @@ from vllm.model_executor.layers.fused_moe.post_expert_norm import (
+     fused_post_expert_finalize,
+ )
+ from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
++from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.linear import (
+     ColumnParallelLinear,
+     RowParallelLinear,
+@@ -99,7 +100,7 @@ class ErgoSharedExpert(nn.Module):
+         )
+         self.act_fn = ReLUSquaredActivation()
+ 
+-    def forward(self, x: torch.Tensor) -> torch.Tensor:
++    def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
+         up, _ = self.up_proj(x)
+         output, _ = self.down_proj(self.act_fn(up))
+         return output
+@@ -113,11 +114,9 @@ class ErgoMLP(nn.Module):
+         config: ErgoConfig,
+         quant_config: QuantizationConfig | None,
+         prefix: str,
+-        sequence_parallel: bool = False,
+     ) -> None:
+         super().__init__()
+         assert config.first_dense_intermediate_size is not None
+-        self.sequence_parallel = sequence_parallel
+         self.up = ColumnParallelLinear(
+             config.hidden_size,
+             config.first_dense_intermediate_size,
+@@ -129,26 +128,21 @@ class ErgoMLP(nn.Module):
+             config.first_dense_intermediate_size,
+             config.hidden_size,
+             bias=False,
+-            reduce_results=not sequence_parallel,
++            # Reduced at the block boundary, or reduce-scattered.
++            reduce_results=False,
+             quant_config=quant_config,
+             prefix=f"{prefix}.down",
+         )
+         self.act_fn = ReLUSquaredActivation()
+ 
+     def forward(self, x: torch.Tensor, sequence_parallel: bool) -> torch.Tensor:
+-        """Under sequence parallelism `x` and the output are token shards."""
++        """Under sequence parallelism `x` and the output are token shards;
++        otherwise the output is TP-partial."""
+         if sequence_parallel:
+             x = sp_all_gather(x)
+         up, _ = self.up(x)
+         output, _ = self.down(self.act_fn(up))
+-        if sequence_parallel:
+-            return sp_reduce_scatter(output)
+-        # `down` leaves the reduction to us when sequence parallelism may run.
+-        return (
+-            tensor_model_parallel_all_reduce(output)
+-            if self.sequence_parallel
+-            else output
+-        )
++        return sp_reduce_scatter(output) if sequence_parallel else output
+ 
+ 
+ class ErgoMoE(nn.Module):
+@@ -233,6 +227,15 @@ class ErgoMoE(nn.Module):
+                     "parallelism; enable expert parallelism instead."
+                 )
+             routed_experts.moe_config.skip_final_all_reduce = True
++        # Experts sharded over the TP group without all2all leave their sum, and
++        # the shared expert's, to the block boundary.
++        self.partial_outputs = (
++            moe_parallel.use_ep
++            and not moe_parallel.use_all2all_kernels
++            and not self.is_sequence_parallel
++        )
++        if self.partial_outputs:
++            routed_experts.moe_config.skip_final_all_reduce = True
+         self._tp_shared: torch.Tensor | None = None
+         self.n_local_physical_experts = routed_experts.local_num_experts
+         # Logical expert of each local slot in the initial EPLB arrangement.
+@@ -345,7 +348,7 @@ class ErgoMoE(nn.Module):
+ 
+     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+         """The routed output and the shared expert's output before its norm,
+-        which the block boundary applies."""
++        which the block boundary applies; TP-partial with `partial_outputs`."""
+         if self.tp_experts:
+             # The hook swaps the partial shared row for the reduced one.
+             self._tp_shared = self.shared_expert(x)
+@@ -359,6 +362,8 @@ class ErgoMoE(nn.Module):
+             *self._events,
+             self._aux_stream if overlap else None,
+         )
++        if self.partial_outputs:
++            return routed, shared
+         return routed, tensor_model_parallel_all_reduce(shared)
+ 
+     def _routed(self, x: torch.Tensor) -> torch.Tensor:
+diff --git a/vllm/models/ergo/nvidia/ops/allreduce_norm.py b/vllm/models/ergo/nvidia/ops/allreduce_norm.py
+new file mode 100644
+index 00000000..81913d0b
+--- /dev/null
++++ b/vllm/models/ergo/nvidia/ops/allreduce_norm.py
+@@ -0,0 +1,201 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Ergo's TP all-reduce fused with its sublayer boundary (`residual_norm`).
++
++The branch's bf16 partial rows (and, at the MoE boundary, the shared
++expert's) are summed in rank order in fp32 over MNNVL Lamport buffers and
++rounded once to bf16, then the boundary runs. Small batches reduce one-shot,
++larger ones two-shot; batches over the workspace all-reduce first and run
++`residual_norm`. The next projection's input can also be quantized to MXFP8.
++"""
++
++from typing import NamedTuple
++
++import torch
++import torch.distributed as dist
++
++from vllm.distributed import tensor_model_parallel_all_reduce
++from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
++    MXFP8_BLOCK_SIZE,
++    mxfp8_e4m3_quantize,
++)
++from vllm.utils.flashinfer import has_flashinfer
++from vllm.utils.math_utils import round_up
++
++from .norm import residual_norm
++
++_NUM_LAMPORT_BUFFERS = 3
++# Above this many bf16 bytes staged across all ranks two-shot wins (measured on
++# 8x B300 at hidden 8192 with one and two rows per token).
++_ONESHOT_MAX_BYTES = 1536 * 1024
++# Rows per token: the branch, and the shared expert's at the MoE boundary.
++_MAX_ROWS = 2
++# Larger batches all-reduce and run `residual_norm`.
++_MAX_TOKENS = 1024
++
++
++class Mxfp8Input(NamedTuple):
++    """A projection input quantized to MXFP8: E4M3 `data`, a UE8M0 scale per
++    32 columns as `[tokens, hidden / 32]` and, if requested, the same scales
++    in FlashInfer's 128x4 swizzled layout."""
++
++    data: torch.Tensor
++    scale: torch.Tensor
++    scale_swizzled: torch.Tensor | None
++
++
++class ErgoAllReduceWorkspace:
++    """Multicast Lamport buffers and generation flags of the fused kernels."""
++
++    @classmethod
++    def create(
++        cls, group: dist.ProcessGroup, hidden_size: int, max_tokens: int
++    ) -> "ErgoAllReduceWorkspace | None":
++        if (
++            group.size() not in (2, 4, 8)
++            or hidden_size % 256
++            or hidden_size > 8192
++            or not hasattr(torch.ops._C, "ergo_allreduce_norm")
++            or not has_flashinfer()
++        ):
++            return None
++        from flashinfer.comm.mnnvl import (
++            TorchDistBackend,
++            all_ranks_agree,
++            is_multicast_supported,
++        )
++
++        device = torch.accelerator.current_device_index()
++        supported = torch.cuda.get_device_capability(device)[0] in (9, 10)
++        supported = supported and is_multicast_supported(device)
++        if not all_ranks_agree(TorchDistBackend(group=group), supported):
++            return None
++        return cls(group, hidden_size, max_tokens)
++
++    def __init__(
++        self, group: dist.ProcessGroup, hidden_size: int, max_tokens: int
++    ) -> None:
++        from flashinfer.comm.mnnvl import McastGPUBuffer, TorchDistBackend
++
++        self.world_size = group.size()
++        self.rank = dist.get_rank(group)
++        self.max_tokens = min(max_tokens, _MAX_TOKENS)
++        self.rank_row_bytes = self.world_size * hidden_size * 2
++        # One-shot stages every rank's rows; two-shot two stages (scatter,
++        # broadcast) of every owned token's rows from every rank.
++        buffer_bytes = max(
++            _ONESHOT_MAX_BYTES,
++            2
++            * round_up(self.max_tokens, self.world_size)
++            * _MAX_ROWS
++            * hidden_size
++            * 2,
++        )
++        device = torch.device("cuda", torch.accelerator.current_device_index())
++        # FlashInfer only maps the multicast memory; the Lamport protocol and
++        # its flags are ours.
++        self.buffer = McastGPUBuffer(
++            _NUM_LAMPORT_BUFFERS * buffer_bytes,
++            self.world_size,
++            self.rank,
++            device,
++            TorchDistBackend(group=group),
++        )
++        self.multicast_ptr = self.buffer.get_multicast_ptr()
++        if not self.multicast_ptr:
++            raise RuntimeError("Ergo all-reduce requires NVLink multicast")
++        self.local_ptr = self.buffer.get_unicast_ptr(self.rank)
++        self.buffer_ptrs = self.buffer.get_buffer_ptrs_dev()
++        self.buffer.lamport_initialize(self.rank, torch.float32)
++        # [current, dirty, bytes per buffer, dirty stages, bytes to clear x4,
++        # arrival count]
++        self.flags = torch.tensor(
++            [0, 2, buffer_bytes, 0, 0, 0, 0, 0, 0],
++            dtype=torch.uint32,
++            device=device,
++        )
++        torch.accelerator.synchronize()
++        dist.barrier(group=group)
++
++    def one_shot(self, num_tokens: int, rows: int) -> bool:
++        return num_tokens * rows * self.rank_row_bytes <= _ONESHOT_MAX_BYTES
++
++
++def allreduce_residual_norm(
++    branch: torch.Tensor,
++    residual: torch.Tensor,
++    post_weight: torch.Tensor,
++    branch_coef: torch.Tensor,
++    residual_coef: torch.Tensor,
++    next_weight: torch.Tensor,
++    eps: float,
++    workspace: ErgoAllReduceWorkspace | None,
++    shared: torch.Tensor | None = None,
++    shared_scale: torch.Tensor | None = None,
++    mxfp8: bool = False,
++    mxfp8_swizzled: bool = False,
++) -> tuple[torch.Tensor, torch.Tensor, Mxfp8Input | None]:
++    """`residual_norm` of the TP all-reduced `branch` and `shared` partial
++    rows, and with `mxfp8` the next input quantized as by
++    `mxfp8_e4m3_quantize`, with swizzled scales too if `mxfp8_swizzled`."""
++    num_tokens, hidden_size = branch.shape
++    if workspace is None or num_tokens > workspace.max_tokens:
++        if shared is None:
++            branch = tensor_model_parallel_all_reduce(branch)
++        else:
++            # One 2-D all-reduce sums both partial outputs.
++            branch, shared = tensor_model_parallel_all_reduce(
++                torch.cat((branch, shared))
++            ).chunk(2)
++        residual_out, next_input = residual_norm(
++            branch,
++            residual,
++            post_weight,
++            branch_coef,
++            residual_coef,
++            next_weight,
++            eps,
++            shared=shared,
++            shared_scale=shared_scale,
++        )
++        quantized = None
++        if mxfp8:
++            quantized = Mxfp8Input(
++                *mxfp8_e4m3_quantize(next_input),
++                mxfp8_e4m3_quantize(next_input, True)[1] if mxfp8_swizzled else None,
++            )
++        return residual_out, next_input, quantized
++    residual_out = torch.empty_like(residual)
++    next_input = torch.empty_like(branch)
++    quantized = None
++    if mxfp8:
++        scale_cols = hidden_size // MXFP8_BLOCK_SIZE
++        quantized = Mxfp8Input(
++            torch.empty_like(branch, dtype=torch.float8_e4m3fn),
++            branch.new_empty((num_tokens, scale_cols), dtype=torch.uint8),
++            branch.new_empty(round_up(num_tokens, 128) * scale_cols, dtype=torch.uint8)
++            if mxfp8_swizzled
++            else None,
++        )
++    torch.ops._C.ergo_allreduce_norm(
++        branch.contiguous(),
++        None if shared is None else shared.contiguous(),
++        shared_scale,
++        post_weight,
++        branch_coef,
++        residual_coef,
++        residual,
++        next_weight,
++        eps,
++        residual_out,
++        next_input,
++        *(quantized or (None, None, None)),
++        workspace.buffer_ptrs,
++        workspace.flags,
++        workspace.multicast_ptr,
++        workspace.local_ptr,
++        workspace.world_size,
++        workspace.rank,
++        workspace.one_shot(num_tokens, 1 if shared is None else 2),
++    )
++    return residual_out, next_input, quantized

@@ -1,0 +1,1093 @@
+diff --git a/python/sglang/srt/arg_groups/model_overrides/ergo.py b/python/sglang/srt/arg_groups/model_overrides/ergo.py
+index 7c9b31b2..9d2cb480 100644
+--- a/python/sglang/srt/arg_groups/model_overrides/ergo.py
++++ b/python/sglang/srt/arg_groups/model_overrides/ergo.py
+@@ -60,14 +60,63 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
+         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
+     a2a_backend = cfg.moe_a2a_backend or "none"
+     a2a_explicit = server_args.moe_a2a_backend is not None
++    if a2a_backend == "megamoe":
++        if not get_platform().is_sm100:
++            raise ValueError(
++                "Ergo with --moe-a2a-backend megamoe requires a Blackwell GPU."
++            )
++        if quant not in ("mxfp4", "mxfp8"):
++            raise ValueError(
++                "Ergo with --moe-a2a-backend megamoe requires mxfp4 or mxfp8 "
++                f"quantization; got {quant!r}."
++            )
++        if cfg.enable_w4a4_mxfp4_megamoe:
++            raise ValueError(
++                "Ergo with --moe-a2a-backend megamoe does not support "
++                "--enable-w4a4-mxfp4-megamoe (ReLU2 MegaMoE uses FP8 activations)."
++            )
++        if cfg.attn_dp_size > 1:
++            raise ValueError(
++                "Ergo with --moe-a2a-backend megamoe does not support attention DP "
++                f"(got --attn-dp-size {cfg.attn_dp_size})."
++            )
++        runner = overrides.get("moe_runner_backend", cfg.moe_runner_backend)
++        if runner != "deep_gemm":
++            raise ValueError(
++                "Ergo with --moe-a2a-backend megamoe requires "
++                f"--moe-runner-backend deep_gemm (or auto); got {runner!r}."
++            )
++        # lazy: arg_groups stays torch/model_config-free at import time
++        import torch
++
++        from sglang.srt.configs.model_config import _get_and_verify_dtype
++
++        dtype_cfg = hf_config
++        if (
++            dtype_cfg is not None
++            and not isinstance(dtype_cfg, dict)
++            and getattr(dtype_cfg, "dtype", None) is None
++            and (legacy_dtype := getattr(dtype_cfg, "__dict__", {}).get("torch_dtype"))
++            is not None
++        ):
++            dtype_cfg = {
++                "dtype": legacy_dtype,
++                "model_type": getattr(dtype_cfg, "model_type", ""),
++            }
++        resolved_dtype = _get_and_verify_dtype(dtype_cfg or {}, cfg.dtype)
++        if resolved_dtype != torch.bfloat16:
++            raise ValueError(
++                "Ergo with --moe-a2a-backend megamoe requires bfloat16 dtype; "
++                f"got {resolved_dtype} (from --dtype {cfg.dtype!r})."
++            )
+     if cfg.ep_size > 1:
+         if a2a_backend == "none":
+             if not a2a_explicit:
+                 overrides["moe_a2a_backend"] = "deepep_v2"
+-        elif a2a_backend != "deepep_v2":
++        elif a2a_backend not in ("deepep_v2", "megamoe"):
+             raise ValueError(
+                 "Ergo with --ep-size > 1 requires --moe-a2a-backend deepep_v2 "
+-                "(default) or none (all-reduce EP); "
++                "(default), megamoe, or none (all-reduce EP); "
+                 f"got {a2a_backend!r}."
+             )
+     if not cfg._speculative_draft_quantization_explicitly_set:
+diff --git a/python/sglang/srt/layers/moe/ergo_mega_moe.py b/python/sglang/srt/layers/moe/ergo_mega_moe.py
+new file mode 100644
+index 00000000..396aae40
+--- /dev/null
++++ b/python/sglang/srt/layers/moe/ergo_mega_moe.py
+@@ -0,0 +1,450 @@
++# SPDX-License-Identifier: Apache-2.0
++from __future__ import annotations
++
++import logging
++import time
++from contextlib import contextmanager
++from typing import TYPE_CHECKING
++
++import torch
++
++from sglang.srt.environ import envs
++from sglang.srt.layers.moe.mega_moe import (
++    _destroy_mega_moe_localizer,
++    _mega_moe_ep_rank,
++    _mega_moe_mma_type,
++    _mega_moe_target_num_sms,
++    check_mega_moe_num_experts,
++    is_mega_moe_experts_ready,
++)
++from sglang.srt.layers.moe.utils import get_moe_a2a_backend
++from sglang.srt.model_executor.forward_context import (
++    get_forward_context,
++    has_forward_context,
++)
++from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
++from sglang.srt.runtime_context import (
++    get_buffer,
++    get_flags,
++    get_parallel,
++    get_resources,
++)
++from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
++from sglang.srt.utils.device import is_sm100_supported
++
++if TYPE_CHECKING:
++    from deep_gemm.mega import SymmBuffer
++
++    from sglang.srt.models.ergo import ErgoMoEFeedForward
++
++logger = logging.getLogger(__name__)
++
++_DEFAULT_ERGO_MEGA_MOE_MAX_TOKENS_PER_RANK = 1920
++_SYMM_BUFFERS_KEY = "ergo_mega_moe_symm_buffers"
++
++
++def _symm_buffers() -> dict:
++    return get_buffer(_SYMM_BUFFERS_KEY, dict)
++
++
++def clear_ergo_mega_moe_buffers() -> None:
++    get_resources().buffers.pop(_SYMM_BUFFERS_KEY, None)
++
++
++def use_ergo_mega_moe() -> bool:
++    return get_moe_a2a_backend().is_megamoe()
++
++
++def check_ergo_mega_moe_parallelism() -> None:
++    parallel = get_parallel()
++    if not is_sm100_supported():
++        raise ValueError(
++            "Ergo --moe-a2a-backend megamoe requires an SM100-class GPU "
++            f"(ep_rank={parallel.moe_ep_rank})."
++        )
++    if (
++        parallel.attn_tp_size != parallel.moe_ep_size
++        or parallel.attn_tp_rank != parallel.moe_ep_rank
++    ):
++        raise ValueError(
++            "Ergo --moe-a2a-backend megamoe requires attention TP over the whole EP "
++            "group (no attention DP), with matching ranks: attn TP "
++            f"{parallel.attn_tp_rank}/{parallel.attn_tp_size}, "
++            f"EP {parallel.moe_ep_rank}/{parallel.moe_ep_size}."
++        )
++
++
++def _ep_group():
++    return get_parallel().moe_ep_group.device_group
++
++
++def _ergo_mega_moe_capacity() -> int:
++    # DeepGEMM aligns to 1920 rows/rank; larger defaults waste symmetric memory since
++    # forward_ergo_mega_moe chunks oversized slices across launches.
++    if envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.is_set():
++        return envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
++    return _DEFAULT_ERGO_MEGA_MOE_MAX_TOKENS_PER_RANK
++
++
++@contextmanager
++def _sm_budget_context(current_num_sms: int, target_num_sms: int):
++    if target_num_sms == current_num_sms:
++        yield
++        return
++    # lazy: deep_gemm is an optional CUDA extension
++    import deep_gemm
++
++    deep_gemm.set_num_sms(target_num_sms)
++    try:
++        yield
++    finally:
++        deep_gemm.set_num_sms(current_num_sms)
++
++
++def _get_ergo_mega_moe_buffer(
++    module: ErgoMoEFeedForward,
++) -> tuple[SymmBuffer, tuple[int, int]]:
++    # lazy: deep_gemm is an optional CUDA extension
++    import deep_gemm
++
++    experts = module.experts
++    group = _ep_group()
++    mma_type = _mega_moe_mma_type(experts)
++    capacity = _ergo_mega_moe_capacity()
++    current_num_sms = deep_gemm.get_num_sms()
++    target_num_sms = _mega_moe_target_num_sms(current_num_sms)
++    sm_budget = (current_num_sms, target_num_sms)
++    key = (
++        id(group),
++        experts.num_experts,
++        capacity,
++        experts.top_k,
++        experts.hidden_size,
++        experts.intermediate_size_per_partition,
++        mma_type,
++        target_num_sms,
++    )
++    buffers = _symm_buffers()
++    buf = buffers.get(key)
++    if buf is not None:
++        return buf, sm_budget
++
++    check_mega_moe_num_experts(experts.num_experts, group.size())
++    if torch.cuda.is_current_stream_capturing():
++        raise RuntimeError(
++            "Allocate the Ergo MegaMoE buffer before CUDA graph capture "
++            f"(ep_rank={group.rank()})."
++        )
++    # lazy: deep_gemm is an optional CUDA extension
++    from deep_gemm.mega import SymmBuffer
++
++    with _sm_budget_context(current_num_sms, target_num_sms):
++        buf = SymmBuffer(
++            group,
++            experts.num_experts,
++            capacity,
++            experts.top_k,
++            experts.hidden_size,
++            experts.intermediate_size_per_partition,
++            mma_type=mma_type,
++            activation="relu2",
++            gather_output=True,
++        )
++        buffers[key] = buf
++        logger.info(
++            "Ergo MegaMoE %s buffer: %d tokens/rank, %.2f GiB",
++            mma_type,
++            buf.num_max_tokens_per_rank,
++            buf.buffer.nbytes / (1 << 30),
++        )
++        _destroy_mega_moe_localizer()
++        _warm_up_kernels(module, buf)
++    return buf, sm_budget
++
++
++def get_ergo_mega_moe_buffer(module: ErgoMoEFeedForward) -> SymmBuffer:
++    return _get_ergo_mega_moe_buffer(module)[0]
++
++
++def _launch(
++    module: ErgoMoEFeedForward,
++    buf: SymmBuffer,
++    y: torch.Tensor,
++) -> None:
++    # lazy: deep_gemm is an optional CUDA extension
++    import deep_gemm
++
++    experts = module.experts
++    deep_gemm.fp8_fp4_mega_moe(
++        y,
++        experts.mega_l1_weights,
++        experts.mega_l2_weights,
++        buf,
++        recipe=(1, 1, 32),
++        activation="relu2",
++        fast_math=True,
++        post_expert_norm=True,
++        post_expert_norm_weight=module.expert_output_norm.scale[
++            module.first_local_expert_id : module.end_local_expert_id
++        ],
++        post_expert_norm_eps=module.rms_norm_eps,
++        broadcast_y=True,
++    )
++
++
++@torch.no_grad()
++def _warm_up_kernels(module: ErgoMoEFeedForward, buf: SymmBuffer) -> None:
++    # lazy: deep_gemm is an optional CUDA extension
++    import deep_gemm
++
++    num_ranks = buf.group.size()
++    num_tokens_by_block_m = {}
++    for num_tokens in range(1, buf.num_max_tokens_per_rank + 1):
++        block_m = deep_gemm.get_block_m_for_mega_moe(
++            num_ranks=num_ranks,
++            num_experts=buf.num_experts,
++            num_max_tokens_per_rank=buf.num_max_tokens_per_rank,
++            num_tokens=num_tokens,
++            num_topk=buf.num_topk,
++            mma_type=buf.mma_type,
++        )
++        num_tokens_by_block_m.setdefault(block_m, num_tokens)
++    start = time.perf_counter()
++    buf.topk_idx.fill_(-1)
++    buf.topk_weights.zero_()
++    for num_tokens in num_tokens_by_block_m.values():
++        _launch(module, buf, buf.gathered_y[: num_ranks * num_tokens])
++    torch.cuda.synchronize()
++    logger.info(
++        "Ergo MegaMoE kernels for BLOCK_M %s ready in %.1f s",
++        sorted(num_tokens_by_block_m),
++        time.perf_counter() - start,
++    )
++
++
++def allocate_ergo_mega_moe_buffer(module: ErgoMoEFeedForward):
++    if not (module.use_mega_moe and is_mega_moe_experts_ready(module.experts)):
++        return None
++    return get_ergo_mega_moe_buffer(module)
++
++
++@torch.no_grad()
++def forward_ergo_mega_moe(
++    module: ErgoMoEFeedForward,
++    hidden_states: torch.Tensor,
++    forward_batch=None,
++) -> torch.Tensor:
++    if not module.experts._mega_moe_weights_built:
++        raise RuntimeError(
++            "Ergo MegaMoE weights are not built "
++            f"(ep_rank={get_parallel().moe_ep_rank})."
++        )
++    if hidden_states.dtype != torch.bfloat16:
++        raise ValueError(
++            "Ergo MegaMoE requires bfloat16 activations, got "
++            f"{hidden_states.dtype} (ep_rank={_mega_moe_ep_rank(module.experts)})."
++        )
++    num_tokens, hidden = hidden_states.shape
++    if num_tokens == 0:
++        return hidden_states.new_empty((0, hidden))
++    group = _ep_group()
++    num_ranks, rank = group.size(), group.rank()
++    buf, sm_budget = _get_ergo_mega_moe_buffer(module)
++    rows_per_rank = -(-num_tokens // num_ranks)
++    capacity = buf.num_max_tokens_per_rank
++    out = None
++    if rows_per_rank > capacity:
++        out = hidden_states.new_empty((num_ranks * rows_per_rank, hidden))
++    topk_cfg = getattr(module.topk_router, "topk_config", None)
++    capturer = (
++        get_global_experts_capturer()
++        if getattr(topk_cfg, "allow_routed_experts_capture", False)
++        else None
++    )
++    local_ids = (
++        torch.full(
++            (rows_per_rank, module.experts.top_k),
++            -1,
++            dtype=torch.int32,
++            device=hidden_states.device,
++        )
++        if capturer is not None and out is not None
++        else None
++    )
++    result = None
++    with _sm_budget_context(*sm_budget):
++        for chunk_start in range(0, rows_per_rank, capacity):
++            chunk = min(capacity, rows_per_rank - chunk_start)
++            first = rank * rows_per_rank + chunk_start
++            rows = hidden_states[first : min(first + chunk, num_tokens)]
++            topk_ids = _route_into_buffer(
++                module,
++                buf,
++                rows,
++                first=first,
++                chunk_start=chunk_start,
++                rows_per_rank=rows_per_rank,
++                num_tokens=num_tokens,
++                num_ranks=num_ranks,
++                capture_ids=(
++                    local_ids[chunk_start : chunk_start + rows.shape[0]]
++                    if local_ids is not None and rows.shape[0] > 0
++                    else None
++                ),
++                suppress_capture=capturer is not None,
++                forward_batch=forward_batch,
++            )
++            if capturer is not None and out is None:
++                if rows.shape[0] == rows_per_rank:
++                    local_ids = topk_ids.contiguous()
++                else:
++                    local_ids = torch.full(
++                        (rows_per_rank, module.experts.top_k),
++                        -1,
++                        dtype=torch.int32,
++                        device=hidden_states.device,
++                    )
++                    if rows.shape[0] > 0:
++                        local_ids[: rows.shape[0]].copy_(topk_ids)
++            y = buf.gathered_y[: num_ranks * chunk]
++            _launch(module, buf, y)
++            if out is None:
++                # Rank-major slices of ceil(T / ranks) rows hold tokens in order.
++                result = y[:num_tokens]
++                break
++            out.view(num_ranks, rows_per_rank, hidden)[
++                :, chunk_start : chunk_start + chunk
++            ].copy_(y.view(num_ranks, chunk, hidden))
++    if capturer is not None:
++        # RoutedExpertsCapturer gathers local_ids across attn_tp for A2A backends.
++        capturer.capture(layer_id=module.topk_router.layer_id, topk_indices=local_ids)
++    return out[:num_tokens] if result is None else result
++
++
++def _is_cuda_graph_capturing() -> bool:
++    if (
++        get_is_capture_mode()
++        or get_flags().dp.capturing_prefill_graph
++        or torch.compiler.is_compiling()
++    ):
++        return True
++    try:
++        return bool(torch.cuda.is_current_stream_capturing())
++    except RuntimeError:
++        return False
++
++
++def _slice_num_token_non_padded(
++    *,
++    first: int,
++    chunk_start: int,
++    num_rows: int,
++    rows_per_rank: int,
++    num_tokens: int,
++    num_ranks: int,
++    forward_batch=None,
++) -> torch.Tensor | None:
++    if not has_forward_context():
++        return None
++    get_bound = get_forward_context().moe_num_token_non_padded
++    bound = get_bound() if get_bound is not None else None
++    if bound is None:
++        return None
++
++    sharded = getattr(forward_batch, "attn_tp_sequence_sharded", None)
++    global_bound = getattr(forward_batch, "global_num_token_non_padded", None)
++    if sharded is False:
++        base, offset, base_rows = bound, first, num_tokens
++    elif num_tokens % num_ranks != 0 and global_bound is not None:
++        # set_local_num_token_non_padded floors tokens_per_rank; MegaMoE uses ceil.
++        base, offset, base_rows = global_bound, first, num_tokens
++    else:
++        base, offset, base_rows = bound, chunk_start, rows_per_rank
++
++    if offset == 0 and num_rows == base_rows and base is bound:
++        return None
++
++    # Graph capture reuses the warmup forward_batch; caching would record a warm-up tensor.
++    if forward_batch is None or _is_cuda_graph_capturing():
++        shifted = base if offset == 0 else base - offset
++        return shifted.clamp(min=0, max=num_rows)
++    cache = getattr(forward_batch, "_ergo_mega_moe_chunk_bounds", None)
++    if cache is None:
++        cache = {}
++        forward_batch._ergo_mega_moe_chunk_bounds = cache
++    cache_key = (offset, num_rows)
++    entry = cache.get(cache_key)
++    if entry is None or entry[0] is not base:
++        shifted = base if offset == 0 else base - offset
++        slice_bound = shifted.clamp(min=0, max=num_rows)
++        cache[cache_key] = (base, slice_bound)
++        return slice_bound
++    return entry[1]
++
++
++def _route_into_buffer(
++    module: ErgoMoEFeedForward,
++    buf: SymmBuffer,
++    rows: torch.Tensor,
++    *,
++    first: int | None = None,
++    chunk_start: int = 0,
++    rows_per_rank: int | None = None,
++    num_tokens: int | None = None,
++    num_ranks: int = 1,
++    capture_ids: torch.Tensor | None = None,
++    suppress_capture: bool = False,
++    forward_batch=None,
++) -> torch.Tensor:
++    # lazy: dsv4 JIT op pulls in CUDA kernel compilation helpers
++    from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
++
++    if rows.shape[0] == 0:
++        top_k = module.experts.top_k
++        topk_ids = rows.new_empty((0, top_k), dtype=torch.int32)
++        topk_weights = rows.new_empty((0, top_k), dtype=torch.float32)
++    else:
++        num_rows = rows.shape[0]
++        num_token_non_padded = _slice_num_token_non_padded(
++            first=chunk_start if first is None else first,
++            chunk_start=chunk_start,
++            num_rows=num_rows,
++            rows_per_rank=num_rows if rows_per_rank is None else rows_per_rank,
++            num_tokens=num_rows if num_tokens is None else num_tokens,
++            num_ranks=num_ranks,
++            forward_batch=forward_batch,
++        )
++        router_logits = module.compute_router_logits(rows)
++        topk_cfg = getattr(module.topk_router, "topk_config", None)
++        if suppress_capture and topk_cfg is not None:
++            prev_capture = topk_cfg.allow_routed_experts_capture
++            topk_cfg.allow_routed_experts_capture = False
++            try:
++                topk_output = module.topk_router(
++                    rows,
++                    router_logits,
++                    num_token_non_padded=num_token_non_padded,
++                )
++            finally:
++                topk_cfg.allow_routed_experts_capture = prev_capture
++        else:
++            topk_output = module.topk_router(
++                rows,
++                router_logits,
++                num_token_non_padded=num_token_non_padded,
++            )
++        topk_ids = topk_output.topk_ids.to(torch.int32)
++        topk_weights = topk_output.topk_weights.to(torch.float32)
++        if capture_ids is not None:
++            capture_ids.copy_(topk_ids)
++    mega_moe_pre_dispatch(
++        rows,
++        topk_ids,
++        topk_weights,
++        buf.x,
++        buf.x_sf,
++        buf.topk_idx,
++        buf.topk_weights,
++        quant_group_size=32,
++    )
++    return topk_ids
+diff --git a/python/sglang/srt/layers/moe/mega_moe.py b/python/sglang/srt/layers/moe/mega_moe.py
+index e74f1146..c678b84f 100644
+--- a/python/sglang/srt/layers/moe/mega_moe.py
++++ b/python/sglang/srt/layers/moe/mega_moe.py
+@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
+ import torch
+ 
+ from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
++from sglang.srt.configs.moe_model_registry import model_supports_deepep_v2
+ from sglang.srt.environ import envs
+ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+ from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
+@@ -36,6 +37,7 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
+ from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
+ from sglang.srt.model_executor.runner import get_is_capture_mode
+ from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
++from sglang.srt.runtime_context import get_parallel
+ from sglang.srt.utils import get_device_sm, is_hip, is_sm100_supported
+ 
+ if TYPE_CHECKING:
+@@ -62,6 +64,58 @@ def mega_moe_uses_fp8_combine() -> bool:
+     return int(os.environ.get("DG_USE_FP8_COMBINE", "0") or 0) != 0
+ 
+ 
++_MEGA_MOE_ONLINE_UPDATE_ERROR_BASE = (
++    "Online weight updates are not supported with --moe-a2a-backend megamoe: "
++    "DeepGEMM MegaMoE transforms expert weights and scales in place and "
++    "captured CUDA graphs retain those buffers."
++)
++MEGA_MOE_ONLINE_UPDATE_ERROR = (
++    f"{_MEGA_MOE_ONLINE_UPDATE_ERROR_BASE} "
++    "Restart with a non-MegaMoE --moe-a2a-backend for online weight updates."
++)
++MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2 = (
++    f"{_MEGA_MOE_ONLINE_UPDATE_ERROR_BASE} "
++    "Restart with --moe-a2a-backend deepep_v2 for online weight updates."
++)
++
++
++def mega_moe_online_update_error(hf_config=None) -> str:
++    if hf_config is not None and model_supports_deepep_v2(hf_config):
++        return MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
++    return MEGA_MOE_ONLINE_UPDATE_ERROR
++
++
++def _config_has_routed_experts(hf_config) -> bool:
++    if hf_config is None:
++        return False
++    for cfg in (hf_config, getattr(hf_config, "text_config", None)):
++        if cfg is None:
++            continue
++        for attr in ("n_routed_experts", "num_experts", "num_local_experts"):
++            val = getattr(cfg, attr, None)
++            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
++                return True
++    return False
++
++
++def is_mega_moe_relu2(experts_or_config) -> bool:
++    config = getattr(experts_or_config, "moe_runner_config", experts_or_config)
++    return (
++        config is not None
++        and not getattr(config, "is_gated", True)
++        and getattr(config, "activation", None) == "relu2"
++    )
++
++
++def _mega_moe_ep_rank(layer=None) -> Optional[int]:
++    if layer is not None and (rank := getattr(layer, "moe_ep_rank", None)) is not None:
++        return rank
++    try:
++        return get_parallel().moe_ep_rank
++    except RuntimeError:
++        return None
++
++
+ def _mega_moe_mma_type(experts) -> str:
+     if experts._mega_moe_nvfp4:
+         return "nvfp4xnvfp4"
+@@ -89,18 +143,26 @@ def _mega_moe_max_num_sms(min_reserved_num_sms: int = 0) -> Optional[int]:
+     return max(2, num_sms - reserved_num_sms)
+ 
+ 
+-@contextmanager
+-def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms: int = 0):
++def _mega_moe_target_num_sms(
++    current_num_sms: int, min_reserved_num_sms: int = 0
++) -> int:
+     max_num_sms = _mega_moe_max_num_sms(min_reserved_num_sms)
+     if max_num_sms is None:
++        return current_num_sms
++    # Stay under an outer context's budget instead of claiming SMs back from it.
++    target_num_sms = min(max_num_sms, current_num_sms)
++    # Round down: the clustered launch needs an even CTA count.
++    return target_num_sms - (target_num_sms % 2)
++
++
++@contextmanager
++def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms: int = 0):
++    if _mega_moe_max_num_sms(min_reserved_num_sms) is None:
+         yield
+         return
+ 
+     current_num_sms = deep_gemm.get_num_sms()
+-    # Stay under an outer context's budget instead of claiming SMs back from it.
+-    target_num_sms = min(max_num_sms, current_num_sms)
+-    # Round down: the clustered launch needs an even CTA count.
+-    target_num_sms -= target_num_sms % 2
++    target_num_sms = _mega_moe_target_num_sms(current_num_sms, min_reserved_num_sms)
+     if target_num_sms == current_num_sms:
+         yield
+         return
+@@ -112,16 +174,23 @@ def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms: int =
+         deep_gemm.set_num_sms(current_num_sms)
+ 
+ 
+-def check_mega_moe_shapes(hidden: int, intermediate: int, mma_type: str) -> None:
++def check_mega_moe_shapes(
++    hidden: int, intermediate: int, mma_type: str, *, relu2: bool = False
++) -> None:
+     # SGLang's pre-dispatch requires 16-byte input SF rows (hidden % 512).
+     # The pinned DeepGEMM FP8/FP4 path copies intermediate scales separately
+     # from token TMA loads, so intermediate % 128 suffices, including V4.1
+     # Flash's 2304-wide intermediate dimension. The MXFP4 path writes and loads
+     # the intermediate SFs MN-major (token-contiguous) as well, so it needs the
+-    # same 128 only.
++    # same 128 only. Non-gated ReLU2 requires intermediate % 256.
+     # Keep the existing restrictions on the other MMA paths.
+     scale_group = 16 if mma_type == "nvfp4xnvfp4" else 32
+-    align = 128 if mma_type in ("fp8xfp4", "fp8xfp8", "mxf4xmxf4") else 16 * scale_group
++    if relu2:
++        align = 256
++    else:
++        align = (
++            128 if mma_type in ("fp8xfp4", "fp8xfp8", "mxf4xmxf4") else 16 * scale_group
++        )
+     hidden_align = 16 * scale_group
+     if hidden % hidden_align != 0 or intermediate % align != 0:
+         raise ValueError(
+@@ -380,12 +449,21 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
+         ):
+             buf = module.mega_moe_buffer()
+             buffers[id(buf)] = buf
++        elif callable(getattr(module, "allocate_mega_moe_buffer", None)):
++            buf = module.allocate_mega_moe_buffer()
++            if buf is not None:
++                buffers[id(buf)] = buf
+     if buffers:
+         logger.info(
+             "MegaMoE symmetric buffers resident before KV cache sizing: "
+             f"{len(buffers)}, "
+             f"{sum(b.buffer.nbytes for b in buffers.values()) / (1 << 30):.2f} GB"
+         )
++    hf_config = getattr(model, "config", None)
++    if getattr(model, "_derived_weight_cache_error", None) is None and (
++        buffers or _config_has_routed_experts(hf_config)
++    ):
++        model._derived_weight_cache_error = mega_moe_online_update_error(hf_config)
+     if _is_mega_moe_localization_enabled():
+         # Localization (re)started the MLOPart helper. The stop on buffer creation
+         # misses a reused buffer (MTP draft) and one created at the first forward.
+@@ -868,7 +946,19 @@ def build_mega_moe_experts_weights(experts) -> None:
+     num_groups, n1, packed_k1 = w13.shape
+     # Packed E2M1 weights hold two K elements per byte; E4M3 holds one.
+     k1 = packed_k1 * (1 if mma_type == "fp8xfp8" else 2)
+-    check_mega_moe_shapes(hidden=k1, intermediate=n1 // 2, mma_type=mma_type)
++    is_gated = getattr(experts.moe_runner_config, "is_gated", True)
++    relu2 = is_mega_moe_relu2(experts)
++    if relu2 and mma_type not in ("fp8xfp8", "fp8xfp4"):
++        raise ValueError(
++            f"DeepGEMM MegaMoE has no ReLU2 path for {mma_type!r} "
++            f"(ep_rank={_mega_moe_ep_rank(experts)})."
++        )
++    check_mega_moe_shapes(
++        hidden=k1,
++        intermediate=n1 if not is_gated else n1 // 2,
++        mma_type=mma_type,
++        relu2=relu2,
++    )
+     _, n2, packed_k2 = w2.shape
+     k2 = packed_k2 * (1 if mma_type == "fp8xfp8" else 2)
+ 
+@@ -895,11 +985,14 @@ def build_mega_moe_experts_weights(experts) -> None:
+     # the deep-ep path consumes the non-transposed interleaved scale and a
+     # swizzle-aware activation kernel. L2 weight is untouched by the mega
+     # transform, so the existing `w2_weight.data` is shared directly.
+-    gran = 16 if mma_type == "mxf4xmxf4" else 8
+-    w13_sf_interleaved = _interleave_mega_moe_gate_up(w13_sf, gran=gran)
++    if not is_gated:
++        w13_sf_interleaved, w13_interleaved = w13_sf, w13
++    else:
++        gran = 16 if mma_type == "mxf4xmxf4" else 8
++        w13_sf_interleaved = _interleave_mega_moe_gate_up(w13_sf, gran=gran)
++        w13_interleaved = _interleave_mega_moe_gate_up(w13, gran=gran)
+     w13_sf_utccp = _transpose_mega_moe_sf_for_utccp(w13_sf_interleaved)
+     w2_sf_utccp = _transpose_mega_moe_sf_for_utccp(w2_sf)
+-    w13_interleaved = _interleave_mega_moe_gate_up(w13, gran=gran)
+ 
+     localize = _is_mega_moe_localization_enabled()
+     mega_l1, mega_l2 = w13_interleaved, w2
+@@ -912,6 +1005,10 @@ def build_mega_moe_experts_weights(experts) -> None:
+         w13_interleaved, w2 = mega_l1.transpose(0, 1), mega_l2.transpose(0, 1)
+         experts._mega_moe_weights_localized = True
+ 
++    if relu2:
++        # DeepGEMM ReLU2 MegaMoE has no non-mega fallback; drop plain scales.
++        w13_sf_interleaved, w2_sf = w13_sf_utccp, w2_sf_utccp
++    experts._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR
+     experts.w13_weight.data = w13_interleaved
+     experts.w2_weight.data = w2
+     experts.w13_weight_scale_inv.data = w13_sf_interleaved
+diff --git a/python/sglang/srt/layers/quantization/fp8.py b/python/sglang/srt/layers/quantization/fp8.py
+index b1721d1c..34f955d1 100644
+--- a/python/sglang/srt/layers/quantization/fp8.py
++++ b/python/sglang/srt/layers/quantization/fp8.py
+@@ -2321,6 +2321,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
+         ):
+             self._ensure_cutlass_buffers_initialized(layer)
+ 
++        if (
++            self.use_mxfp8
++            and not (_is_hip or _is_xpu)
++            and get_moe_a2a_backend().is_megamoe()
++        ):
++            # lazy: mega_moe imports dsv4 JIT ops and breaks quantization -> moe import order
++            from sglang.srt.layers.moe.mega_moe import MEGA_MOE_ONLINE_UPDATE_ERROR
++
++            layer._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR
++
+     def _tp_weight_block_sizes(
+         self,
+         *,
+diff --git a/python/sglang/srt/layers/quantization/mxfp4.py b/python/sglang/srt/layers/quantization/mxfp4.py
+index dfa84c4c..c9d9d4c1 100644
+--- a/python/sglang/srt/layers/quantization/mxfp4.py
++++ b/python/sglang/srt/layers/quantization/mxfp4.py
+@@ -749,6 +749,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+             layer.register_parameter("w2_weight_bias", w2_weight_bias)
+             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
+ 
++        if self.use_mega_moe:
++            # lazy: mega_moe imports dsv4 JIT ops and breaks quantization -> moe import order
++            from sglang.srt.layers.moe.mega_moe import MEGA_MOE_ONLINE_UPDATE_ERROR
++
++            layer._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR
++
+     def _stages_deepgemm_scales(self) -> bool:
+         return bool(self.use_deep_gemm_w4a8 and not self.use_mega_moe)
+ 
+@@ -869,34 +875,60 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 repack_deepgemm_ue8m0_scale(layer, scale_name, _transform)
+             if self.use_mega_moe:
+                 # MegaMoE consumes the same transformed sf, plus its own
+-                # interleaved/UTCCP weight layout. K3 routes EVERY batch
++                # interleaved/UTCCP weight layout. K3 and Ergo route EVERY batch
+                 # through mega (the megamoe backend has no a2a fallback), so
+                 # the contig-layout originals are dead weight — repoint the
+                 # params at the mega tensors to reclaim ~1.9GB/layer/rank
+                 # (keeping both layouts OOMs: 92 layers double the experts).
++                # lazy: deep_gemm is an optional CUDA extension
+                 from deep_gemm import transform_weights_for_mega_moe
+ 
+                 from sglang.srt.layers.moe.mega_moe import (
++                    MEGA_MOE_ONLINE_UPDATE_ERROR,
++                    _is_mega_moe_localization_enabled,
++                    _mega_moe_ep_rank,
+                     _mega_moe_mma_type,
+                     check_mega_moe_shapes,
++                    is_mega_moe_relu2,
+                 )
+ 
+                 mma_type = _mega_moe_mma_type(layer)
++                relu2 = is_mega_moe_relu2(_moe_runner_config(layer, self))
++                if relu2 and mma_type != "fp8xfp4":
++                    raise ValueError(
++                        "DeepGEMM ReLU2 MegaMoE requires mma_type='fp8xfp4'; "
++                        f"got {mma_type!r} (disable --enable-w4a4-mxfp4-megamoe, "
++                        f"ep_rank={_mega_moe_ep_rank(layer)})."
++                    )
+                 check_mega_moe_shapes(
+                     hidden=layer.w13_weight.shape[2] * 2,
+-                    intermediate=layer.w13_weight.shape[1] // 2,
++                    intermediate=layer.w13_weight.shape[1] // (1 if relu2 else 2),
+                     mma_type=mma_type,
++                    relu2=relu2,
+                 )
++                transform_kwargs = {"mma_type": mma_type}
++                if relu2:
++                    transform_kwargs["activation"] = "relu2"
+                 l1_pair, l2_pair = transform_weights_for_mega_moe(
+                     (layer.w13_weight.data, layer.w13_weight_scale.data),
+                     (layer.w2_weight.data, layer.w2_weight_scale.data),
+-                    mma_type=mma_type,
++                    **transform_kwargs,
+                 )
++                w13, w2 = l1_pair[0], l2_pair[0]
++                if relu2 and _is_mega_moe_localization_enabled():
++                    # lazy: deep_gemm is an optional CUDA extension
++                    import deep_gemm
++
++                    l1_pair = (deep_gemm.localize(w13), l1_pair[1])
++                    l2_pair = (deep_gemm.localize(w2), l2_pair[1])
++                    w13, w2 = l1_pair[0].transpose(0, 1), l2_pair[0].transpose(0, 1)
++                    layer._mega_moe_weights_localized = True
++                layer._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR
+                 layer.mega_l1_weights = l1_pair
+                 layer.mega_l2_weights = l2_pair
+-                layer.w13_weight.data = l1_pair[0]
++                layer.w13_weight.data = w13
+                 layer.w13_weight_scale.data = l1_pair[1]
+-                layer.w2_weight.data = l2_pair[0]
++                layer.w2_weight.data = w2
+                 layer.w2_weight_scale.data = l2_pair[1]
+                 layer._mega_moe_weights_built = True
+             layer._mxfp4_backend = "deep_gemm"
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 7de396f4..0ca12d87 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -19,6 +19,7 @@ import contextlib
+ import functools
+ import inspect
+ import logging
++import math
+ import time
+ from dataclasses import dataclass
+ from typing import Callable, List, Optional, Union
+@@ -123,13 +124,18 @@ from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
+ from sglang.srt.layers.attention.linear.verify_scratch_writers import (
+     check_verify_scratch_writers,
+ )
++from sglang.srt.layers.cp.padding import get_cp_padding_align_size
+ from sglang.srt.layers.cp.utils import (
+     get_cp_strategy,
+     is_cp_active,
+     is_mla_cp_enabled,
+ )
+ from sglang.srt.layers.dcp.prefill_route import init_dcp_prefill_crossover
+-from sglang.srt.layers.dp_attention import get_dp_tp_group, require_gathered_buffer
++from sglang.srt.layers.dp_attention import (
++    get_dp_tp_group,
++    require_gathered_buffer,
++    require_mlp_sync,
++)
+ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+ from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
+ from sglang.srt.layers.offloader import (
+@@ -298,6 +304,7 @@ from sglang.srt.utils import (
+     slow_rank_detector,
+ )
+ from sglang.srt.utils.aiter_tuned_tables import install_aiter_tuned_tables
++from sglang.srt.utils.common import ceil_align
+ from sglang.srt.utils.device_timer import device_timer_ctx
+ from sglang.srt.utils.nvtx_pytorch_hooks import PytHooks
+ from sglang.srt.utils.nvtx_utils import forward_nvtx_range
+@@ -1064,12 +1071,11 @@ class ModelRunner:
+             self
+         )
+ 
+-    def max_decode_logits_rows(self) -> int:
+-        """Rows the shared logits buffer needs."""
++    def _decode_draft_token_counts(self) -> list[Optional[int]]:
+         # Resolution can turn speculative_adaptive off, so the effective value
+         # lives in the bags while the startup record keeps the CLI input.
+         spec = get_spec()
+-        draft_token_counts = [max_speculative_num_draft_tokens()]
++        draft_token_counts: list[Optional[int]] = [max_speculative_num_draft_tokens()]
+         if spec.speculative_adaptive:
+             draft_token_counts.extend(
+                 steps + 1
+@@ -1077,9 +1083,12 @@ class ModelRunner:
+                     spec.speculative_adaptive_config
+                 )
+             )
++        return draft_token_counts
+ 
++    def max_decode_logits_rows(self) -> int:
++        """Rows the shared logits buffer needs."""
+         max_rows = 0
+-        for draft_tokens in draft_token_counts:
++        for draft_tokens in self._decode_draft_token_counts():
+             num_tokens_per_req = self.decode_num_tokens_per_req(
+                 num_draft_tokens=draft_tokens
+             )
+@@ -1091,6 +1100,34 @@ class ModelRunner:
+             max_rows = max(max_rows, max(capture_bs) * num_tokens_per_req)
+         return max_rows
+ 
++    def _max_decode_capture_tokens(self) -> int:
++        mlp_sync = require_mlp_sync()
++        attn_tp_size = get_parallel().attn_tp_size if mlp_sync else 1
++        cp_align = get_cp_padding_align_size() if mlp_sync else 1
++        spec_algo = getattr(self, "spec_algorithm", None)
++        is_dspark = spec_algo is not None and spec_algo.is_dspark()
++        max_tokens = 0
++        for draft_tokens in self._decode_draft_token_counts():
++            width = self.decode_num_tokens_per_req(num_draft_tokens=draft_tokens)
++            tokens = self.max_running_requests * width
++            if mlp_sync:
++                align = (
++                    math.lcm(attn_tp_size, width)
++                    if is_dspark and width > 1
++                    else attn_tp_size
++                )
++                tokens = ceil_align(ceil_align(tokens, align), cp_align)
++            max_tokens = max(max_tokens, tokens)
++        graph_cfg = get_exec().graph.cuda_graph_config
++        if (
++            not get_exec().graph.disable_cuda_graph
++            and graph_cfg is not None
++            and graph_cfg.decode.backend != Backend.DISABLED
++            and graph_cfg.decode.bs
++        ):
++            max_tokens = max(max_tokens, self.max_decode_logits_rows())
++        return max_tokens
++
+     @property
+     def preloaded_weights_bytes(self) -> int:
+         value = self.loader.preloaded_weights_bytes
+@@ -1516,6 +1553,7 @@ class ModelRunner:
+                 stage_start_layer=self.layer_info.start_layer,
+                 stage_end_layer=self.layer_info.end_layer,
+                 device=self.device,
++                max_decode_tokens=self._max_decode_capture_tokens(),
+             )
+         )
+ 
+diff --git a/python/sglang/srt/models/ergo.py b/python/sglang/srt/models/ergo.py
+index f92675de..d76fa7fe 100644
+--- a/python/sglang/srt/models/ergo.py
++++ b/python/sglang/srt/models/ergo.py
+@@ -23,7 +23,14 @@ from sglang.srt.layers import linear as _lin
+ from sglang.srt.layers import vocab_parallel_embedding as _vpe
+ from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+ from sglang.srt.layers.logits_processor import LogitsProcessor
++from sglang.srt.layers.moe.ergo_mega_moe import (
++    allocate_ergo_mega_moe_buffer,
++    check_ergo_mega_moe_parallelism,
++    forward_ergo_mega_moe,
++    use_ergo_mega_moe,
++)
+ from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
++from sglang.srt.layers.moe.mega_moe import MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
+ from sglang.srt.layers.moe.token_dispatcher.base import (
+     CombineInput,
+     DispatchOutput,
+@@ -65,6 +72,8 @@ class ErgoModel(nn.Module):
+         )
+         self.norm = ErgoRMSNorm(c.hidden_size, c.rms_norm_eps)
+         self.aux_capture_layer_ids: tuple[int, ...] = ()
++        if use_ergo_mega_moe() and c.num_experts:
++            self._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
+ 
+     @torch.no_grad()
+     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
+@@ -253,6 +262,9 @@ class ErgoMoEFeedForward(nn.Module):
+                 "to hold all tokens: use attention TP over the whole EP group "
+                 "(no attention DP)."
+             )
++        self.use_mega_moe = use_ergo_mega_moe()
++        if self.use_mega_moe:
++            check_ergo_mega_moe_parallelism()
+         n_loc = ne // p.moe_ep_size
+         self.first_local_expert_id = p.moe_ep_rank * n_loc
+         self.end_local_expert_id = self.first_local_expert_id + n_loc
+@@ -297,7 +309,7 @@ class ErgoMoEFeedForward(nn.Module):
+     def _should_combine_shared(
+         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+     ) -> bool:
+-        if not self.shard_shared_expert:
++        if not self.shard_shared_expert or self.use_mega_moe:
+             return False
+         # Preserve prefill reduction order.
+         if not (
+@@ -319,7 +331,11 @@ class ErgoMoEFeedForward(nn.Module):
+         shared, _ = self.shared_down_proj(
+             relu2(shared, fast_math=False), skip_all_reduce=combine_shared
+         )
+-        if self.allreduce_ep:
++        if self.use_mega_moe:
++            routed = forward_ergo_mega_moe(
++                self, hidden_states, forward_batch=forward_batch
++            )
++        elif self.allreduce_ep:
+             routed = self._routed_experts(hidden_states)
+             shared, routed = self._reduce_allreduce_ep(
+                 shared, routed, combine_shared=combine_shared
+@@ -342,6 +358,9 @@ class ErgoMoEFeedForward(nn.Module):
+         )
+         return (routed.float() + shared_normed.float()).to(hidden_states.dtype)
+ 
++    def allocate_mega_moe_buffer(self):
++        return allocate_ergo_mega_moe_buffer(self)
++
+     def _allreduce_packed_shared_routed(
+         self,
+         group,
+diff --git a/python/sglang/srt/state_capturer/routed_experts.py b/python/sglang/srt/state_capturer/routed_experts.py
+index 529b1db7..fb07152c 100644
+--- a/python/sglang/srt/state_capturer/routed_experts.py
++++ b/python/sglang/srt/state_capturer/routed_experts.py
+@@ -28,6 +28,7 @@ from sglang.srt.runtime_context import (
+     is_scheduler_io_rank,
+ )
+ from sglang.srt.state_capturer.base import BaseTopkCapturer, TopkCaptureOutput
++from sglang.srt.utils.common import ceil_align
+ from sglang.srt.utils.device import async_d2h
+ 
+ # Key of the routed-expert rows in the tensor dicts pipeline stages exchange.
+@@ -64,6 +65,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
+         stage_start_layer: int,
+         stage_end_layer: int,
+         device: str,
++        max_decode_tokens: int = 0,
+     ) -> Optional["RoutedExpertsCapturer"]:
+         if not get_exec().features.enable_return_routed_experts:
+             return None
+@@ -77,6 +79,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
+             stage_start_layer=stage_start_layer,
+             stage_end_layer=stage_end_layer,
+             device=device,
++            max_decode_tokens=max_decode_tokens,
+         )
+ 
+     def __init__(
+@@ -88,6 +91,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
+         stage_start_layer: int,
+         stage_end_layer: int,
+         device: str,
++        max_decode_tokens: int = 0,
+     ):
+         # Shared-expert columns of a captured row, after the routed ones.
+         self.num_shared_columns = num_shared_columns
+@@ -103,11 +107,29 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
+         # _get_local_slice indexes into [attention_dp_rank * cuda_graph_batch, ...)
+         # and otherwise overflows on dp_rank > 0 when max_running_requests >
+         # chunked_prefill_size.
+-        # FIXME: spec decoding's num_verify_tokens is still not accounted for.
+-        max_batch_size = max(
+-            get_schedule().chunked_prefill_size * get_parallel().num_dp_ranks,
+-            max_running_requests * get_parallel().num_dp_ranks,
++        schedule = get_schedule()
++        chunked_prefill_size = schedule.chunked_prefill_size
++        if chunked_prefill_size is not None and chunked_prefill_size > 0:
++            max_prefill_tokens = chunked_prefill_size
++        else:
++            # Chunked prefill disabled (<= 0): an unchunked batch can reach
++            # max_prefill_tokens or a single full-context prompt up to num_tokens.
++            configured_max = getattr(schedule, "max_prefill_tokens", None) or 0
++            context_len = getattr(model_config, "context_len", None) or 0
++            if configured_max or context_len:
++                max_prefill_tokens = min(max(configured_max, context_len), num_tokens)
++            else:
++                max_prefill_tokens = num_tokens
++        max_per_dp_tokens = max(
++            max_prefill_tokens,
++            max_running_requests,
++            max_decode_tokens,
+         )
++        if is_dp_attention_enabled() or _is_scattered_a2a_backend():
++            max_per_dp_tokens = ceil_align(
++                max_per_dp_tokens, get_parallel().attn_tp_size
++            )
++        max_batch_size = max_per_dp_tokens * get_parallel().num_dp_ranks
+ 
+         super().__init__(
+             num_tokens=num_tokens,

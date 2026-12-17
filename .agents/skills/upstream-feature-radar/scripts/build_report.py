@@ -12,7 +12,7 @@ from pathlib import Path
 from collect_prs import write_atomic, write_json
 
 ROOT = Path(__file__).resolve().parents[4]
-sys.path.insert(0, str(ROOT / ".agents/skills/adaptation-tracking/scripts"))
+sys.path.insert(0, str(ROOT / "tracking/lib"))
 from project_status import apply_project_status_flags, load_closed_snapshot
 from protocol import Problem
 

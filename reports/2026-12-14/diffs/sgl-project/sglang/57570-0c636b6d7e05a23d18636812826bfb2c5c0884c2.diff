@@ -1,0 +1,375 @@
+diff --git a/python/sglang/multimodal_gen/runtime/breakable_cuda_graph/model_padders/qwen_image21.py b/python/sglang/multimodal_gen/runtime/breakable_cuda_graph/model_padders/qwen_image21.py
+index aeb8534f..f20a94af 100644
+--- a/python/sglang/multimodal_gen/runtime/breakable_cuda_graph/model_padders/qwen_image21.py
++++ b/python/sglang/multimodal_gen/runtime/breakable_cuda_graph/model_padders/qwen_image21.py
+@@ -5,9 +5,10 @@
+ 
+ Only cached steps replay graphs: prefill runs eagerly and stores each layer's
+ prefix K/V at its exact length, and a cached step reads nothing else of the
+-prompt. The padder packs that K/V into one left-padded tensor per request
+-(one input copy per replay) and drops the prefill-only inputs, so prompts
+-of different lengths share one signature. The pad rows never reach attention or
++prompt. The padder packs that K/V into a private left-padded tensor per
++request and CFG branch. Consecutive replays on one graph can reuse the copy.
++Dropping prefill-only inputs lets different lengths share one signature.
++The pad rows never reach attention or
+ RoPE: the DiT attends past them at a graph break, so replays stay bit-exact with
+ the unpadded eager forward.
+ """
+@@ -55,11 +56,14 @@ def pad_qwen_image21_prompt_kwargs(
+         rows = torch.stack(
+             [tensor for cache in caches[0] for tensor in (cache["key"], cache["value"])]
+         )
+-        prefix_kv = rows.new_zeros(*rows.shape[:2], bucket, *rows.shape[3:])
++        # Keep a version counter even under serving inference mode. The graph
++        # can then detect changes without retaining or hashing this allocation.
++        with torch.inference_mode(False):
++            prefix_kv = rows.new_zeros(*rows.shape[:2], bucket, *rows.shape[3:])
+         prefix_kv[:, :, bucket - seq :] = rows
+         # Prefix K/V is immutable after prefill. Keep one bucket with the
+         # request's cache, including when warmup visits several buckets.
+-        packed = (bucket, prefix_kv, torch.tensor(bucket - seq))
++        packed = (bucket, prefix_kv, torch.tensor(bucket - seq, device="cpu"))
+         caches[0][0]["bcg_prefix"] = packed
+     _, prefix_kv, prefix_pad = packed
+     return dict(
+diff --git a/python/sglang/multimodal_gen/runtime/breakable_cuda_graph/runner.py b/python/sglang/multimodal_gen/runtime/breakable_cuda_graph/runner.py
+index 12176841..cbd60d93 100644
+--- a/python/sglang/multimodal_gen/runtime/breakable_cuda_graph/runner.py
++++ b/python/sglang/multimodal_gen/runtime/breakable_cuda_graph/runner.py
+@@ -30,6 +30,7 @@ from __future__ import annotations
+ 
+ import contextlib
+ import logging
++import weakref
+ from dataclasses import dataclass, field, fields, is_dataclass, replace
+ from typing import Any, ClassVar
+ 
+@@ -209,6 +210,11 @@ class _CaptureEntry:
+     output: Any
+     num_segments: int
+     offload_keepalive: list[Any] = field(default_factory=list)
++    # Static buffer id -> last request tensor (weak), version and data address.
++    # The model must own the source and never write to the captured buffer.
++    readonly: dict[int, tuple[weakref.ReferenceType, int, int] | None] = field(
++        default_factory=dict
++    )
+ 
+ 
+ class _CaptureRejected(RuntimeError):
+@@ -430,8 +436,36 @@ class BaseBreakableCudaGraphRunner:
+             # Structure changed under a matching shape key — should not happen;
+             # fall back to eager rather than copy mismatched buffers.
+             return self.transformer(**kwargs)
+-        for buf, live in zip(entry.static_leaves, live_leaves):
+-            buf.copy_(live, non_blocking=True)
++        if not entry.readonly:
++            for buf, live in zip(entry.static_leaves, live_leaves):
++                buf.copy_(live, non_blocking=True)
++        else:
++            for buf, live in zip(entry.static_leaves, live_leaves):
++                if id(buf) not in entry.readonly:
++                    # A host scalar is consumed immediately by an eager break.
++                    buf.copy_(live, non_blocking=buf.device.type != "cpu")
++                    continue
++                owned = not live.is_inference() and self.transformer._bcg_owns_input(
++                    live
++                )
++                previous = entry.readonly[id(buf)]
++                if (
++                    owned
++                    and previous is not None
++                    and previous[0]() is live
++                    and previous[1] == live._version
++                    and previous[2] == live.data_ptr()
++                ):
++                    continue
++                # A failed refresh must not leave the previous owner valid.
++                entry.readonly[id(buf)] = None
++                buf.copy_(live, non_blocking=True)
++                if owned:
++                    entry.readonly[id(buf)] = (
++                        weakref.ref(live),
++                        live._version,
++                        live.data_ptr(),
++                    )
+         with replay_token_scope():
+             entry.graph.replay()
+         # Clone so the caller can hold the result across the next replay / the
+@@ -485,6 +519,7 @@ class BaseBreakableCudaGraphRunner:
+         entry.graph._segments.clear()
+         entry.static_kwargs.clear()
+         entry.static_leaves.clear()
++        entry.readonly.clear()
+         entry.output = None
+         entry.offload_keepalive.clear()
+ 
+@@ -521,6 +556,22 @@ class BaseBreakableCudaGraphRunner:
+             )
+         self._empty_cache()
+ 
++    def _input_policy(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
++        # Only opt in on the declaring class. Hooks may change or consume inputs.
++        model = self.transformer
++        declared = vars(type(model))
++        host = declared.get("_bcg_host_inputs", ())
++        readonly = declared.get("_bcg_readonly_inputs", ())
++        if (
++            not readonly
++            or "_bcg_owns_input" not in declared
++            or nn.modules.module._global_forward_hooks
++            or nn.modules.module._global_forward_pre_hooks
++            or any(m._forward_hooks or m._forward_pre_hooks for m in model.modules())
++        ):
++            return (), ()
++        return host, readonly
++
+     def _capture(self, kwargs: dict[str, Any], key: tuple) -> _CaptureEntry:
+         if self._pool is None:
+             self._pool = self.device_module.graph_pool_handle()
+@@ -540,8 +591,18 @@ class BaseBreakableCudaGraphRunner:
+             buf.copy_(t)
+             return buf
+ 
++        host, readonly = self._input_policy()
++        if not any(torch.is_tensor(kwargs.get(name)) for name in readonly):
++            host = ()
+         static_kwargs = {
+-            name: _map_tensors(v, _to_static) for name, v in kwargs.items()
++            name: (
++                value.clone()
++                if name in host
++                and torch.is_tensor(value)
++                and value.device.type == "cpu"
++                else _map_tensors(value, _to_static)
++            )
++            for name, value in kwargs.items()
+         }
+         static_leaves = _flatten_kwargs(static_kwargs)
+ 
+@@ -589,6 +650,11 @@ class BaseBreakableCudaGraphRunner:
+             output=output,
+             num_segments=len(graph._segments),
+             offload_keepalive=offload_keepalive,
++            readonly={
++                id(static_kwargs[name]): None
++                for name in readonly
++                if torch.is_tensor(static_kwargs.get(name))
++            },
+         )
+         limit_reason = self._capture_limit_reason(entry)
+         if limit_reason is not None:
+diff --git a/python/sglang/multimodal_gen/runtime/models/dits/qwen_image21.py b/python/sglang/multimodal_gen/runtime/models/dits/qwen_image21.py
+index f864045f..e88e7540 100644
+--- a/python/sglang/multimodal_gen/runtime/models/dits/qwen_image21.py
++++ b/python/sglang/multimodal_gen/runtime/models/dits/qwen_image21.py
+@@ -55,7 +55,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitche
+     ConvRotInt8ComfyKitchenLinearMethod,
+     comfy_kitchen_swiglu_mlp,
+ )
+-from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
++from sglang.multimodal_gen.runtime.managers.forward_context import (
++    get_forward_context,
++    get_forward_context_or_none,
++)
+ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+     LayerwiseOffloadableModuleMixin,
+ )
+@@ -1047,6 +1050,12 @@ def _split_fused_gate_up_lora(adapter, *, ffn_dim):
+ 
+ 
+ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
++    # PrefixPad reads the row count only at eager attention breaks.
++    _bcg_host_inputs = ("prefix_pad",)
++    # The padder owns one immutable pack per request, CFG branch and bucket.
++    # All graph segments read it without writing to it. Only repeated replays
++    # of the same pack into the same graph can omit the input copy.
++    _bcg_readonly_inputs = ("prefix_kv",)
+     _supported_attention_backends = {
+         AttentionBackendEnum.FA,
+         AttentionBackendEnum.SAGE_ATTN,
+@@ -1069,6 +1078,25 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
+         "proj_out.",
+     )
+ 
++    @staticmethod
++    def _bcg_owns_input(tensor: torch.Tensor) -> bool:
++        # Direct callers may pass arbitrary aliases as prefix_kv. Only the
++        # current branch's private pack has the immutable-after-prefill contract.
++        context = get_forward_context_or_none()
++        batch = context.forward_batch if context else None
++        if not getattr(batch, "extra", None):
++            return False
++        branch = (
++            "qwen21_negative"
++            if getattr(batch, "is_cfg_negative", False)
++            else "qwen21_positive"
++        )
++        caches = batch.extra.get(branch, {}).get("prefix_caches")
++        if not caches or len(caches) != 1 or not caches[0]:
++            return False
++        packed = caches[0][0].get("bcg_prefix")
++        return packed is not None and packed[1] is tensor
++
+     def __init__(self, config, hf_config, quant_config=None, **kwargs):
+         super().__init__(config, hf_config=hf_config, **kwargs)
+         ac = self.config
+@@ -1135,7 +1163,7 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
+         if isinstance(encoder_hidden_states, list):
+             encoder_hidden_states = encoder_hidden_states[0]
+         if prefix_kv is not None:
+-            # BCG stacks every layer's padded prefix K/V so a replay copies one input
++            # The per-layer views alias the BCG input and must stay read-only.
+             prefix_caches = [
+                 [
+                     {"key": key, "value": value}
+diff --git a/python/sglang/multimodal_gen/test/unit/test_diffusion_bcg_padding.py b/python/sglang/multimodal_gen/test/unit/test_diffusion_bcg_padding.py
+index 4633a2cb..164dc4ae 100644
+--- a/python/sglang/multimodal_gen/test/unit/test_diffusion_bcg_padding.py
++++ b/python/sglang/multimodal_gen/test/unit/test_diffusion_bcg_padding.py
+@@ -446,12 +446,15 @@ class TestDiffusionBCGPadding(unittest.TestCase):
+             kwargs = self._qwen21_kwargs(5)
+             self.assertIs(self._qwen21_pad(kwargs, sp_world_size=2), kwargs)
+ 
++    @torch.inference_mode()
+     def test_qwen21_packed_prefix_lives_with_request_and_replaces_bucket(self):
+         kwargs = self._qwen21_kwargs(5)
+         with self._patch_buckets(16, 32):
+             first = self._qwen21_pad(kwargs)
+             repeat = self._qwen21_pad(kwargs)
+             self.assertIs(first["prefix_kv"], repeat["prefix_kv"])
++            self.assertFalse(first["prefix_kv"].is_inference())
++            self.assertEqual(first["prefix_pad"].device.type, "cpu")
+             previous = weakref.ref(first["prefix_kv"])
+             del first, repeat
+             self.assertIsNotNone(previous())
+@@ -467,6 +470,76 @@ class TestDiffusionBCGPadding(unittest.TestCase):
+         del kwargs
+         self.assertIsNone(current())
+ 
++    def test_qwen21_readonly_input_tracks_the_last_copy_per_graph(self):
++        runner = object.__new__(DiffusionBreakableCudaGraphRunner)
++        static = torch.zeros(2)
++        runner.transformer = SimpleNamespace(_bcg_owns_input=lambda tensor: True)
++
++        def make_entry():
++            buf = static.clone()
++            return _CaptureEntry(
++                graph=SimpleNamespace(replay=lambda: None),
++                static_kwargs={"x": buf},
++                static_leaves=[buf],
++                output=buf,
++                num_segments=1,
++                readonly={id(buf): None},
++            )
++
++        a, b = make_entry(), make_entry()
++        positive, negative = torch.ones(2), torch.full((2,), 2.0)
++        for entry, live, copies in (
++            (a, positive, 1),
++            (a, positive, 0),
++            (b, positive, 1),
++            (a, negative, 1),
++            (a, positive, 1),
++        ):
++            before = entry.output._version
++            self.assertTrue(torch.equal(runner.replay(entry, {"x": live}), live))
++            self.assertEqual(entry.output._version - before, copies)
++
++        positive.detach().view(2, 1)[0].add_(3)
++        self.assertTrue(torch.equal(runner.replay(a, {"x": positive}), positive))
++        # Rebinding storage may leave the version counter unchanged.
++        positive.data = torch.full_like(positive, 7)
++        self.assertTrue(torch.equal(runner.replay(a, {"x": positive}), positive))
++        # A direct caller's storage alias can write without bumping the version.
++        runner.transformer._bcg_owns_input = lambda tensor: False
++        alias = torch.empty(0).set_(positive.untyped_storage(), 0, (2,), (1,))
++        alias.fill_(8)
++        self.assertTrue(torch.equal(runner.replay(a, {"x": positive}), positive))
++        self.assertIsNone(a.readonly[id(a.output)])
++        old = weakref.ref(positive)
++        del positive, live
++        self.assertIsNone(old())
++        runner.transformer._bcg_owns_input = lambda tensor: True
++        with torch.inference_mode():
++            live = torch.ones(2)
++            runner.replay(a, {"x": live})
++            live.add_(4)
++            self.assertTrue(torch.equal(runner.replay(a, {"x": live}), live))
++            self.assertIsNone(a.readonly[id(a.output)])
++
++    def test_qwen21_replay_inputs_skip_hooked_modules(self):
++        class Model(torch.nn.Module):
++            _bcg_host_inputs = ("prefix_pad",)
++            _bcg_readonly_inputs = ("prefix_kv",)
++
++            def _bcg_owns_input(self, tensor):
++                return True
++
++        runner = object.__new__(DiffusionBreakableCudaGraphRunner)
++        runner.transformer = Model()
++        runner.transformer.layer = torch.nn.Identity()
++        self.assertEqual(
++            runner._input_policy(), (Model._bcg_host_inputs, Model._bcg_readonly_inputs)
++        )
++        with runner.transformer.layer.register_forward_pre_hook(lambda *_: None):
++            self.assertEqual(runner._input_policy(), ((), ()))
++        with runner.transformer.register_forward_hook(lambda *_: None):
++            self.assertEqual(runner._input_policy(), ((), ()))
++
+     def test_longcat_keeps_its_fixed_512_token_prompt_shape(self):
+         kwargs = {
+             "hidden_states": torch.zeros(1, 4096, 64),
+diff --git a/python/sglang/multimodal_gen/test/unit/test_qwen_image21_cuda.py b/python/sglang/multimodal_gen/test/unit/test_qwen_image21_cuda.py
+index 180646d0..923f424a 100644
+--- a/python/sglang/multimodal_gen/test/unit/test_qwen_image21_cuda.py
++++ b/python/sglang/multimodal_gen/test/unit/test_qwen_image21_cuda.py
+@@ -585,7 +585,7 @@ def test_cached_steps_copy_the_prefix_only_for_text(
+ 
+ 
+ @pytest.mark.parametrize("kv_pack", ["cuda", "triton", "eager"])
+-@torch.no_grad()
++@torch.inference_mode()
+ def test_padded_prefix_replays_one_graph_across_prompt_lengths(
+     bf16_model_hd128, monkeypatch, kv_pack
+ ):
+@@ -621,11 +621,23 @@ def test_padded_prefix_replays_one_graph_across_prompt_lengths(
+             stage._bcg_run(runner, warmup, model)
+         assert len(runner.entries) == 2
+         replays.clear()
+-        lengths = (2, 7, 8, 13, 16, 2)
++        # Reuse the same 16-row graph for text and image-conditioned prefixes.
++        lengths = (2, 7, 8, 13, None, 16, 2)
+         for seed, text_tokens in enumerate(lengths, start=20):
+-            kwargs = prompt_inputs_hd128(seed, text_tokens)
++            kwargs = (
++                inputs_hd128(seed, True)
++                if text_tokens is None
++                else prompt_inputs_hd128(seed, text_tokens)
++            )
+             with set_forward_context(
+-                None, None, Req(sampling_params=QwenImage21SamplingParams())
++                None,
++                None,
++                Req(
++                    sampling_params=QwenImage21SamplingParams(),
++                    extra={
++                        "qwen21_positive": {"prefix_caches": kwargs["prefix_caches"]}
++                    },
++                ),
+             ):
+                 model(**kwargs)
+                 for timestep in (300.0, 100.0):
+@@ -637,6 +649,12 @@ def test_padded_prefix_replays_one_graph_across_prompt_lengths(
+                     )
+                     actual = stage._bcg_run(runner, kwargs, model)
+                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
++            first, second = replays[-2:]
++            assert first is second
++            assert first.static_kwargs["prefix_pad"].device.type == "cpu"
++            owner, version, _ = first.readonly[id(first.static_kwargs["prefix_kv"])]
++            assert owner() is padded["prefix_kv"]
++            assert version == padded["prefix_kv"]._version
+             packed = weakref.ref(padded["prefix_kv"])
+             del kwargs, padded
+             assert packed() is None  # captured graphs must not retain request storage

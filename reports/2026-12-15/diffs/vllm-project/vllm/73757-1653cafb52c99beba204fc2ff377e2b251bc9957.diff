@@ -1,0 +1,533 @@
+diff --git a/tests/models/registry.py b/tests/models/registry.py
+index da549cd8..39d828d5 100644
+--- a/tests/models/registry.py
++++ b/tests/models/registry.py
+@@ -1623,6 +1623,14 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
+         max_num_seqs=16,  # XPress sizes a [max_num_seqs * block, vocab] scratch
+     ),
+     # [DSpark]
++    "CohereDSparkModel": _HfExamplesInfo(
++        "CohereLabs/North-Mini-Code-1.0-fp8",
++        speculative_model="CohereLabs/North-Mini-Code-1.0-dspark",
++        speculative_method="dspark",
++        num_speculative_tokens=3,
++        max_model_len=1024,
++        use_original_num_layers=True,  # Keep the target layers tapped by the draft.
++    ),
+     "DSparkDraftModel": _HfExamplesInfo(
+         "deepseek-ai/DeepSeek-V4-Pro-DSpark",
+         speculative_model="deepseek-ai/DeepSeek-V4-Pro-DSpark",  # draft in mtp.*
+diff --git a/vllm/model_executor/models/cohere_dspark.py b/vllm/model_executor/models/cohere_dspark.py
+new file mode 100644
+index 00000000..369d2282
+--- /dev/null
++++ b/vllm/model_executor/models/cohere_dspark.py
+@@ -0,0 +1,321 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++from collections.abc import Iterable
++
++import torch
++from torch import nn
++
++from vllm import _custom_ops as ops
++from vllm.config import CacheConfig, VllmConfig
++from vllm.distributed import (
++    get_tensor_model_parallel_world_size,
++    tensor_model_parallel_all_reduce,
++)
++from vllm.model_executor.layers.quantization import QuantizationConfig
++from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
++from vllm.model_executor.utils import refill_derived
++from vllm.transformers_utils.configs.cohere_dspark import CohereDSparkConfig
++from vllm.v1.worker.gpu.spec_decode.dspark.cohere_config import (
++    CohereDSparkSpeculatorConfig,
++)
++from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
++
++from .commandr import CohereMLP, RMSNorm
++from .qwen3_dflash import (
++    DFlashQwen3Attention,
++    DFlashQwen3ForCausalLM,
++    DFlashQwen3Model,
++)
++from .qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
++from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
++
++_DRAFT_LOGITS_DTYPE = torch.float32
++
++
++class CohereDSparkRotaryEmbedding(RotaryEmbedding):
++    """Rotate BF16 activations with FP32 coefficients."""
++
++    def _match_cos_sin_cache_dtype(self, query: torch.Tensor) -> torch.Tensor:
++        # The CUDA rotary op supports different cache and activation dtypes.
++        return self.cos_sin_cache.to(device=query.device)
++
++    def forward_cuda(
++        self,
++        positions: torch.Tensor,
++        query: torch.Tensor,
++        key: torch.Tensor | None = None,
++    ) -> tuple[torch.Tensor, torch.Tensor | None]:
++        # The native IR fallback casts the coefficients to the input dtype.
++        ops.rotary_embedding(
++            positions,
++            query,
++            key,
++            self.head_size,
++            self._match_cos_sin_cache_dtype(query),
++            self.is_neox_style,
++        )
++        return query, key
++
++    def forward_native(
++        self,
++        positions: torch.Tensor,
++        query: torch.Tensor,
++        key: torch.Tensor | None = None,
++    ) -> tuple[torch.Tensor, torch.Tensor | None]:
++        rotated_q, rotated_k = super().forward_native(
++            positions, query.float(), key.float() if key is not None else None
++        )
++        if key is not None:
++            assert rotated_k is not None
++            rotated_k = rotated_k.to(key.dtype)
++        return rotated_q.to(query.dtype), rotated_k
++
++    forward_cpu = forward_native
++
++
++class CohereDSparkDecoderLayer(nn.Module):
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        *,
++        config: CohereDSparkConfig,
++        layer_idx: int,
++        cache_config: CacheConfig | None = None,
++        quant_config: QuantizationConfig | None = None,
++        prefix: str = "",
++    ) -> None:
++        super().__init__()
++        self.tp_size = get_tensor_model_parallel_world_size()
++        self.self_attn = DFlashQwen3Attention(
++            hidden_size=config.hidden_size,
++            num_heads=config.num_attention_heads,
++            num_kv_heads=config.num_key_value_heads,
++            head_dim=config.head_dim,
++            rope_parameters=config.rope_parameters,
++            max_position=config.max_position_embeddings,
++            sliding_window=config.sliding_window,
++            causal=False,
++            is_neox_style=False,
++            cache_config=cache_config,
++            quant_config=quant_config,
++            prefix=f"{prefix}.self_attn",
++        )
++        self.self_attn.q_norm = nn.Identity()
++        self.self_attn.k_norm = nn.Identity()
++        self.self_attn.o_proj.reduce_results = False
++        self.mlp = CohereMLP(config, quant_config=quant_config, prefix=f"{prefix}.mlp")
++        self.input_layernorm = RMSNorm((config.hidden_size,), eps=config.rms_norm_eps)
++        self.norm_layer_2 = RMSNorm((config.hidden_size,), eps=config.rms_norm_eps)
++
++    def forward(
++        self,
++        positions: torch.Tensor,
++        hidden_states: torch.Tensor,
++        residual: torch.Tensor | None,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        normalized, _ = self.input_layernorm(hidden_states)
++        attention_output = self.self_attn(positions, normalized)
++        if self.tp_size > 1:
++            attention_output = tensor_model_parallel_all_reduce(attention_output)
++        hidden_states = hidden_states + attention_output
++        normalized, _ = self.norm_layer_2(hidden_states)
++        mlp_output = self.mlp(normalized)
++        if self.tp_size > 1:
++            mlp_output = tensor_model_parallel_all_reduce(mlp_output)
++        return hidden_states + mlp_output, hidden_states
++
++
++class CohereDSparkMarkovHead(DSparkMarkovHead):
++    def __init__(self, config, prefix: str) -> None:
++        rank = config.markov_rank
++        super().__init__(config.vocab_size, config.draft_vocab_size, rank, prefix)
++        self.joint_proj = nn.Linear(config.hidden_size + 2 * rank, 3 * rank)
++
++    def step(
++        self,
++        hidden: torch.Tensor,
++        previous_embedding: torch.Tensor,
++        state: torch.Tensor | None,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        if state is None:
++            state = torch.zeros_like(previous_embedding)
++        joint = self.joint_proj(
++            torch.cat((state, previous_embedding, hidden.to(state.dtype)), dim=-1)
++        )
++        gate, candidate, output = joint.chunk(3, dim=-1)
++        gate = gate.sigmoid()
++        return output.tanh(), gate * state + (1 - gate) * candidate.tanh()
++
++
++class CohereDSparkBackbone(DFlashQwen3Model):
++    decoder_layer_cls = CohereDSparkDecoderLayer
++    hf_to_vllm_mapper = DFlashQwen3Model.hf_to_vllm_mapper | WeightsMapper(
++        orig_to_new_substr={".post_attention_layernorm.": ".norm_layer_2."}
++    )
++
++    def __init__(
++        self,
++        *,
++        vllm_config: VllmConfig,
++        start_layer_id: int = 0,
++        prefix: str = "",
++    ) -> None:
++        super().__init__(
++            vllm_config=vllm_config,
++            start_layer_id=start_layer_id,
++            prefix=prefix,
++        )
++        config = self.config
++        self.draft_rotary_emb = CohereDSparkRotaryEmbedding(
++            head_size=config.head_dim,
++            rotary_dim=config.head_dim,
++            max_position_embeddings=config.max_position_embeddings,
++            base=config.rope_parameters["rope_theta"],
++            is_neox_style=False,
++            dtype=torch.float32,
++        )
++        for layer in self.layers:
++            layer.self_attn.rotary_emb = self.draft_rotary_emb
++        self.norm = RMSNorm((config.hidden_size,), eps=config.rms_norm_eps)
++
++        self.markov_head = CohereDSparkMarkovHead(
++            config, prefix=maybe_prefix(prefix, "markov_head")
++        )
++        self.confidence_head: DSparkConfidenceHead | None = None
++        if getattr(config, "enable_confidence_head", False):
++            with_markov = getattr(config, "confidence_head_with_markov", False)
++            self.confidence_head = DSparkConfidenceHead(
++                config.hidden_size + (config.markov_rank if with_markov else 0),
++                prefix=maybe_prefix(prefix, "confidence_head"),
++                bias=True,
++                with_markov=with_markov,
++            )
++
++    def _build_fused_kv_buffers(self) -> None:
++        # Cohere has bias-free BF16 projections and no per-head Q/K norms.
++        layers = [layer.self_attn for layer in self.layers]
++        attn = layers[0]
++        refill_derived(
++            self,
++            "_fused_kv_weight",
++            torch.cat([layer.qkv_proj.weight.data[layer.q_size :] for layer in layers]),
++        )
++        self._hidden_norm_weight = self.hidden_norm.weight.data
++        self._rms_norm_eps = self.config.rms_norm_eps
++        self._num_attn_layers = len(layers)
++        self._head_dim = attn.head_dim
++        self._num_kv_heads = attn.num_kv_heads
++        self._attn_layers = [layer.attn for layer in layers]
++
++    def _normalize_context_k(self, all_k: torch.Tensor) -> torch.Tensor:
++        return all_k
++
++    def _apply_context_rope(
++        self, all_k: torch.Tensor, context_positions: torch.Tensor
++    ) -> None:
++        flat_keys = all_k.flatten(0, 1)
++        positions = context_positions.repeat(all_k.shape[0])
++        if all_k.is_cuda:
++            self.draft_rotary_emb.forward_cuda(positions, flat_keys)
++        else:
++            rotated, _ = self.draft_rotary_emb.forward_native(positions, flat_keys)
++            flat_keys.copy_(rotated)
++
++
++class CohereDSparkModel(DFlashQwen3ForCausalLM):
++    """Standalone Cohere DSpark draft with a compact, draft-owned head."""
++
++    speculator_config_class = CohereDSparkSpeculatorConfig
++    model_cls = CohereDSparkBackbone
++    has_own_embed_tokens = False
++    has_own_lm_head = True
++    has_recurrent_markov_head = True
++
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        super().__init__(vllm_config=vllm_config, prefix=prefix)
++        # Keep draft logits in FP32 independently of the target head dtype.
++        self.logits_processor.head_dtype = _DRAFT_LOGITS_DTYPE
++        spec = vllm_config.speculative_config
++        assert spec is not None
++        confidence_head = self.model.confidence_head
++        self.confidence_uses_token_embedding = (
++            spec.enable_adaptive_verification
++            and confidence_head is not None
++            and confidence_head.with_markov
++        )
++
++    def compute_draft_logits(self, hidden: torch.Tensor) -> torch.Tensor:
++        return self.logits_processor(self.lm_head, hidden)
++
++    def map_draft_to_target(self, ids: torch.Tensor) -> torch.Tensor:
++        return ids + self.draft_id_to_target_id[ids]
++
++    def markov_step(
++        self, prev: torch.Tensor, hidden: torch.Tensor, state: torch.Tensor | None
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        head = self.model.markov_head
++        embedding = head.embed(prev)
++        features, state = head.step(hidden, embedding, state)
++        if self.confidence_uses_token_embedding:
++            # Confidence was trained on the token embedding, not the RNN output.
++            features = torch.cat((features, embedding), dim=-1)
++        return features, state
++
++    def markov_bias(self, features: torch.Tensor) -> torch.Tensor:
++        if self.confidence_uses_token_embedding:
++            features = features[..., : self.config.markov_rank]
++        return self.model.markov_head.bias(features, self.logits_processor)
++
++    def compute_confidence(
++        self, hidden: torch.Tensor, features: torch.Tensor
++    ) -> torch.Tensor:
++        confidence_head = self.model.confidence_head
++        assert confidence_head is not None
++        if self.confidence_uses_token_embedding:
++            features = features[..., self.config.markov_rank :]
++        return confidence_head(hidden, features).sigmoid()
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        tensors = dict(weights)
++        required = {
++            "lm_head.weight",
++            "d2t",
++            "markov_head.joint_proj.weight",
++            "markov_head.joint_proj.bias",
++            "markov_head.markov_w1.weight",
++            "markov_head.markov_w2.weight",
++        }
++        if self.model.confidence_head is not None:
++            required.update(
++                ("confidence_head.proj.weight", "confidence_head.proj.bias")
++            )
++        if missing := required - tensors.keys():
++            raise ValueError(f"Cohere DSpark checkpoint is missing: {sorted(missing)}")
++        if "embed_tokens.weight" in tensors:
++            raise ValueError("Cohere DSpark uses the target's input embedding.")
++
++        offsets = tensors.pop("d2t")
++        size = self.config.draft_vocab_size
++        if offsets.dtype != torch.int64 or offsets.shape != (size,):
++            raise ValueError("Cohere DSpark requires one int64 d2t per head row.")
++        mapped = offsets + torch.arange(size, device=offsets.device)
++        if (
++            torch.any((mapped < 0) | (mapped >= self.config.vocab_size))
++            or mapped.unique().numel() != size
++        ):
++            raise ValueError("Cohere DSpark d2t must map to unique target IDs.")
++
++        def remap():
++            yield "draft_id_to_target_id", offsets
++            for name, weight in tensors.items():
++                yield name if name == "lm_head.weight" else f"model.{name}", weight
++
++        loaded = AutoWeightsLoader(self).load_weights(remap())
++        return loaded | {"model.embed_tokens.weight", "model.mask_embedding"}
++
++
++class CohereDSparkSpeculator(DSparkSpeculator):
++    def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
++        # Match the FP32 draft head and Markov correction.
++        return _DRAFT_LOGITS_DTYPE, 0.0
+diff --git a/vllm/model_executor/models/registry.py b/vllm/model_executor/models/registry.py
+index 071fc3df..9af5bb8b 100644
+--- a/vllm/model_executor/models/registry.py
++++ b/vllm/model_executor/models/registry.py
+@@ -730,6 +730,7 @@ _SPECULATIVE_DECODING_MODELS = {
+         "MiniMaxM3DSparkForCausalLM",
+     ),
+     "Qwen3DSparkModel": ("qwen3_dspark", "Qwen3DSparkForCausalLM"),
++    "CohereDSparkModel": ("cohere_dspark", "CohereDSparkModel"),
+     "Qwen3OmniDSparkModel": ("qwen3_dspark", "Qwen3DSparkForCausalLM"),
+     # Serving under method="dflash" means EAGLEConfig rewrites the draft
+     # architecture to DFlash{arch}, so that is the name the registry is asked
+diff --git a/vllm/transformers_utils/config.py b/vllm/transformers_utils/config.py
+index 469b63c2..f1ab492b 100644
+--- a/vllm/transformers_utils/config.py
++++ b/vllm/transformers_utils/config.py
+@@ -186,6 +186,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
+     beam="BeamConfig",
+     chatglm="ChatGLMConfig",
+     cohere_asr_v2="CohereAsrV2Config",
++    cohere_dspark="CohereDSparkConfig",
+     ultravbert="ColUltraVBertConfig",
+     colqwen3="ColQwen3Config",
+     ops_colqwen3="OpsColQwen3Config",
+diff --git a/vllm/transformers_utils/configs/__init__.py b/vllm/transformers_utils/configs/__init__.py
+index c0d5dded..1c19fa65 100644
+--- a/vllm/transformers_utils/configs/__init__.py
++++ b/vllm/transformers_utils/configs/__init__.py
+@@ -23,6 +23,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
+     "BeamConfig": "vllm.transformers_utils.configs.beam",
+     "ChatGLMConfig": "vllm.transformers_utils.configs.chatglm",
+     "CohereAsrV2Config": "vllm.transformers_utils.configs.cohere_asr_v2",
++    "CohereDSparkConfig": "vllm.transformers_utils.configs.cohere_dspark",
+     "ColUltraVBertConfig": "vllm.transformers_utils.configs.colultravbert",
+     "ColQwen3Config": "vllm.transformers_utils.configs.colqwen3",
+     "OpsColQwen3Config": "vllm.transformers_utils.configs.colqwen3",
+@@ -107,6 +108,7 @@ __all__ = [
+     "BeamConfig",
+     "ChatGLMConfig",
+     "CohereAsrV2Config",
++    "CohereDSparkConfig",
+     "ColUltraVBertConfig",
+     "ColQwen3Config",
+     "OpsColQwen3Config",
+diff --git a/vllm/transformers_utils/configs/cohere_dspark.py b/vllm/transformers_utils/configs/cohere_dspark.py
+new file mode 100644
+index 00000000..2e81b317
+--- /dev/null
++++ b/vllm/transformers_utils/configs/cohere_dspark.py
+@@ -0,0 +1,90 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++from transformers import PreTrainedConfig
++
++
++class CohereDSparkConfig(PreTrainedConfig):
++    model_type = "cohere_dspark"
++    has_no_defaults_at_init = True
++
++    def __init__(
++        self,
++        *,
++        vocab_size: int,
++        draft_vocab_size: int,
++        num_hidden_layers: int,
++        layer_types: list[str],
++        sliding_window: int,
++        target_layer_ids: list[int],
++        mask_token_id: int,
++        block_size: int,
++        markov_head_type: str,
++        markov_rank: int,
++        rope_theta: float,
++        rope_style: str,
++        rotary_pct: float = 1.0,
++        partial_rotary_factor: float = 1.0,
++        rope_parameters: dict | None = None,
++        **kwargs,
++    ) -> None:
++        if layer_types != ["sliding_attention"] * num_hidden_layers or (
++            num_hidden_layers <= 0 or sliding_window <= 0
++        ):
++            raise ValueError("Cohere DSpark requires sliding attention in every layer.")
++        if not target_layer_ids or target_layer_ids != sorted(set(target_layer_ids)):
++            raise ValueError("Cohere DSpark requires ascending, unique target taps.")
++        if target_layer_ids[0] < 0 or not 0 <= mask_token_id < vocab_size:
++            raise ValueError("Invalid Cohere DSpark target tap or mask token ID.")
++        if block_size < 2 or not 0 < draft_vocab_size < vocab_size:
++            raise ValueError("Cohere DSpark requires a block and a compact head.")
++        if markov_head_type != "rnn" or markov_rank <= 0:
++            raise ValueError("Cohere DSpark requires a recurrent Markov head.")
++        if kwargs.get("dspark_draft_topk") is not None:
++            raise ValueError("Cohere DSpark does not support dspark_draft_topk.")
++
++        expected = {
++            "hidden_act": "silu",
++            "use_gated_activation": True,
++            "transformer_block_type": "vanilla",
++            "norm_type": "rms_norm",
++            "attention_bias": False,
++            "use_qk_norm": False,
++            "use_aux_hidden_state": True,
++            "sample_from_anchor": True,
++            "is_causal": False,
++            "tie_word_embeddings": False,
++            "logit_scale": 1.0,
++        }
++        for name, value in expected.items():
++            if kwargs.pop(name, value) != value:
++                raise ValueError(f"Cohere DSpark requires {name}={value!r}.")
++
++        rope = dict(rope_parameters or {})
++        rope.setdefault("rope_theta", rope_theta)
++        rope.setdefault("rope_type", "default")
++        if (
++            rope_style != "interleave"
++            or rotary_pct != 1.0
++            or partial_rotary_factor != 1.0
++            or rope.pop("partial_rotary_factor", 1.0) != 1.0
++            or rope != {"rope_type": "default", "rope_theta": rope_theta}
++        ):
++            raise ValueError("Cohere DSpark requires default, interleaved RoPE.")
++
++        super().__init__(**expected, **kwargs)
++        self.vocab_size = vocab_size
++        self.draft_vocab_size = draft_vocab_size
++        self.num_hidden_layers = num_hidden_layers
++        self.layer_types = layer_types
++        self.sliding_window = sliding_window
++        self.target_layer_ids = target_layer_ids
++        self.mask_token_id = mask_token_id
++        self.block_size = block_size
++        self.markov_head_type = markov_head_type
++        self.markov_rank = markov_rank
++        self.rope_style = rope_style
++        self.rope_theta = rope_theta
++        self.rope_parameters = rope
++        self.partial_rotary_factor = 1.0
++        self.is_neox_style = False
+diff --git a/vllm/v1/worker/gpu/spec_decode/dspark/cohere_config.py b/vllm/v1/worker/gpu/spec_decode/dspark/cohere_config.py
+new file mode 100644
+index 00000000..d47ed6dd
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/dspark/cohere_config.py
+@@ -0,0 +1,41 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from typing import TYPE_CHECKING
++
++from vllm.transformers_utils.configs.cohere_dspark import CohereDSparkConfig
++from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
++
++if TYPE_CHECKING:
++    from vllm.config import SpeculativeConfig
++
++
++class CohereDSparkSpeculatorConfig(DSparkSpeculatorConfig):
++    speculator_class = "vllm.model_executor.models.cohere_dspark.CohereDSparkSpeculator"
++
++    @classmethod
++    def apply_options(cls, spec: "SpeculativeConfig") -> None:
++        super().apply_options(spec)
++        target = spec.target_model_config
++        assert target is not None
++        draft_config = spec.draft_model_config
++        draft = draft_config.hf_config
++        if not isinstance(draft, CohereDSparkConfig):
++            raise ValueError("Cohere DSpark requires model_type='cohere_dspark'.")
++        if (
++            "Cohere2MoeForCausalLM" not in target.architectures
++            or draft.vocab_size != target.get_vocab_size()
++            or draft.target_hidden_size != target.get_hidden_size()
++            or draft.hidden_size != target.get_hidden_size()
++            or draft.target_layer_ids[-1] >= target.get_total_num_hidden_layers()
++        ):
++            raise ValueError("Incompatible Cohere DSpark target model.")
++        if draft_config.quantization is not None:
++            raise ValueError("Cohere DSpark requires an unquantized draft.")
++        if (
++            spec.target_parallel_config.pipeline_parallel_size != 1
++            or spec.draft_tensor_parallel_size
++            != spec.target_parallel_config.tensor_parallel_size
++        ):
++            raise ValueError("Cohere DSpark requires PP1 and matching TP.")
++        if not 1 <= spec.num_speculative_tokens <= draft.block_size:
++            raise ValueError("Cohere DSpark width must be within the draft block_size.")

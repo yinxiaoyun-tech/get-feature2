@@ -1,0 +1,3213 @@
+diff --git a/.buildkite/hardware_tests/cpu.yaml b/.buildkite/hardware_tests/cpu.yaml
+index cbebdf42..5956ba60 100644
+--- a/.buildkite/hardware_tests/cpu.yaml
++++ b/.buildkite/hardware_tests/cpu.yaml
+@@ -40,6 +40,10 @@ steps:
+   - tests/kernels/mamba/test_cpu_short_conv.py
+   - tests/kernels/mamba/test_causal_conv1d.py
+   - tests/kernels/mamba/test_mamba_ssm.py
++  - tests/kernels/mamba/test_mamba2_checkpoint_state.py
++  - tests/kernels/mamba/cpu/test_cpu_mamba2_ops.py
++  - vllm/model_executor/layers/mamba/ops/cpu/
++  - vllm/model_executor/layers/mamba/checkpoint.py
+   - vllm/v1/sample/ops/topk_topp_triton.py
+   - vllm/v1/sample/ops/topk_topp_sampler.py
+   - tests/v1/sample/test_topk_topp_sampler.py
+@@ -71,6 +75,8 @@ steps:
+       tests/kernels/mamba/test_causal_conv1d.py \
+       tests/kernels/mamba/test_mamba_ssm.py \
+       tests/v1/worker/test_cpu_sampling_warmup.py \
++      tests/kernels/mamba/test_mamba2_checkpoint_state.py \
++      tests/kernels/mamba/cpu/test_cpu_mamba2_ops.py \
+       tests/v1/sample/test_topk_topp_sampler.py::TestTritonTopkTopp"
+   parallelism: 2
+ 
+diff --git a/benchmarks/kernels/cpu/benchmark_cpu_mamba2.py b/benchmarks/kernels/cpu/benchmark_cpu_mamba2.py
+new file mode 100644
+index 00000000..81c6423a
+--- /dev/null
++++ b/benchmarks/kernels/cpu/benchmark_cpu_mamba2.py
+@@ -0,0 +1,234 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Benchmark the Mamba2 CPU ops on the call paths MambaMixer2 uses.
++
++Inputs mirror the mixer: x/B/C/dt are strided views of one in_proj output,
++the conv state uses the SD layout, and the SSM state is indexed by slot.
++"""
++
++import time
++
++import numpy as np
++import torch
++
++from vllm.config.mamba import MambaConfig
++from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
++    causal_conv1d_fn,
++    causal_conv1d_update,
++)
++from vllm.model_executor.layers.mamba.ops.ssd_combined import (
++    mamba_chunk_scan_combined_varlen,
++)
++from vllm.model_executor.layers.mamba.ops.ssu_dispatch import CPUSSUBackend
++from vllm.utils.argparse_utils import FlexibleArgumentParser
++from vllm.utils.torch_utils import set_random_seed
++from vllm.v1.attention.backends.mamba2_attn import compute_varlen_chunk_metadata
++
++
++class Mamba2Shapes:
++    def __init__(self, args):
++        self.nheads = args.num_heads
++        self.headdim = args.head_dim
++        self.ngroups = args.n_groups
++        self.dstate = args.state_size
++        self.width = args.conv_kernel
++        self.chunk_size = args.chunk_size
++        self.intermediate = self.nheads * self.headdim
++        self.conv_dim = self.intermediate + 2 * self.ngroups * self.dstate
++        # in_proj output: [gate | x B C | dt]
++        self.proj_dim = self.intermediate + self.conv_dim + self.nheads
++
++
++def make_layer(s: Mamba2Shapes, num_slots: int, ssm_dtype: torch.dtype):
++    dtype = torch.bfloat16
++    layer = {
++        "conv_weight": torch.randn(s.conv_dim, s.width, dtype=dtype) * 0.5,
++        "conv_bias": torch.randn(s.conv_dim, dtype=dtype) * 0.1,
++        "A": -torch.rand(s.nheads, dtype=torch.float32) * 4 - 0.5,
++        "D": torch.randn(s.nheads, dtype=dtype),
++        "dt_bias": torch.randn(s.nheads, dtype=dtype) * 0.5,
++        # SD layout: memory (slots, width-1, dim), viewed as (slots, dim, width-1)
++        "conv_state": torch.randn(
++            num_slots, s.width - 1, s.conv_dim, dtype=dtype
++        ).transpose(-1, -2),
++        "ssm_state": torch.randn(
++            num_slots, s.nheads, s.headdim, s.dstate, dtype=ssm_dtype
++        )
++        * 0.1,
++    }
++    return layer
++
++
++def split_proj(s: Mamba2Shapes, proj: torch.Tensor):
++    xbc = proj[:, s.intermediate : s.intermediate + s.conv_dim]
++    dt = proj[:, s.intermediate + s.conv_dim :]
++    return xbc, dt
++
++
++def time_fn(fn, warmup: int, iters: int, trials: int) -> float:
++    """Geomean over trials of per-trial median latency, in ms."""
++    medians = []
++    for _ in range(trials):
++        for _ in range(warmup):
++            fn()
++        times = []
++        for _ in range(iters):
++            start = time.perf_counter_ns()
++            fn()
++            times.append((time.perf_counter_ns() - start) / 1e6)
++        medians.append(np.median(times))
++    return float(np.exp(np.mean(np.log(medians))))
++
++
++def bench_prefill(s, args, seq_len: int, num_seqs: int, ssm_dtype):
++    total = seq_len * num_seqs
++    layer = make_layer(s, num_seqs + 1, ssm_dtype)
++    proj = torch.randn(total, s.proj_dim, dtype=torch.bfloat16)
++    xbc, dt = split_proj(s, proj)
++    query_start_loc = torch.arange(0, total + 1, seq_len, dtype=torch.int32)
++    cache_indices = torch.arange(1, num_seqs + 1, dtype=torch.int32)
++    has_initial_state = torch.zeros(num_seqs, dtype=torch.bool)
++
++    def conv():
++        return causal_conv1d_fn(
++            xbc.transpose(0, 1),
++            layer["conv_weight"],
++            layer["conv_bias"],
++            activation="silu",
++            conv_states=layer["conv_state"],
++            has_initial_state=has_initial_state,
++            cache_indices=cache_indices,
++            metadata=None,
++            query_start_loc=query_start_loc,
++        )
++
++    conv_out = conv().transpose(0, 1)
++    x = conv_out[:, : s.intermediate]
++    B = conv_out[:, s.intermediate : s.intermediate + s.ngroups * s.dstate]
++    C = conv_out[:, s.intermediate + s.ngroups * s.dstate :]
++
++    cu_chunk, last_chunk, seq_idx = compute_varlen_chunk_metadata(
++        query_start_loc, s.chunk_size
++    )
++    out = torch.empty(total, s.nheads, s.headdim, dtype=torch.bfloat16)
++
++    def scan():
++        mamba_chunk_scan_combined_varlen(
++            x.view(total, s.nheads, s.headdim),
++            dt,
++            layer["A"],
++            B.view(total, s.ngroups, s.dstate),
++            C.view(total, s.ngroups, s.dstate),
++            s.chunk_size,
++            D=layer["D"],
++            z=None,
++            dt_bias=layer["dt_bias"],
++            seq_idx=seq_idx,
++            cu_seqlens=query_start_loc,
++            cu_chunk_seqlens=cu_chunk,
++            last_chunk_indices=last_chunk,
++            initial_states=None,
++            return_intermediate_states=False,
++            dt_softplus=True,
++            dt_limit=(0.0, float("inf")),
++            out=out,
++            state_dtype=layer["ssm_state"].dtype,
++            final_states_out=layer["ssm_state"],
++            final_state_indices=cache_indices,
++        )
++
++    w, it, tr = args.warmup, args.iters, args.trials
++    return time_fn(conv, w, it, tr), time_fn(scan, w, it, tr)
++
++
++def bench_decode(s, args, batch: int, ssm_dtype):
++    layer = make_layer(s, batch + 1, ssm_dtype)
++    proj = torch.randn(batch, s.proj_dim, dtype=torch.bfloat16)
++    xbc, dt = split_proj(s, proj)
++    state_indices = torch.arange(1, batch + 1, dtype=torch.int32)
++
++    def conv():
++        return causal_conv1d_update(
++            xbc,
++            layer["conv_state"],
++            layer["conv_weight"],
++            layer["conv_bias"],
++            "silu",
++            conv_state_indices=state_indices,
++        )
++
++    conv_out = conv()
++    x = conv_out[:, : s.intermediate].view(batch, s.nheads, s.headdim)
++    B = conv_out[:, s.intermediate : s.intermediate + s.ngroups * s.dstate]
++    C = conv_out[:, s.intermediate + s.ngroups * s.dstate :]
++    A_d = layer["A"][:, None, None].expand(-1, s.headdim, s.dstate)
++    dt_d = dt[:, :, None].expand(-1, -1, s.headdim)
++    dt_bias = layer["dt_bias"][:, None].expand(-1, s.headdim)
++    D_d = layer["D"][:, None].expand(-1, s.headdim)
++    out = torch.empty(batch, s.nheads, s.headdim, dtype=torch.bfloat16)
++    ssu_backend = CPUSSUBackend(MambaConfig())
++
++    def ssu():
++        ssu_backend(
++            layer["ssm_state"],
++            x,
++            dt_d,
++            A_d,
++            B.view(batch, s.ngroups, s.dstate),
++            C.view(batch, s.ngroups, s.dstate),
++            D_d,
++            dt_bias,
++            dt_softplus=True,
++            state_batch_indices=state_indices,
++            out=out,
++        )
++
++    w, it, tr = args.warmup, args.iters, args.trials
++    return time_fn(conv, w, it, tr), time_fn(ssu, w, it, tr)
++
++
++@torch.inference_mode()
++def main(args):
++    set_random_seed(args.seed)
++    s = Mamba2Shapes(args)
++    ssm_dtype = getattr(torch, args.ssm_dtype)
++    print(
++        f"threads={torch.get_num_threads()} heads={s.nheads}x{s.headdim} "
++        f"groups={s.ngroups} state={s.dstate} conv_dim={s.conv_dim} "
++        f"ssm_state={args.ssm_dtype}"
++    )
++    print(f"{'case':<24}{'conv (ms)':>12}{'ssm (ms)':>12}")
++    for num_seqs in args.prefill_num_seqs:
++        for seq_len in args.prefill_seq_lens:
++            conv_ms, scan_ms = bench_prefill(s, args, seq_len, num_seqs, ssm_dtype)
++            case = f"prefill {num_seqs}x{seq_len}"
++            print(f"{case:<24}{conv_ms:>12.3f}{scan_ms:>12.3f}")
++    for batch in args.decode_batch_sizes:
++        conv_ms, ssu_ms = bench_decode(s, args, batch, ssm_dtype)
++        case = f"decode bs={batch}"
++        print(f"{case:<24}{conv_ms:>12.3f}{ssu_ms:>12.3f}")
++
++
++if __name__ == "__main__":
++    parser = FlexibleArgumentParser(description="Benchmark Mamba2 CPU ops.")
++    parser.add_argument("--num-heads", type=int, default=64)
++    parser.add_argument("--head-dim", type=int, default=64)
++    parser.add_argument("--n-groups", type=int, default=8)
++    parser.add_argument("--state-size", type=int, default=128)
++    parser.add_argument("--conv-kernel", type=int, default=4)
++    parser.add_argument("--chunk-size", type=int, default=128)
++    parser.add_argument(
++        "--ssm-dtype", choices=["float32", "bfloat16"], default="float32"
++    )
++    parser.add_argument(
++        "--prefill-seq-lens", type=int, nargs="+", default=[512, 2048, 8192]
++    )
++    parser.add_argument("--prefill-num-seqs", type=int, nargs="+", default=[1, 8])
++    parser.add_argument(
++        "--decode-batch-sizes", type=int, nargs="+", default=[1, 16, 64]
++    )
++    parser.add_argument("--warmup", type=int, default=2)
++    parser.add_argument("--iters", type=int, default=10)
++    parser.add_argument("--trials", type=int, default=3)
++    parser.add_argument("--seed", type=int, default=0)
++    main(parser.parse_args())
+diff --git a/cmake/cpu_extension.cmake b/cmake/cpu_extension.cmake
+index 73f077d5..139af713 100644
+--- a/cmake/cpu_extension.cmake
++++ b/cmake/cpu_extension.cmake
+@@ -578,6 +578,7 @@ endif()
+ if (ENABLE_X86_ISA)
+     set(VLLM_EXT_SRC_SGL
+         "csrc/cpu/sgl-kernels/conv.cpp"
++        "csrc/cpu/sgl-kernels/mamba_ssd.cpp"
+         "csrc/cpu/sgl-kernels/gemm.cpp"
+         "csrc/cpu/sgl-kernels/gemm_int8.cpp"
+         "csrc/cpu/sgl-kernels/gemm_fp8.cpp"
+diff --git a/csrc/cpu/cpu_fused_moe.cpp b/csrc/cpu/cpu_fused_moe.cpp
+index 416f2035..3287ea02 100644
+--- a/csrc/cpu/cpu_fused_moe.cpp
++++ b/csrc/cpu/cpu_fused_moe.cpp
+@@ -88,13 +88,20 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
+   using scalar_vec_t = typename cpu_utils::VecTypeTrait<scalar_t>::vec_t;
+   constexpr int32_t gemm_n_tile_size = gemm_t::NSize;
+   constexpr int32_t gemm_m_tile_size = gemm_t::MaxMSize;
+-  constexpr int32_t min_w13_n_tile_size = 2 * gemm_n_tile_size;
+   constexpr bool pack_a = gemm_t::PackA;
+   static_assert(gemm_n_tile_size % 16 == 0);
+ 
++  // Gated acts read [gate | up] halves of each w13 tile; non-gated acts read
++  // the whole tile.
++  const bool is_gated = cpu_fused_moe_utils::is_gated_act(act_type);
++  const int32_t min_w13_n_tile_size =
++      is_gated ? 2 * gemm_n_tile_size : gemm_n_tile_size;
++  const int32_t act_output_size =
++      is_gated ? output_size_13 / 2 : output_size_13;
++
+   TORCH_CHECK_EQ(output_size_13 % min_w13_n_tile_size, 0);
+   TORCH_CHECK_EQ(output_size_2 % gemm_n_tile_size, 0);
+-  TORCH_CHECK_EQ(output_size_13 / 2, input_size_2);
++  TORCH_CHECK_EQ(act_output_size, input_size_2);
+ 
+   const int32_t thread_num = cpu_utils::get_max_threads();
+ 
+@@ -109,8 +116,8 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
+         (gemm_m_tile_size * sizeof(float) + input_size_13 * sizeof(scalar_t));
+     const int32_t n_size_thread_limit =
+         output_size_13 / std::max(1, thread_num / topk_num);
+-    const int32_t n_size = cpu_utils::round_down<min_w13_n_tile_size>(
+-        std::min(n_size_cache_limit, n_size_thread_limit));
++    const int32_t n_size = std::min(n_size_cache_limit, n_size_thread_limit) /
++                           min_w13_n_tile_size * min_w13_n_tile_size;
+     return std::max(n_size, min_w13_n_tile_size);
+   }();
+ 
+@@ -168,7 +175,7 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
+ 
+   const int64_t w13_gemm_output_buffer_size =
+       cpu_utils::round_up<64>(static_cast<int64_t>(token_num) * topk_num *
+-                              (output_size_13 / 2) * sizeof(scalar_t));
++                              act_output_size * sizeof(scalar_t));
+   const int64_t w13_gemm_output_buffer_offset = common_buffer_offset;
+   common_buffer_offset += w13_gemm_output_buffer_size;
+ 
+@@ -295,25 +302,29 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
+             cu_token_num_per_group_buffer[curr_expert_id];
+         scalar_t* __restrict__ curr_w13_gemm_output_buffer =
+             w13_gemm_output_buffer +
+-            cu_token_num_per_group_buffer[curr_expert_id] *
+-                (output_size_13 / 2) +
+-            curr_output_group_id * w13_n_tile_size / 2;
++            cu_token_num_per_group_buffer[curr_expert_id] * act_output_size +
++            curr_output_group_id * w13_n_tile_size / (is_gated ? 2 : 1);
+ 
+         w_t* __restrict__ w13_weight_ptr_0 = nullptr;
+         w_t* __restrict__ w13_weight_ptr_1 = nullptr;
+         w_t* __restrict__ w13_bias_ptr_0 = nullptr;
+         w_t* __restrict__ w13_bias_ptr_1 = nullptr;
+-        if (act_type == FusedMOEAct::SwigluOAIAndMul) {
+-          // For SwigluOAIAndMul, up and down weights are interleaved
++        if (act_type == FusedMOEAct::SwigluOAIAndMul || !is_gated) {
++          // A tile covers contiguous w13 rows: interleaved gate/up for
++          // SwigluOAIAndMul, plain up rows for non-gated acts
+           w13_weight_ptr_0 =
+               w13 + curr_expert_id * input_size_13 * output_size_13 +
+               curr_output_group_id * w13_n_tile_size * input_size_13;
+-          w13_weight_ptr_1 =
+-              w13_weight_ptr_0 + actual_n_tile_size / 2 * input_size_13;
+           if (w13_bias != nullptr) {
+             w13_bias_ptr_0 = w13_bias + curr_expert_id * output_size_13 +
+                              curr_output_group_id * w13_n_tile_size;
+-            w13_bias_ptr_1 = w13_bias_ptr_0 + actual_n_tile_size / 2;
++          }
++          if (is_gated) {
++            w13_weight_ptr_1 =
++                w13_weight_ptr_0 + actual_n_tile_size / 2 * input_size_13;
++            if (w13_bias != nullptr) {
++              w13_bias_ptr_1 = w13_bias_ptr_0 + actual_n_tile_size / 2;
++            }
+           }
+         } else {
+           w13_weight_ptr_0 =
+@@ -399,34 +410,36 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
+                 w13_bias_ptr_0_iter += gemm_n_tile_size;
+               }
+ 
+-              gemm.gemm(curr_w13_gemm_input_buffer, w13_weight_ptr_1_iter,
+-                        w13_output_buffer_1_iter, actual_token_num,
+-                        input_size_13, input_size_13, w13_n_group_stride,
+-                        actual_n_tile_size, false);
+-
+-              if (w13_bias != nullptr) {
+-                cpu_micro_gemm::add_bias_epilogue<gemm_n_tile_size>(
+-                    w13_output_buffer_1_iter, w13_output_buffer_1_iter,
+-                    w13_bias_ptr_1_iter, actual_token_num, actual_n_tile_size,
+-                    actual_n_tile_size);
+-                w13_bias_ptr_1_iter += gemm_n_tile_size;
++              if (is_gated) {
++                gemm.gemm(curr_w13_gemm_input_buffer, w13_weight_ptr_1_iter,
++                          w13_output_buffer_1_iter, actual_token_num,
++                          input_size_13, input_size_13, w13_n_group_stride,
++                          actual_n_tile_size, false);
++
++                if (w13_bias != nullptr) {
++                  cpu_micro_gemm::add_bias_epilogue<gemm_n_tile_size>(
++                      w13_output_buffer_1_iter, w13_output_buffer_1_iter,
++                      w13_bias_ptr_1_iter, actual_token_num, actual_n_tile_size,
++                      actual_n_tile_size);
++                  w13_bias_ptr_1_iter += gemm_n_tile_size;
++                }
++
++                w13_weight_ptr_1_iter += w13_n_tile_stride;
++                w13_output_buffer_1_iter += gemm_n_tile_size;
+               }
+ 
+               // update
+               w13_weight_ptr_0_iter += w13_n_tile_stride;
+-              w13_weight_ptr_1_iter += w13_n_tile_stride;
+               w13_output_buffer_0_iter += gemm_n_tile_size;
+-              w13_output_buffer_1_iter += gemm_n_tile_size;
+             }
+ 
+             apply_gated_act(act_type, w13_output_buffer,
+                             curr_w13_gemm_output_buffer, actual_token_num,
+                             actual_n_tile_size, actual_n_tile_size,
+-                            output_size_13 / 2);
++                            act_output_size);
+ 
+             // update
+-            curr_w13_gemm_output_buffer +=
+-                gemm_m_tile_size * (output_size_13 / 2);
++            curr_w13_gemm_output_buffer += gemm_m_tile_size * act_output_size;
+           }
+         }
+       }
+diff --git a/csrc/cpu/cpu_fused_moe_activations.hpp b/csrc/cpu/cpu_fused_moe_activations.hpp
+index a5570cee..97a62815 100644
+--- a/csrc/cpu/cpu_fused_moe_activations.hpp
++++ b/csrc/cpu/cpu_fused_moe_activations.hpp
+@@ -24,8 +24,13 @@ enum class FusedMOEAct {
+   SwigluOAIAndMul,
+   GeluAndMul,
+   GeluTanhAndMul,
++  Relu2NoMul,
+ };
+ 
++inline bool is_gated_act(const FusedMOEAct act) {
++  return act != FusedMOEAct::Relu2NoMul;
++}
++
+ inline FusedMOEAct get_act_type(const std::string& act) {
+   if (act == "silu") {
+     return FusedMOEAct::SiluAndMul;
+@@ -35,6 +40,8 @@ inline FusedMOEAct get_act_type(const std::string& act) {
+     return FusedMOEAct::GeluAndMul;
+   } else if (act == "gelu_tanh") {
+     return FusedMOEAct::GeluTanhAndMul;
++  } else if (act == "relu2_no_mul") {
++    return FusedMOEAct::Relu2NoMul;
+   } else {
+     TORCH_CHECK(false, "Invalid act type: " + act);
+   }
+@@ -184,6 +191,25 @@ void gelu_tanh_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
+   }
+ }
+ 
++template <typename scalar_t>
++void relu2_no_mul(float* __restrict__ input, scalar_t* __restrict__ output,
++                  const int32_t m_size, const int32_t n_size,
++                  const int32_t input_stride, const int32_t output_stride) {
++  using scalar_vec_t = typename cpu_utils::VecTypeTrait<scalar_t>::vec_t;
++  vec_op::FP32Vec16 zero_vec(0.0);
++
++  for (int32_t m = 0; m < m_size; ++m) {
++    for (int32_t n = 0; n < n_size; n += 16) {
++      vec_op::FP32Vec16 input_vec(input + n);
++      auto relu_vec = input_vec.max(zero_vec);
++      scalar_vec_t output_vec = scalar_vec_t(relu_vec * relu_vec);
++      output_vec.save(output + n);
++    }
++    input += input_stride;
++    output += output_stride;
++  }
++}
++
+ template <typename scalar_t>
+ FORCE_INLINE void apply_gated_act(const FusedMOEAct act,
+                                   float* __restrict__ input,
+@@ -204,6 +230,9 @@ FORCE_INLINE void apply_gated_act(const FusedMOEAct act,
+     case FusedMOEAct::GeluTanhAndMul:
+       gelu_tanh_and_mul(input, output, m, n, input_stride, output_stride);
+       return;
++    case FusedMOEAct::Relu2NoMul:
++      relu2_no_mul(input, output, m, n, input_stride, output_stride);
++      return;
+     default:
+       TORCH_CHECK(false, "Unsupported act type.");
+   }
+diff --git a/csrc/cpu/cpu_fused_moe_int8.cpp b/csrc/cpu/cpu_fused_moe_int8.cpp
+index ebf98325..30d6b5da 100644
+--- a/csrc/cpu/cpu_fused_moe_int8.cpp
++++ b/csrc/cpu/cpu_fused_moe_int8.cpp
+@@ -653,6 +653,8 @@ void cpu_fused_moe_int8(torch::Tensor& output, const torch::Tensor& input,
+   const int32_t output_size_2 = w2.size(1);
+   const int32_t topk_num = topk_id.size(1);
+   const FusedMOEAct act_type = cpu_fused_moe_utils::get_act_type(act);
++  TORCH_CHECK(cpu_fused_moe_utils::is_gated_act(act_type),
++              "cpu_fused_moe_int8 only supports gated activations");
+   const cpu_utils::ISA isa_type = cpu_utils::get_isa(isa);
+   TORCH_CHECK(!skip_weighted || topk_num == 1,
+               "skip_weighted is only supported for topk=1 on CPU");
+diff --git a/csrc/cpu/mamba_cpu.cpp b/csrc/cpu/mamba_cpu.cpp
+index 54e4f99c..4f3dafc6 100644
+--- a/csrc/cpu/mamba_cpu.cpp
++++ b/csrc/cpu/mamba_cpu.cpp
+@@ -109,16 +109,27 @@ void selective_state_update_cpu_impl(
+   at::ScalarType state_type = state.scalar_type();
+   at::ScalarType input_type = x.scalar_type();
+ 
+-  // x, B, C must be contiguous and match input_type
++  // x, B, C must match input_type with a contiguous last dim; other strides
++  // are passed to the kernel. B and C share their strides there.
+   auto ensure_input = [input_type](const at::Tensor& t) -> at::Tensor {
+     at::Tensor r = (t.scalar_type() != input_type) ? t.to(input_type) : t;
+-    return r.is_contiguous() ? r : r.contiguous();
++    return r.stride(-1) == 1 ? r : r.contiguous();
+   };
+   at::Tensor x_in = ensure_input(x);
+   at::Tensor B_in = ensure_input(B);
+   at::Tensor C_in = ensure_input(C);
++  if (B_in.strides() != C_in.strides()) {
++    B_in = B_in.contiguous();
++    C_in = C_in.contiguous();
++  }
+   at::Tensor z_in;
+-  if (z.has_value() && z.value().defined()) z_in = ensure_input(z.value());
++  if (z.has_value() && z.value().defined()) {
++    z_in = ensure_input(z.value());
++    if (z_in.strides() != x_in.strides()) {
++      x_in = x_in.contiguous();
++      z_in = z_in.contiguous();
++    }
++  }
+ 
+   // A, D, dt_bias are float32 model parameters that arrive here as expanded
+   // tensors, e.g. A is (nheads, head_dim, dstate) with strides (1, 0, 0).
+@@ -188,6 +199,21 @@ void selective_state_update_cpu_impl(
+   const int32_t* nat_ptr = get_int32_ptr(num_accepted_tokens);
+   const int32_t* csl_ptr = get_int32_ptr(cu_seqlens);
+ 
++  TORCH_CHECK(dstate <= mamba_cpu::kSSUMaxDstate,
++              "selective_state_update_cpu: dstate > ", mamba_cpu::kSSUMaxDstate,
++              " is not supported");
++  TORCH_CHECK(x_in.stride(2) == 1 && out.stride(2) == 1 &&
++                  B_in.stride(2) == 1 && state.stride(3) == 1,
++              "selective_state_update_cpu: last dims must be contiguous");
++  // Split head_dim rows across tasks when sequences x heads alone would not
++  // keep every thread busy.
++  const int64_t threads = at::get_num_threads();
++  const int64_t seq_head_tasks = std::max<int64_t>(N * nheads, 1);
++  const int64_t row_blocks =
++      std::clamp<int64_t>((2 * threads + seq_head_tasks - 1) / seq_head_tasks,
++                          1, std::max<int64_t>(dim / 8, 1));
++  const int64_t rows_per_task = (dim + row_blocks - 1) / row_blocks;
++
+   // Dispatch on (state_t, input_t, out_t): write directly into `out`
+   // without any intermediate float32 buffer.
+   VLLM_DISPATCH_FLOATING_TYPES(state_type, "ssu_state", [&] {
+@@ -206,7 +232,7 @@ void selective_state_update_cpu_impl(
+             dt_bias_f32.defined() ? dt_bias_f32.data_ptr<float>() : nullptr,
+             out.data_ptr<out_t>(), stride_out_n, stride_out_h, sbi_ptr,
+             dsbi_ptr, static_cast<int32_t>(null_block_id), nat_ptr, csl_ptr, N,
+-            nheads, ngroups, dim, dstate, dt_softplus);
++            nheads, ngroups, dim, dstate, dt_softplus, rows_per_task);
+       });
+     });
+   });
+@@ -227,7 +253,10 @@ void mamba_chunk_scan_fwd_cpu_impl(
+     const at::Tensor& C,                 // [seqlen, ngroups, dstate]
+     const c10::optional<at::Tensor>& D,  // [nheads] float32 (optional)
+     const c10::optional<at::Tensor>& z,  // [seqlen, nheads, headdim] (optional)
+-    const at::Tensor& cu_seqlens         // [batch+1] int32
++    const at::Tensor& cu_seqlens,        // [batch+1] int32
++    // [num_chunks, nheads, headdim, dstate] float32, state at each chunk end
++    const c10::optional<at::Tensor>& chunk_states,
++    const c10::optional<at::Tensor>& cu_chunk_seqlens  // [num_chunks+1]
+ ) {
+   const at::ScalarType input_type = x.scalar_type();
+ 
+@@ -272,6 +301,24 @@ void mamba_chunk_scan_fwd_cpu_impl(
+               "mamba_chunk_scan_fwd_cpu: out must be contiguous (writes via "
+               "raw data_ptr)");
+ 
++  float* chunk_states_ptr = nullptr;
++  at::Tensor cu_chunk_int;
++  int64_t num_chunks = 0;
++  if (chunk_states.has_value() && chunk_states.value().defined()) {
++    TORCH_CHECK(cu_chunk_seqlens.has_value(),
++                "mamba_chunk_scan_fwd_cpu: chunk_states requires "
++                "cu_chunk_seqlens");
++    const at::Tensor& cs = chunk_states.value();
++    cu_chunk_int = cu_chunk_seqlens.value().to(at::kInt).contiguous();
++    num_chunks = cu_chunk_int.size(0) - 1;
++    TORCH_CHECK(cs.scalar_type() == at::kFloat && cs.is_contiguous() &&
++                    cs.size(0) == num_chunks && cs.size(1) == nheads &&
++                    cs.size(2) == headdim && cs.size(3) == dstate,
++                "mamba_chunk_scan_fwd_cpu: chunk_states must be a contiguous "
++                "float32 [num_chunks, nheads, headdim, dstate] tensor");
++    chunk_states_ptr = cs.data_ptr<float>();
++  }
++
+   VLLM_DISPATCH_FLOATING_TYPES(input_type, "mamba_chunk_scan_fwd_cpu", [&] {
+     mamba_cpu::mamba_chunk_scan_fwd_kernel<scalar_t>(
+         final_states.data_ptr<float>(), x_in.data_ptr<scalar_t>(),
+@@ -279,7 +326,9 @@ void mamba_chunk_scan_fwd_cpu_impl(
+         B_in.data_ptr<scalar_t>(), C_in.data_ptr<scalar_t>(),
+         D_f32.defined() ? D_f32.data_ptr<float>() : nullptr,
+         z_in.defined() ? z_in.data_ptr<scalar_t>() : nullptr,
+-        out.data_ptr<scalar_t>(), cu_int.data_ptr<int32_t>(), batch, nheads,
+-        ngroups, headdim, dstate);
++        out.data_ptr<scalar_t>(), cu_int.data_ptr<int32_t>(), chunk_states_ptr,
++        chunk_states_ptr != nullptr ? cu_chunk_int.data_ptr<int32_t>()
++                                    : nullptr,
++        num_chunks, batch, nheads, ngroups, headdim, dstate);
+   });
+ }
+diff --git a/csrc/cpu/mamba_kernels.hpp b/csrc/cpu/mamba_kernels.hpp
+index 722dad97..5dbe574e 100644
+--- a/csrc/cpu/mamba_kernels.hpp
++++ b/csrc/cpu/mamba_kernels.hpp
+@@ -101,6 +101,26 @@ inline void causal_conv1d_update_kernel(
+ // dt is accepted as a (N, nheads) scalar-per-head tensor, not as the
+ // (N, nheads, head_dim) expansion, so no .contiguous() copy is needed.
+ // ---------------------------------------------------------------------------
++template <typename T>
++struct Vec16;
++template <>
++struct Vec16<float> {
++  using type = vec_op::FP32Vec16;
++};
++template <>
++struct Vec16<c10::BFloat16> {
++  using type = vec_op::BF16Vec16;
++};
++template <>
++struct Vec16<c10::Half> {
++  using type = vec_op::FP16Vec16;
++};
++
++constexpr int64_t kSSUMaxDstate = 512;
++
++// Parallel over (sequence, head, block of rows_per_task head_dim rows): the
++// rows of a head's state evolve independently, so small batches can still
++// use every thread. Each task walks its sequence's tokens in order.
+ template <typename state_t, typename input_t, typename out_t = float>
+ inline void selective_state_update_kernel(
+     state_t* __restrict__ state_ptr, int64_t stride_state_n,
+@@ -122,14 +142,23 @@ inline void selective_state_update_kernel(
+     const int32_t* __restrict__ dst_state_batch_indices, int32_t null_block_id,
+     const int32_t* __restrict__ num_accepted_tokens,
+     const int32_t* __restrict__ cu_seqlens, int64_t N, int64_t nheads,
+-    int64_t ngroups, int64_t dim, int64_t dstate, bool dt_softplus) {
+-  using state_vec_t = vec_op::vec_t<state_t>;
+-  using input_vec_t = vec_op::vec_t<input_t>;
+-  constexpr int VEC_ELEM_NUM = 8;
++    int64_t ngroups, int64_t dim, int64_t dstate, bool dt_softplus,
++    int64_t rows_per_task) {
++  using state_vec_t = typename Vec16<state_t>::type;
++  constexpr int64_t VEC_ELEM_NUM = 16;
++
++  const int64_t nheads_per_group = nheads / ngroups;
++  const int64_t row_blocks = (dim + rows_per_task - 1) / rows_per_task;
++  const int64_t num_tasks = N * nheads * row_blocks;
+ 
+-  int64_t nheads_per_group = nheads / ngroups;
++#pragma omp parallel for schedule(static)
++  for (int64_t task = 0; task < num_tasks; ++task) {
++    const int64_t seq_idx = task / (nheads * row_blocks);
++    const int64_t h = (task / row_blocks) % nheads;
++    const int64_t d_begin = (task % row_blocks) * rows_per_task;
++    const int64_t d_end = std::min(dim, d_begin + rows_per_task);
++    const int64_t g = h / nheads_per_group;
+ 
+-  for (int64_t seq_idx = 0; seq_idx < N; ++seq_idx) {
+     int64_t bos, seq_len;
+     if (cu_seqlens != nullptr) {
+       bos = cu_seqlens[seq_idx];
+@@ -139,117 +168,102 @@ inline void selective_state_update_kernel(
+       seq_len = 1;
+     }
+ 
+-    int64_t state_read_idx = (state_batch_indices != nullptr)
+-                                 ? state_batch_indices[seq_idx]
+-                                 : seq_idx;
++    const int64_t state_read_idx = (state_batch_indices != nullptr)
++                                       ? state_batch_indices[seq_idx]
++                                       : seq_idx;
+     if (state_read_idx == null_block_id) continue;
+ 
+-    int64_t state_write_idx = (num_accepted_tokens == nullptr)
+-                                  ? ((dst_state_batch_indices != nullptr)
+-                                         ? dst_state_batch_indices[seq_idx]
+-                                         : state_read_idx)
+-                                  : -1;
+-
+-    state_t* s = state_ptr + state_read_idx * stride_state_n;
++    const int64_t state_write_idx =
++        (num_accepted_tokens == nullptr)
++            ? ((dst_state_batch_indices != nullptr)
++                   ? dst_state_batch_indices[seq_idx]
++                   : state_read_idx)
++            : -1;
++
++    // This task's rows of the state, and how to copy them to another slot.
++    const int64_t rows_offset = h * stride_state_h + d_begin * stride_state_d;
++    state_t* s_rows = state_ptr + state_read_idx * stride_state_n + rows_offset;
++    const int64_t rows_size = (d_end - d_begin) * stride_state_d;
++    auto copy_rows_to = [&](int64_t slot) {
++      std::memmove(state_ptr + slot * stride_state_n + rows_offset, s_rows,
++                   rows_size * sizeof(state_t));
++    };
++
++    alignas(64) float B_f[kSSUMaxDstate];
++    alignas(64) float C_f[kSSUMaxDstate];
+ 
+     for (int64_t t = 0; t < seq_len; ++t) {
+-      int64_t token_idx = bos + t;
+-      const input_t* x_tok = x_ptr + token_idx * stride_x_n;
+-      // dt: (N, nheads) — one float per head per token
+-      const float* dt_tok = dt_ptr + token_idx * stride_dt_n;
+-      const input_t* B_tok = B_ptr + token_idx * stride_BC_n;
+-      const input_t* C_tok = C_ptr + token_idx * stride_BC_n;
+-      out_t* out_tok = out_ptr + token_idx * stride_out_n;
+-
+-#pragma omp parallel for
+-      for (int64_t h = 0; h < nheads; ++h) {
+-        int64_t g = h / nheads_per_group;
+-        const input_t* x_h = x_tok + h * stride_x_h;
+-        const input_t* B_g = B_tok + g * stride_BC_g;
+-        const input_t* C_g = C_tok + g * stride_BC_g;
+-        out_t* out_h = out_tok + h * stride_out_h;
+-        state_t* s_h = s + h * stride_state_h;
+-
+-        // Read scalars-per-head (A, dt, dt_bias, D) — no per-dim indexing
+-        float dt_val = dt_tok[h];
+-        if (dt_bias_ptr != nullptr) dt_val += dt_bias_ptr[h];
+-        if (dt_softplus) {
+-          dt_val = (dt_val <= 20.0f) ? std::log1p(std::exp(dt_val)) : dt_val;
+-        }
+-        const float A_val = A_ptr[h];  // scalar: same for all dim, dstate
+-        const float D_val = (D_ptr != nullptr) ? D_ptr[h] : 0.0f;
+-
+-        const input_t* z_h =
+-            (z_ptr != nullptr) ? z_ptr + token_idx * stride_x_n + h * stride_x_h
++      const int64_t token_idx = bos + t;
++      const input_t* x_h = x_ptr + token_idx * stride_x_n + h * stride_x_h;
++      const input_t* B_g = B_ptr + token_idx * stride_BC_n + g * stride_BC_g;
++      const input_t* C_g = C_ptr + token_idx * stride_BC_n + g * stride_BC_g;
++      out_t* out_h = out_ptr + token_idx * stride_out_n + h * stride_out_h;
++      const input_t* z_h = (z_ptr != nullptr)
++                               ? z_ptr + token_idx * stride_x_n + h * stride_x_h
+                                : nullptr;
+ 
+-        vec_op::FP32Vec8 dt_vec(dt_val);
+-        // dA = exp(A * dt): A and dt are SCALARS per head, so compute once
+-        // and broadcast.  This saves 7 redundant std::exp() calls that
+-        // FP32Vec8::exp() would otherwise make on the broadcast vector.
+-        const float dA_scalar = std::exp(A_val * dt_val);
+-        vec_op::FP32Vec8 dA(dA_scalar);  // broadcast
+-
+-        for (int64_t d = 0; d < dim; ++d) {
+-          float x_val = static_cast<float>(x_h[d]);
+-
+-          vec_op::FP32Vec8 out_vec(0.0f);
+-          state_t* s_hd = s_h + d * stride_state_d;
+-          const input_t* B_g_base = B_g;
+-          const input_t* C_g_base = C_g;
+-
+-          vec_op::FP32Vec8 x_vec(x_val);
+-          // dBx = B * x * dt — same dA for all dstate (A is scalar)
+-          // s_new = s * dA + B * x * dt
+-
+-          int64_t n = 0;
+-          for (; n <= dstate - VEC_ELEM_NUM; n += VEC_ELEM_NUM) {
+-            vec_op::FP32Vec8 B_v((input_vec_t(B_g_base + n)));
+-            vec_op::FP32Vec8 C_v((input_vec_t(C_g_base + n)));
+-            vec_op::FP32Vec8 s_v((state_vec_t(s_hd + n)));
+-
+-            vec_op::FP32Vec8 dBx = B_v * x_vec * dt_vec;
+-            vec_op::FP32Vec8 s_new = s_v * dA + dBx;
++      float dt_val = dt_ptr[token_idx * stride_dt_n + h];
++      if (dt_bias_ptr != nullptr) dt_val += dt_bias_ptr[h];
++      if (dt_softplus) {
++        dt_val = (dt_val <= 20.0f) ? std::log1p(std::exp(dt_val)) : dt_val;
++      }
++      // A and dt are scalars per head, so dA is computed once and broadcast.
++      const float dA_scalar = std::exp(A_ptr[h] * dt_val);
++      const vec_op::FP32Vec16 dA(dA_scalar);
++      const float D_val = (D_ptr != nullptr) ? D_ptr[h] : 0.0f;
+ 
+-            state_vec_t(s_new).save(s_hd + n);
+-            out_vec = out_vec + s_new * C_v;
+-          }
++      for (int64_t n = 0; n < dstate; ++n) {
++        B_f[n] = static_cast<float>(B_g[n]);
++        C_f[n] = static_cast<float>(C_g[n]);
++      }
+ 
+-          float out_val = out_vec.reduce_sum();
+-          for (; n < dstate; ++n) {
+-            // Reuse dA_scalar computed once per head — no exp() re-call
+-            float dBx = static_cast<float>(B_g[n]) * x_val * dt_val;
+-            float s_new = static_cast<float>(s_hd[n]) * dA_scalar + dBx;
+-            s_hd[n] = static_cast<state_t>(s_new);
+-            out_val += s_new * static_cast<float>(C_g[n]);
+-          }
++      for (int64_t d = d_begin; d < d_end; ++d) {
++        const float x_val = static_cast<float>(x_h[d]);
++        const vec_op::FP32Vec16 xdt_vec(x_val * dt_val);
++        state_t* s_hd = s_rows + (d - d_begin) * stride_state_d;
++
++        // s_new = s * dA + B * x * dt;  out = s_new . C
++        vec_op::FP32Vec16 out_vec(0.0f);
++        int64_t n = 0;
++        for (; n + VEC_ELEM_NUM <= dstate; n += VEC_ELEM_NUM) {
++          const vec_op::FP32Vec16 s_v(state_vec_t(s_hd + n));
++          const vec_op::FP32Vec16 s_new =
++              s_v * dA + vec_op::FP32Vec16(B_f + n) * xdt_vec;
++          state_vec_t(s_new).save(s_hd + n);
++          out_vec = out_vec + s_new * vec_op::FP32Vec16(C_f + n);
++        }
++        float out_val = out_vec.reduce_sum();
++        for (; n < dstate; ++n) {
++          const float s_new =
++              static_cast<float>(s_hd[n]) * dA_scalar + B_f[n] * x_val * dt_val;
++          s_hd[n] = static_cast<state_t>(s_new);
++          out_val += s_new * C_f[n];
++        }
+ 
+-          if (D_ptr != nullptr) out_val += x_val * D_val;
+-          if (z_h != nullptr) {
+-            float z_val = static_cast<float>(z_h[d]);
+-            float sigmoid = (z_val >= 0)
+-                                ? 1.0f / (1.0f + std::exp(-z_val))
+-                                : std::exp(z_val) / (1.0f + std::exp(z_val));
+-            out_val *= z_val * sigmoid;
+-          }
+-          out_h[d] = static_cast<out_t>(out_val);
++        out_val += x_val * D_val;
++        if (z_h != nullptr) {
++          const float z_val = static_cast<float>(z_h[d]);
++          const float sigmoid =
++              (z_val >= 0) ? 1.0f / (1.0f + std::exp(-z_val))
++                           : std::exp(z_val) / (1.0f + std::exp(z_val));
++          out_val *= z_val * sigmoid;
+         }
++        out_h[d] = static_cast<out_t>(out_val);
+       }
+ 
+       if (num_accepted_tokens != nullptr &&
+           dst_state_batch_indices != nullptr) {
+-        int64_t token_dst_idx = dst_state_batch_indices[seq_idx * seq_len + t];
++        const int64_t token_dst_idx =
++            dst_state_batch_indices[seq_idx * seq_len + t];
+         if (token_dst_idx != null_block_id && token_dst_idx != state_read_idx) {
+-          state_t* dst_s = state_ptr + token_dst_idx * stride_state_n;
+-          std::memmove(dst_s, s, nheads * stride_state_h * sizeof(state_t));
++          copy_rows_to(token_dst_idx);
+         }
+       }
+     }
+ 
+     if (num_accepted_tokens == nullptr && state_write_idx != null_block_id &&
+         state_write_idx != state_read_idx) {
+-      state_t* dst_s = state_ptr + state_write_idx * stride_state_n;
+-      std::memmove(dst_s, s, nheads * stride_state_h * sizeof(state_t));
++      copy_rows_to(state_write_idx);
+     }
+   }
+ }
+@@ -287,8 +301,11 @@ inline void mamba_chunk_scan_fwd_kernel(
+     const input_t* __restrict__ z_ptr,  // [seqlen, nheads, headdim] (nullable)
+     input_t* __restrict__ out_ptr,      // [seqlen, nheads, headdim]
+     const int32_t* __restrict__ cu_seqlens,  // [batch+1] int32
+-    int64_t batch, int64_t nheads, int64_t ngroups, int64_t headdim,
+-    int64_t dstate) {
++    float* __restrict__ chunk_states_ptr,    // [num_chunks, nheads, headdim,
++                                             //  dstate] f32 (nullable)
++    const int32_t* __restrict__ cu_chunk_seqlens,  // [num_chunks+1] int32
++    int64_t num_chunks, int64_t batch, int64_t nheads, int64_t ngroups,
++    int64_t headdim, int64_t dstate) {
+   using input_vec_t = vec_op::vec_t<input_t>;
+   constexpr int VEC_ELEM_NUM = 8;
+ 
+@@ -313,6 +330,15 @@ inline void mamba_chunk_scan_fwd_kernel(
+       // Fits in L1/L2 for typical dims (e.g. 64*128*4 = 32 KB).
+       float* s_bh = states_ptr + b * stride_s_b + h * stride_s_h;
+ 
++      // Chunks never straddle sequences: start from this sequence's first
++      // chunk and snapshot the state whenever a chunk ends.
++      int64_t chunk = 0;
++      if (chunk_states_ptr != nullptr) {
++        chunk = std::lower_bound(cu_chunk_seqlens,
++                                 cu_chunk_seqlens + num_chunks, seq_start) -
++                cu_chunk_seqlens;
++      }
++
+       for (int64_t t = seq_start; t < seq_end; ++t) {
+         const input_t* x_h = x_ptr + t * nheads * headdim + h * headdim;
+         const float* dt_h = dt_ptr + t * nheads + h;
+@@ -374,6 +400,13 @@ inline void mamba_chunk_scan_fwd_kernel(
+ 
+           out_h[d] = static_cast<input_t>(y_val);
+         }
++
++        if (chunk_states_ptr != nullptr && chunk < num_chunks &&
++            cu_chunk_seqlens[chunk + 1] == t + 1) {
++          std::memcpy(chunk_states_ptr + chunk * stride_s_b + h * stride_s_h,
++                      s_bh, stride_s_h * sizeof(float));
++          ++chunk;
++        }
+       }
+     }
+   }
+diff --git a/csrc/cpu/sgl-kernels/conv.cpp b/csrc/cpu/sgl-kernels/conv.cpp
+index 16ab9f13..b4de2b0a 100644
+--- a/csrc/cpu/sgl-kernels/conv.cpp
++++ b/csrc/cpu/sgl-kernels/conv.cpp
+@@ -239,7 +239,9 @@ void causal_conv1d_fwd_kernel_impl(
+     int64_t seqlen,
+     int64_t width,
+     int64_t num_seq_blocks,
+-    int64_t conv_state_slot_stride) {
++    int64_t conv_state_slot_stride,
++    int64_t num_cache_lines,
++    int64_t pad_slot_id) {
+   // handle 32 x 64 per block
+   constexpr int64_t BLOCK_M = block_size_m();
+   constexpr int64_t BLOCK_N = block_size_n() * 2;
+@@ -263,8 +265,18 @@ void causal_conv1d_fwd_kernel_impl(
+         int64_t nb_start = nb * BLOCK_N;
+         int64_t nb_size = std::min(dim - nb_start, BLOCK_N);
+ 
+-        const bool has_initial_states_value = has_conv_states ? has_initial_state[bs] : false;
+         int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
++        if (has_conv_indices && conv_state_index == pad_slot_id) {
++          for (int64_t m = 0; m < mb_size; ++m) {
++            std::memset(out + bs * seqlen * dim + (mb_start + m) * dim + nb_start, 0, nb_size * sizeof(scalar_t));
++          }
++          data_index_step(mb, num_seq_blocks, nb, NB);
++          continue;
++        }
++        if (has_conv_states) {
++          TORCH_CHECK(conv_state_index >= 0 && conv_state_index < num_cache_lines, "conv state index out of range");
++        }
++        const bool has_initial_states_value = has_conv_states && has_initial_state != nullptr && has_initial_state[bs];
+ 
+         switch (width << 4 | nb_size >> 4) {
+           case 0x42:
+@@ -287,8 +299,17 @@ void causal_conv1d_fwd_kernel_impl(
+   if (has_conv_states) {
+     at::parallel_for(0, batch, 0, [&](int64_t begin, int64_t end) {
+       for (int64_t bs = begin; bs < end; ++bs) {
++        int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
++        if (has_conv_indices && conv_state_index == pad_slot_id) {
++          continue;
++        }
+         update_conv_state(
+-            conv_states + bs * conv_state_slot_stride, input + bs * seqlen * dim, width, dim, seqlen, has_initial_state[bs]);
++            conv_states + conv_state_index * conv_state_slot_stride,
++            input + bs * seqlen * dim,
++            width,
++            dim,
++            seqlen,
++            has_initial_state != nullptr && has_initial_state[bs]);
+       }
+     });
+   }
+@@ -322,7 +343,9 @@ void causal_conv1d_fwd_varlen_kernel_impl(
+     int64_t dim,
+     int64_t width,
+     int64_t num_seq_blocks,
+-    int64_t conv_state_slot_stride) {
++    int64_t conv_state_slot_stride,
++    int64_t num_cache_lines,
++    int64_t pad_slot_id) {
+   // handle 32 x 64 per block
+   constexpr int64_t BLOCK_M = block_size_m();
+   constexpr int64_t BLOCK_N = block_size_n() * 2;
+@@ -347,8 +370,18 @@ void causal_conv1d_fwd_varlen_kernel_impl(
+         int64_t nb_start = nb * BLOCK_N;
+         int64_t nb_size = std::min(dim - nb_start, BLOCK_N);
+ 
+-        const bool has_initial_states_value = has_conv_states ? has_initial_state[bs] : false;
+         int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
++        if (has_conv_indices && conv_state_index == pad_slot_id) {
++          for (int64_t m = 0; m < mb_size; ++m) {
++            std::memset(out + batch_offset * dim + (mb_start + m) * dim + nb_start, 0, nb_size * sizeof(scalar_t));
++          }
++          data_index_step(mb, num_seq_blocks, nb, NB);
++          continue;
++        }
++        if (has_conv_states) {
++          TORCH_CHECK(conv_state_index >= 0 && conv_state_index < num_cache_lines, "conv state index out of range");
++        }
++        const bool has_initial_states_value = has_conv_states && has_initial_state != nullptr && has_initial_state[bs];
+ 
+         switch (width << 4 | nb_size >> 4) {
+           case 0x42:
+@@ -372,6 +405,9 @@ void causal_conv1d_fwd_varlen_kernel_impl(
+     at::parallel_for(0, batch, 0, [&](int64_t begin, int64_t end) {
+       for (int64_t bs = begin; bs < end; ++bs) {
+         int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
++        if (has_conv_indices && conv_state_index == pad_slot_id) {
++          continue;
++        }
+         int32_t seqlen = query_start_loc[bs + 1] - query_start_loc[bs];
+         int32_t batch_offset = query_start_loc[bs];
+         update_conv_state(
+@@ -380,7 +416,7 @@ void causal_conv1d_fwd_varlen_kernel_impl(
+             width,
+             dim,
+             seqlen,
+-            has_initial_state[bs]);
++            has_initial_state != nullptr && has_initial_state[bs]);
+       }
+     });
+   }
+@@ -399,7 +435,9 @@ void causal_conv1d_update_kernel_impl(
+     int64_t dim,
+     int64_t seqlen,
+     int64_t width,
+-    int64_t conv_state_slot_stride) {
++    int64_t conv_state_slot_stride,
++    int64_t num_cache_lines,
++    int64_t pad_slot_id) {
+   // handle 32 x 64 per block
+   constexpr int64_t BLOCK_M = block_size_m();
+   constexpr int64_t BLOCK_N = block_size_n() * 2;
+@@ -422,6 +460,12 @@ void causal_conv1d_update_kernel_impl(
+ 
+         const bool has_initial_states_value = true;
+         int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
++        if (has_conv_indices && conv_state_index == pad_slot_id) {
++          std::memset(out + bs * dim + nb_start, 0, nb_size * sizeof(scalar_t));
++          data_index_step(bs, batch, nb, NB);
++          continue;
++        }
++        TORCH_CHECK(conv_state_index >= 0 && conv_state_index < num_cache_lines, "conv state index out of range");
+ 
+         switch (width << 4 | nb_size >> 4) {
+           case 0x42:
+@@ -447,6 +491,9 @@ void causal_conv1d_update_kernel_impl(
+     for (int64_t bs = begin; bs < end; ++bs) {
+       // update old states, range [1, width - 1)
+       int32_t conv_state_index = has_conv_indices ? conv_indices[bs] : bs;
++      if (has_conv_indices && conv_state_index == pad_slot_id) {
++        continue;
++      }
+       for (int64_t w = 1; w < width - 1; ++w) {
+         std::memcpy(CONV_STATE_INDEXR(w - 1), CONV_STATE_INDEXR(w), dim * sizeof(scalar_t));
+       }
+@@ -698,7 +745,8 @@ at::Tensor causal_conv1d_fwd_cpu(
+   }
+ 
+ // IMPORTANT: To make the kernal compatible with vLLM KV cache layout 
+-  int64_t conv_state_slot_stride = conv_states->stride(0);
++  const int64_t conv_state_slot_stride = conv_states.has_value() ? conv_states->stride(0) : 0;
++  const int64_t num_cache_lines = conv_states.has_value() ? conv_states->size(0) : 0;
+ 
+   // block size for sequence blocks, 32
+   constexpr int64_t BLOCK_M = block_size_m();
+@@ -727,7 +775,9 @@ at::Tensor causal_conv1d_fwd_cpu(
+           dim,
+           width,
+           num_seq_blocks,
+-          conv_state_slot_stride);
++          conv_state_slot_stride,
++          num_cache_lines,
++          pad_slot_id);
+     } else {
+       causal_conv1d_fwd_kernel_impl<scalar_t>(
+           out.data_ptr<scalar_t>(),
+@@ -743,7 +793,9 @@ at::Tensor causal_conv1d_fwd_cpu(
+           seqlen,
+           width,
+           num_seq_blocks,
+-          conv_state_slot_stride);
++          conv_state_slot_stride,
++          num_cache_lines,
++          pad_slot_id);
+     }
+   });
+   return out;
+@@ -890,7 +942,9 @@ at::Tensor causal_conv1d_update_cpu(
+         dim,
+         seqlen,
+         width,
+-        conv_state_slot_stride);
++        conv_state_slot_stride,
++        conv_states.size(0),
++        pad_slot_id);
+   });
+   return out;
+ }
+diff --git a/csrc/cpu/sgl-kernels/gemm.h b/csrc/cpu/sgl-kernels/gemm.h
+index b98babea..3f73b420 100644
+--- a/csrc/cpu/sgl-kernels/gemm.h
++++ b/csrc/cpu/sgl-kernels/gemm.h
+@@ -99,12 +99,14 @@ enum class CPUActMethod : int {
+   swiglu = 1,
+   gelu_and_mul = 2,
+   gelu_tanh_and_mul = 3,
++  // relu(x)^2 on a single (non-gated) projection; FP8_W8A16 experts only
++  relu2_no_mul = 4,
+ };
+ 
+ inline CPUActMethod act_method_from_int(int64_t act_method) {
+   TORCH_CHECK(
+       act_method >= static_cast<int64_t>(CPUActMethod::silu_and_mul) &&
+-          act_method <= static_cast<int64_t>(CPUActMethod::gelu_tanh_and_mul),
++          act_method <= static_cast<int64_t>(CPUActMethod::relu2_no_mul),
+       "Unsupported act_method: ",
+       act_method);
+   return static_cast<CPUActMethod>(act_method);
+diff --git a/csrc/cpu/sgl-kernels/mamba_ssd.cpp b/csrc/cpu/sgl-kernels/mamba_ssd.cpp
+new file mode 100644
+index 00000000..3fb13649
+--- /dev/null
++++ b/csrc/cpu/sgl-kernels/mamba_ssd.cpp
+@@ -0,0 +1,515 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++// Chunked Mamba2 SSD prefill on AMX, structured like fla.cpp: bf16 GEMMs with
++// fp32 accumulation through at::native::cpublas::brgemm and an fp32 running
++// state.
++//
++// For chunk c, head h (group g) and token i of the chunk:
++//   dt_i = softplus(dt_raw_i + dt_bias_h), clamped to [dt_min, dt_max]
++//   s_i  = sum_{k <= i} A_h * dt_k
++//   y_i  = sum_{j <= i} (C_i . B_j) exp(s_i - s_j) dt_j x_j
++//          + exp(s_i) C_i . S_prev + D_h x_i
++//   S    = exp(s_last) S_prev + sum_j exp(s_last - s_j) dt_j x_j (x) B_j
++//
++// Three passes, so that parallelism scales with chunks rather than sequences:
++//   1. per (chunk, group): dt, s, and the chunk-local state term of each head
++//   2. per (sequence, head): sequential state passing over the chunks
++//   3. per (chunk, group): C . B^T once, then the outputs of each head
++
++// clang-format off
++
++#include "common.h"
++#include "gemm.h"
++#include "vec.h"
++#include "vec_pack.h"
++
++namespace {
++
++using fVec = at::vec::Vectorized<float>;
++using bVec = at::vec::Vectorized<at::BFloat16>;
++
++inline float softplus(float x) {
++  return x > 20.f ? x : std::log1p(std::exp(x));
++}
++
++struct SSDDims {
++  int64_t H, G, P, N, Q, Qpad;
++  int64_t x_sT, x_sH, b_sT, b_sG, c_sT, c_sG, dt_sT, dt_sH, o_sT, o_sH;
++};
++
++struct ChunkInfo {
++  int64_t start;
++  int64_t len;
++};
++
++template <typename T>
++inline T* thread_scratch(const at::Tensor& scratch) {
++  return reinterpret_cast<T*>(scratch.data_ptr<uint8_t>() + at::get_thread_num() * scratch.size(1));
++}
++
++inline int64_t pad_k(int64_t k) {
++  return div_up(k, int64_t(TILE_K)) * TILE_K;
++}
++
++// dst[p, j] = x[j, p] * w[j] for j < L, 0 for L <= j < Lpad; dst is [P, Lpad].
++inline void scale_transpose(
++    at::BFloat16* __restrict__ dst,
++    const at::BFloat16* __restrict__ x,
++    const float* __restrict__ w,
++    int64_t L,
++    int64_t Lpad,
++    int64_t P,
++    int64_t ld_x) {
++  __m256i v[16];
++  for (int64_t j0 = 0; j0 < Lpad; j0 += 16) {
++    for (int64_t p0 = 0; p0 < P; p0 += 16) {
++      for (int64_t r = 0; r < 16; ++r) {
++        const int64_t j = j0 + r;
++        if (j < L) {
++          const __m512 f = CVT_BF16_TO_FP32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + j * ld_x + p0)));
++          v[r] = (__m256i)_mm512_cvtneps_pbh(_mm512_mul_ps(f, _mm512_set1_ps(w[j])));
++        } else {
++          v[r] = _mm256_setzero_si256();
++        }
++      }
++      transpose_16x16_16bit(v);
++      for (int64_t r = 0; r < 16; ++r) {
++        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (p0 + r) * Lpad + j0), v[r]);
++      }
++    }
++  }
++}
++
++// Pass 1: dt, cumsum and the chunk-local state of each head of group g:
++//   S_local[p, n] = sum_j exp(s_last - s_j) dt_j x_j[p] B_j[n]
++// as brgemm(M = P, N = N, K = L) with A = (scaled x)^T and B = B_chunk.
++void ssd_chunk_state_pass(
++    const SSDDims& d,
++    const std::vector<ChunkInfo>& chunks,
++    const at::BFloat16* __restrict__ x,
++    const at::BFloat16* __restrict__ B,
++    const at::BFloat16* __restrict__ dt,
++    const float* __restrict__ A,
++    const float* __restrict__ dt_bias,
++    bool dt_softplus,
++    float dt_min,
++    float dt_max,
++    float* __restrict__ dts,
++    float* __restrict__ cums,
++    float* __restrict__ states_local,
++    const at::Tensor& scratch) {
++  const int64_t NC = chunks.size();
++  const int64_t H = d.H, P = d.P, N = d.N, Qpad = d.Qpad;
++  const int64_t heads_per_group = H / d.G;
++
++  at::parallel_for(0, NC * d.G, 0, [&](int64_t begin, int64_t end) {
++    at::BFloat16* __restrict__ b_packed = thread_scratch<at::BFloat16>(scratch);
++    at::BFloat16* __restrict__ xw_t = b_packed + Qpad * N;
++    float* __restrict__ w = reinterpret_cast<float*>(xw_t + P * Qpad);
++
++    for (int64_t i = begin; i < end; ++i) {
++      const int64_t c = i / d.G;
++      const int64_t g = i % d.G;
++      const ChunkInfo& chunk = chunks[c];
++      const int64_t L = chunk.len;
++      const int64_t Lpad = pad_k(L);
++      const int64_t L2 = div_up(L, int64_t(2)) * 2;
++
++      // B_chunk [L, N] -> [Lpad/2, N, 2], zero rows past L
++      pack_vnni2<at::BFloat16>(b_packed, B + chunk.start * d.b_sT + g * d.b_sG, L, N, d.b_sT, N);
++      std::memset(b_packed + L2 * N, 0, (Lpad - L2) * N * sizeof(at::BFloat16));
++
++      for (int64_t h = g * heads_per_group; h < (g + 1) * heads_per_group; ++h) {
++        float* __restrict__ dt_c = dts + (c * H + h) * Qpad;
++        float* __restrict__ cum_c = cums + (c * H + h) * Qpad;
++        float cum = 0.f;
++        for (int64_t j = 0; j < L; ++j) {
++          float v = static_cast<float>(dt[(chunk.start + j) * d.dt_sT + h * d.dt_sH]);
++          if (dt_bias != nullptr) v += dt_bias[h];
++          if (dt_softplus) v = softplus(v);
++          v = std::min(std::max(v, dt_min), dt_max);
++          cum += A[h] * v;
++          dt_c[j] = v;
++          cum_c[j] = cum;
++        }
++
++        // xw_t[p, j] = x_j[p] * exp(s_last - s_j) * dt_j, zero for j >= L
++        const float cum_last = cum_c[L - 1];
++        for (int64_t j = 0; j < L; ++j) {
++          w[j] = std::exp(cum_last - cum_c[j]) * dt_c[j];
++        }
++        scale_transpose(xw_t, x + chunk.start * d.x_sT + h * d.x_sH, w, L, Lpad, P, d.x_sT);
++
++        at::native::cpublas::brgemm(
++            /*     M */ P,
++            /*     N */ N,
++            /*     K */ Lpad,
++            /*   lda */ Lpad,
++            /*   ldb */ N,
++            /*   ldc */ N,
++            /* add_C */ false,
++            /*     A */ xw_t,
++            /*     B */ b_packed,
++            /*     C */ states_local + (c * H + h) * P * N);
++      }
++    }
++    at::native::cpublas::brgemm_release();
++  });
++}
++
++template <typename state_t>
++inline void load_state(float* __restrict__ dst, const state_t* __restrict__ src, int64_t size) {
++  if (src == nullptr) {
++    std::memset(dst, 0, size * sizeof(float));
++    return;
++  }
++  for (int64_t k = 0; k < size; ++k) {
++    dst[k] = static_cast<float>(src[k]);
++  }
++}
++
++template <typename state_t>
++inline void store_state(state_t* __restrict__ dst, const float* __restrict__ src, int64_t size) {
++  if constexpr (std::is_same_v<state_t, float>) {
++    std::memcpy(dst, src, size * sizeof(float));
++  } else {
++    // size is a multiple of 32 * 32
++    for (int64_t k = 0; k < size; k += 2 * fVec::size()) {
++      convert_from_float_ext<state_t>(fVec::loadu(src + k), fVec::loadu(src + k + fVec::size())).store(dst + k);
++    }
++  }
++}
++
++// Pass 2: per (sequence, head), walk the chunks in order. Before each chunk,
++// keep S_prev (packed for pass 3); then S = exp(s_last) S + S_local.
++template <typename state_t>
++void ssd_state_passing_pass(
++    const SSDDims& d,
++    const std::vector<ChunkInfo>& chunks,
++    const std::vector<int64_t>& seq_first_chunk,
++    const state_t* __restrict__ initial_states,
++    const float* __restrict__ cums,
++    const float* __restrict__ states_local,
++    at::BFloat16* __restrict__ states_prev_packed,
++    state_t* __restrict__ chunk_states,
++    state_t* __restrict__ final_states,
++    const int32_t* __restrict__ final_state_indices,
++    int64_t final_state_stride,
++    const at::Tensor& scratch) {
++  const int64_t batch = seq_first_chunk.size() - 1;
++  const int64_t H = d.H, P = d.P, N = d.N, Qpad = d.Qpad;
++  const int64_t PN = P * N;
++  // Rows of the state evolve independently; split them for parallelism.
++  constexpr int64_t ROWS = 16;
++  const int64_t RB = P / ROWS;
++  const int64_t RN = ROWS * N;
++
++  at::parallel_for(0, batch * H * RB, 0, [&](int64_t begin, int64_t end) {
++    float* __restrict__ state = thread_scratch<float>(scratch);
++    at::BFloat16* __restrict__ state_bf16 = reinterpret_cast<at::BFloat16*>(state + RN);
++
++    for (int64_t i = begin; i < end; ++i) {
++      const int64_t b = i / (H * RB);
++      const int64_t h = (i / RB) % H;
++      const int64_t row = (i % RB) * ROWS;
++      const int64_t offset = h * PN + row * N;
++      load_state<state_t>(state, initial_states == nullptr ? nullptr : initial_states + b * H * PN + offset, RN);
++
++      for (int64_t c = seq_first_chunk[b]; c < seq_first_chunk[b + 1]; ++c) {
++        // S_prev [P, N] -> [N/2, P, 2], the B operand of C . S_prev^T
++        store_state<at::BFloat16>(state_bf16, state, RN);
++        pack_vnni<at::BFloat16>(states_prev_packed + (c * H + h) * PN + row * 2, state_bf16, ROWS, N, N, P);
++
++        const fVec decay(std::exp(cums[(c * H + h) * Qpad + chunks[c].len - 1]));
++        const float* __restrict__ local = states_local + c * H * PN + offset;
++        for (int64_t k = 0; k < RN; k += fVec::size()) {
++          (fVec::loadu(state + k) * decay + fVec::loadu(local + k)).store(state + k);
++        }
++        if (chunk_states != nullptr) {
++          store_state<state_t>(chunk_states + c * H * PN + offset, state, RN);
++        }
++      }
++      store_state<state_t>(final_states + final_state_indices[b] * final_state_stride + offset, state, RN);
++    }
++  });
++}
++
++// Pass 3: CB = C_chunk . B_chunk^T once per group, then per head
++//   Y   = (CB * exp(s_i - s_j) * dt_j, causal) . X     brgemm(L, P, L)
++//   Y2  = C_chunk . S_prev^T                           brgemm(L, P, N)
++//   out = Y + exp(s_i) Y2 + D x
++void ssd_chunk_scan_pass(
++    const SSDDims& d,
++    const std::vector<ChunkInfo>& chunks,
++    const at::BFloat16* __restrict__ x,
++    const at::BFloat16* __restrict__ B,
++    const at::BFloat16* __restrict__ C,
++    const float* __restrict__ D,
++    const float* __restrict__ dts,
++    const float* __restrict__ cums,
++    const at::BFloat16* __restrict__ states_prev_packed,
++    at::BFloat16* __restrict__ out,
++    const at::Tensor& scratch) {
++  const int64_t NC = chunks.size();
++  const int64_t H = d.H, P = d.P, N = d.N, Q = d.Q, Qpad = d.Qpad;
++  const int64_t heads_per_group = H / d.G;
++
++  at::parallel_for(0, NC * d.G, 0, [&](int64_t begin, int64_t end) {
++    float* __restrict__ cb = thread_scratch<float>(scratch);
++    float* __restrict__ y = cb + Q * Qpad;
++    float* __restrict__ y2 = y + Q * P;
++    at::BFloat16* __restrict__ b_packed = reinterpret_cast<at::BFloat16*>(y2 + Q * P);
++    at::BFloat16* __restrict__ m = b_packed + N * Qpad;
++    at::BFloat16* __restrict__ x_packed = m + Q * Qpad;
++
++    for (int64_t i = begin; i < end; ++i) {
++      const int64_t c = i / d.G;
++      const int64_t g = i % d.G;
++      const ChunkInfo& chunk = chunks[c];
++      const int64_t L = chunk.len;
++      const int64_t Lpad = pad_k(L);
++      const int64_t L2 = div_up(L, int64_t(2)) * 2;
++      const at::BFloat16* __restrict__ c_chunk = C + chunk.start * d.c_sT + g * d.c_sG;
++
++      // B_chunk [L, N] -> [N/2, L, 2]
++      pack_vnni<at::BFloat16>(b_packed, B + chunk.start * d.b_sT + g * d.b_sG, L, N, d.b_sT, Qpad);
++      at::native::cpublas::brgemm(
++          /*     M */ L,
++          /*     N */ L,
++          /*     K */ N,
++          /*   lda */ d.c_sT,
++          /*   ldb */ Qpad,
++          /*   ldc */ Qpad,
++          /* add_C */ false,
++          /*     A */ c_chunk,
++          /*     B */ b_packed,
++          /*     C */ cb);
++
++      for (int64_t h = g * heads_per_group; h < (g + 1) * heads_per_group; ++h) {
++        const float* __restrict__ dt_c = dts + (c * H + h) * Qpad;
++        const float* __restrict__ cum_c = cums + (c * H + h) * Qpad;
++        const at::BFloat16* __restrict__ x_c = x + chunk.start * d.x_sT + h * d.x_sH;
++
++        // m[r, j] = CB[r, j] * exp(s_r - s_j) * dt_j for j <= r, else 0.
++        // Lanes past r may overflow; they are overwritten with zeros.
++        for (int64_t r = 0; r < L; ++r) {
++          const fVec cum_r(cum_c[r]);
++          const float* __restrict__ cb_r = cb + r * Qpad;
++          at::BFloat16* __restrict__ m_r = m + r * Lpad;
++          for (int64_t j = 0; j <= r; j += 2 * fVec::size()) {
++            const fVec m0 = fVec::loadu(cb_r + j) * (cum_r - fVec::loadu(cum_c + j)).exp_u20() * fVec::loadu(dt_c + j);
++            const fVec m1 = fVec::loadu(cb_r + j + fVec::size()) *
++                (cum_r - fVec::loadu(cum_c + j + fVec::size())).exp_u20() * fVec::loadu(dt_c + j + fVec::size());
++            convert_from_float_ext<at::BFloat16>(m0, m1).store(m_r + j);
++          }
++          std::memset(m_r + r + 1, 0, (Lpad - r - 1) * sizeof(at::BFloat16));
++        }
++
++        // X_chunk [L, P] -> [Lpad/2, P, 2], zero rows past L
++        pack_vnni2<at::BFloat16>(x_packed, x_c, L, P, d.x_sT, P);
++        std::memset(x_packed + L2 * P, 0, (Lpad - L2) * P * sizeof(at::BFloat16));
++
++        at::native::cpublas::brgemm(
++            /*     M */ L,
++            /*     N */ P,
++            /*     K */ Lpad,
++            /*   lda */ Lpad,
++            /*   ldb */ P,
++            /*   ldc */ P,
++            /* add_C */ false,
++            /*     A */ m,
++            /*     B */ x_packed,
++            /*     C */ y);
++        at::native::cpublas::brgemm(
++            /*     M */ L,
++            /*     N */ P,
++            /*     K */ N,
++            /*   lda */ d.c_sT,
++            /*   ldb */ P,
++            /*   ldc */ P,
++            /* add_C */ false,
++            /*     A */ c_chunk,
++            /*     B */ states_prev_packed + (c * H + h) * P * N,
++            /*     C */ y2);
++
++        const fVec D_h(D == nullptr ? 0.f : D[h]);
++        at::BFloat16* __restrict__ out_c = out + chunk.start * d.o_sT + h * d.o_sH;
++        for (int64_t r = 0; r < L; ++r) {
++          const fVec decay(std::exp(cum_c[r]));
++          const float* __restrict__ y_r = y + r * P;
++          const float* __restrict__ y2_r = y2 + r * P;
++          for (int64_t p = 0; p < P; p += bVec::size()) {
++            fVec x0, x1;
++            std::tie(x0, x1) = at::vec::convert_to_float(bVec::loadu(x_c + r * d.x_sT + p));
++            const fVec o0 = fVec::loadu(y_r + p) + decay * fVec::loadu(y2_r + p) + D_h * x0;
++            const fVec o1 = fVec::loadu(y_r + p + fVec::size()) +
++                decay * fVec::loadu(y2_r + p + fVec::size()) + D_h * x1;
++            convert_from_float_ext<at::BFloat16>(o0, o1).store(out_c + r * d.o_sT + p);
++          }
++        }
++      }
++    }
++    at::native::cpublas::brgemm_release();
++  });
++}
++
++}  // anonymous namespace
++
++// x: [T, H, P], dt: [T, H], B/C: [T, G, N], out: [T, H, P], all bf16; token
++// and head strides may be arbitrary but the last dim must be contiguous.
++// A: [H] float32. D, dt_bias: [H].
++// initial_states (optional): [batch, H, P, N] contiguous.
++// chunk_states (optional): [num_chunks, H, P, N], the state after each chunk.
++// final_states: [slots, H, P, N] (slots may be padded), written at
++// final_state_indices[b] for each sequence b.
++void mamba_chunk_scan_fwd_ssd_cpu(
++    at::Tensor& out,
++    const at::Tensor& x,
++    const at::Tensor& dt,
++    const at::Tensor& A,
++    const at::Tensor& B,
++    const at::Tensor& C,
++    const std::optional<at::Tensor>& D,
++    const std::optional<at::Tensor>& dt_bias,
++    const std::optional<at::Tensor>& initial_states,
++    const at::Tensor& cu_seqlens,
++    const at::Tensor& cu_chunk_seqlens,
++    int64_t chunk_size,
++    const std::optional<at::Tensor>& chunk_states,
++    at::Tensor& final_states,
++    const at::Tensor& final_state_indices,
++    bool dt_softplus,
++    double dt_min,
++    double dt_max) {
++  TORCH_CHECK(brgemm_supported(), "mamba_chunk_scan_fwd_ssd_cpu: requires AMX-BF16");
++  CHECK_EQ(x.scalar_type(), at::kBFloat16);
++  CHECK_EQ(B.scalar_type(), at::kBFloat16);
++  CHECK_EQ(C.scalar_type(), at::kBFloat16);
++  CHECK_EQ(dt.scalar_type(), at::kBFloat16);
++  CHECK_EQ(out.scalar_type(), at::kBFloat16);
++  CHECK_EQ(A.scalar_type(), at::kFloat);
++  CHECK_LAST_DIM_CONTIGUOUS_INPUT(x);
++  CHECK_LAST_DIM_CONTIGUOUS_INPUT(B);
++  CHECK_LAST_DIM_CONTIGUOUS_INPUT(C);
++  CHECK_LAST_DIM_CONTIGUOUS_INPUT(out);
++
++  SSDDims d;
++  d.H = x.size(1);
++  d.P = x.size(2);
++  d.G = B.size(1);
++  d.N = B.size(2);
++  d.Q = chunk_size;
++  d.Qpad = pad_k(chunk_size);
++  TORCH_CHECK(d.H % d.G == 0, "mamba_chunk_scan_fwd_ssd_cpu: heads must be a multiple of groups");
++  TORCH_CHECK(d.P % 32 == 0 && d.N % 32 == 0,
++              "mamba_chunk_scan_fwd_ssd_cpu: head_dim and dstate must be multiples of 32");
++  CHECK_EQ(final_states.size(1), d.H);
++  CHECK_EQ(final_states.size(2), d.P);
++  CHECK_EQ(final_states.size(3), d.N);
++  TORCH_CHECK(final_states.stride(3) == 1 && final_states.stride(2) == d.N && final_states.stride(1) == d.P * d.N,
++              "mamba_chunk_scan_fwd_ssd_cpu: each final_states slot must be contiguous");
++  d.x_sT = x.stride(0);
++  d.x_sH = x.stride(1);
++  d.b_sT = B.stride(0);
++  d.b_sG = B.stride(1);
++  d.c_sT = C.stride(0);
++  d.c_sG = C.stride(1);
++  d.dt_sT = dt.stride(0);
++  d.dt_sH = dt.stride(1);
++  d.o_sT = out.stride(0);
++  d.o_sH = out.stride(1);
++
++  // Chunks never straddle sequences; map them to sequences on the host.
++  const at::Tensor cu_seq = cu_seqlens.to(at::kLong).contiguous();
++  const at::Tensor cu_chunk = cu_chunk_seqlens.to(at::kLong).contiguous();
++  const int64_t* cu_seq_ptr = cu_seq.data_ptr<int64_t>();
++  const int64_t* cu_chunk_ptr = cu_chunk.data_ptr<int64_t>();
++  const int64_t batch = cu_seq.numel() - 1;
++  const int64_t NC = cu_chunk.numel() - 1;
++  std::vector<ChunkInfo> chunks(NC);
++  std::vector<int64_t> seq_first_chunk(batch + 1);
++  int64_t c = 0;
++  for (int64_t b = 0; b < batch; ++b) {
++    seq_first_chunk[b] = c;
++    while (c < NC && cu_chunk_ptr[c] < cu_seq_ptr[b + 1]) {
++      const int64_t len = cu_chunk_ptr[c + 1] - cu_chunk_ptr[c];
++      TORCH_CHECK(cu_chunk_ptr[c] >= cu_seq_ptr[b] && cu_chunk_ptr[c + 1] <= cu_seq_ptr[b + 1] && len > 0 &&
++                      len <= chunk_size,
++                  "mamba_chunk_scan_fwd_ssd_cpu: invalid chunk ", c);
++      chunks[c] = {cu_chunk_ptr[c], len};
++      ++c;
++    }
++  }
++  seq_first_chunk[batch] = c;
++  TORCH_CHECK(c == NC, "mamba_chunk_scan_fwd_ssd_cpu: chunks exceed the sequences");
++
++  const at::Tensor A_f = A.contiguous();
++  const at::Tensor D_f = D.has_value() ? D->to(at::kFloat).contiguous() : at::Tensor();
++  const at::Tensor dt_bias_f = dt_bias.has_value() ? dt_bias->to(at::kFloat).contiguous() : at::Tensor();
++  const at::Tensor indices = final_state_indices.to(at::kInt).contiguous();
++  CHECK_EQ(indices.numel(), batch);
++  for (int64_t b = 0; b < batch; ++b) {
++    const int32_t slot = indices.data_ptr<int32_t>()[b];
++    TORCH_CHECK(
++        slot >= 0 && slot < final_states.size(0),
++        "mamba_chunk_scan_fwd_ssd_cpu: final_state_indices[",
++        b,
++        "] = ",
++        slot,
++        " is out of range");
++  }
++  const auto float_opts = x.options().dtype(at::kFloat);
++
++  const int64_t H = d.H, P = d.P, N = d.N, Q = d.Q, Qpad = d.Qpad;
++  at::Tensor dts = at::empty({NC, H, Qpad}, float_opts);
++  at::Tensor cums = at::empty({NC, H, Qpad}, float_opts);
++  at::Tensor states_local = at::empty({NC, H, P, N}, float_opts);
++  at::Tensor states_prev_packed = at::empty({NC, H, P, N}, x.options());
++
++  const int64_t pass1_bytes = (Qpad * N + P * Qpad) * 2 + Qpad * 4;
++  const int64_t pass2_bytes = P * N * (4 + 2);
++  const int64_t pass3_bytes = (Q * Qpad + 2 * Q * P) * 4 + (N * Qpad + Q * Qpad + Qpad * P) * 2;
++  const int64_t per_thread = div_up(std::max({pass1_bytes, pass2_bytes, pass3_bytes}), int64_t(64)) * 64;
++  at::Tensor scratch = at::empty({at::get_num_threads(), per_thread}, x.options().dtype(at::kByte));
++
++  using bf16 = at::BFloat16;
++  ssd_chunk_state_pass(
++      d, chunks, x.data_ptr<bf16>(), B.data_ptr<bf16>(), dt.data_ptr<bf16>(), A_f.data_ptr<float>(),
++      dt_bias_f.defined() ? dt_bias_f.data_ptr<float>() : nullptr, dt_softplus, static_cast<float>(dt_min),
++      static_cast<float>(dt_max), dts.data_ptr<float>(), cums.data_ptr<float>(), states_local.data_ptr<float>(),
++      scratch);
++
++  auto run_state_passing = [&](auto* state_type_tag) {
++    using state_t = std::remove_pointer_t<decltype(state_type_tag)>;
++    const state_t* init_ptr = nullptr;
++    if (initial_states.has_value()) {
++      CHECK_EQ(initial_states->scalar_type(), final_states.scalar_type());
++      TORCH_CHECK(initial_states->is_contiguous(), "initial_states must be contiguous");
++      init_ptr = initial_states->data_ptr<state_t>();
++    }
++    state_t* chunk_states_ptr = nullptr;
++    if (chunk_states.has_value()) {
++      CHECK_EQ(chunk_states->scalar_type(), final_states.scalar_type());
++      TORCH_CHECK(chunk_states->is_contiguous(), "chunk_states must be contiguous");
++      CHECK_EQ(chunk_states->size(0), NC);
++      chunk_states_ptr = chunk_states->data_ptr<state_t>();
++    }
++    ssd_state_passing_pass<state_t>(
++        d, chunks, seq_first_chunk, init_ptr, cums.data_ptr<float>(), states_local.data_ptr<float>(),
++        states_prev_packed.data_ptr<bf16>(), chunk_states_ptr, final_states.data_ptr<state_t>(),
++        indices.data_ptr<int32_t>(), final_states.stride(0), scratch);
++  };
++  if (final_states.scalar_type() == at::kFloat) {
++    run_state_passing(static_cast<float*>(nullptr));
++  } else if (final_states.scalar_type() == at::kBFloat16) {
++    run_state_passing(static_cast<bf16*>(nullptr));
++  } else {
++    TORCH_CHECK(false, "mamba_chunk_scan_fwd_ssd_cpu: SSM state must be float32 or bfloat16");
++  }
++
++  ssd_chunk_scan_pass(
++      d, chunks, x.data_ptr<bf16>(), B.data_ptr<bf16>(), C.data_ptr<bf16>(),
++      D_f.defined() ? D_f.data_ptr<float>() : nullptr, dts.data_ptr<float>(), cums.data_ptr<float>(),
++      states_prev_packed.data_ptr<bf16>(), out.data_ptr<bf16>(), scratch);
++}
+diff --git a/csrc/cpu/sgl-kernels/moe.cpp b/csrc/cpu/sgl-kernels/moe.cpp
+index d0c2a46e..70c20c78 100644
+--- a/csrc/cpu/sgl-kernels/moe.cpp
++++ b/csrc/cpu/sgl-kernels/moe.cpp
+@@ -866,15 +866,15 @@ static inline void check_moe_scales(
+ }
+ 
+ // CHECK_MOE_SCALES_FP8: validate scale shapes for FP8_W8A16.
+-// w1s shape [E, 2N/block_N, K/block_K, block_N]: DIM0=1, DIM1=2
++// w1s shape [E, W1_ROWS/block_N, K/block_K, block_N]: DIM0=1, DIM1=2
+ // w2s shape [E, K/block_N, N/block_K]: DIM0=1, DIM1=2
+-#define CHECK_MOE_SCALES_FP8(DIM0, DIM1)                      \
++#define CHECK_MOE_SCALES_FP8(DIM0, DIM1, W1_ROWS)             \
+   auto w1s = w1_scale.value();                                \
+   auto w2s = w2_scale.value();                                \
+   auto block_size_val = block_size.value();                   \
+   int64_t block_size_N = block_size_val[0];                   \
+   int64_t block_size_K = block_size_val[1];                   \
+-  TORCH_CHECK(w1s.size(DIM0) == div_up(2 * N, block_size_N)); \
++  TORCH_CHECK(w1s.size(DIM0) == div_up(W1_ROWS, block_size_N)); \
+   TORCH_CHECK(w1s.size(DIM1) == div_up(K, block_size_K));     \
+   TORCH_CHECK(w2s.size(DIM0) == div_up(K, block_size_N));     \
+   TORCH_CHECK(w2s.size(DIM1) == div_up(N, block_size_K))
+@@ -928,6 +928,10 @@ void fused_experts_cpu(
+       !is_int_quant || act_func == CPUActMethod::silu_and_mul || act_func == CPUActMethod::gelu_tanh_and_mul,
+       "fused_experts_cpu: INT8_W8A8 and INT4_W4A8 support silu or gelu_tanh only, got act_method: ",
+       act_method);
++  const bool is_gated = act_func != CPUActMethod::relu2_no_mul;
++  TORCH_CHECK(
++      is_gated || moe_comp_method == CPUQuantMethod::FP8_W8A16,
++      "fused_experts_cpu: relu2_no_mul is only supported for FP8_W8A16");
+ 
+   auto packed_w1 = is_vnni ? w1 : convert_weight_packed(w1);
+   auto packed_w2 = is_vnni ? w2 : convert_weight_packed(w2);
+@@ -973,7 +977,9 @@ void fused_experts_cpu(
+   int64_t K = hidden_states.size(1);
+   int64_t N = moe_comp_method == CPUQuantMethod::INT4_W4A8
+                   ? w1_scale.value().size(1) * w1_scale.value().size(3) / 2
+-                  : (moe_comp_method == CPUQuantMethod::FP8_W8A8 ? w2.size(2) : w1.size(1) / 2);
++                  : (moe_comp_method == CPUQuantMethod::FP8_W8A8 ? w2.size(2) : w1.size(1) / (is_gated ? 2 : 1));
++  // output rows of w1: gate and up for gated activations, up only otherwise
++  const int64_t N1 = is_gated ? 2 * N : N;
+   int64_t E = w1.size(0);
+   int64_t topk = topk_weights_.size(1);
+ 
+@@ -1126,7 +1132,7 @@ void fused_experts_cpu(
+       scalar_t* __restrict__ B_tmp = (scalar_t*)((void*)(intermediate_cache0 + M * topk * 2 * N));
+       bool with_bias = w1_bias.has_value();
+ 
+-      CHECK_MOE_SCALES_FP8(1, 2);
++      CHECK_MOE_SCALES_FP8(1, 2, N1);
+       fused_experts_fp_kernel_impl<scalar_t, at::Float8_e4m3fn, float, false>(
+           out_hidden_states.data_ptr<scalar_t>(),
+           intermediate_cache0,
+@@ -1442,7 +1448,7 @@ at::Tensor shared_expert_cpu(
+       scalar_t* __restrict__ intermediate_cache0 = (scalar_t*)((void*)(C_tmp + num_threads * 2 * BLOCK_M * BLOCK_N));
+       scalar_t* __restrict__ B_tmp = (scalar_t*)((void*)(intermediate_cache0 + M * 2 * N));
+ 
+-      CHECK_MOE_SCALES_FP8(0, 1);
++      CHECK_MOE_SCALES_FP8(0, 1, 2 * N);
+       shared_expert_fp8_kernel_impl<scalar_t>(
+           out_hidden_states.data_ptr<scalar_t>(),
+           intermediate_cache0,
+diff --git a/csrc/cpu/sgl-kernels/moe.h b/csrc/cpu/sgl-kernels/moe.h
+index c0b1d937..b2d54ddb 100644
+--- a/csrc/cpu/sgl-kernels/moe.h
++++ b/csrc/cpu/sgl-kernels/moe.h
+@@ -164,6 +164,23 @@ inline void silu_and_mul_stub(
+   }
+ }
+ 
++template <typename scalar_t>
++inline void relu2_stub(scalar_t* __restrict__ out, const scalar_t* __restrict__ input, int64_t size) {
++  using bVec = at::vec::Vectorized<scalar_t>;
++  using fVec = at::vec::Vectorized<float>;
++  const fVec zero(0.f);
++
++  // no remainder
++#pragma GCC unroll 4
++  for (int64_t d = 0; d < size; d += bVec::size()) {
++    auto [x0, x1] = load_float_vec2(input + d);
++    x0 = at::vec::maximum(x0, zero);
++    x1 = at::vec::maximum(x1, zero);
++    bVec out_vec = convert_from_float_ext<scalar_t>(x0 * x0, x1 * x1);
++    out_vec.store(out + d);
++  }
++}
++
+ template <typename scalar_t, typename input_t>
+ inline void gelu_and_mul_stub(
+     scalar_t* __restrict__ out, const input_t* __restrict__ input, const input_t* __restrict__ input2, int64_t size) {
+diff --git a/csrc/cpu/sgl-kernels/moe_fp8.cpp b/csrc/cpu/sgl-kernels/moe_fp8.cpp
+index d9166b1b..72405222 100644
+--- a/csrc/cpu/sgl-kernels/moe_fp8.cpp
++++ b/csrc/cpu/sgl-kernels/moe_fp8.cpp
+@@ -43,9 +43,11 @@ void fused_experts_fp_kernel_impl(
+   constexpr int64_t BLOCK_N = block_size_n();
+ 
+   // stage 1: intermediate_cache0 = hidden_states @ w1
++  //   w1 : [E, N1, K], N1 = 2N for gated activations and N for relu2_no_mul
++  const int64_t N1 = act_func == CPUActMethod::relu2_no_mul ? N : 2 * N;
+   const int64_t MB = div_up(num_tokens_post_pad, BLOCK_M);
+-  const int64_t NB = div_up(2 * N, BLOCK_N);
+-  int64_t scale_size_N = div_up(2 * N, block_size_N);
++  const int64_t NB = div_up(N1, BLOCK_N);
++  int64_t scale_size_N = div_up(N1, block_size_N);
+   int64_t scale_size_K = div_up(K, block_size_K);
+   int64_t blocks_n_per_group = block_size_N / BLOCK_N;
+   std::function<int64_t(int64_t)> scale_offset_per_block;
+@@ -57,7 +59,7 @@ void fused_experts_fp_kernel_impl(
+ 
+   const int64_t packed_K = get_row_size<packed_t>(K);
+ 
+-  const int64_t stride_e = 2 * N * packed_K;
++  const int64_t stride_e = N1 * packed_K;
+   const int64_t stride_n = packed_K;
+ 
+   int64_t B_tmp_size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N);
+@@ -70,14 +72,14 @@ void fused_experts_fp_kernel_impl(
+     bool use_brgemm = false;
+ 
+     loop_2d<packed_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+-      int64_t n_size = std::min(2 * N - nb * BLOCK_N, BLOCK_N);
++      int64_t n_size = std::min(N1 - nb * BLOCK_N, BLOCK_N);
+ 
+       // B shape [K, n_size] in vnni format
+       int32_t expert_id = expert_ids[mb];
+       const packed_t* __restrict__ B = packed_w1 + expert_id * stride_e + nb * BLOCK_N * stride_n;
+       const param_t* __restrict__ Bs =
+           w1s + expert_id * scale_size_N * scale_size_K + scale_offset_per_block(nb) * scale_size_K;
+-      const float* __restrict__ B_bias = with_bias ? w1_bias + expert_id * 2 * N + nb * BLOCK_N : nullptr;
++      const float* __restrict__ B_bias = with_bias ? w1_bias + expert_id * N1 + nb * BLOCK_N : nullptr;
+ 
+       // do unpacking for the first row or a new expert
+       int32_t pre_expert_id = mb == 0 ? -1 : expert_ids[mb - 1];
+@@ -103,7 +105,7 @@ void fused_experts_fp_kernel_impl(
+       tinygemm_kernel<scalar_t>(
+           /*   A            */ A,
+           /*   B            */ B,
+-          /*   C            */ ic0 + offset * 2 * N + nb * BLOCK_N,
++          /*   C            */ ic0 + offset * N1 + nb * BLOCK_N,
+           /*   Btmp         */ B_tmp + tid * B_tmp_size_per_thread + nb_offset * BLOCK_N * K,
+           /*   Ctmp         */ C_tmp + tid * 2 * BLOCK_M * BLOCK_N,
+           /*   Bbias        */ B_bias,
+@@ -113,7 +115,7 @@ void fused_experts_fp_kernel_impl(
+           /*   K            */ K,
+           /*   lda          */ K,
+           /*   ldb          */ n_size,
+-          /*   ldc          */ 2 * N,
++          /*   ldc          */ N1,
+           /*   brg          */ brg,
+           /*   block_size_K */ block_size_K,
+           /*   do_unpack    */ do_unpack);
+@@ -143,6 +145,12 @@ void fused_experts_fp_kernel_impl(
+         gelu_tanh_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
+       }
+     });
++  } else if (act_func == CPUActMethod::relu2_no_mul) {
++    at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
++      for (int64_t m = begin; m < end; ++m) {
++        relu2_stub(ic1 + m * N, ic0 + m * N, N);
++      }
++    });
+   } else if (act_func == CPUActMethod::swiglu) {
+     at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
+       for (int64_t m = begin; m < end; ++m) {
+diff --git a/csrc/cpu/torch_bindings.cpp b/csrc/cpu/torch_bindings.cpp
+index 108adb22..ae49d323 100644
+--- a/csrc/cpu/torch_bindings.cpp
++++ b/csrc/cpu/torch_bindings.cpp
+@@ -281,6 +281,17 @@ std::tuple<at::Tensor, at::Tensor> fused_gdn_gating_cpu(
+     const at::Tensor& A_log, const at::Tensor& a, const at::Tensor& b,
+     const at::Tensor& dt_bias);
+ 
++void mamba_chunk_scan_fwd_ssd_cpu(
++    at::Tensor& out, const at::Tensor& x, const at::Tensor& dt,
++    const at::Tensor& A, const at::Tensor& B, const at::Tensor& C,
++    const std::optional<at::Tensor>& D,
++    const std::optional<at::Tensor>& dt_bias,
++    const std::optional<at::Tensor>& initial_states,
++    const at::Tensor& cu_seqlens, const at::Tensor& cu_chunk_seqlens,
++    int64_t chunk_size, const std::optional<at::Tensor>& chunk_states,
++    at::Tensor& final_states, const at::Tensor& final_state_indices,
++    bool dt_softplus, double dt_min, double dt_max);
++
+ // Adapted from sglang: casual_conv1d kernels
+ at::Tensor causal_conv1d_weight_pack(const at::Tensor& weight);
+ 
+@@ -395,13 +406,13 @@ void selective_state_update_cpu_impl(
+     const c10::optional<at::Tensor>& num_accepted_tokens,
+     const c10::optional<at::Tensor>& cu_seqlens);
+ 
+-void mamba_chunk_scan_fwd_cpu_impl(at::Tensor& out, at::Tensor& final_states,
+-                                   const at::Tensor& x, const at::Tensor& dt,
+-                                   const at::Tensor& A, const at::Tensor& B,
+-                                   const at::Tensor& C,
+-                                   const c10::optional<at::Tensor>& D,
+-                                   const c10::optional<at::Tensor>& z,
+-                                   const at::Tensor& cu_seqlens);
++void mamba_chunk_scan_fwd_cpu_impl(
++    at::Tensor& out, at::Tensor& final_states, const at::Tensor& x,
++    const at::Tensor& dt, const at::Tensor& A, const at::Tensor& B,
++    const at::Tensor& C, const c10::optional<at::Tensor>& D,
++    const c10::optional<at::Tensor>& z, const at::Tensor& cu_seqlens,
++    const c10::optional<at::Tensor>& chunk_states,
++    const c10::optional<at::Tensor>& cu_chunk_seqlens);
+ 
+ torch::Tensor fused_gumbel_argmax(const torch::Tensor& logits,
+                                   const torch::Tensor& seeds);
+@@ -642,6 +653,19 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
+   ops.impl("causal_conv1d_update_cpu", torch::kCPU, &causal_conv1d_update_cpu);
+ #endif
+ 
++#if defined(__AVX512BF16__) && defined(__AVX512F__) && defined(__AMX_BF16__)
++  // Chunked Mamba2 SSD prefill on AMX
++  ops.def(
++      "mamba_chunk_scan_fwd_ssd_cpu(Tensor(a0!) out, Tensor x, Tensor dt, "
++      "Tensor A, Tensor B, Tensor C, Tensor? D, Tensor? dt_bias, "
++      "Tensor? initial_states, Tensor cu_seqlens, Tensor cu_chunk_seqlens, "
++      "int chunk_size, Tensor(a1!)? chunk_states, Tensor(a2!) final_states, "
++      "Tensor final_state_indices, bool dt_softplus, float dt_min, "
++      "float dt_max) -> ()");
++  ops.impl("mamba_chunk_scan_fwd_ssd_cpu", torch::kCPU,
++           &mamba_chunk_scan_fwd_ssd_cpu);
++#endif
++
+   // Layernorm
+   // Apply Root Mean Square (RMS) Normalization to the input tensor.
+   ops.def(
+@@ -1092,7 +1116,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
+       "mamba_chunk_scan_fwd_cpu("
+       "Tensor(a0!) out, Tensor(a1!) final_states, "
+       "Tensor x, Tensor dt, Tensor A, Tensor B, Tensor C, "
+-      "Tensor? D, Tensor? z, Tensor cu_seqlens) -> ()",
++      "Tensor? D, Tensor? z, Tensor cu_seqlens, "
++      "Tensor(a2!)? chunk_states=None, Tensor? cu_chunk_seqlens=None) -> ()",
+       &mamba_chunk_scan_fwd_cpu_impl);
+ 
+   ops.def("init_cpu_memory_env(SymInt[] node_ids) -> ()", &init_cpu_memory_env);
+diff --git a/tests/kernels/mamba/cpu/test_cpu_mamba2_ops.py b/tests/kernels/mamba/cpu/test_cpu_mamba2_ops.py
+new file mode 100644
+index 00000000..8802c7a6
+--- /dev/null
++++ b/tests/kernels/mamba/cpu/test_cpu_mamba2_ops.py
+@@ -0,0 +1,532 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Mamba2 CPU ops, called with the layouts MambaMixer2 uses: x/B/C/dt are
++strided views of one in_proj output and the conv state is in the SD layout."""
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++import vllm._cpu_ops as ops
++from vllm.model_executor.layers.mamba.ops.cpu import causal_conv1d as cpu_conv
++from vllm.model_executor.layers.mamba.ops.cpu import mamba_ssm as cpu_ssm
++from vllm.model_executor.layers.mamba.ops.ssd_combined import (
++    mamba_chunk_scan_combined_varlen,
++)
++from vllm.platforms import current_platform
++from vllm.utils.torch_utils import set_random_seed
++from vllm.v1.attention.backends.mamba2_attn import compute_varlen_chunk_metadata
++
++if not current_platform.is_cpu():
++    pytest.skip("skipping CPU-only tests", allow_module_level=True)
++
++requires_cpp_conv = pytest.mark.skipif(
++    not cpu_conv._HAS_CPP_CONV,
++    reason="C++ causal_conv1d requires AVX-512BF16 or Arm BF16 support",
++)
++requires_ssd_kernel = pytest.mark.skipif(
++    not cpu_ssm._HAS_SSD_KERNEL,
++    reason="The chunked SSD kernel requires AMX-BF16",
++)
++
++CONV_DIM = 192
++WIDTH = 4
++NUM_SLOTS = 8
++
++
++def _sd_conv_state(num_slots: int, dim: int) -> torch.Tensor:
++    # Memory (slots, width - 1, dim), viewed as (slots, dim, width - 1).
++    return torch.randn(num_slots, WIDTH - 1, dim, dtype=torch.bfloat16).transpose(
++        -1, -2
++    )
++
++
++def _projection(num_tokens: int, dim: int) -> torch.Tensor:
++    # A wider in_proj output whose middle columns are the conv input.
++    proj = torch.randn(num_tokens, dim + 40, dtype=torch.bfloat16)
++    return proj[:, 24 : 24 + dim]
++
++
++def _count_calls(monkeypatch, name: str) -> list[int]:
++    calls = [0]
++    real = getattr(ops, name)
++
++    def wrapper(*args, **kwargs):
++        calls[0] += 1
++        return real(*args, **kwargs)
++
++    monkeypatch.setattr(ops, name, wrapper)
++    return calls
++
++
++@requires_cpp_conv
++@pytest.mark.parametrize("seq_lens", [[1], [5, 37, 2], [64, 1, 130]])
++@pytest.mark.parametrize("has_bias", [False, True])
++@pytest.mark.parametrize("column_view_indices", [False, True])
++@torch.inference_mode()
++def test_conv_fn_dispatch_matches_reference(
++    monkeypatch, seq_lens, has_bias, column_view_indices
++):
++    """The C++ prefill conv matches the torch reference for varlen batches with
++    and without prior state, and only touches the indexed slots. With spec
++    decode the prefill slot indices are a strided column of the state table."""
++    set_random_seed(0)
++    num_tokens = sum(seq_lens)
++    x = _projection(num_tokens, CONV_DIM)
++    weight = torch.randn(CONV_DIM, WIDTH, dtype=torch.bfloat16)
++    bias = torch.randn(CONV_DIM, dtype=torch.bfloat16) if has_bias else None
++    query_start_loc = torch.tensor(
++        [0, *torch.tensor(seq_lens).cumsum(0).tolist()], dtype=torch.int32
++    )
++    cache_indices = torch.tensor([6, 2, 4][: len(seq_lens)], dtype=torch.int32)
++    if column_view_indices:
++        cache_indices = torch.stack([cache_indices, cache_indices + 1], dim=1)[:, 0]
++    has_initial_state = torch.tensor([True, False, True][: len(seq_lens)])
++    state_ref = _sd_conv_state(NUM_SLOTS, CONV_DIM)
++    state_cpp = state_ref.transpose(-1, -2).clone().transpose(-1, -2)
++
++    out_ref = cpu_conv.causal_conv1d_fn_cpu(
++        x.transpose(0, 1),
++        weight,
++        bias,
++        state_ref,
++        query_start_loc,
++        cache_indices,
++        has_initial_state,
++        "silu",
++    )
++    calls = _count_calls(monkeypatch, "causal_conv1d_fwd_cpu")
++    out_cpp = cpu_conv.causal_conv1d_fn_cpu_dispatch(
++        x.transpose(0, 1),
++        weight,
++        bias,
++        state_cpp,
++        query_start_loc,
++        cache_indices,
++        has_initial_state,
++        "silu",
++    )
++
++    assert calls[0] == 1
++    torch.testing.assert_close(out_cpp, out_ref, atol=2e-2, rtol=2e-2)
++    torch.testing.assert_close(state_cpp, state_ref, atol=0, rtol=0)
++
++
++@requires_cpp_conv
++@pytest.mark.parametrize("batch", [1, 3])
++@pytest.mark.parametrize("has_bias", [False, True])
++@torch.inference_mode()
++def test_conv_update_dispatch_matches_reference(monkeypatch, batch, has_bias):
++    """The C++ decode conv matches the vectorized reference over several steps,
++    with the (batch, 1) state index table the decode metadata provides."""
++    set_random_seed(0)
++    weight = torch.randn(CONV_DIM, WIDTH, dtype=torch.bfloat16)
++    bias = torch.randn(CONV_DIM, dtype=torch.bfloat16) if has_bias else None
++    indices = torch.tensor([[5], [1], [3]][:batch], dtype=torch.int32)
++    state_ref = _sd_conv_state(NUM_SLOTS, CONV_DIM)
++    state_cpp = state_ref.transpose(-1, -2).clone().transpose(-1, -2)
++    calls = _count_calls(monkeypatch, "causal_conv1d_update_cpu")
++
++    for _ in range(3):
++        x = _projection(batch, CONV_DIM)
++        out_ref = cpu_conv.causal_conv1d_update_cpu(
++            x, state_ref, weight, bias, "silu", conv_state_indices=indices
++        )
++        out_cpp = cpu_conv.causal_conv1d_update_cpu_dispatch(
++            x, state_cpp, weight, bias, "silu", conv_state_indices=indices
++        )
++        torch.testing.assert_close(out_cpp, out_ref, atol=2e-2, rtol=2e-2)
++        torch.testing.assert_close(state_cpp, state_ref, atol=0, rtol=0)
++    assert calls[0] == 3
++
++
++@requires_cpp_conv
++@torch.inference_mode()
++def test_conv_update_dispatch_sees_reloaded_weight():
++    """A weight reload writes through `.data` in place; the next call must use
++    the new weight, not a previously packed copy."""
++    set_random_seed(0)
++    weight = torch.randn(CONV_DIM, WIDTH, dtype=torch.bfloat16)
++    indices = torch.tensor([[5], [1]], dtype=torch.int32)
++    state = _sd_conv_state(NUM_SLOTS, CONV_DIM)
++    x = _projection(2, CONV_DIM)
++    cpu_conv.causal_conv1d_update_cpu_dispatch(
++        x, state.clone(), weight, None, "silu", conv_state_indices=indices
++    )
++
++    weight.data.copy_(torch.randn(CONV_DIM, WIDTH, dtype=torch.bfloat16))
++    out_ref = cpu_conv.causal_conv1d_update_cpu(
++        x, state.clone(), weight, None, "silu", conv_state_indices=indices
++    )
++    out_cpp = cpu_conv.causal_conv1d_update_cpu_dispatch(
++        x, state.clone(), weight, None, "silu", conv_state_indices=indices
++    )
++
++    torch.testing.assert_close(out_cpp, out_ref, atol=2e-2, rtol=2e-2)
++
++
++@requires_cpp_conv
++@torch.inference_mode()
++def test_conv_fn_dispatch_skips_pad_slots(monkeypatch):
++    """A padded prefill row stays on the C++ kernel, touches no state, and the
++    real rows match the reference; has_initial_state may be omitted."""
++    set_random_seed(0)
++    seq_lens = [37, 5, 64]
++    x = _projection(sum(seq_lens), CONV_DIM)
++    weight = torch.randn(CONV_DIM, WIDTH, dtype=torch.bfloat16)
++    bias = torch.randn(CONV_DIM, dtype=torch.bfloat16)
++    query_start_loc = torch.tensor([0, 37, 42, 106], dtype=torch.int32)
++    pad = -1
++    padded = torch.tensor([6, pad, 4], dtype=torch.int32)
++    real = torch.tensor([6, 4], dtype=torch.int32)
++    real_rows = torch.cat([torch.arange(0, 37), torch.arange(42, 106)])
++    state_ref = _sd_conv_state(NUM_SLOTS, CONV_DIM)
++    state_cpp = state_ref.transpose(-1, -2).clone().transpose(-1, -2)
++
++    ref_x = torch.cat([x[:37], x[42:]])
++    out_ref = cpu_conv.causal_conv1d_fn_cpu(
++        ref_x.transpose(0, 1),
++        weight,
++        bias,
++        state_ref,
++        torch.tensor([0, 37, 101], dtype=torch.int32),
++        real,
++        None,
++        "silu",
++    )
++    calls = _count_calls(monkeypatch, "causal_conv1d_fwd_cpu")
++    out_cpp = cpu_conv.causal_conv1d_fn_cpu_dispatch(
++        x.transpose(0, 1),
++        weight,
++        bias,
++        state_cpp,
++        query_start_loc,
++        padded,
++        None,
++        "silu",
++        pad_slot_id=pad,
++    )
++
++    assert calls[0] == 1
++    torch.testing.assert_close(out_cpp[:, real_rows], out_ref, atol=2e-2, rtol=2e-2)
++    torch.testing.assert_close(state_cpp, state_ref, atol=0, rtol=0)
++
++
++@requires_cpp_conv
++@torch.inference_mode()
++def test_conv_update_dispatch_skips_null_block(monkeypatch):
++    """A decode row on the null block stays on the C++ kernel, leaves that
++    block's state untouched, and the other rows match the reference."""
++    set_random_seed(0)
++    weight = torch.randn(CONV_DIM, WIDTH, dtype=torch.bfloat16)
++    bias = torch.randn(CONV_DIM, dtype=torch.bfloat16)
++    indices = torch.tensor([[5], [0], [3]], dtype=torch.int32)
++    state_ref = _sd_conv_state(NUM_SLOTS, CONV_DIM)
++    state_cpp = state_ref.transpose(-1, -2).clone().transpose(-1, -2)
++    x = _projection(3, CONV_DIM)
++    calls = _count_calls(monkeypatch, "causal_conv1d_update_cpu")
++
++    out_ref = cpu_conv.causal_conv1d_update_cpu(
++        x, state_ref, weight, bias, "silu", conv_state_indices=indices
++    )
++    out_cpp = cpu_conv.causal_conv1d_update_cpu_dispatch(
++        x, state_cpp, weight, bias, "silu", conv_state_indices=indices
++    )
++
++    assert calls[0] == 1
++    torch.testing.assert_close(out_cpp[[0, 2]], out_ref[[0, 2]], atol=2e-2, rtol=2e-2)
++    torch.testing.assert_close(state_cpp, state_ref, atol=0, rtol=0)
++
++
++NHEADS, NGROUPS, HEADDIM, DSTATE = 8, 2, 64, 128
++CHUNK_SIZE = 128
++
++
++def _ssd_inputs(num_tokens: int):
++    """x/B/C/dt as strided views of one projection, like MambaMixer2."""
++    widths = [NHEADS * HEADDIM, NGROUPS * DSTATE, NGROUPS * DSTATE, NHEADS]
++    proj = torch.randn(num_tokens, sum(widths) + 16, dtype=torch.bfloat16)
++    x, B, C, dt = torch.split(proj[:, : sum(widths)], widths, dim=-1)
++    return (
++        x.view(num_tokens, NHEADS, HEADDIM),
++        B.view(num_tokens, NGROUPS, DSTATE),
++        C.view(num_tokens, NGROUPS, DSTATE),
++        dt,
++    )
++
++
++def _ssd_reference(x, dt, A, B, C, D, dt_bias, init, cu_seqlens, chunk_ends):
++    """Per-token fp32 recurrence. Returns the output, the final state of each
++    sequence, and the state after each token listed in chunk_ends."""
++    heads_per_group = NHEADS // NGROUPS
++    xf, Bf, Cf = x.float(), B.float(), C.float()
++    dtf = F.softplus(dt.float() + dt_bias.float())
++    out = torch.empty(x.shape, dtype=torch.float32)
++    finals, chunk_states = [], {}
++    for b in range(cu_seqlens.numel() - 1):
++        state = init[b].float().clone()
++        for t in range(int(cu_seqlens[b]), int(cu_seqlens[b + 1])):
++            Bh = Bf[t].repeat_interleave(heads_per_group, 0)
++            Ch = Cf[t].repeat_interleave(heads_per_group, 0)
++            dA = torch.exp(A * dtf[t])
++            state = (
++                state * dA[:, None, None]
++                + (dtf[t, :, None] * xf[t])[:, :, None] * Bh[:, None, :]
++            )
++            out[t] = (state * Ch[:, None, :]).sum(-1) + D.float()[:, None] * xf[t]
++            if t + 1 in chunk_ends:
++                chunk_states[t + 1] = state.clone()
++        finals.append(state)
++    return out, torch.stack(finals), chunk_states
++
++
++def _run_ssd(seq_lens, init, state_dtype, return_intermediate_states, indices=None):
++    num_tokens = sum(seq_lens)
++    x, B, C, dt = _ssd_inputs(num_tokens)
++    A = -torch.rand(NHEADS) * 2 - 0.1
++    D = torch.randn(NHEADS, dtype=torch.bfloat16)
++    dt_bias = torch.randn(NHEADS, dtype=torch.bfloat16) * 0.5 - 2
++    cu_seqlens = torch.tensor([0, *torch.tensor(seq_lens).cumsum(0)], dtype=torch.int32)
++    cu_chunk, last_chunk, seq_idx = compute_varlen_chunk_metadata(
++        cu_seqlens, CHUNK_SIZE
++    )
++    # A padded cache: slot stride is larger than one state.
++    cache = torch.zeros(10, NHEADS * HEADDIM * DSTATE + 64, dtype=state_dtype)
++    ssm_state = cache[:, : NHEADS * HEADDIM * DSTATE].view(10, NHEADS, HEADDIM, DSTATE)
++    if indices is None:
++        indices = torch.tensor([7, 2, 5, 9][: len(seq_lens)], dtype=torch.int32)
++    out = torch.empty(num_tokens, NHEADS, HEADDIM, dtype=torch.bfloat16)
++    chunk_states = mamba_chunk_scan_combined_varlen(
++        x,
++        dt,
++        A,
++        B,
++        C,
++        CHUNK_SIZE,
++        out=out,
++        D=D,
++        dt_bias=dt_bias,
++        seq_idx=seq_idx,
++        cu_seqlens=cu_seqlens,
++        cu_chunk_seqlens=cu_chunk,
++        last_chunk_indices=last_chunk,
++        initial_states=None if init is None else init.to(state_dtype),
++        return_intermediate_states=return_intermediate_states,
++        dt_softplus=True,
++        state_dtype=state_dtype,
++        final_states_out=None if return_intermediate_states else ssm_state,
++        final_state_indices=None if return_intermediate_states else indices,
++    )
++    init_ref = (
++        torch.zeros(len(seq_lens), NHEADS, HEADDIM, DSTATE)
++        if init is None
++        else init.to(state_dtype)
++    )
++    ref = _ssd_reference(
++        x, dt, A, B, C, D, dt_bias, init_ref, cu_seqlens, set(cu_chunk[1:].tolist())
++    )
++    return out, chunk_states, ssm_state, indices, cu_chunk, ref, cache
++
++
++@requires_ssd_kernel
++@pytest.mark.parametrize("bad_slot", [-1, 10])
++@torch.inference_mode()
++def test_ssd_kernel_rejects_out_of_range_slot(bad_slot):
++    """A bad final-state slot raises instead of writing outside the cache."""
++    set_random_seed(0)
++    with pytest.raises(RuntimeError, match="out of range"):
++        _run_ssd(
++            [40, 9],
++            None,
++            torch.float32,
++            False,
++            indices=torch.tensor([7, bad_slot], dtype=torch.int32),
++        )
++
++
++def _assert_close_rel(actual, expected, rel):
++    err = (actual.float() - expected).abs().max().item()
++    scale = expected.abs().max().item()
++    assert err <= rel * scale, f"max err {err:.3e} vs scale {scale:.3e}"
++
++
++@requires_ssd_kernel
++@pytest.mark.parametrize("seq_lens", [[1], [37], [128, 129], [300, 5, 256]])
++@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
++@pytest.mark.parametrize("with_init", [False, True])
++@torch.inference_mode()
++def test_ssd_kernel_matches_recurrence(monkeypatch, seq_lens, state_dtype, with_init):
++    """The chunked SSD kernel matches the per-token recurrence, writes each
++    final state into its (padded) cache slot, and leaves other slots alone."""
++    set_random_seed(0)
++    calls = _count_calls(monkeypatch, "mamba_chunk_scan_fwd_ssd_cpu")
++    init = (
++        torch.randn(len(seq_lens), NHEADS, HEADDIM, DSTATE) * 0.5 if with_init else None
++    )
++    out, returned, ssm_state, indices, _, ref, cache = _run_ssd(
++        seq_lens, init, state_dtype, return_intermediate_states=False
++    )
++    out_ref, finals_ref, _ = ref
++
++    assert calls[0] == 1
++    assert returned is None
++    _assert_close_rel(out, out_ref, 1e-2)
++    _assert_close_rel(ssm_state[indices.long()], finals_ref, 1e-2)
++    untouched = torch.ones(cache.shape[0], dtype=torch.bool)
++    untouched[indices.long()] = False
++    assert not cache[untouched].any()
++    assert not cache[:, NHEADS * HEADDIM * DSTATE :].any()
++
++
++@requires_ssd_kernel
++@pytest.mark.parametrize("seq_lens", [[300], [130, 37]])
++@torch.inference_mode()
++def test_ssd_kernel_returns_chunk_states(monkeypatch, seq_lens):
++    """With return_intermediate_states, the kernel returns the state at every
++    chunk end, as align-mode prefix caching expects."""
++    set_random_seed(0)
++    calls = _count_calls(monkeypatch, "mamba_chunk_scan_fwd_ssd_cpu")
++    init = torch.randn(len(seq_lens), NHEADS, HEADDIM, DSTATE) * 0.5
++    out, chunk_states, _, _, cu_chunk, ref, _ = _run_ssd(
++        seq_lens, init, torch.float32, return_intermediate_states=True
++    )
++    out_ref, _, chunk_states_ref = ref
++
++    assert calls[0] == 1
++    _assert_close_rel(out, out_ref, 1e-2)
++    assert chunk_states.shape[0] == cu_chunk.numel() - 1
++    for c, end in enumerate(cu_chunk[1:].tolist()):
++        _assert_close_rel(chunk_states[c], chunk_states_ref[end], 1e-2)
++
++
++def _ssu_reference(state, x, dt, A, B, C, D, dt_bias):
++    """One decode step for one sequence: returns (new_state, out)."""
++    heads_per_group = NHEADS // NGROUPS
++    dtf = F.softplus(dt.float() + dt_bias.float())
++    dA = torch.exp(A * dtf)
++    Bh = B.float().repeat_interleave(heads_per_group, 0)
++    Ch = C.float().repeat_interleave(heads_per_group, 0)
++    new_state = (
++        state.float() * dA[:, None, None]
++        + (dtf[:, None] * x.float())[:, :, None] * Bh[:, None, :]
++    )
++    out = (new_state * Ch[:, None, :]).sum(-1) + D.float()[:, None] * x.float()
++    return new_state, out
++
++
++def _ssu_call(state, x, dt, A, B, C, D, dt_bias, out, **kwargs):
++    # The argument layout MambaMixer2 passes for decode.
++    ops.selective_state_update_cpu(
++        state,
++        x,
++        dt[:, :, None].expand(-1, -1, HEADDIM),
++        A[:, None, None].expand(-1, HEADDIM, DSTATE),
++        B,
++        C,
++        D[:, None].expand(-1, HEADDIM),
++        None,
++        dt_bias[:, None].expand(-1, HEADDIM),
++        True,
++        kwargs.get("state_batch_indices"),
++        kwargs.get("dst_state_batch_indices"),
++        0,
++        out,
++        kwargs.get("num_accepted_tokens"),
++        kwargs.get("cu_seqlens"),
++    )
++
++
++def _ssu_params():
++    A = -torch.rand(NHEADS) * 2 - 0.1
++    D = torch.randn(NHEADS, dtype=torch.bfloat16)
++    dt_bias = torch.randn(NHEADS, dtype=torch.bfloat16) * 0.5 - 2
++    return A, D, dt_bias
++
++
++@pytest.mark.parametrize("batch", [1, 5])
++@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
++@torch.inference_mode()
++def test_ssu_decode_matches_reference(batch, state_dtype):
++    """Decode reads each sequence's slot, writes the updated state to its
++    destination slot, and skips rows whose slot is the null block."""
++    set_random_seed(0)
++    x, B, C, dt = _ssd_inputs(batch)
++    A, D, dt_bias = _ssu_params()
++    state = torch.randn(12, NHEADS, HEADDIM, DSTATE).to(state_dtype)
++    src = torch.tensor([3, 0, 6, 8, 10][:batch], dtype=torch.int32)
++    dst = torch.tensor([4, 0, 6, 9, 11][:batch], dtype=torch.int32)
++    expected_state = state.clone().float()
++    out = torch.zeros(batch, NHEADS, HEADDIM, dtype=torch.bfloat16)
++    expected_out = torch.zeros(batch, NHEADS, HEADDIM)
++    for b in range(batch):
++        if src[b] == 0:
++            continue
++        new_state, o = _ssu_reference(
++            state[src[b]], x[b], dt[b], A, B[b], C[b], D, dt_bias
++        )
++        expected_state[src[b]] = new_state
++        expected_state[dst[b]] = new_state
++        expected_out[b] = o
++
++    _ssu_call(
++        state,
++        x,
++        dt,
++        A,
++        B,
++        C,
++        D,
++        dt_bias,
++        out,
++        state_batch_indices=src,
++        dst_state_batch_indices=dst,
++    )
++
++    # out is bf16; the state keeps fp32 precision when stored in fp32.
++    _assert_close_rel(out, expected_out, 1e-2)
++    _assert_close_rel(
++        state, expected_state, 2e-3 if state_dtype == torch.float32 else 1e-2
++    )
++
++
++@torch.inference_mode()
++def test_ssu_spec_decode_writes_each_token_state():
++    """With num_accepted_tokens, every token's state lands in its own slot."""
++    set_random_seed(0)
++    batch, tokens = 2, 3
++    x, B, C, dt = _ssd_inputs(batch * tokens)
++    A, D, dt_bias = _ssu_params()
++    state = torch.randn(12, NHEADS, HEADDIM, DSTATE)
++    src = torch.tensor([1, 2], dtype=torch.int32)
++    dst = torch.tensor([[5, 6, 7], [8, 9, 10]], dtype=torch.int32)
++    expected_state = state.clone()
++    expected_out = torch.empty(batch * tokens, NHEADS, HEADDIM)
++    for b in range(batch):
++        s = state[src[b]]
++        for t in range(tokens):
++            i = b * tokens + t
++            s, expected_out[i] = _ssu_reference(
++                s, x[i], dt[i], A, B[i], C[i], D, dt_bias
++            )
++            expected_state[dst[b, t]] = s
++        expected_state[src[b]] = s
++    out = torch.empty(batch * tokens, NHEADS, HEADDIM, dtype=torch.bfloat16)
++
++    _ssu_call(
++        state,
++        x,
++        dt,
++        A,
++        B,
++        C,
++        D,
++        dt_bias,
++        out,
++        state_batch_indices=src,
++        dst_state_batch_indices=dst,
++        num_accepted_tokens=torch.tensor([tokens, tokens], dtype=torch.int32),
++        cu_seqlens=torch.tensor([0, tokens, 2 * tokens], dtype=torch.int32),
++    )
++
++    _assert_close_rel(out, expected_out, 1e-2)
++    _assert_close_rel(state, expected_state, 2e-3)
+diff --git a/tests/kernels/moe/test_cpu_fused_moe.py b/tests/kernels/moe/test_cpu_fused_moe.py
+index db87deee..5975eced 100644
+--- a/tests/kernels/moe/test_cpu_fused_moe.py
++++ b/tests/kernels/moe/test_cpu_fused_moe.py
+@@ -56,7 +56,9 @@ ACT = [
+     MoEActivation.SWIGLUOAI,
+     MoEActivation.GELU,
+     MoEActivation.GELU_TANH,
++    MoEActivation.RELU2_NO_MUL,
+ ]
++GATED_ACT = [act for act in ACT if act.is_gated]
+ USE_BIAS = [False, True]
+ ISA = ["vec"]
+ if current_platform.get_cpu_architecture() == CpuArchEnum.ARM:
+@@ -78,6 +80,8 @@ def _ref_moe_activation(
+         up = input[..., 1::2].clamp(min=-7.0, max=7.0)
+         glu = gate * torch.sigmoid(gate * 1.702)
+         return (up + 1) * glu
++    if activation == MoEActivation.RELU2_NO_MUL:
++        return torch.relu(input).square()
+ 
+     d = input.shape[-1] // 2
+     gate, up = input[..., :d], input[..., d:]
+@@ -259,7 +263,7 @@ def test_cpu_fused_moe(
+     set_random_seed(0)
+ 
+     topk_num = max(expert_num // 2, 1)
+-    up_dim = 2 * intermediate_size
++    up_dim = 2 * intermediate_size if act.is_gated else intermediate_size
+ 
+     input = torch.randn((batch_size, hidden_size), dtype=dtype) / (
+         0.5 * hidden_size**0.5
+@@ -334,7 +338,7 @@ def test_cpu_fused_moe(
+         else [torch.float32, torch.bfloat16]
+     ),
+ )
+-@pytest.mark.parametrize("act", ACT)
++@pytest.mark.parametrize("act", GATED_ACT)
+ @pytest.mark.parametrize(
+     "isa",
+     ["neon"] if current_platform.get_cpu_architecture() == CpuArchEnum.ARM else ["vsx"],
+@@ -478,6 +482,7 @@ def _make_moe_config(
+         (128, 176, MoEActivation.SILU, True),
+         # SwiGLUOAI's interleaved gate/up layout cannot be padded.
+         (128, 176, MoEActivation.SWIGLUOAI, False),
++        (128, 176, MoEActivation.RELU2_NO_MUL, True),
+     ],
+ )
+ def test_cpu_vec_fused_moe_shape_support(
+@@ -511,7 +516,12 @@ def test_cpu_vec_fused_moe_shape_support(
+ @pytest.mark.parametrize("isa", ISA)
+ @pytest.mark.parametrize(
+     "act",
+-    [MoEActivation.SILU, MoEActivation.GELU, MoEActivation.GELU_TANH],
++    [
++        MoEActivation.SILU,
++        MoEActivation.GELU,
++        MoEActivation.GELU_TANH,
++        MoEActivation.RELU2_NO_MUL,
++    ],
+ )
+ def test_cpu_fused_moe_unaligned_intermediate_size(
+     default_vllm_config,
+@@ -528,7 +538,7 @@ def test_cpu_fused_moe_unaligned_intermediate_size(
+     batch_size = 64
+     intermediate_size = UNALIGNED_INTERMEDIATE_DIM
+     topk_num = max(expert_num // 2, 1)
+-    up_dim = 2 * intermediate_size
++    up_dim = 2 * intermediate_size if act.is_gated else intermediate_size
+ 
+     input = torch.randn((batch_size, hidden_size), dtype=dtype) / (
+         0.5 * hidden_size**0.5
+diff --git a/tests/kernels/moe/test_cpu_quant_fused_moe.py b/tests/kernels/moe/test_cpu_quant_fused_moe.py
+index 7dbc70a4..4d94e879 100644
+--- a/tests/kernels/moe/test_cpu_quant_fused_moe.py
++++ b/tests/kernels/moe/test_cpu_quant_fused_moe.py
+@@ -291,6 +291,61 @@ def test_w8a16_block_fp8_cpu_fused_moe_gelu_tanh(M, N, K, E, topk):
+     torch.testing.assert_close(ref_out.bfloat16(), out, atol=1e-2, rtol=1e-2)
+ 
+ 
++@pytest.mark.parametrize("M", [1, 64, 121])
++# (1856, 2688, 128, 6) is NemotronH: an intermediate size that is not a
++# multiple of the 128 scale block.
++@pytest.mark.parametrize("N,K,E,topk", [(256, 512, 8, 2), (1856, 2688, 128, 6)])
++def test_w8a16_tensor_fp8_cpu_fused_moe_relu2(M, N, K, E, topk):
++    """Non-gated relu2 experts with per-tensor FP8 scales (e.g. ModelOpt FP8
++    checkpoints), converted by `CPUExpertsFp8.prepare_fp8_weights`."""
++    from vllm.model_executor.layers.fused_moe.experts.cpu_moe import CPUExpertsFp8
++
++    set_random_seed(0)
++    a = torch.randn(M, K, dtype=torch.bfloat16) / math.sqrt(K)
++    w1 = (torch.randn(E, N, K) * FP8_SCALE / 4).clamp(-FP8_SCALE, FP8_SCALE)
++    w2 = (torch.randn(E, K, N) * FP8_SCALE / 4).clamp(-FP8_SCALE, FP8_SCALE)
++    w1, w2 = w1.to(torch.float8_e4m3fn), w2.to(torch.float8_e4m3fn)
++    w1_s = torch.rand(E) * FACTOR_FOR_SCALE + FACTOR_FOR_SCALE
++    w2_s = torch.rand(E) * FACTOR_FOR_SCALE + FACTOR_FOR_SCALE
++
++    score = torch.softmax(torch.randn(M, E), dim=-1)
++    topk_weight, topk_ids = torch.topk(score, topk)
++    topk_ids = topk_ids.to(torch.int32)
++
++    w1_dq = w1.float() * w1_s.view(E, 1, 1)
++    w2_dq = w2.float() * w2_s.view(E, 1, 1)
++    ref_out = torch.zeros(M, K)
++    for t in range(M):
++        for j in range(topk):
++            e = topk_ids[t, j]
++            h = F.relu(a[t].float() @ w1_dq[e].T) ** 2
++            ref_out[t] += topk_weight[t, j] * (h.bfloat16().float() @ w2_dq[e].T)
++
++    pw1, pw2, pw1_s, pw2_s = CPUExpertsFp8.prepare_fp8_weights(
++        None, w1, w2, w1_s, w2_s, None, None
++    )
++    out = torch.empty_like(a)
++    ops.fused_experts_cpu(
++        out,
++        a.clone(),
++        pw1,
++        pw2,
++        topk_weight,
++        topk_ids,
++        ops.CPUQuantMethod.FP8_W8A16,
++        pw1_s,
++        pw2_s,
++        None,
++        None,
++        BLOCK_SIZE,
++        is_vnni=True,
++        act_method=ops.CPUActMethod.RELU2_NO_MUL,
++    )
++    # bf16 output rounding on the largest outputs dominates the error.
++    atol = 2e-2 * ref_out.abs().max().item()
++    torch.testing.assert_close(out.float(), ref_out, atol=atol, rtol=2e-2)
++
++
+ def test_w8a16_block_fp8_cpu_fused_moe_small_expert_blocks():
+     """Test FP8 BRGEMM at exact and multi-block expert boundaries."""
+     set_random_seed(0)
+diff --git a/vllm/_cpu_ops.py b/vllm/_cpu_ops.py
+index 7c9c2a59..a3b12a16 100644
+--- a/vllm/_cpu_ops.py
++++ b/vllm/_cpu_ops.py
+@@ -369,8 +369,11 @@ def mamba_chunk_scan_fwd_cpu(
+     D: torch.Tensor | None,
+     z: torch.Tensor | None,
+     cu_seqlens: torch.Tensor,
++    chunk_states: torch.Tensor | None = None,
++    cu_chunk_seqlens: torch.Tensor | None = None,
+ ) -> None:
+-    """Prefill SSM scan kernel. out and final_states are written in-place."""
++    """Prefill SSM scan kernel. out, final_states and the optional
++    chunk_states (state at each chunk end) are written in-place."""
+     torch.ops._C.mamba_chunk_scan_fwd_cpu(
+         out,
+         final_states,
+@@ -382,6 +385,52 @@ def mamba_chunk_scan_fwd_cpu(
+         D,
+         z,
+         cu_seqlens,
++        chunk_states,
++        cu_chunk_seqlens,
++    )
++
++
++def mamba_chunk_scan_fwd_ssd_cpu(
++    out: torch.Tensor,
++    x: torch.Tensor,
++    dt: torch.Tensor,
++    A: torch.Tensor,
++    B: torch.Tensor,
++    C: torch.Tensor,
++    D: torch.Tensor | None,
++    dt_bias: torch.Tensor | None,
++    initial_states: torch.Tensor | None,
++    cu_seqlens: torch.Tensor,
++    cu_chunk_seqlens: torch.Tensor,
++    chunk_size: int,
++    chunk_states: torch.Tensor | None,
++    final_states: torch.Tensor,
++    final_state_indices: torch.Tensor,
++    dt_softplus: bool,
++    dt_min: float,
++    dt_max: float,
++) -> None:
++    """Chunked SSD prefill on AMX. out, chunk_states (the state after each
++    chunk) and final_states[final_state_indices] are written in-place."""
++    torch.ops._C.mamba_chunk_scan_fwd_ssd_cpu(
++        out,
++        x,
++        dt,
++        A,
++        B,
++        C,
++        D,
++        dt_bias,
++        initial_states,
++        cu_seqlens,
++        cu_chunk_seqlens,
++        chunk_size,
++        chunk_states,
++        final_states,
++        final_state_indices,
++        dt_softplus,
++        dt_min,
++        dt_max,
+     )
+ 
+ 
+@@ -403,6 +452,7 @@ class CPUActMethod(IntEnum):
+     SWIGLU = 1
+     GELU_AND_MUL = 2
+     GELU_TANH_AND_MUL = 3
++    RELU2_NO_MUL = 4
+ 
+ 
+ class CPUQuantMethod(IntEnum):
+@@ -786,6 +836,7 @@ def causal_conv1d_fwd_cpu(
+     has_initial_state: torch.Tensor | None,
+     silu_activation: bool,
+     is_weight_packed: bool,
++    pad_slot_id: int = -1,
+ ) -> torch.Tensor:
+     return torch.ops._C.causal_conv1d_fwd_cpu(
+         x,
+@@ -796,7 +847,7 @@ def causal_conv1d_fwd_cpu(
+         cache_indices,
+         has_initial_state,
+         silu_activation,
+-        -1,
++        pad_slot_id,
+         is_weight_packed,
+     )
+ 
+@@ -810,6 +861,7 @@ def causal_conv1d_update_cpu(
+     conv_state_indices: torch.Tensor | None,
+     is_weight_packed: bool,
+     num_accepted_tokens: torch.Tensor | None = None,
++    pad_slot_id: int = -1,
+ ) -> torch.Tensor:
+     return torch.ops._C.causal_conv1d_update_cpu(
+         x,
+@@ -819,7 +871,7 @@ def causal_conv1d_update_cpu(
+         silu_activation,
+         num_accepted_tokens,
+         conv_state_indices,
+-        -1,
++        pad_slot_id,
+         is_weight_packed,
+     )
+ 
+diff --git a/vllm/model_executor/layers/fused_moe/config.py b/vllm/model_executor/layers/fused_moe/config.py
+index 14bf26c7..9d951ddf 100644
+--- a/vllm/model_executor/layers/fused_moe/config.py
++++ b/vllm/model_executor/layers/fused_moe/config.py
+@@ -1491,10 +1491,13 @@ class FusedMoEConfig:
+             )
+ 
+         if not self.is_act_and_mul and not (
+-            current_platform.is_cuda_alike() or current_platform.is_xpu()
++            current_platform.is_cuda_alike()
++            or current_platform.is_xpu()
++            or current_platform.is_cpu()
+         ):
+             raise NotImplementedError(
+-                "is_act_and_mul=False is supported only for CUDA, XPU and ROCm for now"
++                "is_act_and_mul=False is supported only for CUDA, XPU, ROCm and "
++                "CPU for now"
+             )
+ 
+     @property
+diff --git a/vllm/model_executor/layers/fused_moe/experts/cpu_moe.py b/vllm/model_executor/layers/fused_moe/experts/cpu_moe.py
+index 9903a558..d5e068f1 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/cpu_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/cpu_moe.py
+@@ -42,6 +42,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     QuantKey,
+     kFp8Dynamic128Sym,
+     kFp8Static128BlockSym,
++    kFp8StaticTensorSym,
+     kInt4Static,
+     kInt8DynamicTokenSym,
+     kInt8StaticChannelSym,
+@@ -49,7 +50,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+ )
+ from vllm.model_executor.utils import replace_parameter
+ from vllm.platforms import CpuArchEnum, current_platform
+-from vllm.utils.math_utils import round_up
++from vllm.utils.math_utils import cdiv, round_up
+ 
+ if TYPE_CHECKING:
+     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+@@ -61,6 +62,7 @@ _CPU_ACT_METHODS = {
+     MoEActivation.GELU: CPUActMethod.GELU_AND_MUL,
+     MoEActivation.GELU_TANH: CPUActMethod.GELU_TANH_AND_MUL,
+     MoEActivation.SWIGLUOAI: CPUActMethod.SWIGLU,
++    MoEActivation.RELU2_NO_MUL: CPUActMethod.RELU2_NO_MUL,
+ }
+ 
+ # ===========================================================================
+@@ -121,14 +123,20 @@ class _CPUPaddedIntermediateMixin:
+         if padded_size == intermediate_size:
+             return
+ 
++        is_gated = self.moe_config.activation.is_gated
+         num_experts, _, hidden_size = layer.w13_weight.shape
+ 
+-        new_w13 = layer.w13_weight.new_zeros(num_experts, 2 * padded_size, hidden_size)
+-        new_w13[:, :intermediate_size] = layer.w13_weight[:, :intermediate_size]
+-        new_w13[:, padded_size : padded_size + intermediate_size] = layer.w13_weight[
+-            :, intermediate_size:
+-        ]
+-        replace_parameter(layer, "w13_weight", new_w13)
++        def pad_w13(t: torch.Tensor, fill: float) -> torch.Tensor:
++            # Pads dim 1, which holds [gate | up] halves for gated activations.
++            new_t = t.new_full((num_experts, padded_size, *t.shape[2:]), fill)
++            new_t[:, :intermediate_size] = t[:, :intermediate_size]
++            if not is_gated:
++                return new_t
++            up = t.new_full(new_t.shape, fill)
++            up[:, :intermediate_size] = t[:, intermediate_size:]
++            return torch.cat([new_t, up], dim=1)
++
++        replace_parameter(layer, "w13_weight", pad_w13(layer.w13_weight, 0))
+ 
+         new_w2 = layer.w2_weight.new_zeros(num_experts, hidden_size, padded_size)
+         new_w2[:, :, :intermediate_size] = layer.w2_weight
+@@ -138,23 +146,13 @@ class _CPUPaddedIntermediateMixin:
+         # config is built before this runs and holds a reference to these very
+         # objects, which is what feeds self.w1_bias / self.w1_scale in apply().
+         if hasattr(layer, "w13_bias"):
+-            new_bias = layer.w13_bias.new_zeros(num_experts, 2 * padded_size)
+-            new_bias[:, :intermediate_size] = layer.w13_bias[:, :intermediate_size]
+-            new_bias[:, padded_size : padded_size + intermediate_size] = layer.w13_bias[
+-                :, intermediate_size:
+-            ]
+-            layer.w13_bias.data = new_bias
++            layer.w13_bias.data = pad_w13(layer.w13_bias, 0)
+ 
+         for name in ("w13_weight_scale", "w13_scale"):
+             scale = getattr(layer, name, None)
+             if scale is None:
+                 continue
+-            new_scale = scale.new_ones(num_experts, 2 * padded_size, *scale.shape[2:])
+-            new_scale[:, :intermediate_size] = scale[:, :intermediate_size]
+-            new_scale[:, padded_size : padded_size + intermediate_size] = scale[
+-                :, intermediate_size:
+-            ]
+-            scale.data = new_scale
++            scale.data = pad_w13(scale, 1)
+ 
+ 
+ class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModular):
+@@ -232,7 +230,7 @@ class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModul
+ 
+     @staticmethod
+     def _supports_no_act_and_mul() -> bool:
+-        return False
++        return True
+ 
+     @staticmethod
+     def _supports_activation(activation: MoEActivation) -> bool:
+@@ -241,6 +239,7 @@ class CPUUnquantizedExperts(_CPUPaddedIntermediateMixin, mk.FusedMoEExpertsModul
+             MoEActivation.SWIGLUOAI,
+             MoEActivation.GELU,
+             MoEActivation.GELU_TANH,
++            MoEActivation.RELU2_NO_MUL,
+         )
+ 
+     @staticmethod
+@@ -467,8 +466,27 @@ def prepare_fp8_moe_layer_for_cpu(
+     return packed_w13, packed_w2
+ 
+ 
++_CPU_FP8_MOE_BLOCK = 128
++
++
++def _expand_fp8_tensor_scale(scale: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
++    """Per-expert scales `[E]` as the `[E, N / 128, K / 128]` block grid the
++    kernel reads."""
++    num_experts, n, k = w.shape
++    return (
++        scale.to(torch.float32)
++        .reshape(num_experts, 1, 1)
++        .expand(
++            num_experts,
++            cdiv(n, _CPU_FP8_MOE_BLOCK),
++            cdiv(k, _CPU_FP8_MOE_BLOCK),
++        )
++        .contiguous()
++    )
++
++
+ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
+-    """CPU FP8 W8A16 block-quantized modular MoE experts."""
++    """CPU FP8 W8A16 modular MoE experts, block- or per-tensor-quantized."""
+ 
+     @staticmethod
+     def prepare_fp8_weights(
+@@ -480,6 +498,9 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
+         w13_input_scale: torch.Tensor | None,
+         w2_input_scale: torch.Tensor | None,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++        if w13_scale.dim() == 1:
++            w13_scale = _expand_fp8_tensor_scale(w13_scale, w13)
++            w2_scale = _expand_fp8_tensor_scale(w2_scale, w2)
+         w13, w2 = prepare_fp8_moe_layer_for_cpu(w13, w2)
+         return w13, w2, w13_scale, w2_scale
+ 
+@@ -511,7 +532,7 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
+ 
+     @staticmethod
+     def _supports_no_act_and_mul() -> bool:
+-        return False
++        return True
+ 
+     @staticmethod
+     def _supports_activation(activation: MoEActivation) -> bool:
+@@ -520,6 +541,7 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
+             MoEActivation.SILU,
+             MoEActivation.GELU,
+             MoEActivation.GELU_TANH,
++            MoEActivation.RELU2_NO_MUL,
+         )
+ 
+     @staticmethod
+@@ -542,6 +564,7 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
+     ) -> bool:
+         SUPPORTED_W_A = [
+             (kFp8Static128BlockSym, None),
++            (kFp8StaticTensorSym, None),
+         ]
+         return (weight_key, activation_key) in SUPPORTED_W_A
+ 
+@@ -610,15 +633,14 @@ class CPUExpertsFp8(mk.FusedMoEExpertsModular):
+             raise NotImplementedError(
+                 "CPUExpertsFp8 does not support apply_router_weight_on_input=True."
+             )
+-        block_shape = (
+-            list(self.quant_config.block_shape)
+-            if self.quant_config.block_shape
+-            else (
+-                [self.quant_config._w1.shape.row, self.quant_config._w1.shape.col]
+-                if self.quant_config._w1.shape is not None
+-                else None
+-            )
+-        )
++        w1_shape = self.quant_config._w1.shape
++        if self.quant_config.block_shape:
++            block_shape = list(self.quant_config.block_shape)
++        elif w1_shape is not None and w1_shape.row > 0:
++            block_shape = [w1_shape.row, w1_shape.col]
++        else:
++            # Per-tensor scales, expanded to this grid in prepare_fp8_weights.
++            block_shape = [_CPU_FP8_MOE_BLOCK, _CPU_FP8_MOE_BLOCK]
+ 
+         fused_experts_cpu(
+             output,
+diff --git a/vllm/model_executor/layers/mamba/ops/causal_conv1d.py b/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
+index 8273cb1d..8cdd6340 100644
+--- a/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
++++ b/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
+@@ -1303,9 +1303,9 @@ def causal_conv1d_update(
+ 
+ if current_platform.is_cpu():
+     from vllm.model_executor.layers.mamba.ops.cpu.causal_conv1d import (
+-        causal_conv1d_fn_cpu,
+-        causal_conv1d_update_cpu,
++        causal_conv1d_fn_cpu_dispatch,
++        causal_conv1d_update_cpu_dispatch,
+     )
+ 
+-    causal_conv1d_fn = causal_conv1d_fn_cpu
+-    causal_conv1d_update = causal_conv1d_update_cpu
++    causal_conv1d_fn = causal_conv1d_fn_cpu_dispatch  # ty: ignore[invalid-assignment]
++    causal_conv1d_update = causal_conv1d_update_cpu_dispatch  # ty: ignore[invalid-assignment]
+diff --git a/vllm/model_executor/layers/mamba/ops/cpu/causal_conv1d.py b/vllm/model_executor/layers/mamba/ops/cpu/causal_conv1d.py
+index bb9a8af7..ec3f2b58 100644
+--- a/vllm/model_executor/layers/mamba/ops/cpu/causal_conv1d.py
++++ b/vllm/model_executor/layers/mamba/ops/cpu/causal_conv1d.py
+@@ -6,9 +6,50 @@ from __future__ import annotations
+ import torch
+ import torch.nn.functional as F
+ 
++from vllm import _cpu_ops as ops
+ from vllm._cpu_ops import causal_conv1d_update_cpu_vec
++from vllm.platforms import CpuArchEnum, current_platform
+ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
+ 
++# The conv.cpp kernels use VDPBF16PS on x86 and BF16 MMLA on aarch64.
++_HAS_CPP_CONV = hasattr(torch.ops._C, "causal_conv1d_fwd_cpu") and (
++    torch.cpu._is_avx512_bf16_supported()
++    or (
++        current_platform.get_cpu_architecture() == CpuArchEnum.ARM
++        and torch.cpu.get_capabilities().get("bf16", False)
++    )
++)
++
++
++def _packed_conv_weight(weight: torch.Tensor) -> torch.Tensor:
++    # Packed on every call (a few us): weight reloads write through `.data`,
++    # which a cache keyed on the tensor cannot see.
++    return ops.causal_conv1d_weight_pack(weight.contiguous())
++
++
++def _use_cpp_conv(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    bias: torch.Tensor | None,
++    conv_states: torch.Tensor,
++    activation: str | None,
++) -> bool:
++    # The kernels need width 4, 32-aligned dims, and conv_states contiguous on
++    # dim (the SD layout).
++    return (
++        _HAS_CPP_CONV
++        and x.dtype == torch.bfloat16
++        and weight.dtype == torch.bfloat16
++        and conv_states.dtype == torch.bfloat16
++        and (bias is None or bias.dtype == torch.bfloat16)
++        and weight.shape[-1] == 4
++        and weight.shape[0] % 32 == 0
++        and conv_states.stride(-2) == 1
++        and conv_states.stride(-1) == conv_states.shape[-2]
++        and conv_states.shape[-1] == 3
++        and activation in (None, "silu", "swish")
++    )
++
+ 
+ def causal_conv1d_fn_cpu(
+     x: torch.Tensor,
+@@ -116,6 +157,115 @@ def causal_conv1d_update_cpu(
+     )
+ 
+ 
++def causal_conv1d_fn_cpu_dispatch(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    bias: torch.Tensor | None,
++    conv_states: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    cache_indices: torch.Tensor | None = None,
++    has_initial_state: torch.Tensor | None = None,
++    activation: str | None = "silu",
++    pad_slot_id: int = PAD_SLOT_ID,
++    **kwargs,
++) -> torch.Tensor:
++    """causal_conv1d_fn_cpu, using the conv.cpp kernel when it applies."""
++    if isinstance(activation, bool):
++        activation = "silu" if activation else None
++    num_seqs = query_start_loc.numel() - 1
++    if (
++        x.dim() == 2
++        and (cache_indices is None or cache_indices.numel() == num_seqs)
++        and (has_initial_state is None or has_initial_state.numel() == num_seqs)
++        and _use_cpp_conv(x, weight, bias, conv_states, activation)
++    ):
++        # The kernel reads x as a transposed token-major (T, dim) tensor with
++        # row stride dim; .contiguous() alone keeps the stride when T == 1.
++        x_tokens = x.transpose(0, 1)
++        if x_tokens.stride() != (x_tokens.shape[1], 1):
++            x_tokens = x_tokens.clone(memory_format=torch.contiguous_format)
++        return ops.causal_conv1d_fwd_cpu(
++            x=x_tokens.transpose(0, 1),
++            weight=_packed_conv_weight(weight),
++            bias=bias,
++            conv_states=conv_states,
++            query_start_loc=query_start_loc.to(torch.int32).contiguous(),
++            cache_indices=(
++                None
++                if cache_indices is None
++                else cache_indices.to(torch.int32).contiguous()
++            ),
++            has_initial_state=(
++                None if has_initial_state is None else has_initial_state.contiguous()
++            ),
++            silu_activation=activation is not None,
++            is_weight_packed=True,
++            pad_slot_id=pad_slot_id,
++        )
++    return causal_conv1d_fn_cpu(
++        x,
++        weight,
++        bias,
++        conv_states,
++        query_start_loc,
++        cache_indices,
++        has_initial_state,
++        activation,
++        pad_slot_id,
++        **kwargs,
++    )
++
++
++def causal_conv1d_update_cpu_dispatch(
++    x: torch.Tensor,
++    conv_state: torch.Tensor,
++    weight: torch.Tensor,
++    bias: torch.Tensor | None = None,
++    activation: bool | str | None = None,
++    conv_state_indices: torch.Tensor | None = None,
++    query_start_loc: torch.Tensor | None = None,
++    pad_slot_id: int | None = None,
++    **kwargs,
++) -> torch.Tensor:
++    """causal_conv1d_update_cpu, using the conv.cpp kernel when it applies."""
++    if isinstance(activation, bool):
++        activation = "silu" if activation else None
++    null_slot = pad_slot_id
++    if null_slot is None:
++        null_slot = kwargs.get("null_block_id", NULL_BLOCK_ID)
++    indices = conv_state_indices
++    if indices is not None and indices.dim() == 2 and indices.size(1) == 1:
++        indices = indices[:, 0]
++    if (
++        x.dim() == 2
++        and kwargs.get("num_accepted_tokens") is None
++        and indices is not None
++        and indices.dim() == 1
++        and _use_cpp_conv(x, weight, bias, conv_state, activation)
++    ):
++        return ops.causal_conv1d_update_cpu(
++            x=x.contiguous(),
++            conv_states=conv_state,
++            weight=_packed_conv_weight(weight),
++            bias=bias,
++            silu_activation=activation is not None,
++            conv_state_indices=indices.to(torch.int32).contiguous(),
++            is_weight_packed=True,
++            pad_slot_id=null_slot,
++        )
++    return causal_conv1d_update_cpu(
++        x,
++        conv_state,
++        weight,
++        bias,
++        activation,
++        conv_state_indices,
++        query_start_loc,
++        pad_slot_id,
++        **kwargs,
++    )
++
++
+ def causal_conv1d_update_torch(
+     x: torch.Tensor,
+     conv_state: torch.Tensor,
+diff --git a/vllm/model_executor/layers/mamba/ops/cpu/mamba_ssm.py b/vllm/model_executor/layers/mamba/ops/cpu/mamba_ssm.py
+index 0910a6d4..2b6e5254 100644
+--- a/vllm/model_executor/layers/mamba/ops/cpu/mamba_ssm.py
++++ b/vllm/model_executor/layers/mamba/ops/cpu/mamba_ssm.py
+@@ -6,6 +6,87 @@ import torch
+ import vllm._cpu_ops as ops
+ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+ 
++# The `_C` build with this op also loads on AVX512-BF16 CPUs without AMX.
++_HAS_SSD_KERNEL = (
++    hasattr(torch.ops._C, "mamba_chunk_scan_fwd_ssd_cpu")
++    and torch.cpu._is_amx_tile_supported()
++)
++
++
++def _per_head(t: torch.Tensor | None) -> torch.Tensor | None:
++    """Strip broadcast dims from a per-head parameter, e.g. D expanded to
++    (nheads, headdim)."""
++    if t is None:
++        return None
++    while t.dim() > 1 and t.stride(-1) == 0:
++        t = t[..., 0]
++    return t
++
++
++def _mamba_chunk_scan_fwd_ssd(
++    x,
++    dt,
++    A,
++    B,
++    C,
++    chunk_size,
++    out,
++    D,
++    dt_bias,
++    initial_states,
++    return_intermediate_states,
++    cu_seqlens,
++    cu_chunk_seqlens,
++    dt_softplus,
++    dt_limit,
++    state_dtype,
++    final_states_out,
++    final_state_indices,
++):
++    seqlen, nheads, headdim = x.shape
++    dstate = B.shape[-1]
++    batch = cu_seqlens.size(0) - 1
++    if initial_states is not None:
++        initial_states = initial_states.to(state_dtype).contiguous()
++    chunk_states = None
++    if return_intermediate_states:
++        chunk_states = x.new_empty(
++            cu_chunk_seqlens.size(0) - 1,
++            nheads,
++            headdim,
++            dstate,
++            dtype=state_dtype,
++        )
++    if final_states_out is None:
++        final_states_out = x.new_empty(
++            batch, nheads, headdim, dstate, dtype=state_dtype
++        )
++        final_state_indices = torch.arange(batch, dtype=torch.int32)
++        returned = final_states_out
++    else:
++        returned = None
++    ops.mamba_chunk_scan_fwd_ssd_cpu(
++        out,
++        x,
++        dt,
++        A.float(),
++        B,
++        C,
++        _per_head(D),
++        _per_head(dt_bias),
++        initial_states,
++        cu_seqlens,
++        cu_chunk_seqlens,
++        chunk_size,
++        chunk_states,
++        final_states_out,
++        final_state_indices,
++        dt_softplus,
++        float(dt_limit[0]),
++        float(dt_limit[1]),
++    )
++    return chunk_states if chunk_states is not None else returned
++
+ 
+ def _mamba_chunk_scan_combined_fwd_cpu(
+     x,
+@@ -35,6 +116,39 @@ def _mamba_chunk_scan_combined_fwd_cpu(
+     assert cu_seqlens is not None
+     batch = cu_seqlens.size(0) - 1
+ 
++    out_dtype = state_dtype if state_dtype is not None else x.dtype
++    if (
++        _HAS_SSD_KERNEL
++        and z is None
++        and cu_chunk_seqlens is not None
++        and x.dtype == torch.bfloat16
++        and B.dtype == C.dtype == dt.dtype == torch.bfloat16
++        and out_dtype in (torch.float32, torch.bfloat16)
++        and headdim % 32 == 0
++        and dstate % 32 == 0
++        and nheads % ngroups == 0
++    ):
++        return _mamba_chunk_scan_fwd_ssd(
++            x,
++            dt,
++            A,
++            B,
++            C,
++            chunk_size,
++            out,
++            D,
++            dt_bias,
++            initial_states,
++            return_intermediate_states,
++            cu_seqlens,
++            cu_chunk_seqlens,
++            dt_softplus,
++            dt_limit,
++            out_dtype,
++            kwargs.get("final_states_out"),
++            kwargs.get("final_state_indices"),
++        )
++
+     dt_f = dt.float()
+     if dt_bias is not None:
+         dt_f = dt_f + dt_bias.float().unsqueeze(0)
+@@ -61,6 +175,13 @@ def _mamba_chunk_scan_combined_fwd_cpu(
+             d = d.squeeze(-1)
+         D_1d = d.contiguous()
+ 
++    chunk_states = None
++    if return_intermediate_states:
++        assert cu_chunk_seqlens is not None
++        chunk_states = all_states.new_empty(
++            cu_chunk_seqlens.size(0) - 1, nheads, headdim, dstate
++        )
++
+     ops.mamba_chunk_scan_fwd_cpu(
+         out,
+         all_states,
+@@ -72,12 +193,14 @@ def _mamba_chunk_scan_combined_fwd_cpu(
+         D_1d,
+         z,
+         cu_seqlens.to(torch.int32),
++        chunk_states,
++        cu_chunk_seqlens,
+     )
+ 
+-    out_dtype = state_dtype if state_dtype is not None else x.dtype
+-    all_states = all_states.to(out_dtype)
+-
+-    return all_states
++    if chunk_states is not None:
++        # Same contract as the Triton path: states at every chunk end.
++        return chunk_states.to(out_dtype)
++    return all_states.to(out_dtype)
+ 
+ 
+ def selective_state_update(

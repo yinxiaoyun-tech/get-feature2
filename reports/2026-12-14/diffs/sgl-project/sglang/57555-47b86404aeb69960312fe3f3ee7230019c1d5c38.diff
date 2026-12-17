@@ -1,0 +1,176 @@
+diff --git a/python/sglang/multimodal_gen/runtime/layers/attention/layer.py b/python/sglang/multimodal_gen/runtime/layers/attention/layer.py
+index 9d1da390..d8a91ad0 100644
+--- a/python/sglang/multimodal_gen/runtime/layers/attention/layer.py
++++ b/python/sglang/multimodal_gen/runtime/layers/attention/layer.py
+@@ -3,7 +3,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ import functools
+ import os
+-from collections.abc import Sequence
++from collections.abc import Callable, Sequence
+ from contextlib import nullcontext
+ from typing import Literal, Type
+ 
+@@ -2402,6 +2402,48 @@ class USPAttention(nn.Module):
+                 scale=self.softmax_scale,
+             ).transpose(1, 2)
+ 
++    def forward_ulysses_kv_prefix(
++        self,
++        q: torch.Tensor,
++        k_prefix: torch.Tensor,
++        v_prefix: torch.Tensor,
++        project_k: Callable[[], torch.Tensor],
++        project_v: Callable[[], torch.Tensor],
++        ctx_attn_metadata,
++    ) -> torch.Tensor:
++        """Overlap target projections and Ulysses exchanges for one cached sample."""
++        group = get_sp_group().ulysses_group
++        size = get_ulysses_parallel_world_size()
++        _, seq, heads, dim = q.shape
++        local_heads = heads // size
++        pending = []
++
++        def exchange(x, offset=0):
++            send = x.view(seq, size, local_heads, dim).transpose(0, 1).contiguous()
++            # For batch one, source rank order is already global sequence order.
++            # Receive the target rows directly after the replicated prefix.
++            out = x.new_empty((1, offset + size * seq, local_heads, dim))
++            work = torch.distributed.all_to_all_single(
++                out[:, offset:].view_as(send), send, group=group, async_op=True
++            )
++            # Keep each packed input live until the consumer stream has joined.
++            pending.append((work, send))
++            return out
++
++        prefix = k_prefix.shape[1]
++        q = exchange(q)
++        k = exchange(project_k(), prefix)
++        v = exchange(project_v(), prefix)
++
++        # Only write the disjoint prefix rows while the exchanges are in flight.
++        start = get_ulysses_parallel_rank() * local_heads
++        k[:, :prefix].copy_(k_prefix.narrow(2, start, local_heads))
++        v[:, :prefix].copy_(v_prefix.narrow(2, start, local_heads))
++        for work, _ in pending:
++            work.wait()
++        out = self.attn_impl.forward(q, k, v, ctx_attn_metadata)
++        return _usp_output_all_to_all(out, head_dim=2)
++
+     def forward_with_replicated_kv_prefix(
+         self,
+         q: torch.Tensor,
+diff --git a/python/sglang/multimodal_gen/runtime/models/dits/qwen_image21.py b/python/sglang/multimodal_gen/runtime/models/dits/qwen_image21.py
+index e88e7540..37c267c7 100644
+--- a/python/sglang/multimodal_gen/runtime/models/dits/qwen_image21.py
++++ b/python/sglang/multimodal_gen/runtime/models/dits/qwen_image21.py
+@@ -27,6 +27,7 @@ from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_kv_triton import (
+ from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_triton import (
+     qknorm_complex_rope,
+ )
++from sglang.multimodal_gen import envs
+ from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
+ from sglang.multimodal_gen.runtime.breakable_cuda_graph.replay_token import (
+     get_current_replay_token,
+@@ -43,6 +44,7 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_part
+ )
+ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+     get_sp_parallel_rank,
++    get_ulysses_parallel_world_size,
+ )
+ from sglang.multimodal_gen.runtime.layers.attention import LocalAttention, USPAttention
+ from sglang.multimodal_gen.runtime.layers.linear import (
+@@ -867,9 +869,66 @@ class QwenImage21Attention(nn.Module):
+                 )
+         return out, prefix_output
+ 
++    def _can_overlap_target_projections(self, x):
++        if (
++            not _is_cuda
++            or get_sp_world_size() != 2
++            or torch.compiler.is_compiling()
++            or torch.is_grad_enabled()
++            or get_ulysses_parallel_world_size() != 2
++            or get_tp_world_size() != 1
++        ):
++            return False
++
++        # Leave the head-group pipeline and peer transports in control when enabled.
++        if (
++            envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS != 0
++            or envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
++            or envs.SGLANG_DIFFUSION_IPC_A2A
++            or envs.SGLANG_DIFFUSION_IPC_A2A_MULTI is not False
++        ):
++            return False
++
++        return (
++            not self.target_attn.skip_sequence_parallel
++            and self.target_attn.sp_attention_mode == "ulysses"
++            and self.heads % 2 == 0
++            and x.is_cuda
++            and torch.cuda.get_device_capability(x.device) == (12, 0)
++            and all(
++                can_project_into(layer, x)
++                for layer in (self.to_q, self.to_k, self.to_v)
++            )
++        )
++
+     def forward(
+         self, x, ropes, prefixes, layouts, caches, prefix_pad, project_out=True
+     ):
++        if (
++            x.shape[0] == 1
++            and len(layouts) == 1
++            and prefix_pad is None
++            and caches[0]
++            and self._can_overlap_target_projections(x)
++        ):
++            cache = caches[0]
++            shape = (self.heads, self.head_dim)
++            q = self.to_q(x)[0].unflatten(-1, shape)
++
++            def project_k():
++                k = self.to_k(x)[0].unflatten(-1, shape)
++                return apply_qk_norm_rope(k, self.norm_k, ropes[0])
++
++            out = self.target_attn.forward_ulysses_kv_prefix(
++                apply_qk_norm_rope(q, self.norm_q, ropes[0]),
++                cache["key"],
++                cache["value"],
++                project_k,
++                lambda: self.to_v(x)[0].unflatten(-1, shape),
++                get_forward_context().attn_metadata,
++            ).flatten(2)
++            return (self.to_out[0](out)[0] if project_out else out), [None]
++
+         # batch target projections while retaining each sample's unpadded prefix
+         packed = self._project_qkv_packed(x, layouts, caches)
+         qkv = None
+diff --git a/python/sglang/multimodal_gen/test/single_test_file/test_usp_replicated_parity_2_gpu.py b/python/sglang/multimodal_gen/test/single_test_file/test_usp_replicated_parity_2_gpu.py
+index 2da3bb6c..aec4b873 100644
+--- a/python/sglang/multimodal_gen/test/single_test_file/test_usp_replicated_parity_2_gpu.py
++++ b/python/sglang/multimodal_gen/test/single_test_file/test_usp_replicated_parity_2_gpu.py
+@@ -111,6 +111,22 @@ def _worker() -> int:
+     if dp.max().item() > 1e-2:
+         failures.append(f"prefix drift: mae={dp.mean():.3e} max={dp.max():.3e}")
+ 
++    # Only K/V have a replicated prefix. Revisit the same length with
++    # different content and compare with unsharded attention.
++    for prefix in (slice(S, S + 3), slice(S, None), slice(S + 3, None)):
++        kp, vp = kf[:, prefix], vf[:, prefix]
++        expected = F.scaled_dot_product_attention(
++            qf[:, :S].transpose(1, 2),
++            torch.cat([kp, -kf[:, :S]], dim=1).transpose(1, 2),
++            torch.cat([vp, -vf[:, :S]], dim=1).transpose(1, 2),
++            scale=scale,
++        ).transpose(1, 2)
++        actual = attn.forward_ulysses_kv_prefix(
++            qf[:, sl], kp, vp, lambda: -kf[:, sl], lambda: -vf[:, sl], None
++        )
++        if not torch.equal(actual, expected[:, sl]):
++            failures.append(f"deferred KV differs for prefix {prefix}")
++
+     for f in failures:
+         print(f"FAILURE rank{rank}: {f}", flush=True)
+     return 1 if failures else 0
