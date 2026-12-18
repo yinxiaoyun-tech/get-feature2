@@ -1,0 +1,318 @@
+diff --git a/python/sglang/srt/rocm_muse_spark/fused_norm_gate.py b/python/sglang/srt/rocm_muse_spark/fused_norm_gate.py
+index cb7d5b4a56fd..aac934e920e3 100644
+--- a/python/sglang/srt/rocm_muse_spark/fused_norm_gate.py
++++ b/python/sglang/srt/rocm_muse_spark/fused_norm_gate.py
+@@ -19,6 +19,10 @@
+ )
+ from sglang.srt.rocm_muse_spark import fused_op_tuning
+ from sglang.srt.rocm_muse_spark.base_fused_op import BaseFusedOp, FusedOpBackend
++from sglang.srt.utils.device import is_gfx95_supported
++
++_is_gfx95 = is_gfx95_supported()
++_RMS_NORM_GATE_DEFAULT_LAUNCH = {"block_m": 8, "num_warps": 4}
+ 
+ 
+ def _as_grouped_gate_view(
+@@ -42,6 +46,19 @@ def _as_grouped_gate_view(
+     return gate
+ 
+ 
++@triton.jit
++def _lane_tree_row_sum(v, BLOCK_M: tl.constexpr):
++    """Row sums of ``v`` [BLOCK_M, 64] in the order _rms_norm_gate_fwd_kernel's default launch on wave64 reduces
++    16-byte-aligned rows (2 values per thread, 32 lanes per row): adjacent pairs, then lane partners t ^ 16, 8, 4, 2,
++    1. Every step adds exactly two values, so the order does not depend on this kernel's own launch config."""
++    s = tl.sum(tl.reshape(v, (BLOCK_M, 32, 2)), axis=2)
++    s = tl.sum(tl.reshape(s, (BLOCK_M, 2, 16)), axis=1)
++    s = tl.sum(tl.reshape(s, (BLOCK_M, 2, 8)), axis=1)
++    s = tl.sum(tl.reshape(s, (BLOCK_M, 2, 4)), axis=1)
++    s = tl.sum(tl.reshape(s, (BLOCK_M, 2, 2)), axis=1)
++    return tl.sum(s, axis=1)
++
++
+ @triton.jit
+ def _rms_norm_gate_fwd_kernel(
+     X,  # [N, D] input (contiguous, row-stride = D)
+@@ -106,6 +123,55 @@ def _rms_norm_gate_fwd_kernel(
+     tl.store(Y + rows[:, None] * D + cols[None, :], x, mask=mask)
+ 
+ 
++@triton.jit
++def _rms_norm_gate_quant_fp8_kernel(
++    X,  # [W, M, HPW * D] Ulysses output all-to-all result (contiguous)
++    G,  # [W, M, HPW * D] kept gate, contiguous rows
++    XQ,  # [M, W * HPW * D] FP8 e4m3
++    XS,  # [M] FP32
++    eps,
++    M,
++    stride_gw,
++    stride_gm,
++    WB: tl.constexpr,
++    HPW: tl.constexpr,
++    D: tl.constexpr,
++):
++    # One token row: its W * HPW heads, each normed and gated exactly as _rms_norm_gate_fwd_kernel's default launch
++    # (_lane_tree_row_sum), rounded to BF16, then quantized per row as fp8_prefill_gemm._quantize_rows_kernel does.
++    r = tl.program_id(0)
++    j = tl.arange(0, WB * HPW)
++    c = tl.arange(0, D)
++    w = (j // HPW).to(tl.int64)
++    h = j % HPW
++    live = (r < M) & (j < WB * HPW)
++    x = tl.load(
++        X
++        + w[:, None] * M * HPW * D
++        + r.to(tl.int64) * HPW * D
++        + h[:, None] * D
++        + c[None, :]
++    ).to(tl.float32)
++    squares = tl.where(live[:, None], x * x, 0.0)
++    var = _lane_tree_row_sum(squares, WB * HPW) / D
++    rstd = 1.0 / tl.sqrt(var + eps)
++    x = x * rstd[:, None]
++    g = tl.load(
++        G
++        + w[:, None] * stride_gw
++        + r.to(tl.int64) * stride_gm
++        + h[:, None] * D
++        + c[None, :]
++    ).to(tl.float32)
++    x = (x * tl.sigmoid(g)).to(tl.bfloat16).to(tl.float32)
++    amax = tl.maximum(tl.max(tl.max(tl.abs(x), axis=1), axis=0), 1e-20)
++    scale = tl.div_rn(amax, 448.0)
++    inv = tl.div_rn(448.0, amax)
++    xq = (x * inv).to(tl.float8e4nv)
++    tl.store(XQ + r.to(tl.int64) * WB * HPW * D + j[:, None] * D + c[None, :], xq)
++    tl.store(XS + r, scale)
++
++
+ def _rms_norm_gate_config(
+     n_rows: int,
+     num_heads: int,
+@@ -122,7 +188,7 @@ def _rms_norm_gate_config(
+     """Resolve launch parameters for the exact norm-gate input layout."""
+     cfg = fused_op_tuning.resolve(
+         op_name,
+-        {"block_m": 8, "num_warps": 4},
++        _RMS_NORM_GATE_DEFAULT_LAUNCH,
+         device_index=device_index,
+         n_rows=n_rows,
+         num_heads=num_heads,
+@@ -195,6 +261,56 @@ def forward_verify_partials(
+             self._eps, self._effective_weight,
+         )  # fmt: skip
+ 
++    def quant_fp8_heads_applies(self, heads: torch.Tensor, gate: torch.Tensor) -> bool:
++        """Whether ``forward_quant_fp8_heads`` serves these inputs: norm and gate on, no weight, head dim 64,
++        16-byte-aligned contiguous BF16 heads on the Triton backend, and the norm-gate resolving to its default launch on
++        gfx950 (wave64): the layout whose row-sum order _lane_tree_row_sum replays."""
++        if not (
++            _is_gfx95
++            and self._use_o_norm
++            and self._use_o_gate
++            and self._effective_weight is None
++            and self._head_dim == 64
++            and heads.dim() == 3
++            and heads.dtype == torch.bfloat16
++            and heads.is_contiguous()
++            and heads.data_ptr() % 16 == 0
++            and gate.shape == heads.shape
++            and gate.dtype == torch.bfloat16
++            and gate.stride(-1) == 1
++        ):
++            return False
++        # The tile is one token row's heads: a power-of-two count (128 at TP4 and TP8).
++        heads_per_row = heads.shape[0] * heads.shape[2] // 64
++        if heads_per_row & (heads_per_row - 1):
++            return False
++        # _gated_heads passes a flat gate, which every backend accepts.
++        flat = heads.view(-1, heads.shape[-1])
++        if self._resolve_backend(flat, None) != FusedOpBackend.TRITON:
++            return False
++        world, rows, width = heads.shape
++        launch = _rms_norm_gate_config(
++            world * rows * width // 64, width // 64, 64, gate.stride(1), heads.dtype,
++            True, True, False, heads.device.index,
++        )  # fmt: skip
++        default = _RMS_NORM_GATE_DEFAULT_LAUNCH
++        return launch == (default["block_m"], default["num_warps"], {})
++
++    def forward_quant_fp8_heads(
++        self, heads: torch.Tensor, gate: torch.Tensor
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        """``quantize_head_rows_fp8`` of the norm-gate of ``heads`` [W, M, HW] with ``gate`` [W, M, HW], in one pass
++        (bitwise the two launches; call only when ``quant_fp8_heads_applies``)."""
++        w, m, hw = heads.shape
++        xq = torch.empty((m, w * hw), device=heads.device, dtype=torch.float8_e4m3fn)
++        xs = torch.empty((m,), device=heads.device, dtype=torch.float32)
++        if m:
++            _rms_norm_gate_quant_fp8_kernel[(m,)](
++                heads, gate, xq, xs, self._eps, m, gate.stride(0), gate.stride(1),
++                WB=w, HPW=hw // 64, D=64, num_warps=8,
++            )  # fmt: skip
++        return xq, xs
++
+     def forward_native(
+         self,
+         x: torch.Tensor,
+diff --git a/python/sglang/srt/rocm_muse_spark/sequence_parallel.py b/python/sglang/srt/rocm_muse_spark/sequence_parallel.py
+index 71d8631f3e56..55e89d3d7f96 100644
+--- a/python/sglang/srt/rocm_muse_spark/sequence_parallel.py
++++ b/python/sglang/srt/rocm_muse_spark/sequence_parallel.py
+@@ -748,11 +748,21 @@ def _gated_heads(attention, heads: torch.Tensor, gate: torch.Tensor) -> torch.Te
+     ).view(world, rows, -1)
+ 
+ 
++def _gated_heads_fp8(
++    attention, heads: torch.Tensor, gate: torch.Tensor
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Per-token-row FP8 copy (``quantize_head_rows_fp8``) of ``_gated_heads(attention, heads, gate)``."""
++    op = attention._fused_o_norm_gate
++    if op.quant_fp8_heads_applies(heads, gate):
++        return op.forward_quant_fp8_heads(heads, gate)
++    return quantize_head_rows_fp8(_gated_heads(attention, heads, gate))
++
++
+ def _o_projection(attention, heads: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+-    heads = _gated_heads(attention, heads, gate)
+     if attention.ulysses_o_fp8 is not None:
+-        xq, xs = quantize_head_rows_fp8(heads)
++        xq, xs = _gated_heads_fp8(attention, heads, gate)
+         return fp8_prefill_gemm(xq, xs, attention.ulysses_o_fp8)
++    heads = _gated_heads(attention, heads, gate)
+     rows = heads.shape[1]
+     return F.linear(heads.transpose(0, 1).reshape(rows, -1), attention.ulysses_o_weight)
+ 
+@@ -913,7 +923,7 @@ def _pipelined_o_projection(attention, out, gates, group, o_chunks, hidden):
+     for (lo, hi), (heads, ready), gate in zip(o_chunks, received, gates):
+         main.wait_event(ready)
+         heads.record_stream(main)
+-        xq, xs = quantize_head_rows_fp8(_gated_heads(attention, heads, gate))
++        xq, xs = _gated_heads_fp8(attention, heads, gate)
+         # Written in place: a per-chunk copy runs at a sixth of its speed next to the RCCL kernels.
+         _fp8_prefill_gemm_into(result[lo:hi], xq, xs, attention.ulysses_o_fp8)
+     return result
+diff --git a/test/registered/kernels/ops/layernorm/test_muse_spark_ulysses_norm_gate_quant.py b/test/registered/kernels/ops/layernorm/test_muse_spark_ulysses_norm_gate_quant.py
+new file mode 100644
+index 000000000000..5af2c823a5ac
+--- /dev/null
++++ b/test/registered/kernels/ops/layernorm/test_muse_spark_ulysses_norm_gate_quant.py
+@@ -0,0 +1,118 @@
++"""Ulysses O-projection input in one pass (FusedRMSNormGate.forward_quant_fp8_heads) against the norm-gate then
++quantize_head_rows_fp8, and its gate falling back to those two launches off their default gfx950 launch."""
++
++import types
++import unittest
++from unittest import mock
++
++import torch
++
++from sglang.kernels.ops.gemm.fp8_prefill_gemm import quantize_head_rows_fp8
++from sglang.srt.rocm_muse_spark import fused_norm_gate, fused_op_tuning
++from sglang.srt.rocm_muse_spark.sequence_parallel import _gated_heads_fp8
++from sglang.srt.utils.device import is_gfx95_supported
++from sglang.test.ci.ci_register import register_amd_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
++
++
++def _op():
++    # The Ulysses output norm: no weight, eps of the checkpoint's o_norm.
++    o_norm = types.SimpleNamespace(eps=1e-6, has_weight=False)
++    return fused_norm_gate.FusedRMSNormGate(o_norm, use_o_gate=True, head_dim=64)
++
++
++def _heads(world, rows, width):
++    return (torch.randn(world, rows, width, device="cuda") * 4).to(torch.bfloat16)
++
++
++def _two_launches(op, heads, gate):
++    world, rows, width = heads.shape
++    gated = op.forward_triton(
++        heads.view(world * rows, width), gate.reshape(world * rows, width)
++    )
++    return quantize_head_rows_fp8(gated.view(world, rows, width))
++
++
++def _gfx1250_rms_norm_gate_rule(op_name, defaults, **shape):
++    # autotune_configs/fused_triton_ops/gfx1250.json's rms_norm_gate rule.
++    if op_name == "rms_norm_gate" and shape["n_rows"] >= 65536:
++        return {**defaults, "block_m": 16, "num_warps": 2}
++    return dict(defaults)
++
++
++def _assert_same(test, got, ref, msg):
++    test.assertTrue(torch.equal(got[1], ref[1]), msg)
++    test.assertTrue(
++        torch.equal(got[0].view(torch.uint8), ref[0].view(torch.uint8)), msg
++    )
++
++
++@unittest.skipUnless(is_gfx95_supported(), "the fused kernel serves gfx950 only")
++class TestUlyssesNormGateQuant(CustomTestCase):
++    def test_applies_only_to_the_replayed_layout(self):
++        op = _op()
++        heads = _heads(4, 8, 2048)
++        gate = _heads(4, 8, 2048)
++        self.assertTrue(op.quant_fp8_heads_applies(heads, gate))
++        self.assertFalse(
++            op.quant_fp8_heads_applies(heads[:, :, :1024], gate[:, :, :1024])
++        )  # not contiguous
++        self.assertFalse(op.quant_fp8_heads_applies(heads.float(), gate))
++        self.assertFalse(
++            op.quant_fp8_heads_applies(heads[:3], gate[:3])
++        )  # 96 heads per row
++        with mock.patch.object(fused_norm_gate, "_is_gfx95", False):
++            self.assertFalse(op.quant_fp8_heads_applies(heads, gate))
++        with mock.patch.object(
++            op, "_resolve_backend", return_value=fused_norm_gate.FusedOpBackend.NATIVE
++        ):
++            self.assertFalse(op.quant_fp8_heads_applies(heads, gate))
++        op._effective_weight = torch.ones(64, device="cuda")
++        self.assertFalse(op.quant_fp8_heads_applies(heads, gate))
++
++    def test_bitwise_the_norm_gate_then_row_quant(self):
++        # Both sides resolve their launch from this GPU's tuning table, unpatched.
++        torch.manual_seed(0)
++        op = _op()
++        for world, width in ((4, 2048), (8, 1024)):
++            for rows in (1, 2019, 4096):
++                heads = _heads(world, rows, width)
++                gate = torch.randn(world, rows + 7, width, device="cuda").to(
++                    torch.bfloat16
++                )[:, 3 : 3 + rows]
++                self.assertTrue(op.quant_fp8_heads_applies(heads, gate))
++                _assert_same(
++                    self,
++                    op.forward_quant_fp8_heads(heads, gate),
++                    _two_launches(op, heads, gate),
++                    (world, rows),
++                )
++
++    def test_non_default_launch_keeps_the_two_launches(self):
++        # A launch adding in another order (gfx1250's rule from 65536 head rows on) must not take the fused kernel.
++        torch.manual_seed(0)
++        op = _op()
++        attention = types.SimpleNamespace(_fused_o_norm_gate=op)
++        small = (_heads(4, 64, 2048), _heads(4, 64, 2048))  # 8192 head rows
++        chunk = (_heads(4, 2048, 2048), _heads(4, 2048, 2048))  # 512 Ki head rows
++        with (
++            mock.patch.object(fused_op_tuning, "resolve", _gfx1250_rms_norm_gate_rule),
++            mock.patch.object(
++                op, "forward_quant_fp8_heads", wraps=op.forward_quant_fp8_heads
++            ) as fused,
++        ):
++            self.assertTrue(op.quant_fp8_heads_applies(*small))
++            self.assertFalse(op.quant_fp8_heads_applies(*chunk))
++            _assert_same(
++                self,
++                _gated_heads_fp8(attention, *chunk),
++                _two_launches(op, *chunk),
++                "fallback",
++            )
++            fused.assert_not_called()
++
++
++if __name__ == "__main__":
++    unittest.main()

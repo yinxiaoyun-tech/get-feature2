@@ -1,0 +1,698 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 984be11de3da..a7727d0e6285 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -2693,6 +2693,10 @@ class Envs:
+     # DFlash selector candidates under TP: each rank's top-k values and global ids share one FP32 all-gather, and
+     # one kernel merges them into the global top-k with the unary-logit transform.
+     SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES = EnvBool(True)
++    # DFlash context projection (fc) under a sequence-parallel Muse Spark prefill: each rank projects its token rows
++    # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise
++    # the projection of the gathered captures; draft context only).
++    SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD = EnvBool(True)
+     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
+     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
+     SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)
+diff --git a/python/sglang/srt/layers/aux_hidden_states.py b/python/sglang/srt/layers/aux_hidden_states.py
+index dae02e26fabb..d861dc46607f 100644
+--- a/python/sglang/srt/layers/aux_hidden_states.py
++++ b/python/sglang/srt/layers/aux_hidden_states.py
+@@ -2,7 +2,7 @@
+ 
+ from __future__ import annotations
+ 
+-from typing import TYPE_CHECKING, Iterable, List, Optional, Union
++from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence, Union
+ 
+ import torch
+ 
+@@ -52,17 +52,24 @@ def for_batch(
+     def slot(self, like: torch.Tensor) -> torch.Tensor:
+         """Take the next capture's view of the packed buffer, shaped like ``like``,
+         for a producer that writes it in place."""
+-        feature_size = int(like.shape[-1])
++        if self._buffer is None:
++            self._buffer = like.new_empty(
++                (*like.shape[:-1], int(like.shape[-1]) * self._num_captures)
++            )
++        return self.slot_of(like.shape, like.dtype)
++
++    def slot_of(self, shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
++        """``slot`` for a capture of ``shape`` and ``dtype``; needs the ``out``
++        buffer, for a producer that has no tensor of the capture's dtype."""
++        feature_size = int(shape[-1])
+         if self._feature_size is None:
+-            self._feature_size = feature_size
+-            shape = (*like.shape[:-1], feature_size * self._num_captures)
+-            if self._buffer is None:
+-                self._buffer = like.new_empty(shape)
+-            elif self._buffer.shape != shape or self._buffer.dtype != like.dtype:
++            full = (*shape[:-1], feature_size * self._num_captures)
++            if self._buffer.shape != full or self._buffer.dtype != dtype:
+                 raise ValueError(
+                     f"aux hidden output buffer is {tuple(self._buffer.shape)} "
+-                    f"{self._buffer.dtype}, captures need {shape} {like.dtype}"
++                    f"{self._buffer.dtype}, captures need {full} {dtype}"
+                 )
++            self._feature_size = feature_size
+         start = self._idx * self._feature_size
+         self._idx += 1
+         return self._buffer[..., start : start + self._feature_size]
+diff --git a/python/sglang/srt/models/dflash.py b/python/sglang/srt/models/dflash.py
+index 3d596b3f5c6b..a740e2a5f3f1 100644
+--- a/python/sglang/srt/models/dflash.py
++++ b/python/sglang/srt/models/dflash.py
+@@ -1127,6 +1127,9 @@ class DFlashDraftModel(nn.Module):
+     own_quant_config = staticmethod(keeps_no_quant_config)
+     # `project_target_hidden` gathers a TP-split `fc` (SGLANG_OPT_DFLASH_TP_AUX_FC).
+     supports_fc_tp_split = True
++    # A sequence-parallel target may project its context token shards with this draft's fc
++    # (project_context_shard).
++    token_shards_context_fc = False
+     _embed_cast_dtype: Optional[torch.dtype] = None
+     _checkpoint_loaded = False
+ 
+@@ -2025,6 +2028,48 @@ def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+             and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES.get()
+             and int(config.vocab_size) < MAX_PACKED_ID
+         )
++        # gfx950 (SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD): a sequence-parallel Muse Spark target projects each rank's
++        # token rows of its packed captures with this fc and gathers [N, hidden] rows instead of
++        # [N, captures x hidden] (project_context_shard). Only the whole, plain fc that project_target_hidden may
++        # split over the TP ranks by output features; a rank's GEMM may round a few elements differently from that
++        # split, accepted for the draft's context.
++        parallel = get_parallel()
++        self.token_shards_context_fc = (
++            _is_gfx95
++            and envs.SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD.get()
++            and self.shards_context_fc
++            and parallel.tp_size > 1
++            and not parallel.attn_dp_enabled
++            and not self.quantizable
++            and self.fc_tp_columns is None
++            and self.fc.in_features != self.fc.out_features
++        )
++        # Set by the DFlash worker once the target projects its sequence-parallel captures with
++        # project_context_shard.
++        self.context_projected_by_target = False
++
++    def project_context_shard(self, shard: torch.Tensor) -> Optional[torch.Tensor]:
++        """``fc`` over one rank's sequence-parallel token rows of the target's packed captures, or None when this
++        draft does not project them (the caller then gathers the captures)."""
++        weight = self.fc.weight
++        if not (
++            self.token_shards_context_fc
++            and shard.dim() == 2
++            and shard.dtype == weight.dtype
++            and shard.shape[1] == weight.shape[1]
++        ):
++            return None
++        return F.linear(shard, weight)
++
++    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
++        if (
++            self.context_projected_by_target
++            and target_hidden.dim() == 2
++            and target_hidden.shape[-1] == self.fc.out_features
++        ):
++            # Already projected by the target (project_context_shard).
++            return self.hidden_norm(target_hidden)
++        return super().project_target_hidden(target_hidden)
+ 
+     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
+         logits = logits.float()
+diff --git a/python/sglang/srt/rocm_muse_spark/model.py b/python/sglang/srt/rocm_muse_spark/model.py
+index c92ade38ed17..3457cc7fa5ab 100644
+--- a/python/sglang/srt/rocm_muse_spark/model.py
++++ b/python/sglang/srt/rocm_muse_spark/model.py
+@@ -20,7 +20,7 @@
+ import logging
+ import os
+ import re
+-from collections.abc import Iterable
++from collections.abc import Callable, Iterable
+ 
+ import torch
+ import torch.nn.functional as F
+@@ -68,6 +68,7 @@
+ )
+ from sglang.srt.distributed import tensor_model_parallel_all_reduce
+ from sglang.srt.environ import envs
++from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
+ from sglang.srt.layers.linear import (
+     MergedColumnParallelLinear,
+     QKVParallelLinear,
+@@ -1884,6 +1885,10 @@ def __init__(
+         # Layer indices whose output residual stream feeds the DFLASH draft
+         # context (set through MuseSparkTextForCausalLM.set_dflash_layers_to_capture).
+         self.layers_to_capture: list[int] = []
++        # The DFlash draft's context projection of this rank's packed SP captures (set_dflash_context_projector).
++        self.dflash_context_projector: (
++            Callable[[torch.Tensor], torch.Tensor | None] | None
++        ) = None
+         self.embed_tokens = VocabParallelEmbedding(
+             config.vocab_size,
+             config.hidden_size,
+@@ -1977,6 +1982,21 @@ def forward(
+                 and not sp.verify
+                 else contextlib.nullcontext()
+             )
++            # Sequence-parallel prefill: the captures go into one packed [shard rows, captures x hidden]
++            # BF16 block (AuxHiddenStatePacker), each cast straight into its slot, gathered once after the
++            # last layer. Sequence-parallel verify keeps the per-capture push-plane gathers.
++            sp_pack = (
++                AuxHiddenStatePacker(
++                    len(self.layers_to_capture),
++                    out=stream.new_empty(
++                        stream.shape[0],
++                        len(self.layers_to_capture) * stream.shape[1],
++                        dtype=torch.bfloat16,
++                    ),
++                )
++                if sp is not None and not sp.verify and self.layers_to_capture
++                else None
++            )
+             with tuned:
+                 for i, layer in enumerate(self.layers):
+                     stream, attn_input, attn_input_fp8 = layer(
+@@ -1990,15 +2010,33 @@ def forward(
+                         attn_input_fp8=attn_input_fp8,
+                     )
+                     if i in self.layers_to_capture:
+-                        aux_hidden_states.append(stream.to(torch.bfloat16))
++                        if sp_pack is not None:
++                            # the FP32 -> BF16 cast writes the packer's next slot in place
++                            sp_pack.slot_of(stream.shape, torch.bfloat16).copy_(stream)
++                        else:
++                            aux_hidden_states.append(stream.to(torch.bfloat16))
+             # == self.norm(norm_input).to(bf16) from the last boundary
+             hidden_states = attn_input
+             if sp is not None:
+                 hidden_states = sp_gather(hidden_states, sp.num_tokens, push=sp.verify)
+-                aux_hidden_states = [
+-                    sp_gather(a, sp.num_tokens, push=sp.verify)
+-                    for a in aux_hidden_states
+-                ]
++                if sp_pack is not None:
++                    packed_captures = sp_pack.finalize()
++                    # The draft's context projection on this rank's token rows: one [N, hidden] gather
++                    # instead of [N, captures x hidden].
++                    projected = (
++                        self.dflash_context_projector(packed_captures)
++                        if self.dflash_context_projector is not None
++                        else None
++                    )
++                    aux_hidden_states = sp_gather(
++                        packed_captures if projected is None else projected,
++                        sp.num_tokens,
++                    )
++                else:
++                    aux_hidden_states = [
++                        sp_gather(a, sp.num_tokens, push=sp.verify)
++                        for a in aux_hidden_states
++                    ]
+         else:
+             for i, layer in enumerate(self.layers):
+                 stream = layer(positions, stream, forward_batch)
+@@ -2214,6 +2252,13 @@ def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
+         # list on the decoder itself.
+         self.model.language_model.layers_to_capture = list(layer_ids)
+ 
++    def set_dflash_context_projector(
++        self, projector: Callable[[torch.Tensor], torch.Tensor | None]
++    ) -> None:
++        """Let sequence-parallel prefills hand the DFlash draft its projected context instead of the captures:
++        ``projector`` maps this rank's packed captures to their projected rows, or None to gather the captures."""
++        self.model.language_model.dflash_context_projector = projector
++
+     def get_input_embeddings(self):
+         return self.model.embed_tokens
+ 
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index a9cdb5bfc263..404e9af8c8f4 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -697,6 +697,23 @@ def __init__(
+         )
+         self._draft_sampler = None
+         self.draft_model = bundle.draft_model
++        # A sequence-parallel Muse Spark target projects its packed captures with the draft's fc itself and gathers
++        # the projected rows (ROCm only, where the Muse Spark target is the ROCm model).
++        if (
++            is_muse_spark_architecture(
++                target_worker.model_runner.model_config.hf_config.architectures[0]
++            )
++            and self.draft_model.token_shards_context_fc
++        ):
++            target_worker.model_runner.model.set_dflash_context_projector(
++                self.draft_model.project_context_shard
++            )
++            self.draft_model.context_projected_by_target = True
++            if get_parallel().tp_rank == 0:
++                logger.info(
++                    "DFLASH prefill context projection runs before the target's "
++                    "sequence-parallel gather."
++                )
+         self.selector = self.draft_model.candidate_selector
+         # Ascend keeps selector proposal aligned with its greedy-only verify path.
+         self._selector_sampling_enabled = not _is_npu
+diff --git a/test/registered/amd/test_muse_spark_dflash_context_projection_tp4.py b/test/registered/amd/test_muse_spark_dflash_context_projection_tp4.py
+new file mode 100644
+index 000000000000..e7ec6e6e4229
+--- /dev/null
++++ b/test/registered/amd/test_muse_spark_dflash_context_projection_tp4.py
+@@ -0,0 +1,177 @@
++"""Muse Spark TP4 sequence-parallel prefill: the DFlash context the target hands the draft after each rank projected
++its own token rows (``project_context_shard`` + ``sp_gather``) against the draft's projection of the unsharded
++captures (``project_target_hidden``, the fc split over output features)."""
++
++import os
++from unittest import mock
++
++import pytest
++import torch
++from torch import nn
++from transformers import PretrainedConfig
++
++from sglang.srt.distributed.parallel_state import (
++    destroy_distributed_environment,
++    destroy_model_parallel,
++    get_tp_group,
++    init_distributed_environment,
++    initialize_model_parallel,
++)
++from sglang.srt.environ import envs
++from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
++from sglang.srt.runtime_context import reset_context
++from sglang.srt.utils import is_gfx95_supported, is_hip
++from sglang.test.ci.ci_register import register_amd_ci
++from sglang.test.kernels.utils import multigpu_pytest_main
++from sglang.test.test_utils import publish_build_topology
++
++register_amd_ci(est_time=90, stage="base-c", runner_config="large-8-gpu-amd-mi35x")
++pytestmark = pytest.mark.skipif(
++    not is_hip() or "LOCAL_RANK" not in os.environ,
++    reason="run through the four-GPU entry point",
++)
++
++_HIDDEN = 8192
++_LAYERS = 6
++_CAPTURE = [0, 1, 2, 4, 5]
++
++
++@pytest.fixture(scope="module")
++def group():
++    rank, world = int(os.environ["LOCAL_RANK"]), int(os.environ["WORLD_SIZE"])
++    if not is_gfx95_supported() or world != 4:
++        pytest.skip("requires a gfx950 group of four GPUs")
++    torch.cuda.set_device(rank)
++    init_distributed_environment(
++        world_size=world, rank=rank, local_rank=rank, backend="nccl"
++    )
++    publish_build_topology(tp_size=world, world_rank=rank)
++    initialize_model_parallel()
++    yield get_tp_group()
++    destroy_model_parallel()
++    destroy_distributed_environment()
++    reset_context()
++
++
++def _row_norm(x):
++    x32 = x.float()
++    return (x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + 1e-6)).to(
++        torch.bfloat16
++    )
++
++
++class _Layer(nn.Module):
++    """Row-local stand-in for a decoder layer that hands on a full-precision FP32 stream."""
++
++    def __init__(self, index):
++        super().__init__()
++        self.index = index
++
++    def self_attn_input_norm(self, stream):
++        return _row_norm(stream)
++
++    def forward(self, positions, stream, forward_batch, *, attn_input, **kwargs):
++        new = (
++            stream * (1.0 + 0.0123 * (self.index + 1))
++            + torch.sin(attn_input.float()) * 0.37
++        )
++        return new, _row_norm(new), None
++
++
++def _decoder():
++    """The Muse Spark decoder with stub layers, whose forward stands in for the FFN boundaries."""
++    from sglang.srt.configs.muse_spark import MuseSparkTextConfig
++    from sglang.srt.rocm_muse_spark import model as muse_model
++
++    config = MuseSparkTextConfig(
++        hidden_size=_HIDDEN, num_hidden_layers=_LAYERS, vocab_size=64
++    )
++    with (
++        mock.patch.object(
++            muse_model,
++            "MuseSpark1xDecoderLayer",
++            lambda config, layer_idx, *args: _Layer(layer_idx),
++        ),
++        mock.patch.object(muse_model, "_install_pre_attn_norm", lambda *args: None),
++        mock.patch.dict(os.environ, {"MUSE_FUSE_FFN_BOUNDARY": "0"}),
++    ):
++        model = muse_model.MuseSpark1xModel(config, None, "")
++    model._ffn_boundaries = [None] * _LAYERS
++    model.layers_to_capture = list(_CAPTURE)
++    return model
++
++
++def _draft():
++    """Muse Spark's DFlash2 context projection: fc [8192, 5 x 8192] BF16 and the hidden norm (one stub layer)."""
++    from sglang.srt.models.dflash import DFlash2DraftModel
++
++    torch.manual_seed(0)  # the same fc on every rank
++    config = PretrainedConfig(
++        hidden_size=_HIDDEN,
++        num_hidden_layers=1,
++        vocab_size=16,
++        rms_norm_eps=1e-6,
++        dflash_config=dict(
++            selector_rank=2, selector_top_k=2, target_layer_ids=list(_CAPTURE)
++        ),
++    )
++    with (
++        mock.patch.object(DFlash2DraftModel, "decoder_layer_cls") as layer_cls,
++        # the whole fc on every rank, which project_context_shard needs
++        envs.SGLANG_OPT_DFLASH_TP_AUX_FC.override(False),
++    ):
++        layer_cls.return_value = nn.Module()
++        layer_cls.return_value.self_attn = nn.Identity()
++        draft = DFlash2DraftModel(config)
++    assert draft.token_shards_context_fc
++    draft.fc.weight.data.normal_(std=(len(_CAPTURE) * _HIDDEN) ** -0.5)
++    draft.hidden_norm.weight.data.uniform_(0.5, 1.5)
++    draft.to(device="cuda", dtype=torch.bfloat16)
++    draft.context_projected_by_target = True
++    return draft
++
++
++def _context(decoder, draft, embeds, *, use_sp):
++    from sglang.srt.rocm_muse_spark import model as muse_model
++    from sglang.srt.rocm_muse_spark.sequence_parallel import SPShape
++
++    tokens = embeds.shape[0]
++    shape = SPShape(tokens, -(-tokens // 4) * 4) if use_sp else None
++    with mock.patch.object(
++        muse_model, "sp_shape", lambda forward_batch, num_tokens, row_bytes: shape
++    ):
++        _, aux = decoder.forward(
++            None, torch.arange(tokens, device="cuda"), None, input_embeds=embeds
++        )
++    return aux, draft.project_target_hidden(pack_aux_hidden_states(aux))
++
++
++def _within_one_ulp(a, b):
++    """Every element within one BF16 ulp: two roundings of FP32 sums of the same products, summed in a different
++    order."""
++    a, b = a.float(), b.float()
++    ulp = torch.finfo(torch.bfloat16).eps * torch.maximum(a.abs(), b.abs())
++    return bool(((a - b).abs() <= ulp).all())
++
++
++@pytest.mark.parametrize("tokens", [2048, 4097, 16384])
++@torch.inference_mode()
++def test_token_sharded_projection_matches_the_unsharded_projection(group, tokens):
++    torch.manual_seed(tokens)  # the same prompt on every rank
++    embeds = torch.randn(tokens, _HIDDEN, device="cuda") * 3
++    draft = _draft()
++    decoder = _decoder()
++    captures, reference = _context(decoder, draft, embeds, use_sp=False)
++    decoder.dflash_context_projector = draft.project_context_shard
++    projected, context = _context(decoder, draft, embeds, use_sp=True)
++
++    assert projected.shape == (tokens, _HIDDEN)
++    assert context.shape == reference.shape and context.dtype == reference.dtype
++    assert _within_one_ulp(
++        projected, draft._project_target_hidden_tp(pack_aux_hidden_states(captures))
++    )
++    assert _within_one_ulp(context, reference)
++
++
++if __name__ == "__main__":
++    multigpu_pytest_main(__name__, __file__, num_gpus=(4,))
+diff --git a/test/registered/amd/test_muse_spark_sp_aux_pack.py b/test/registered/amd/test_muse_spark_sp_aux_pack.py
+new file mode 100644
+index 000000000000..f54da89f7f91
+--- /dev/null
++++ b/test/registered/amd/test_muse_spark_sp_aux_pack.py
+@@ -0,0 +1,224 @@
++"""Muse Spark sequence-parallel prefill: packed DFlash aux captures and the draft's context projector.
++
++The real ``MuseSpark1xModel`` (built through its constructor, with stub decoder layers) runs its ``forward`` on CPU
++with a TP group simulated by one thread per rank (the real ``sp_shard`` / ``sp_gather`` run unchanged)."""
++
++import os
++import threading
++import types
++import unittest
++from unittest import mock
++
++import torch
++from torch import nn
++from transformers import PretrainedConfig
++
++from sglang.srt.configs.muse_spark import MuseSparkTextConfig
++from sglang.srt.models.dflash import DFlash2DraftModel
++from sglang.srt.rocm_muse_spark import model as muse_model
++from sglang.srt.rocm_muse_spark import sequence_parallel
++from sglang.srt.rocm_muse_spark.sequence_parallel import SPShape
++from sglang.test.ci.ci_register import register_amd_ci
++from sglang.test.test_utils import published_topology
++
++register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
++
++_HIDDEN = 32
++_LAYERS = 8
++_CAPTURE = [0, 2, 3, 5, 7]
++
++
++def _row_norm(x):
++    x32 = x.float()
++    return (x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + 1e-6)).to(
++        torch.bfloat16
++    )
++
++
++class _Layer(nn.Module):
++    """Row-local stand-in for a decoder layer: a fresh FP32 stream with full-precision low bits, as the real layer
++    hands on."""
++
++    def __init__(self, index):
++        super().__init__()
++        self.index = index
++
++    def self_attn_input_norm(self, stream):
++        return _row_norm(stream)
++
++    def forward(self, positions, stream, forward_batch, *, attn_input, **kwargs):
++        new = (
++            stream * (1.0 + 0.0123 * (self.index + 1))
++            + torch.sin(attn_input.float()) * 0.37
++        )
++        return new, _row_norm(new), None
++
++
++class _ThreadGroup:
++    """A TP group whose ranks are threads: ``all_gather_into_tensor`` concatenates every rank's input in rank
++    order."""
++
++    def __init__(self, world_size):
++        self.world_size = world_size
++        self._local = threading.local()
++        self._barrier = threading.Barrier(world_size)
++        self._parts = [None] * world_size
++
++    @property
++    def rank_in_group(self):
++        return self._local.rank
++
++    def set_rank(self, rank):
++        self._local.rank = rank
++
++    def all_gather_into_tensor(self, out, inp):
++        self._parts[self.rank_in_group] = inp.clone()
++        self._barrier.wait()
++        out.copy_(torch.cat(self._parts))
++        self._barrier.wait()  # nobody overwrites a part before every rank has read it
++
++
++def _decoder():
++    """The Muse Spark decoder with stub layers, whose forward stands in for the FFN boundaries."""
++    config = MuseSparkTextConfig(
++        hidden_size=_HIDDEN, num_hidden_layers=_LAYERS, vocab_size=64
++    )
++    with (
++        mock.patch.object(
++            muse_model,
++            "MuseSpark1xDecoderLayer",
++            lambda config, layer_idx, *args: _Layer(layer_idx),
++        ),
++        mock.patch.object(muse_model, "_install_pre_attn_norm", lambda *args: None),
++        mock.patch.dict(os.environ, {"MUSE_FUSE_FFN_BOUNDARY": "0"}),
++    ):
++        model = muse_model.MuseSpark1xModel(config, None, "")
++    model._ffn_boundaries = [None] * _LAYERS
++    model.layers_to_capture = list(_CAPTURE)
++    return model
++
++
++def _draft():
++    """Muse Spark's DFlash2 draft (one stub layer) with a BF16 context fc over the five captures."""
++    torch.manual_seed(0)
++    config = PretrainedConfig(
++        hidden_size=_HIDDEN,
++        num_hidden_layers=1,
++        vocab_size=16,
++        rms_norm_eps=1e-6,
++        dflash_config=dict(
++            selector_rank=2, selector_top_k=2, target_layer_ids=list(_CAPTURE)
++        ),
++    )
++    with mock.patch.object(DFlash2DraftModel, "decoder_layer_cls") as layer_cls:
++        layer_cls.return_value = nn.Module()
++        layer_cls.return_value.self_attn = nn.Identity()
++        draft = DFlash2DraftModel(config)
++    draft.fc.to(torch.bfloat16)
++    # Single process here; the TP gate is what the simulated ranks would pass.
++    draft.token_shards_context_fc = True
++    return draft
++
++
++def _embeds(tokens):
++    torch.manual_seed(tokens)
++    x = torch.randn(tokens, _HIDDEN) * 3
++    # Rows with BF16 round-to-nearest-even ties and near-ties, so a cast that is not RNE shows.
++    ties = torch.tensor([1 + 2**-8, 1 + 3 * 2**-8, -(1 + 2**-8), 2**-8 * (1 + 2**-8)])
++    x[0, :4] = ties
++    return x
++
++
++def _run(model, embeds, *, world_size, use_sp=True):
++    """Return [(hidden_states, aux_hidden_states)] per rank (one entry without sequence parallelism)."""
++    tokens = embeds.shape[0]
++    group = _ThreadGroup(world_size)
++    shape = SPShape(tokens, -(-tokens // world_size) * world_size) if use_sp else None
++    parallel = types.SimpleNamespace(tp_group=group)
++    patches = [
++        mock.patch.object(
++            muse_model, "sp_shape", lambda forward_batch, num_tokens, row_bytes: shape
++        ),
++        mock.patch.object(sequence_parallel, "get_parallel", lambda: parallel),
++    ]
++    for p in patches:
++        p.start()
++    try:
++        ranks = world_size if use_sp else 1
++        results = [None] * ranks
++        errors = []
++
++        def rank_main(rank):
++            try:
++                group.set_rank(rank)
++                results[rank] = model.forward(
++                    None, torch.arange(tokens), None, input_embeds=embeds
++                )
++            except BaseException as e:
++                # surfaced below; a dead rank would leave the others at the barrier
++                errors.append(e)
++                group._barrier.abort()
++
++        threads = [threading.Thread(target=rank_main, args=(r,)) for r in range(ranks)]
++        for t in threads:
++            t.start()
++        for t in threads:
++            t.join(timeout=120)
++        if errors:
++            raise errors[0]
++        return results
++    finally:
++        for p in reversed(patches):
++            p.stop()
++
++
++def _bits(t):
++    return t.contiguous().view(torch.int16)
++
++
++class TestMuseSpAuxPack(unittest.TestCase):
++    def setUp(self):
++        self.enterContext(published_topology())
++
++    def test_packed_gather_is_byte_identical_to_the_unsharded_captures(self):
++        for world_size, tokens in [(4, 64), (4, 61), (8, 61), (4, 3), (2, 37)]:
++            with self.subTest(world_size=world_size, tokens=tokens):
++                embeds = _embeds(tokens)
++                ref_hidden, ref_aux = _run(
++                    _decoder(), embeds, world_size=world_size, use_sp=False
++                )[0]
++                self.assertIsInstance(ref_aux, list)
++                ref = torch.cat(ref_aux, dim=1)
++                for hidden, aux in _run(_decoder(), embeds, world_size=world_size):
++                    self.assertEqual(aux.dtype, torch.bfloat16)
++                    self.assertEqual(aux.shape, ref.shape)
++                    self.assertTrue(torch.equal(_bits(aux), _bits(ref)))
++                    self.assertTrue(torch.equal(_bits(hidden), _bits(ref_hidden)))
++
++    def test_draft_projector_rows_are_gathered_without_registering_the_draft(self):
++        """The decoder holds the draft's projector, not the draft: its parameters stay out of the target's
++        state_dict (weight updates, RL weight sync and memory accounting walk it)."""
++        decoder, draft = _decoder(), _draft()
++        keys = set(decoder.state_dict())
++        params = {name for name, _ in decoder.named_parameters()}
++        decoder.dflash_context_projector = draft.project_context_shard
++        self.assertEqual(set(decoder.state_dict()), keys)
++        self.assertEqual({name for name, _ in decoder.named_parameters()}, params)
++        embeds = _embeds(61)
++        _, ref_aux = _run(_decoder(), embeds, world_size=4, use_sp=False)[0]
++        expected = draft.fc(torch.cat(ref_aux, dim=1))
++        for _, aux in _run(decoder, embeds, world_size=4):
++            self.assertEqual(aux.shape, (61, _HIDDEN))
++            torch.testing.assert_close(aux, expected)
++
++    def test_declining_projector_keeps_the_packed_gather(self):
++        embeds = _embeds(61)
++        decoder = _decoder()
++        decoder.dflash_context_projector = lambda shard: None
++        plain = _run(_decoder(), embeds, world_size=4)
++        for rank, (_, aux) in enumerate(_run(decoder, embeds, world_size=4)):
++            self.assertTrue(torch.equal(_bits(aux), _bits(plain[rank][1])))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/layer_boundary/test_aux_hidden_states.py b/test/registered/unit/layer_boundary/test_aux_hidden_states.py
+index c4a541eae19d..7462e08bb5f2 100644
+--- a/test/registered/unit/layer_boundary/test_aux_hidden_states.py
++++ b/test/registered/unit/layer_boundary/test_aux_hidden_states.py
+@@ -80,6 +80,22 @@ def test_list_snapshots_borrowed_views_and_reused_buffers(self):
+         torch.testing.assert_close(outputs[0], torch.full((2, 3), 2.0))
+         torch.testing.assert_close(outputs[1], torch.full((2, 3), 5.0))
+ 
++    def test_packer_slot_of_takes_the_capture_shape_and_dtype_from_the_caller(self):
++        """A producer whose capture is a cast of another dtype (FP32 stream -> BF16) writes the slot in place."""
++        streams = [torch.randn(3, 4) for _ in range(2)]
++        outputs = AuxHiddenStatePacker(2, out=torch.empty(3, 8, dtype=torch.bfloat16))
++        for stream in streams:
++            outputs.slot_of(stream.shape, torch.bfloat16).copy_(stream)
++        self.assertTrue(
++            torch.equal(
++                outputs.finalize(),
++                torch.cat([s.to(torch.bfloat16) for s in streams], dim=1),
++            )
++        )
++        mismatched = AuxHiddenStatePacker(2, out=torch.empty(3, 8))
++        with self.assertRaises(ValueError):
++            mismatched.slot_of((3, 4), torch.bfloat16)
++
+     def boundary(self, stream, *, move=None):
+         boundary = stub_plan()
+         boundary.norm = None

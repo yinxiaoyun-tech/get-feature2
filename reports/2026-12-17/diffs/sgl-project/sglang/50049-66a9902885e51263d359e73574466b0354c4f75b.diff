@@ -1,0 +1,495 @@
+diff --git a/python/sglang/kernels/ops/speculative/__init__.py b/python/sglang/kernels/ops/speculative/__init__.py
+index f00f6047d3..548a76f8d0 100644
+--- a/python/sglang/kernels/ops/speculative/__init__.py
++++ b/python/sglang/kernels/ops/speculative/__init__.py
+@@ -26,6 +26,7 @@ _TRITON_KERNELS = [
+     ("eagle", "fill_bonus_tokens"),
+     ("eagle", "fill_accept_out_cache_loc"),
+     ("gather_spec_extras", "gather_spec_extras"),
++    ("gather_spec_extras", "gather_seq_lens_and_bonus"),
+     ("multi_layer_eagle", "rotate_input_ids"),
+     ("spec_tree", "sgl_build_tree_kernel_efficient_triton"),
+     ("spec_tree", "verify_tree_greedy_kernel_triton"),
+diff --git a/python/sglang/kernels/ops/speculative/gather_spec_extras.py b/python/sglang/kernels/ops/speculative/gather_spec_extras.py
+index e5607a8158..3e7ebb18cf 100644
+--- a/python/sglang/kernels/ops/speculative/gather_spec_extras.py
++++ b/python/sglang/kernels/ops/speculative/gather_spec_extras.py
+@@ -115,3 +115,43 @@ def gather_spec_extras(
+         BLOCK=block,
+     )
+     return topk_p, topk_index, bonus_tokens, hidden_states
++
++
++@triton.jit
++def _gather_seq_lens_and_bonus_kernel(
++    idx_ptr, seq_src, seq_dst, bonus_src, bonus_dst, m, BLOCK: tl.constexpr
++):
++    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = rows < m
++    src = tl.load(idx_ptr + rows, mask=mask, other=0).to(tl.int64)
++    tl.store(seq_dst + rows, tl.load(seq_src + src, mask=mask), mask=mask)
++    tl.store(bonus_dst + rows, tl.load(bonus_src + src, mask=mask), mask=mask)
++
++
++def gather_seq_lens_and_bonus(
++    indices: torch.Tensor,
++    new_seq_lens_buf: torch.Tensor,
++    output_tokens_buf: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """``(new_seq_lens_buf[indices], output_tokens_buf[indices])`` in one launch:
++    the spec v2 relay's committed lengths and bonus tokens for the next step."""
++    assert new_seq_lens_buf.dim() == 1 and output_tokens_buf.dim() == 1
++    assert new_seq_lens_buf.is_contiguous() and output_tokens_buf.is_contiguous()
++    if not new_seq_lens_buf.is_cuda:
++        return new_seq_lens_buf[indices], output_tokens_buf[indices]
++    indices = indices.contiguous()
++    m = indices.shape[0]
++    seq_lens = _empty_like_rows(new_seq_lens_buf, m)
++    bonus_tokens = _empty_like_rows(output_tokens_buf, m)
++    if m > 0:
++        block = min(1024, triton.next_power_of_2(m))
++        _gather_seq_lens_and_bonus_kernel[(triton.cdiv(m, block),)](
++            indices,
++            new_seq_lens_buf,
++            seq_lens,
++            output_tokens_buf,
++            bonus_tokens,
++            m,
++            BLOCK=block,
++        )
++    return seq_lens, bonus_tokens
+diff --git a/python/sglang/srt/managers/overlap_utils.py b/python/sglang/srt/managers/overlap_utils.py
+index 1097e02d37..5d26809a6e 100644
+--- a/python/sglang/srt/managers/overlap_utils.py
++++ b/python/sglang/srt/managers/overlap_utils.py
+@@ -1,12 +1,16 @@
+ from __future__ import annotations
+ 
++import logging
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Any, Optional, Sequence
+ 
+ import msgspec
+ import torch
+ 
+-from sglang.kernels.ops.speculative.gather_spec_extras import gather_spec_extras
++from sglang.kernels.ops.speculative.gather_spec_extras import (
++    gather_seq_lens_and_bonus,
++    gather_spec_extras,
++)
+ from sglang.srt.environ import envs
+ from sglang.srt.runtime_context import (
+     get_exec,
+@@ -15,6 +19,8 @@ from sglang.srt.runtime_context import (
+ )
+ from sglang.srt.utils import is_cuda, is_hip, is_npu
+ 
++logger = logging.getLogger(__name__)
++
+ if TYPE_CHECKING:
+     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+     from sglang.srt.managers.schedule_batch import ScheduleBatch
+@@ -316,7 +322,10 @@ class FutureMap:
+     publish/stash; next iter reads via resolve_forward_inputs / resolve_seq_lens_cpu.
+     """
+ 
+-    _relay = None
++    _relay: Optional[FutureRelayBuffers] = None
++    _pregathered_bonus: Optional[tuple[torch.Tensor, torch.Tensor]] = None
++    _bonus_before_publish: bool = False
++    _logged_fused_relay_gather: bool = False
+ 
+     def __init__(
+         self,
+@@ -394,6 +403,13 @@ class FutureMap:
+             tuple[torch.Tensor, RelayPayload, EagleDraftInput]
+         ] = None
+         self._relay: Optional[FutureRelayBuffers] = None
++        # (future_indices, bonus_tokens) gathered with the committed lengths, taken by
++        # the next _resolve_spec_extras.
++        self._pregathered_bonus: Optional[tuple[torch.Tensor, torch.Tensor]] = None
++        # The last stash left its bonus rows to the forward's in-graph relay, written
++        # before publish_ready: a gather behind that event reads them.
++        self._bonus_before_publish = False
++        self._logged_fused_relay_gather = False
+         if (
+             _offered_relay is not None
+             and _offered_relay.new_seq_lens.shape[0] == self.req_pool_size
+@@ -630,7 +646,7 @@ class FutureMap:
+             if self.draft_probs_buf is not None:
+                 draft_input.draft_probs = self.draft_probs_buf[indices]
+         else:
+-            draft_input.bonus_tokens = self.output_tokens_buf[indices]
++            draft_input.bonus_tokens = self._take_bonus_tokens(indices)
+         if self.need_hidden_states and not self.need_topk:
+             draft_input.hidden_states = self.hidden_states_buf[indices]
+         if draft_input.future_dsa_topk_indices_available:
+@@ -643,12 +659,41 @@ class FutureMap:
+                 draft_input.bonus_tokens, self.output_tokens_buf, indices
+             )
+ 
++    def _take_bonus_tokens(self, indices: torch.Tensor) -> torch.Tensor:
++        pregathered, self._pregathered_bonus = self._pregathered_bonus, None
++        if pregathered is None or pregathered[0] is not indices:
++            return self.output_tokens_buf[indices]
++        bonus_tokens = pregathered[1]
++        if bonus_tokens.device.type != "cpu":
++            bonus_tokens.record_stream(
++                torch.get_device_module(self.device).current_stream()
++            )
++        return bonus_tokens
++
++    def _gathers_bonus_with_seq_lens(self, batch: ScheduleBatch) -> bool:
++        """The bonus gather of _resolve_spec_extras can run with the length gather,
++        behind publish_ready: the bonus rows were relayed in the forward's graph, no
++        stash is deferred, and no other extra is read."""
++        return (
++            self._bonus_before_publish
++            and self.publish_ready is not None
++            and self._deferred_relay is None
++            and not self.spec_algo.is_ngram()
++            and not self.need_topk
++            and not self.need_hidden_states
++            and self.dsa_topk_indices_buf is None
++            and get_schedule().launches_before_result
++            and batch.prefill_input_ids_cpu is None
++        )
++
+     def stash_bonus_tokens(
+         self, indices: torch.Tensor, bonus_tokens: torch.Tensor
+     ) -> None:
+         """Write only output_tokens_buf rows; for relays carrying no draft
+         extras (stash() would lazy-init the spec bufs from the payload)."""
+         self.flush_deferred_relay()
++        self._bonus_before_publish = False
++        self._pregathered_bonus = None
+         self.output_tokens_buf[indices] = bonus_tokens.to(self.output_tokens_buf.dtype)
+ 
+     def resolve_mixed_spec_tails(self, batch: ScheduleBatch) -> None:
+@@ -722,7 +767,20 @@ class FutureMap:
+                 self.publish_ready.synchronize()
+             else:
+                 self.publish_ready.wait()
+-        batch.seq_lens = self.new_seq_lens_buf[fi]
++        self._pregathered_bonus = None
++        if self._gathers_bonus_with_seq_lens(batch):
++            batch.seq_lens, bonus_tokens = gather_seq_lens_and_bonus(
++                fi, self.new_seq_lens_buf, self.output_tokens_buf
++            )
++            self._pregathered_bonus = (fi, bonus_tokens)
++            if not self._logged_fused_relay_gather:
++                self._logged_fused_relay_gather = True
++                logger.info(
++                    "Spec relay: committed lengths and bonus tokens gathered in one "
++                    "launch (first step)."
++                )
++        else:
++            batch.seq_lens = self.new_seq_lens_buf[fi]
+ 
+         if not self.needs_cpu_seq_lens:
+             # GPU gather above is kept (SB.seq_lens must advance each verify);
+@@ -806,7 +864,11 @@ class FutureMap:
+         self._maybe_init_forward_bufs(payload)
+         self._maybe_init_dsa_topk_indices_buf(payload)
+         relay = self._relay
+-        if relay is not None and payload.bonus_tokens is relay.published_bonus:
++        self._pregathered_bonus = None
++        self._bonus_before_publish = (
++            relay is not None and payload.bonus_tokens is relay.published_bonus
++        )
++        if self._bonus_before_publish:
+             relay.published_bonus = None
+         else:
+             self.output_tokens_buf[indices] = payload.bonus_tokens.to(
+diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+index b986c283db..8a95d98c32 100644
+--- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -79,6 +79,7 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
+     GraphSlot,
+     PaddingPolicy,
+     build_decode_registry,
++    same_tensor_view,
+ )
+ from sglang.srt.model_executor.forward_batch_info import (
+     ForwardBatch,
+@@ -269,6 +270,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+     ``_init_capture_attn_metadata``, ``_run_in_graph_metadata_prep``,
+     ``_run_capture_tail_hooks``, ``_glue_key``, ``_take_staged_inputs``,
+     ``_init_replay_attn_metadata`` and ``_process_output_after_replay``.
++    Target runners can override ``_keeps_verify_input_ids_private`` to opt in to
++    in-place verify IDs independently of their staged metadata slots.
+     """
+ 
+     _restage_skip = False
+@@ -299,6 +302,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+     num_prefilled_input_skips = 0
+     # SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW, read in __init__.
+     _skip_glued_replay_view = False
++    # input_ids kept out of the shared pool: the DSpark draft graph may write the verify
++    # ids straight into it (the early verify metadata runner only).
++    private_input_ids = False
+     # Set in __init__ under a MAX_LEN DP gather (see _set_dp_real_rows).
+     dp_real_rows: Optional[torch.Tensor] = None
+ 
+@@ -585,7 +591,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+             and _model_skips_dp_pad_rows(self.model_runner)
+             else None
+         )
+-        self.buffers.share_buffers(exclude=self._private_input_slots())
++        private_slots = self._private_input_slots()
++        if (
++            envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get()
++            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
++            and not self.model_runner.is_draft_worker
++            and self.model_runner.spec_algorithm.is_dspark()
++            and not self.ragged_verify_mode
++            and self._keeps_verify_input_ids_private(private_slots)
++        ):
++            private_slots = private_slots | {"input_ids"}
++        self.private_input_ids = "input_ids" in private_slots
++        self.buffers.share_buffers(exclude=private_slots)
+         # FB-shared slot registry adopting DecodeInputBuffers storage (same
+         # physical tensors, stable data_ptr for capture vs replay). Provides
+         # the unified fill_from / slot access surface for capture/replay.
+@@ -670,6 +687,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+         """Input slots kept out of the process-wide shared buffer pool."""
+         return frozenset()
+ 
++    def _keeps_verify_input_ids_private(self, private_slots: frozenset) -> bool:
++        """Whether the target runner supports writing verify IDs in place."""
++        # Keep existing DSpark plugins working until they override this hook.
++        return {"positions", "out_cache_loc", "seq_lens", "req_pool_indices"} <= (
++            private_slots
++        )
++
+     def _dflash_input_embeds_hidden_size(self) -> Optional[int]:
+         """Input-embedding width of a DFlash draft; None keeps the model's hidden_size."""
+         if not (
+@@ -2032,20 +2056,22 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
+         if self._restage_is_redundant(staged, forward_batch):
+             return
+         # The plan-time load filled these from the very same tensors.
++        input_ids_dst = self.buffers.input_ids[: self.raw_num_token]
++        input_ids_in_place = same_tensor_view(input_ids_dst, forward_batch.input_ids)
+         if (
+             prefilled is None
+             and self._batched_small_copy
++            and not input_ids_in_place
+             and try_small_copy(
+-                [
+-                    self.buffers.input_ids[: self.raw_num_token],
+-                    self.buffers.positions[: self.raw_num_token],
+-                ],
++                [input_ids_dst, self.buffers.positions[: self.raw_num_token]],
+                 [forward_batch.input_ids, forward_batch.positions],
+             )
+         ):
+             return
+-        if prefilled is None or forward_batch.input_ids is not prefilled[0]:
+-            self.buffers.input_ids[: self.raw_num_token].copy_(forward_batch.input_ids)
++        if (
++            prefilled is None or forward_batch.input_ids is not prefilled[0]
++        ) and not input_ids_in_place:
++            input_ids_dst.copy_(forward_batch.input_ids)
+         if prefilled is None or forward_batch.positions is not prefilled[1]:
+             self.buffers.positions[: self.raw_num_token].copy_(forward_batch.positions)
+         if prefilled is not None:
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_draft_sampler.py b/python/sglang/srt/speculative/dspark_components/dspark_draft_sampler.py
+index 880c9822b7..91f9a87daa 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_draft_sampler.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_draft_sampler.py
+@@ -63,6 +63,7 @@ class DsparkDraftSampler:
+         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+         markov_walker: Optional[MarkovWalker] = None,
+         base_logits_layout: Optional[DraftParallelLayout] = None,
++        verify_ids_out: Optional[torch.Tensor] = None,
+     ):
+         self.model = model
+         self._base_logits_layout = base_logits_layout
+@@ -83,9 +84,15 @@ class DsparkDraftSampler:
+         # graph tail, so the step skips its eager concat (SGLANG_OPT_DSV41_DSPARK_MID_FOLD).
+         self.verify_ids: Optional[torch.Tensor] = None
+         if envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get():
+-            self.verify_ids = torch.empty(
+-                (self.max_bs, self.gamma + 1), dtype=torch.int64, device=device
+-            )
++            if verify_ids_out is not None:
++                assert verify_ids_out.shape == (self.max_bs, self.gamma + 1)
++                assert verify_ids_out.dtype == torch.int64
++                assert verify_ids_out.is_contiguous()
++                self.verify_ids = verify_ids_out
++            else:
++                self.verify_ids = torch.empty(
++                    (self.max_bs, self.gamma + 1), dtype=torch.int64, device=device
++                )
+         confidence_head = model.confidence_head
+         self.acceptance_estimator = acceptance_estimator
+         self.acceptance_features_out: Optional[torch.Tensor] = None
+@@ -300,6 +307,7 @@ def maybe_build_draft_sampler(
+     out=None,
+     acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+     base_logits_layout: Optional[DraftParallelLayout] = None,
++    verify_ids_out: Optional[torch.Tensor] = None,
+ ) -> Optional[DsparkDraftSampler]:
+     """Build the graph-folded draft sampler, or None (reason logged) when the
+     proposal must stay eager."""
+@@ -339,6 +347,7 @@ def maybe_build_draft_sampler(
+         acceptance_estimator=acceptance_estimator,
+         markov_walker=markov_walker,
+         base_logits_layout=base_logits_layout,
++        verify_ids_out=verify_ids_out,
+     )
+     if tp_rank == 0:
+         logger.info(
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+index bb3fa5962b..7ea201588b 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+@@ -814,8 +814,42 @@ class DSparkWorkerV2(BaseSpecWorker):
+             ),
+             acceptance_estimator=self._acceptance_estimator,
+             base_logits_layout=self._proposer.base_logits_layout,
++            verify_ids_out=self._target_verify_input_ids(),
+         )
+ 
++    def _target_verify_input_ids(self) -> Optional[torch.Tensor]:
++        """The target verify graphs' input_ids slot as the mid fold's
++        [max_bs, gamma + 1] verify ids, so the verify replay copies none; or None."""
++        if not envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get():
++            return None
++        runner = self.target_worker.model_runner.decode_cuda_graph_runner
++        max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
++        width = self.gamma + 1
++        input_ids = None if runner is None else runner.buffers.input_ids
++        eligible = (
++            input_ids is not None
++            and runner.private_input_ids
++            and runner.capture_forward_mode == ForwardMode.TARGET_VERIFY
++            and not runner.ragged_verify_mode
++            and runner.captured_req_width == width
++            and self.verify_num_draft_tokens == width
++            and input_ids.dtype == torch.int64
++            and input_ids.is_contiguous()
++            and input_ids.numel() >= max_bs * width
++        )
++        if self._target_tp_rank == 0:
++            logger.info(
++                "DSpark verify ids written in place into the verify graph inputs: %s.",
++                (
++                    "on"
++                    if eligible
++                    else "off (no private input_ids slot of the verify layout)"
++                ),
++            )
++        if not eligible:
++            return None
++        return input_ids[: max_bs * width].view(max_bs, width)
++
+     def clear_cache_pool(self):
+         if not self._hosts_draft:
+             return
+diff --git a/test/registered/kernels/ops/speculative/test_gather_spec_extras.py b/test/registered/kernels/ops/speculative/test_gather_spec_extras.py
+index e0d478ce08..874df75e82 100644
+--- a/test/registered/kernels/ops/speculative/test_gather_spec_extras.py
++++ b/test/registered/kernels/ops/speculative/test_gather_spec_extras.py
+@@ -7,7 +7,10 @@ import unittest
+ 
+ import torch
+ 
+-from sglang.kernels.ops.speculative.gather_spec_extras import gather_spec_extras
++from sglang.kernels.ops.speculative.gather_spec_extras import (
++    gather_seq_lens_and_bonus,
++    gather_spec_extras,
++)
+ from sglang.test.test_utils import CustomTestCase
+ 
+ _OUTPUT_NAMES = ("topk_p", "topk_index", "bonus_tokens", "hidden_states")
+@@ -210,6 +213,16 @@ class TestGatherSpecExtras(CustomTestCase):
+                 f"{name} output aliases its source buffer",
+             )
+ 
++    def test_seq_lens_and_bonus_match_index_gather(self):
++        # The spec v2 relay resolve: int32, strided, multi-block and empty indices.
++        seq_buf = torch.randint(0, 1 << 40, (300,), device=self.device)
++        tok_buf = torch.randint(0, 32000, (300,), device=self.device)
++        idx = torch.randint(0, 300, (2048,), device=self.device)
++        for indices in (idx[:1], idx.to(torch.int32), idx[::3], idx[:0]):
++            seq, tok = gather_seq_lens_and_bonus(indices, seq_buf, tok_buf)
++            torch.testing.assert_close(seq, seq_buf[indices], rtol=0, atol=0)
++            torch.testing.assert_close(tok, tok_buf[indices], rtol=0, atol=0)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/registered/unit/spec/test_dspark_step_inputs_once.py b/test/registered/unit/spec/test_dspark_step_inputs_once.py
+index a4efc61128..ec69241051 100644
+--- a/test/registered/unit/spec/test_dspark_step_inputs_once.py
++++ b/test/registered/unit/spec/test_dspark_step_inputs_once.py
+@@ -1,6 +1,7 @@
+ import os
+ import unittest
+ from types import SimpleNamespace
++from unittest.mock import patch
+ 
+ import torch
+ 
+@@ -158,5 +159,58 @@ class TestDraftSamplerVerifyIds(unittest.TestCase):
+         self.assertTrue(bool((s.verify_ids[bs:] == -1).all()))
+ 
+ 
++class TestFusedRelayBonusGather(unittest.TestCase):
++    """_bonus_before_publish and _take_bonus_tokens gate when the bonus gather can
++    fuse into the schedule-stream seq_lens gather behind publish_ready."""
++
++    def test_bonus_before_publish_and_take_bonus_tokens(self):
++        from sglang.srt.managers import overlap_utils
++        from sglang.srt.runtime_context import get_context
++        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
++
++        device = torch.device(_device())
++        pool = SimpleNamespace(req_to_token=torch.zeros(10, 1, device=device))
++        relay = overlap_utils.FutureRelayBuffers(req_pool_size=10, device=device)
++        with patch.object(overlap_utils, "_offered_relay", relay):
++            fm = overlap_utils.FutureMap(
++                device=device,
++                spec_algo=SpeculativeAlgorithm.NONE,
++                req_to_token_pool=pool,
++            )
++        fm.publish_ready = object()
++        batch = SimpleNamespace(prefill_input_ids_cpu=None)
++        idx = torch.tensor([3, 7], device=device)
++        marked_bonus = torch.tensor([-1, -1], device=device)
++
++        relay.published_bonus = marked_bonus
++        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=marked_bonus))
++        self.assertTrue(fm._bonus_before_publish)
++        with get_context().override_server_args(disable_overlap_schedule=False):
++            self.assertTrue(fm._gathers_bonus_with_seq_lens(batch))
++        with get_context().override_server_args(disable_overlap_schedule=True):
++            self.assertFalse(fm._gathers_bonus_with_seq_lens(batch))
++
++        eager_bonus = torch.tensor([501, 601], device=device)
++        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=eager_bonus))
++        self.assertFalse(fm._bonus_before_publish)
++
++        relay.published_bonus = marked_bonus
++        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=marked_bonus))
++        self.assertTrue(fm._bonus_before_publish)
++        fm.stash_bonus_tokens(idx, torch.tensor([502, 602], device=device))
++        self.assertFalse(fm._bonus_before_publish)
++
++        pregathered = torch.tensor([999, 888], device=device)
++        fm._pregathered_bonus = (idx, pregathered)
++        self.assertIs(fm._take_bonus_tokens(idx), pregathered)
++        self.assertIsNone(fm._pregathered_bonus)
++
++        fm._pregathered_bonus = (idx, pregathered)
++        taken = fm._take_bonus_tokens(idx.clone())
++        self.assertIsNot(taken, pregathered)
++        self.assertEqual(taken.tolist(), [502, 602])
++        self.assertIsNone(fm._pregathered_bonus)
++
++
+ if __name__ == "__main__":
+     unittest.main()

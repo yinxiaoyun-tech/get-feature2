@@ -1,0 +1,1846 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 14b892b479b3..14aa6897bde7 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -2102,6 +2102,14 @@ class Envs:
+     SGLANG_VLM_CACHE_SIZE_MB = EnvInt(100)
+     # Pinned host MB for copies of the embeddings the VLM cache evicts. 0 = off.
+     SGLANG_VLM_HOST_CACHE_SIZE_MB = EnvInt(0)
++    # A request whose videos exceed this many tokens, and whose combined video embedding the
++    # cache cannot hold, is encoded by the frame groups each chunk touches, on models that
++    # declare it. Unset is the chunk size; <= 0 turns it off.
++    SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS = EnvInt(None)
++    # Vision patches one encoder call takes when a video is encoded by frame group, in
++    # whole groups. Unset is one call per request and chunk, or four groups per call
++    # with the ViT CUDA graph on; with the graph on, every call takes that many groups.
++    SGLANG_MM_VIT_MAX_PATCHES_PER_CALL = EnvInt(None)
+     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
+     SGLANG_RESIZE_RESAMPLE = EnvStr("")
+     SGLANG_MM_BUFFER_SIZE_MB = EnvInt(0)
+diff --git a/python/sglang/srt/managers/mm_schedule.py b/python/sglang/srt/managers/mm_schedule.py
+index a73e97ee6758..66ad7e3eac07 100644
+--- a/python/sglang/srt/managers/mm_schedule.py
++++ b/python/sglang/srt/managers/mm_schedule.py
+@@ -1,17 +1,25 @@
+ """Multimodal embedding scheduling and cache coordination."""
+ 
++import bisect
+ import logging
++import types
+ from abc import ABC, abstractmethod
+ from dataclasses import dataclass, field
+-from typing import Callable, Dict, List, Optional, Tuple
++from typing import Any, Callable, Dict, List, Optional, Tuple
+ 
++import msgspec
+ import torch
+ 
++from sglang.srt.environ import envs
+ from sglang.srt.managers.req_types import MultimodalDataItem
+ from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
++from sglang.srt.multimodal.cache.digest import structured_digest
+ from sglang.srt.multimodal.evs import EVSEmbeddingResult
+-from sglang.srt.multimodal.transport.cuda_ipc import BORROW_CUDA_IPC_FEATURE_KEY
+-from sglang.srt.runtime_context import get_schedule
++from sglang.srt.multimodal.transport.cuda_ipc import (
++    BORROW_CUDA_IPC_FEATURE_KEY,
++    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
++)
++from sglang.srt.runtime_context import get_mm, get_parallel, get_schedule
+ from sglang.srt.utils import is_hip, is_npu, is_xpu
+ from sglang.srt.utils.async_probe import maybe_assert_sum
+ 
+@@ -33,6 +41,7 @@ def init_mm_embedding_cache(max_size: int = 0, host_size: int = 0):
+ def clear_mm_embedding_cache() -> None:
+     if embedding_cache is not None:
+         embedding_cache.clear()
++    drop_held_video_tails()
+ 
+ 
+ def get_embedding_chunk(
+@@ -494,6 +503,8 @@ def _get_chunked_embedding_by_item(
+     extend_prefix_len: int,
+     extend_seq_len: int,
+     device: torch.device,
++    *,
++    cache_fresh_rows: bool = True,
+ ) -> List[torch.Tensor]:
+     """
+     Return ordered item slices for one request's chunk.
+@@ -523,6 +534,9 @@ def _get_chunked_embedding_by_item(
+             if early is not None:
+                 cached_embeddings[idx] = early
+                 continue
++        if not cache_fresh_rows and not embedding_cache.current_size:
++            miss_items.append((idx, item, expected_token_count))
++            continue
+         cached = embedding_cache.get_single(item.cache_key)
+         if cached is not None:
+             cached_embedding = cached.embedding
+@@ -562,7 +576,9 @@ def _get_chunked_embedding_by_item(
+             split_embeddings = torch.split(all_miss_embedding, token_counts, dim=0)
+ 
+         for (idx, item, expected_token_count), emb in zip(miss_items, split_embeddings):
+-            if embedding_cache.set(item.cache_key, EmbeddingResult(embedding=emb)):
++            if cache_fresh_rows and embedding_cache.set(
++                item.cache_key, EmbeddingResult(embedding=emb)
++            ):
+                 cached = embedding_cache.get_single(item.cache_key)
+                 if _embedding_token_count(cached.embedding) == expected_token_count:
+                     emb = cached.embedding
+@@ -595,6 +611,484 @@ def _assemble_per_image_chunk(
+     ]
+ 
+ 
++# ===== Long videos encoded by frame group =====
++# For a model whose vision tower encodes each frame group on its own: only the
++# groups a chunk touches, where the whole-video path would encode all of them.
++
++
++class _HeldVideoTail(msgspec.Struct, frozen=True, kw_only=True):
++    """The rows of a frame group past a chunk end, for the next chunk of its owner."""
++
++    item_key: bytes
++    group: int
++    chunk_start: int
++    epoch: int
++    rows: Any
++
++
++# One entry per request, keyed by rid: only the chunk boundary of the request's
++# chunked prefill can cut a frame group.
++_held_video_tails: Dict[str, _HeldVideoTail] = {}
++# Bumped whenever the weights or the cache may have changed under a held tail.
++_held_video_tail_epoch = 0
++# Arbitrary: a 704x1280 frame group of Qwen3-VL-4B is 880 tokens, 17.2 MiB.
++# A larger tail is not held, and the next chunk encodes its group again.
++_MAX_HELD_VIDEO_TAIL_BYTES = 64 << 20
++# Arbitrary: with the ViT CUDA graph on, every call takes this many frame
++# groups, so one video resolution captures one graph shape.
++_FRAME_GROUPS_PER_GRAPH_CALL = 4
++
++
++def release_held_video_tail(rid: str) -> None:
++    _held_video_tails.pop(rid, None)
++
++
++def drop_held_video_tails() -> None:
++    global _held_video_tail_epoch
++    _held_video_tails.clear()
++    _held_video_tail_epoch += 1
++
++
++def _take_held_video_tail(
++    owner_rid: Optional[str], item_key: bytes, group: int, chunk_start: int
++) -> Optional[torch.Tensor]:
++    if owner_rid is None:
++        return None
++    tail = _held_video_tails.pop(owner_rid, None)
++    if tail is None or (
++        tail.item_key,
++        tail.group,
++        tail.chunk_start,
++        tail.epoch,
++    ) != (item_key, group, chunk_start, _held_video_tail_epoch):
++        return None
++    return tail.rows
++
++
++def _hold_video_tail(
++    owner_rid: Optional[str],
++    item_key: bytes,
++    group: int,
++    chunk_start: int,
++    rows: torch.Tensor,
++) -> None:
++    if owner_rid is None:
++        return
++    if rows.numel() * rows.element_size() > _MAX_HELD_VIDEO_TAIL_BYTES:
++        _held_video_tails.pop(owner_rid, None)
++        return
++    # A copy, so the rest of the encoder output it came from can be freed.
++    _held_video_tails[owner_rid] = _HeldVideoTail(
++        item_key=item_key,
++        group=group,
++        chunk_start=chunk_start,
++        epoch=_held_video_tail_epoch,
++        rows=rows.clone(),
++    )
++
++
++def _video_frame_group_temporal_patches(
++    data_embedding_func: DataEmbeddingFunc,
++) -> Optional[int]:
++    """Read from the encoder's own class: a subclass is validated on its own."""
++    if not isinstance(data_embedding_func, types.MethodType):
++        return None
++    return type(data_embedding_func.__self__).__dict__.get(
++        "video_frame_group_temporal_patches"
++    )
++
++
++def _video_split_min_tokens() -> Optional[int]:
++    min_tokens = envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.get()
++    if min_tokens is None:
++        min_tokens = get_schedule().chunked_prefill_size
++    return min_tokens if min_tokens is not None and min_tokens > 0 else None
++
++
++def _video_grid(item: MultimodalDataItem) -> Optional[Tuple[int, int, int]]:
++    grid = item.model_specific_data.get("video_grid_thw")
++    if not isinstance(grid, torch.Tensor) or tuple(grid.shape) != (1, 3):
++        return None
++    t, h, w = (int(v) for v in grid[0].tolist())
++    return t, h, w
++
++
++def _groupable_video_grid(item: MultimodalDataItem) -> Optional[Tuple[int, int, int]]:
++    if (
++        not item.is_video()
++        or item.precomputed_embeddings is not None
++        # Only the encoding rank reconstructs a deferred feature.
++        or item.model_specific_data.get(
++            DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, False
++        )
++    ):
++        return None
++    grid = _video_grid(item)
++    if grid is None:
++        return None
++    t, h, w = grid
++    span_tokens = {end - start + 1 for start, end in item.offsets}
++    # One placeholder run per temporal patch, all of one size.
++    if (
++        t >= 1
++        and len(item.offsets) == t
++        and len(span_tokens) == 1
++        and (h * w) % span_tokens.pop() == 0
++    ):
++        return grid
++    return None
++
++
++class _FrameGroupRequest(msgspec.Struct, frozen=True, kw_only=True):
++    req_idx: int
++    owner_rid: Optional[str]
++    items: List[Any]
++    split: List[bool]
++    clip_runs: Dict[int, int]
++    dp_packs: bool
++    temporal_patches_per_group: int
++    chunk_start: int
++    chunk_end: int
++
++
++def _plan_frame_groups(
++    data_embedding_func: DataEmbeddingFunc,
++    req_info: "PerImageRequestInfo",
++    owner_rid: Optional[str],
++) -> Optional[_FrameGroupRequest]:
++    """Decide from metadata alone, which every rank holds alike: the encoder
++    class's declaration, offsets, video_grid_thw, the deferral marker, the cache
++    size and the chunk size. A feature differs by rank and is never read."""
++    temporal_patches = _video_frame_group_temporal_patches(data_embedding_func)
++    if temporal_patches is None:
++        return None
++    min_tokens = _video_split_min_tokens()
++    if min_tokens is None:
++        return None
++    items = req_info.items
++    tokens = sum(end - start + 1 for item in items for start, end in item.offsets)
++    if tokens <= min_tokens:
++        return None
++    # The whole-video path caches the request's videos as one entry.
++    bytes_per_token = data_embedding_func.__self__.video_embedding_bytes_per_token()
++    if tokens * bytes_per_token <= embedding_cache.max_size:
++        return None
++    chunk_start = req_info.extend_prefix_len
++    chunk_end = chunk_start + req_info.extend_seq_len
++    split = []
++    clip_runs = None
++    run_start = 0
++    has_split = False
++    shards = None
++    run_work = None
++    for i, item in enumerate(items):
++        grid = _groupable_video_grid(item)
++        eligible = grid is not None
++        long_clip = eligible and len(item.offsets) > 1
++        if shards is None and eligible and len(items) > 1:
++            if (
++                envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
++                or envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get() is not None
++            ):
++                shards = 0
++            else:
++                shards = (
++                    get_parallel().attn_tp_size if get_mm().mm_enable_dp_encoder else 1
++                )
++                clip_runs = {}
++        # A single patch can straddle several chunks too. Use the request's
++        # bounded tail for it without inserting cold rows into the shared LRU.
++        partial_patch = False
++        if eligible and not long_clip and owner_rid is not None:
++            start, end = item.offsets[0]
++            partial_patch = start < chunk_start <= end or start < chunk_end <= end
++        split.append(long_clip or partial_patch)
++        has_split |= long_clip
++        if len(items) == 1 or shards == 0:
++            continue
++        if (
++            not eligible
++            or item.offsets[0][0] < chunk_start
++            or item.offsets[-1][1] >= chunk_end
++        ):
++            run_start = i + 1
++            continue
++        if shards > 1:
++            # Balance by frames and rows per frame, independent of orientation.
++            if not long_clip:
++                run_start = i + 1
++                continue
++            work = (grid[0], grid[1] * grid[2])
++            if i == run_start or work != run_work:
++                run_start = i
++                run_work = work
++            if (i + 1 - run_start) % shards == 0:
++                clip_runs[run_start] = i + 1
++        elif i > run_start:
++            split[i - 1] = split[i] = True
++            clip_runs[run_start] = i + 1
++        elif long_clip:
++            clip_runs[i] = i + 1
++    if not has_split:
++        return None
++    return _FrameGroupRequest(
++        req_idx=req_info.req_idx,
++        owner_rid=owner_rid,
++        items=items,
++        split=split,
++        clip_runs=clip_runs or {},
++        dp_packs=shards is not None and shards > 1,
++        temporal_patches_per_group=temporal_patches,
++        chunk_start=chunk_start,
++        chunk_end=chunk_end,
++    )
++
++
++def _tokens_before(spans: List[Tuple[int, int]], position: int) -> int:
++    return sum(max(0, min(end + 1, position) - start) for start, end in spans)
++
++
++def _frame_group_item(
++    item: MultimodalDataItem, first_patch: int, num_patches: int
++) -> MultimodalDataItem:
++    t, h, w = _video_grid(item)
++    rows = h * w
++    feature = item.feature
++    # Any transport proxy but a deferred one was reconstructed on receipt.
++    assert isinstance(feature, torch.Tensor), type(feature)
++    assert feature.shape[0] == t * rows, (tuple(feature.shape), (t, h, w))
++    group = MultimodalDataItem(
++        modality=item.modality,
++        offsets=item.offsets[first_patch : first_patch + num_patches],
++        feature=feature.narrow(0, first_patch * rows, num_patches * rows),
++        model_specific_data={
++            "video_grid_thw": item.model_specific_data["video_grid_thw"].new_tensor(
++                [[num_patches, h, w]]
++            )
++        },
++    )
++    group.set_identity(
++        structured_digest(
++            ("video_frame_group", item.cache_key, first_patch, num_patches)
++        )
++    )
++    return group
++
++
++def _frame_group_pack_items(
++    item: MultimodalDataItem, pack: range, per_group: int
++) -> List[MultimodalDataItem]:
++    """A pack as one shorter video per encoder shard, so each shard's tower takes
++    the whole-video path of main, on fewer frames."""
++    t = _video_grid(item)[0]
++    shards = get_parallel().attn_tp_size if get_mm().mm_enable_dp_encoder else 1
++    shards = min(shards, len(pack))
++    bounds = [pack.start + len(pack) * k // shards for k in range(shards + 1)]
++    return [
++        _frame_group_item(
++            item, first * per_group, min(stop * per_group, t) - first * per_group
++        )
++        for first, stop in zip(bounds, bounds[1:])
++    ]
++
++
++def _frame_group_packs(
++    groups: range, num_groups: int, group_patches: int
++) -> List[range]:
++    """The encoder calls that cover the needed frame groups, as group ranges."""
++    if not groups:
++        return []
++    graph = envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
++    max_patches = envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get()
++    if max_patches is not None:
++        per_call = max(1, max_patches // group_patches)
++    elif graph:
++        per_call = _FRAME_GROUPS_PER_GRAPH_CALL
++    else:
++        return [groups]
++    packs = []
++    for start in range(groups.start, groups.stop, per_call):
++        stop = min(start + per_call, groups.stop)
++        if graph and stop - start < per_call:
++            # A shorter call would capture a graph of its own: take a full pack of
++            # the video around the remainder, encoding up to per_call - 1 extra groups.
++            start = max(0, min(start, num_groups - per_call))
++            stop = min(start + per_call, num_groups)
++        packs.append(range(start, stop))
++    return packs
++
++
++def _encode_frame_group_pack(
++    data_embedding_func: DataEmbeddingFunc,
++    pack_items: List[MultimodalDataItem],
++    device: torch.device,
++) -> torch.Tensor:
++    _move_items_to_device(pack_items, device, data_embedding_func)
++    embedding = data_embedding_func(pack_items)
++    if isinstance(embedding, list):
++        assert len(embedding) == len(pack_items), (len(embedding), len(pack_items))
++        embedding = torch.cat([e.reshape(-1, e.shape[-1]) for e in embedding])
++    return embedding.reshape(-1, embedding.shape[-1])
++
++
++def _encode_frame_groups(
++    data_embedding_func: DataEmbeddingFunc,
++    item: MultimodalDataItem,
++    groups: range,
++    per_group: int,
++    device: torch.device,
++) -> Dict[int, torch.Tensor]:
++    t, h, w = _video_grid(item)
++    num_groups = -(-t // per_group)
++    encoded: Dict[int, torch.Tensor] = {}
++    for pack in _frame_group_packs(groups, num_groups, per_group * h * w):
++        rows = _encode_frame_group_pack(
++            data_embedding_func,
++            _frame_group_pack_items(item, pack, per_group),
++            device,
++        )
++        group_tokens = [
++            sum(
++                end - start + 1
++                for start, end in item.offsets[g * per_group : (g + 1) * per_group]
++            )
++            for g in pack
++        ]
++        for group, group_rows in zip(pack, torch.split(rows, group_tokens, dim=0)):
++            if group in groups:
++                encoded.setdefault(group, group_rows)
++    return encoded
++
++
++def _cached_single_patch(item: MultimodalDataItem) -> Optional[torch.Tensor]:
++    cached = embedding_cache.get_single(item.cache_key)
++    lo, hi = item.offsets[0]
++    if cached is not None and _embedding_token_count(cached.embedding) == hi - lo + 1:
++        return cached.embedding.reshape(-1, cached.embedding.shape[-1])
++    return None
++
++
++def _video_chunk_by_frame_group(
++    data_embedding_func: DataEmbeddingFunc,
++    item: MultimodalDataItem,
++    request: _FrameGroupRequest,
++    device: torch.device,
++) -> List[torch.Tensor]:
++    """The video's rows in the chunk, one slice per frame group the chunk touches."""
++    spans = item.offsets
++    t = _video_grid(item)[0]
++    per_group = request.temporal_patches_per_group
++    chunk_start, chunk_end = request.chunk_start, request.chunk_end
++    first_span = bisect.bisect_left(spans, chunk_start, key=lambda span: span[1])
++    if first_span == t or spans[first_span][0] >= chunk_end:
++        return []
++    if t == 1 and embedding_cache.current_size:
++        rows = _cached_single_patch(item)
++        if rows is not None:
++            return [_slice_item_chunk(rows, item, chunk_start, chunk_end - chunk_start)]
++    end_group = first_span // per_group
++    while end_group * per_group < t and spans[end_group * per_group][0] < chunk_end:
++        end_group += 1
++    touched = range(first_span // per_group, end_group)
++
++    held = None
++    if spans[touched[0] * per_group][0] < chunk_start:
++        held = _take_held_video_tail(
++            request.owner_rid, item.cache_key, touched[0], chunk_start
++        )
++    encoded = _encode_frame_groups(
++        data_embedding_func,
++        item,
++        touched[1:] if held is not None else touched,
++        per_group,
++        device,
++    )
++
++    slices = []
++    for group in touched:
++        group_spans = spans[group * per_group : (group + 1) * per_group]
++        lo = _tokens_before(group_spans, chunk_start)
++        hi = _tokens_before(group_spans, chunk_end)
++        rows = held[: hi - lo] if group not in encoded else encoded[group][lo:hi]
++        rest = held[hi - lo :] if group not in encoded else encoded[group][hi:]
++        slices.append(rows)
++        if rest.shape[0] > 0:
++            _hold_video_tail(request.owner_rid, item.cache_key, group, chunk_end, rest)
++    return slices
++
++
++def _encode_frame_group_request(
++    data_embedding_func: DataEmbeddingFunc,
++    request: _FrameGroupRequest,
++    device: torch.device,
++) -> List[torch.Tensor]:
++    """The request's chunk slices in item order: a split video by frame group,
++    its other videos per item through the cache."""
++    chunk_len = request.chunk_end - request.chunk_start
++    whole = [item for item, split in zip(request.items, request.split) if not split]
++    whole_slices = iter(
++        _get_chunked_embedding_by_item(
++            data_embedding_func,
++            whole,
++            request.chunk_start,
++            chunk_len,
++            device,
++            cache_fresh_rows=False,
++        )
++    )
++    slices = []
++    run_end = 0
++    for i, (item, split) in enumerate(zip(request.items, request.split)):
++        if i < run_end:
++            continue
++        if i in request.clip_runs:
++            # These rows are already in prompt order. The request exceeds the
++            # cache budget, so keep the pack together and out of the shared LRU.
++            run_end = request.clip_runs[i]
++            clips = request.items[i:run_end]
++            # A one-patch clip can already be in the shared per-item cache.
++            # Keep hits in prompt order and encode only the remaining rows.
++            if request.dp_packs or not embedding_cache.current_size:
++                slices.append(
++                    _encode_frame_group_pack(data_embedding_func, clips, device)
++                )
++                continue
++            hits = {}
++            for k, clip in enumerate(clips):
++                if len(clip.offsets) == 1:
++                    rows = _cached_single_patch(clip)
++                    if rows is not None:
++                        hits[k] = rows
++            if not hits:
++                slices.append(
++                    _encode_frame_group_pack(data_embedding_func, clips, device)
++                )
++                continue
++            misses = [clip for k, clip in enumerate(clips) if k not in hits]
++            encoded = iter(())
++            if misses:
++                rows = _encode_frame_group_pack(data_embedding_func, misses, device)
++                if len(misses) == 1:
++                    encoded = iter((rows,))
++                else:
++                    # _groupable_video_grid already validated uniform spans.
++                    lengths = [
++                        len(c.offsets) * (c.offsets[0][1] - c.offsets[0][0] + 1)
++                        for c in misses
++                    ]
++                    encoded = iter(rows.split(lengths))
++            slices.extend(
++                hits[k] if k in hits else next(encoded) for k in range(len(clips))
++            )
++        elif split:
++            slices.extend(
++                _video_chunk_by_frame_group(data_embedding_func, item, request, device)
++            )
++        elif _item_overlap(item, request.chunk_start, request.chunk_end) is not None:
++            slices.append(next(whole_slices))
++    return slices
++
++
+ def _get_chunked_prefill_embedding(
+     data_embedding_func: DataEmbeddingFunc,
+     embedding_items: List[MultimodalDataItem],
+@@ -603,6 +1097,7 @@ def _get_chunked_prefill_embedding(
+     extend_length: List[int],
+     items_offset_list: List[List[Tuple[int, int]]],
+     input_ids: torch.Tensor,
++    owner_rids: Optional[List[str]] = None,
+ ) -> tuple[torch.Tensor | None, torch.Tensor]:
+     """
+     Chunked prefill embedding: encode items across all requests and extract
+@@ -616,6 +1111,7 @@ def _get_chunked_prefill_embedding(
+     # Phase 0: classify requests into per-image vs full/EVS path
+     per_image_requests = []  # batched ViT encoding
+     full_path_requests = []  # per-request encoding (EVS etc.)
++    frame_group_requests = []  # long videos, per request
+     all_chunks: List[Tuple[int, torch.Tensor]] = []
+ 
+     for i in range(max_iterations):
+@@ -666,7 +1162,15 @@ def _get_chunked_prefill_embedding(
+             else:
+                 per_image_requests.append(req_info)
+         else:
+-            full_path_requests.append(req_info)
++            frame_group_request = _plan_frame_groups(
++                data_embedding_func,
++                req_info,
++                owner_rid=None if owner_rids is None else owner_rids[i],
++            )
++            if frame_group_request is None:
++                full_path_requests.append(req_info)
++            else:
++                frame_group_requests.append(frame_group_request)
+ 
+     # Phase 1: batch encode all per-image cache misses in ONE ViT call
+     hash_to_embedding: Dict[Tuple[bytes, int], torch.Tensor] = {}
+@@ -698,6 +1202,14 @@ def _get_chunked_prefill_embedding(
+         if chunk_embedding is not None:
+             all_chunks.append((req_info.req_idx, chunk_embedding))
+ 
++    for request in frame_group_requests:
++        all_chunks.extend(
++            (request.req_idx, chunk)
++            for chunk in _encode_frame_group_request(
++                data_embedding_func, request, device
++            )
++        )
++
+     # Sort by original request index to maintain correct output order
+     all_chunks.sort(key=lambda x: x[0])
+     embedding_list = [chunk for _, chunk in all_chunks]
+@@ -782,6 +1294,7 @@ def get_embedding_and_mask(
+     prefix_length: List[int],
+     extend_length: List[int],
+     items_offset_list: List[List[Tuple[int, int]]],
++    owner_rids: Optional[List[str]] = None,
+ ) -> Tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
+     """
+     Generate multimodal embeddings and create a mask for identifying their positions in the input sequence.
+@@ -795,6 +1308,8 @@ def get_embedding_and_mask(
+         prefix_length: Prefix lengths for each request
+         extend_length: Sequence lengths for each request
+         items_offset_list: List of offset ranges for multimodal items in each request
++        owner_rids: Request ids in request order, if known; only then is a frame
++            group cut by a chunk end held for the owner's next chunk
+ 
+     Returns:
+         A tuple containing:
+@@ -822,6 +1337,7 @@ def get_embedding_and_mask(
+             extend_length,
+             items_offset_list,
+             input_ids,
++            owner_rids=owner_rids,
+         )
+         if embedding is None:
+             return None, None, input_ids
+diff --git a/python/sglang/srt/managers/mm_utils.py b/python/sglang/srt/managers/mm_utils.py
+index 5824d3eb84e4..dee6e6b01489 100644
+--- a/python/sglang/srt/managers/mm_utils.py
++++ b/python/sglang/srt/managers/mm_utils.py
+@@ -425,6 +425,7 @@ def embed_mm_inputs(
+     data_embedding_func_mapping: Dict[Modality, DataEmbeddingFunc] = None,
+     placeholder_tokens: dict[Modality, List[int]] = None,
+     use_deepstack: Dict[Modality, bool] = {},
++    owner_rids: Optional[List[str]] = None,
+ ) -> Optional[torch.Tensor]:
+     """
+     Embed multimodal inputs and integrate them with text token embeddings.
+@@ -436,6 +437,7 @@ def embed_mm_inputs(
+         input_ids: Input token IDs tensor
+         input_embedding: Embedding layer for text tokens
+         placeholder_tokens: Token IDs for multimodal placeholders (uses pad_values if None)
++        owner_rids: Request ids aligned with mm_inputs_list, if known
+ 
+     Returns:
+         Combined embedding tensor with multimodal content integrated
+@@ -499,6 +501,7 @@ def embed_mm_inputs(
+                 prefix_length=extend_prefix_lens,
+                 extend_length=extend_seq_lens,
+                 items_offset_list=items_offsets,
++                owner_rids=owner_rids,
+             )
+ 
+             if use_deepstack.get(modality, None) and embedding is not None:
+@@ -571,6 +574,7 @@ def _embed_mm_inputs_with_split(
+     data_embedding_func_mapping: Dict[Modality, DataEmbeddingFunc] = None,
+     placeholder_tokens: dict[Modality, List[int]] = None,
+     use_deepstack: Dict[Modality, bool] = {},
++    owner_rids: Optional[List[str]] = None,
+ ):
+     """Split batch into precomputed vs non-precomputed, embed each group, merge back."""
+     precomputed_req_indices = []
+@@ -598,6 +602,7 @@ def _embed_mm_inputs_with_split(
+             extend_prefix_lens=extend_prefix_lens,
+             extend_seq_lens=extend_seq_lens,
+             input_ids=input_ids,
++            owner_rids=owner_rids,
+             **embed_kwargs,
+         )
+ 
+@@ -642,6 +647,11 @@ def _embed_mm_inputs_with_split(
+             extend_prefix_lens=sub_prefix_lens,
+             extend_seq_lens=sub_seq_lens,
+             input_ids=sub_input_ids,
++            owner_rids=(
++                None
++                if owner_rids is None
++                else [owner_rids[i] for i in group_req_indices]
++            ),
+             **embed_kwargs,
+         )
+ 
+@@ -765,6 +775,15 @@ def prepare_mm_inputs(
+                 for i, seq_len in enumerate(forward_batch.extend_seq_lens_cpu)
+                 if forward_batch.mm_inputs[i] is not None
+             ]
++            owner_rids = (
++                None
++                if forward_batch.rids is None
++                else [
++                    rid
++                    for i, rid in enumerate(forward_batch.rids)
++                    if forward_batch.mm_inputs[i] is not None
++                ]
++            )
+             server_args = get_server_args()
+             # Makes VLM profiles directly attributable: this range includes
+             # encoder/ViT execution and multimodal feature placement, while
+@@ -785,6 +804,7 @@ def prepare_mm_inputs(
+                             data_embedding_func_mapping=data_embedding_funcs,
+                             placeholder_tokens=placeholder_tokens,
+                             use_deepstack=use_deepstack,
++                            owner_rids=owner_rids,
+                         )
+                     else:
+                         input_embeds, other_info = embed_mm_inputs(
+@@ -797,6 +817,7 @@ def prepare_mm_inputs(
+                             data_embedding_func_mapping=data_embedding_funcs,
+                             placeholder_tokens=placeholder_tokens,
+                             use_deepstack=use_deepstack,
++                            owner_rids=owner_rids,
+                         )
+             finally:
+                 # Fence even on partial-batch errors where earlier async reads were queued.
+diff --git a/python/sglang/srt/managers/req.py b/python/sglang/srt/managers/req.py
+index 3925be27ac43..5854a45853c0 100644
+--- a/python/sglang/srt/managers/req.py
++++ b/python/sglang/srt/managers/req.py
+@@ -48,6 +48,7 @@
+     MediaCacheProof,
+ )
+ from sglang.srt.managers.mm_prefix_key import media_prefix_for_prompt
++from sglang.srt.managers.mm_schedule import release_held_video_tail
+ from sglang.srt.managers.req_types import (
+     FINISH_ABORT,
+     FINISH_LENGTH,
+@@ -1075,6 +1076,7 @@ def _append_mm_after_context(self, image_inputs):
+ 
+     def release_mm_inputs_on_abort(self) -> None:
+         """Release this turn's media without invalidating session history."""
++        release_held_video_tail(self.rid)
+         if self.session is None:
+             if self.multimodal_inputs is not None:
+                 self.multimodal_inputs.release_features()
+@@ -1529,6 +1531,8 @@ def reset_for_retract(self):
+         # Increment retraction count before resetting other state. We should not reset this
+         # since we are tracking the total number of retractions for each request.
+         self.retraction_count += 1
++        # Prefill restarts; the next chunk boundaries may differ.
++        release_held_video_tail(self.rid)
+ 
+         self.prefix_len = 0
+         self.routed_experts = None
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 71dd503d9b9b..69f59c8df752 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -246,7 +246,10 @@
+     MinFreeSlotsDelayer,
+     resolve_min_free_slots,
+ )
+-from sglang.srt.managers.mm_schedule import clear_mm_embedding_cache
++from sglang.srt.managers.mm_schedule import (
++    clear_mm_embedding_cache,
++    release_held_video_tail,
++)
+ from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids, join_padded_mm_turn
+ from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
+ from sglang.srt.managers.overlap_utils import (
+@@ -3804,6 +3807,7 @@ def _maybe_clear_mm_inputs(self, batch: ScheduleBatch) -> None:
+                 self._release_mm_inputs(req)
+ 
+     def _release_mm_inputs(self, req: Req) -> None:
++        release_held_video_tail(req.rid)
+         if not (mm_inputs := req.multimodal_inputs):
+             return
+         # For session requests, keep mm_inputs for the next request
+diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+index c571573e2a43..b4dbbe3cc944 100644
+--- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
++++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+@@ -29,6 +29,7 @@
+     TokenCustomizedInfo,
+ )
+ from sglang.srt.managers.auxiliary_output import CommittedTokens
++from sglang.srt.managers.mm_schedule import release_held_video_tail
+ from sglang.srt.managers.req import Req
+ from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
+ from sglang.srt.managers.schedule_batch import ScheduleBatch
+@@ -1780,6 +1781,7 @@ def _release_uncommitted_abort(
+         self, req: Req, *, release_ops: Optional[List[Callable[[], None]]] = None
+     ) -> None:
+         """Release a request whose step committed no output."""
++        release_held_video_tail(req.rid)
+         if req.multimodal_inputs is not None and req.session is None:
+             req.multimodal_inputs.release_features()
+         release = partial(self._release_finished_req, req, cache=False)
+@@ -1875,6 +1877,7 @@ def _handle_finish_state_updated_req(
+                 )
+ 
+             # delete feature to save memory
++            release_held_video_tail(req.rid)
+             if req.multimodal_inputs is not None and req.session is None:
+                 req.multimodal_inputs.release_features()
+             self._maybe_collect_routed_experts(req)
+diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+index 8df86aff7428..75e0a28dd529 100644
+--- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
++++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+@@ -60,6 +60,7 @@
+     UpdateWeightsFromTensorReqInput,
+     UpdateWeightsFromTensorReqOutput,
+ )
++from sglang.srt.managers.mm_schedule import drop_held_video_tails
+ from sglang.srt.managers.scheduler_components.request_list import (
+     PD_KINDS,
+     ListKind,
+@@ -167,6 +168,8 @@ def flush_cache_after_weight_update(
+     ) -> Tuple[bool, str]:
+         """Flush the cache the old weights produced. A flush refused because
+         requests are still running or queued fails the update call."""
++        # Held encoder rows came from the old weights, flush or not.
++        drop_held_video_tails()
+         if recv_req.flush_cache and not self.flush_cache(
+             empty_cache=recv_req.torch_empty_cache
+         ):
+diff --git a/python/sglang/srt/models/qwen3_vl.py b/python/sglang/srt/models/qwen3_vl.py
+index 021f20505f18..65c7176d6465 100644
+--- a/python/sglang/srt/models/qwen3_vl.py
++++ b/python/sglang/srt/models/qwen3_vl.py
+@@ -818,8 +818,12 @@ def fast_pos_embed_interpolate(self, grid_thw):
+                 all_weights_np[i, current_idx:end_idx] = weights[i]
+             current_idx = end_idx
+ 
+-        idx_tensor = torch.from_numpy(all_indices_np).to(device)
+-        weight_tensor = torch.from_numpy(all_weights_np).to(dtype=dtype, device=device)
++        # The driver stages a pageable non-blocking copy without waiting for queued
++        # work (measured up to 2 MB); pinning it first costs more per call.
++        idx_tensor = torch.from_numpy(all_indices_np).to(device, non_blocking=True)
++        weight_tensor = (
++            torch.from_numpy(all_weights_np).to(dtype).to(device, non_blocking=True)
++        )
+ 
+         # calculate interpolation
+         pos_embeds = self.pos_embed(idx_tensor.view(-1))
+@@ -1050,7 +1054,7 @@ def forward_with_cuda_graph(
+         if not isinstance(cu_seqlens, torch.Tensor):
+             cu_seqlens = torch.tensor(cu_seqlens, device=x.device, dtype=torch.int32)
+         else:
+-            cu_seqlens = cu_seqlens.to(device=x.device, dtype=torch.int32)
++            cu_seqlens = cu_seqlens.to(torch.int32).to(x.device, non_blocking=True)
+         cu_seqlens = cu_seqlens.contiguous()
+ 
+         return self.graph_runners.run(
+@@ -1277,6 +1281,10 @@ def check_not_image_generation_head(name: str) -> None:
+ 
+ class Qwen3VLForConditionalGeneration(nn.Module):
+     supports_cuda_vmm_feature_transport = True
++    # Vision attention, position embedding and rotary are per temporal patch, so
++    # a long video is encoded one temporal patch per frame group. Read from this
++    # class only: a subclass declares it once validated.
++    video_frame_group_temporal_patches = 1
+ 
+     # To ensure correct weight loading and mapping.
+     hf_to_sglang_mapper = WeightsMapper(
+@@ -1402,6 +1410,10 @@ def __init__(
+         # For EAGLE3 support
+         self.capture_aux_hidden_states = False
+ 
++    def video_embedding_bytes_per_token(self) -> int:
++        # The weights' element size; a quantized tower can only make this an underestimate.
++        return self.visual.out_hidden_size * self.visual.dtype.itemsize
++
+     # Opt-in for the prefill graph runner's DeepStack replay slot; 0 means no slot.
+     def get_num_deepstack_embeddings(self) -> int:
+         return self.num_deepstack_embeddings
+diff --git a/python/sglang/srt/session/session_controller.py b/python/sglang/srt/session/session_controller.py
+index 88eb1d805bfd..e9b1c45bf4de 100644
+--- a/python/sglang/srt/session/session_controller.py
++++ b/python/sglang/srt/session/session_controller.py
+@@ -28,6 +28,7 @@
+     OpenSessionReqOutput,
+     TokenizedGenerateReqInput,
+ )
++from sglang.srt.managers.mm_schedule import release_held_video_tail
+ from sglang.srt.managers.req import Req
+ from sglang.srt.utils.log_utils import log_info_on_rank0
+ 
+@@ -658,6 +659,7 @@ def _close(self, session_id: str):
+         # output_processor) so features stay alive until the session closes.
+         seen_mm = set()
+         for turn in session.turns.values():
++            release_held_video_tail(turn.rid)
+             mm = turn.multimodal_inputs
+             if mm is not None and id(mm) not in seen_mm:
+                 seen_mm.add(id(mm))
+diff --git a/test/registered/chunked_prefill/test_mm_chunked_embedding_unit.py b/test/registered/chunked_prefill/test_mm_chunked_embedding_unit.py
+index 78a5b63f7186..f68c4169daa8 100644
+--- a/test/registered/chunked_prefill/test_mm_chunked_embedding_unit.py
++++ b/test/registered/chunked_prefill/test_mm_chunked_embedding_unit.py
+@@ -9,15 +9,24 @@
+ CPU-only: exercises mm_schedule internals directly, no engine or GPU.
+ """
+ 
+-from unittest.mock import Mock
++from unittest.mock import MagicMock, Mock
+ 
+ import pytest
+ import torch
+ 
+ from sglang.srt.managers import mm_schedule
++from sglang.srt.managers.req import Req
+ from sglang.srt.managers.req_types import MultimodalDataItem
++from sglang.srt.managers.scheduler import Scheduler
++from sglang.srt.managers.scheduler_components.weight_updater import (
++    SchedulerWeightUpdaterManager,
++)
+ from sglang.srt.multimodal.modality import Modality
+-from sglang.srt.runtime_context import get_context, get_parallel
++from sglang.srt.multimodal.transport.cuda_ipc import (
++    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
++)
++from sglang.srt.runtime_context import get_context, get_mm, get_parallel
++from sglang.srt.session.session_controller import SessionController
+ from sglang.test.ci.ci_register import register_cpu_ci
+ 
+ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+@@ -434,3 +443,691 @@ def test_multimodal_mask_matches_broadcast_compare(n_ids, n_placeholders, ids_dt
+     import sys
+ 
+     sys.exit(pytest.main([__file__, "-v"]))
++
++
++# A long video: frame groups of GROUP_ROWS patch rows (4 patches per token), each
++# preceded by a two-token timestamp, as Qwen3-VL lays them out.
++GROUPS = 6
++GROUP_ROWS = 16
++VIDEO_OFFSETS = [(2 + 6 * k, 5 + 6 * k) for k in range(GROUPS)]
++VIDEO_LEN = 2 + 6 * GROUPS
++# Chunks of 7 tokens cut the frame groups at 20-23, 26-29 and 32-35.
++VIDEO_CHUNKS = [(p, min(7, VIDEO_LEN - p)) for p in range(0, VIDEO_LEN, 7)]
++CUT_GROUPS = 3
++
++
++class _FrameGroupModel:
++    """Rows map to tokens locally, so any frame-group split is exact."""
++
++    video_frame_group_temporal_patches = 1
++
++    def __init__(self):
++        self.call_rows = []
++        self.call_items = []
++
++    def video_embedding_bytes_per_token(self):
++        return HIDDEN * 4
++
++    def get_video_feature(self, items):
++        self.call_rows.append(sum(item.feature.shape[0] for item in items))
++        self.call_items.append(len(items))
++        self.last_output = torch.cat(
++            [item.feature.reshape(-1, 4, HIDDEN).sum(dim=1) for item in items]
++        )
++        return self.last_output
++
++
++def _make_video(seed=7, start=0, groups=GROUPS, rows=GROUP_ROWS):
++    gen = torch.Generator().manual_seed(seed)
++    span = rows // 4
++    return MultimodalDataItem(
++        modality=Modality.VIDEO,
++        hash=4000 + seed,
++        feature=torch.randn(groups * rows, HIDDEN, generator=gen),
++        offsets=[
++            (start + 2 + (span + 2) * k, start + 1 + span + (span + 2) * k)
++            for k in range(groups)
++        ],
++        model_specific_data={"video_grid_thw": torch.tensor([[groups, rows // 4, 4]])},
++    )
++
++
++def _expected_video_rows(video, prefix_len, extend_len):
++    tokens = video.feature.reshape(-1, 4, HIDDEN).sum(dim=1)
++    positions = [p for start, end in video.offsets for p in range(start, end + 1)]
++    rows = [
++        tokens[i]
++        for i, p in enumerate(positions)
++        if prefix_len <= p < prefix_len + extend_len
++    ]
++    return torch.stack(rows) if rows else None
++
++
++def _expected_request_rows(videos, prefix_len, extend_len):
++    parts = [_expected_video_rows(v, prefix_len, extend_len) for v in videos]
++    parts = [p for p in parts if p is not None]
++    return torch.cat(parts) if parts else None
++
++
++def _run_video_chunk(encode, videos, prefix_len, extend_len, owner_rid="r"):
++    chunk, _ = mm_schedule._get_chunked_prefill_embedding(
++        encode,
++        list(videos),
++        [0, len(videos)],
++        [prefix_len],
++        [extend_len],
++        [[span for v in videos for span in v.offsets]],
++        torch.zeros(extend_len, dtype=torch.long),
++        owner_rids=None if owner_rid is None else [owner_rid],
++    )
++    return chunk
++
++
++def _run_video_chunks(encode, videos, chunks=VIDEO_CHUNKS, owner_rid="r"):
++    return [
++        _run_video_chunk(encode, videos, p, n, owner_rid=owner_rid) for p, n in chunks
++    ]
++
++
++@pytest.fixture(autouse=True)
++def no_held_video_tails():
++    mm_schedule.drop_held_video_tails()
++    yield
++    mm_schedule.drop_held_video_tails()
++
++
++# The whole video's embedding takes 1536 bytes, a frame group's 256.
++@pytest.mark.parametrize("cache_bytes", [0, 1024])
++def test_a_long_video_encodes_each_frame_group_once(cache_bytes):
++    """A video longer than a chunk whose embedding the cache rejects is encoded
++    by frame group: each group once, a group cut by a chunk end included."""
++    mm_schedule.init_mm_embedding_cache(cache_bytes)
++    model = _FrameGroupModel()
++    video = _make_video()
++    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
++        outs = _run_video_chunks(model.get_video_feature, [video])
++
++    _assert_chunks_equal(
++        outs, [_expected_video_rows(video, p, n) for p, n in VIDEO_CHUNKS]
++    )
++    assert sum(model.call_rows) == GROUPS * GROUP_ROWS
++    # A chunk of 7 tokens touches at most two frame groups.
++    assert max(model.call_rows) <= 2 * GROUP_ROWS
++    assert mm_schedule._held_video_tails == {}
++
++
++def test_with_the_vit_graph_every_call_takes_the_same_number_of_frame_groups():
++    """A call per shape captures a graph per shape: a remainder is encoded in a
++    full pack of the video around it."""
++    mm_schedule.init_mm_embedding_cache(0)
++    model = _FrameGroupModel()
++    video = _make_video()
++    with (
++        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
++        mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(True),
++    ):
++        outs = _run_video_chunks(model.get_video_feature, [video])
++
++    _assert_chunks_equal(
++        outs, [_expected_video_rows(video, p, n) for p, n in VIDEO_CHUNKS]
++    )
++    per_call = mm_schedule._FRAME_GROUPS_PER_GRAPH_CALL
++    assert set(model.call_rows) == {per_call * GROUP_ROWS}
++    assert mm_schedule._held_video_tails == {}
++
++
++@pytest.mark.parametrize("dp_encoder", [False, True])
++def test_a_pack_reaches_each_encoder_shard_as_one_shorter_video(dp_encoder):
++    """One item per frame group would take the tower's many-item path, which the
++    whole video never takes; a data-parallel encoder still gets one per rank."""
++    mm_schedule.init_mm_embedding_cache(0)
++    model = _FrameGroupModel()
++    video = _make_video()
++    # Each chunk covers three whole frame groups.
++    chunks = [(0, 20), (20, VIDEO_LEN - 20)]
++    with (
++        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
++        get_mm().override(mm_enable_dp_encoder=dp_encoder),
++        get_parallel().override(tp_size=2, attn_tp_size=2, moe_tp_size=2),
++    ):
++        outs = _run_video_chunks(model.get_video_feature, [video], chunks=chunks)
++
++    _assert_chunks_equal(outs, [_expected_video_rows(video, p, n) for p, n in chunks])
++    assert model.call_rows == [3 * GROUP_ROWS] * 2
++    assert model.call_items == [2 if dp_encoder else 1] * 2
++
++
++@pytest.mark.parametrize("reason", ["no_owner", "over_the_size_cap"])
++def test_a_cut_frame_group_is_encoded_on_both_sides_when_not_held(monkeypatch, reason):
++    if reason == "over_the_size_cap":
++        monkeypatch.setattr(mm_schedule, "_MAX_HELD_VIDEO_TAIL_BYTES", HIDDEN * 4 - 1)
++    mm_schedule.init_mm_embedding_cache(0)
++    model = _FrameGroupModel()
++    video = _make_video()
++    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
++        outs = _run_video_chunks(
++            model.get_video_feature,
++            [video],
++            owner_rid=None if reason == "no_owner" else "r",
++        )
++
++    _assert_chunks_equal(
++        outs, [_expected_video_rows(video, p, n) for p, n in VIDEO_CHUNKS]
++    )
++    assert sum(model.call_rows) == (GROUPS + CUT_GROUPS) * GROUP_ROWS
++    assert mm_schedule._held_video_tails == {}
++
++
++def test_a_frame_group_longer_than_a_chunk_is_encoded_once():
++    """The rest of a held group is held again while it runs past the next chunk."""
++    mm_schedule.init_mm_embedding_cache(0)
++    model = _FrameGroupModel()
++    # Two groups of 16 tokens each, at 2-17 and 20-35; chunks of 5 tokens.
++    video = _make_video(groups=2, rows=64)
++    chunks = [(p, min(5, 36 - p)) for p in range(0, 36, 5)]
++    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
++        outs = _run_video_chunks(model.get_video_feature, [video], chunks=chunks)
++
++    _assert_chunks_equal(outs, [_expected_video_rows(video, p, n) for p, n in chunks])
++    assert model.call_rows == [64, 64]
++
++
++@pytest.mark.parametrize(
++    "interruption", ["another_owner", "another_chunk_start", "cache_flush"]
++)
++def test_a_held_tail_serves_only_its_owner_at_the_chunk_it_was_cut_for(
++    interruption,
++):
++    mm_schedule.init_mm_embedding_cache(0)
++    model = _FrameGroupModel()
++    video = _make_video()
++    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
++        # Chunk [14, 21) cuts the group at 20-23 and holds its rows 21-23.
++        _run_video_chunks(model.get_video_feature, [video], chunks=VIDEO_CHUNKS[:3])
++        owner, start = "r", 21
++        if interruption == "another_owner":
++            owner = "other"
++        elif interruption == "another_chunk_start":
++            start = 22
++        else:
++            mm_schedule.clear_mm_embedding_cache()
++        model.call_rows.clear()
++        out = _run_video_chunk(
++            model.get_video_feature, [video], start, 7, owner_rid=owner
++        )
++
++    _assert_chunks_equal([out], [_expected_video_rows(video, start, 7)])
++    # The cut group is encoded again with the next one.
++    assert model.call_rows == [2 * GROUP_ROWS]
++    # Each owner now holds the group the chunk it ran cut, and r's first tail
++    # survives only a chunk of another owner.
++    held = {rid: t.chunk_start for rid, t in mm_schedule._held_video_tails.items()}
++    if interruption == "another_owner":
++        assert held == {"r": 21, "other": 28}
++    else:
++        assert held == {"r": start + 7}
++
++
++def test_a_subclass_does_not_inherit_the_frame_group_declaration():
++    """Only a class that declares frame groups itself was validated for them."""
++
++    class _Subclass(_FrameGroupModel):
++        pass
++
++    mm_schedule.init_mm_embedding_cache(0)
++    model = _Subclass()
++    video = _make_video()
++    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
++        outs = _run_video_chunks(model.get_video_feature, [video])
++
++    _assert_chunks_equal(
++        outs, [_expected_video_rows(video, p, n) for p, n in VIDEO_CHUNKS]
++    )
++    assert model.call_rows == [GROUPS * GROUP_ROWS] * len(VIDEO_CHUNKS)
++
++
++@pytest.mark.parametrize("partial_last", [False, True])
++def test_complete_clips_share_one_eager_call_in_a_video_chunk(partial_last):
++    mm_schedule.init_mm_embedding_cache(0)
++    model = _FrameGroupModel()
++    videos = [_make_video(seed=i, start=12 * i, groups=2) for i in range(5)]
++    # Each clip has two spans at 2-5 and 8-11 relative to its start.
++    length = 54 if partial_last else 60
++    with (
++        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
++        mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False),
++        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(None),
++    ):
++        actual = _run_video_chunk(model.get_video_feature, videos, 0, length)
++
++    _assert_chunks_equal([actual], [_expected_request_rows(videos, 0, length)])
++    assert model.call_items == ([4, 1] if partial_last else [5])
++    assert sum(model.call_rows) == (9 if partial_last else 10) * GROUP_ROWS
++
++
++@pytest.mark.parametrize("groups", [(2, 2, 2, 2, 2), (2, 1, 2)])
++def test_complete_clip_pack_keeps_hot_entries_and_returns_tower_storage(groups):
++    mm_schedule.init_mm_embedding_cache(512)
++    hot = _make_video(seed=42, groups=2)
++    entry = mm_schedule.EmbeddingResult(embedding=torch.zeros(8, HIDDEN))
++    assert mm_schedule.embedding_cache.set(hot.cache_key, entry)
++    model = _FrameGroupModel()
++    videos = [
++        _make_video(seed=i, start=12 * i, groups=count)
++        for i, count in enumerate(groups)
++    ]
++    with (
++        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
++        mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False),
++        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(None),
++    ):
++        actual = _run_video_chunk(model.get_video_feature, videos, 0, 60)
++
++    assert model.call_items == [len(groups)]
++    assert mm_schedule.embedding_cache.get_single(hot.cache_key) is not None
++    assert actual.data_ptr() == model.last_output.data_ptr()
++    _assert_chunks_equal([actual], [_expected_request_rows(videos, 0, 60)])
++
++
++@pytest.mark.parametrize("cached", [1, 2])
++def test_complete_clip_pack_reuses_cached_single_patches(cached):
++    mm_schedule.init_mm_embedding_cache(512)
++    model = _FrameGroupModel()
++    videos = [
++        _make_video(seed=i, start=6 * i, groups=g) for i, g in enumerate((1, 1, 4))
++    ]
++    for clip in videos[:cached]:
++        rows = _expected_video_rows(clip, 0, 12)
++        assert mm_schedule.embedding_cache.set(
++            clip.cache_key, mm_schedule.EmbeddingResult(embedding=rows)
++        )
++    with (
++        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
++        mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False),
++        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(None),
++    ):
++        actual = _run_video_chunk(model.get_video_feature, videos, 0, 12)
++    assert model.call_items == ([1] if cached == 1 else [])
++    _assert_chunks_equal([actual], [_expected_request_rows(videos, 0, 12)])
++
++
++@pytest.mark.parametrize("spatial", [(4, 4), (2, 8)])
++def test_balanced_full_clips_share_one_dp_call(spatial):
++    mm_schedule.init_mm_embedding_cache(512)
++    hot = _make_video(seed=42, groups=2)
++    entry = mm_schedule.EmbeddingResult(embedding=torch.zeros(8, HIDDEN))
++    assert mm_schedule.embedding_cache.set(hot.cache_key, entry)
++    model = _FrameGroupModel()
++    videos = [_make_video(seed=i, start=12 * i, groups=2) for i in range(2)]
++    videos[1].model_specific_data["video_grid_thw"] = torch.tensor([[2, *spatial]])
++    with (
++        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
++        mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False),
++        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(None),
++        get_mm().override(mm_enable_dp_encoder=True),
++        get_parallel().override(tp_size=2, attn_tp_size=2, moe_tp_size=2),
++    ):
++        actual = _run_video_chunk(model.get_video_feature, videos, 0, 24)
++    assert model.call_items == [2]
++    _assert_chunks_equal([actual], [_expected_request_rows(videos, 0, 24)])
++
++
++@pytest.mark.parametrize("cached", [False, True])
++def test_partial_single_patch_reuses_rows_without_evicting_hot_entries(cached):
++    mm_schedule.init_mm_embedding_cache(881 * HIDDEN * 4)
++    hot = _make_video(seed=42, groups=1, rows=4)
++    entry = mm_schedule.EmbeddingResult(embedding=torch.zeros(1, HIDDEN))
++    assert mm_schedule.embedding_cache.set(hot.cache_key, entry)
++    videos = [
++        _make_video(groups=1, rows=3520),
++        _make_video(seed=9, start=900, groups=2),
++    ]
++    if cached:
++        rows = _expected_video_rows(videos[0], 0, 882)
++        assert mm_schedule.embedding_cache.set(
++            videos[0].cache_key, mm_schedule.EmbeddingResult(embedding=rows)
++        )
++    chunks = [(0, 256), (256, 256), (512, 256), (768, 114)]
++    model = _FrameGroupModel()
++    with (
++        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
++        get_mm().override(mm_enable_dp_encoder=True),
++        get_parallel().override(tp_size=2, attn_tp_size=2, moe_tp_size=2),
++    ):
++        actual = _run_video_chunks(model.get_video_feature, videos, chunks)
++
++    _assert_chunks_equal(
++        actual, [_expected_request_rows(videos, p, n) for p, n in chunks]
++    )
++    assert model.call_rows == ([] if cached else [3520])
++    assert mm_schedule.embedding_cache.get_single(hot.cache_key) is not None
++    assert (
++        mm_schedule.embedding_cache.get_single(videos[0].cache_key) is not None
++    ) == cached
++    assert not mm_schedule._held_video_tails
++
++
++def test_cold_short_clips_do_not_evict_hot_rows_in_a_split_dp_request():
++    mm_schedule.init_mm_embedding_cache(512)
++    hot = _make_video(seed=42, groups=2)
++    entry = mm_schedule.EmbeddingResult(embedding=torch.zeros(8, HIDDEN))
++    assert mm_schedule.embedding_cache.set(hot.cache_key, entry)
++    videos = [
++        _make_video(seed=i, start=6 * i, groups=g) for i, g in enumerate((1, 1, 4))
++    ]
++    model = _FrameGroupModel()
++    with (
++        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
++        mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False),
++        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(None),
++        get_mm().override(mm_enable_dp_encoder=True),
++        get_parallel().override(tp_size=2, attn_tp_size=2, moe_tp_size=2),
++    ):
++        actual = _run_video_chunk(model.get_video_feature, videos, 0, 12)
++    assert model.call_items == [2]
++    assert mm_schedule.embedding_cache.get_single(hot.cache_key) is not None
++    _assert_chunks_equal([actual], [_expected_request_rows(videos, 0, 12)])
++
++
++def test_complete_long_clip_keeps_both_dp_shards_beside_short_clip():
++    mm_schedule.init_mm_embedding_cache(0)
++    model = _FrameGroupModel()
++    videos = [_make_video(seed=1, groups=16), _make_video(seed=2, start=96, groups=1)]
++    with (
++        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
++        mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False),
++        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(None),
++        get_mm().override(mm_enable_dp_encoder=True),
++        get_parallel().override(tp_size=2, attn_tp_size=2, moe_tp_size=2),
++    ):
++        actual = _run_video_chunk(model.get_video_feature, videos, 0, 102)
++    assert model.call_items == [1, 2]
++    _assert_chunks_equal([actual], [_expected_request_rows(videos, 0, 102)])
++
++
++@pytest.mark.parametrize("tp", [1, 2])
++def test_single_complete_clip_uses_available_encoder_shards_with_future_clip(tp):
++    mm_schedule.init_mm_embedding_cache(0)
++    model = _FrameGroupModel()
++    videos = [_make_video(seed=i, start=12 * i, groups=2) for i in range(2)]
++    with (
++        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
++        mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False),
++        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(None),
++        get_mm().override(mm_enable_dp_encoder=True),
++        get_parallel().override(tp_size=tp, attn_tp_size=tp, moe_tp_size=tp),
++    ):
++        actual = _run_video_chunk(model.get_video_feature, videos, 0, 12)
++
++    assert model.call_items == [tp]
++    if tp == 1:
++        assert actual.data_ptr() == model.last_output.data_ptr()
++    _assert_chunks_equal([actual], [_expected_request_rows(videos, 0, 12)])
++
++
++@pytest.mark.parametrize("cache_bytes, split", [(2048, True), (3072, False)])
++def test_whether_videos_fit_the_cache_is_judged_by_their_combined_entry(
++    cache_bytes, split
++):
++    """The whole-video path caches a request's videos as one entry: two videos
++    that each fit but not together would be encoded whole for every chunk."""
++    mm_schedule.init_mm_embedding_cache(cache_bytes)
++    model = _FrameGroupModel()
++    videos = [_make_video(seed=7), _make_video(seed=8, start=VIDEO_LEN)]
++    chunks = [(p, min(7, 2 * VIDEO_LEN - p)) for p in range(0, 2 * VIDEO_LEN, 7)]
++    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
++        outs = _run_video_chunks(model.get_video_feature, videos, chunks=chunks)
++
++    _assert_chunks_equal(
++        outs, [_expected_request_rows(videos, p, n) for p, n in chunks]
++    )
++    if split:
++        assert sum(model.call_rows) == 2 * GROUPS * GROUP_ROWS
++    else:
++        assert model.call_rows == [2 * GROUPS * GROUP_ROWS]
++
++
++class _Unreadable:
++    """A feature this rank does not hold: any read fails."""
++
++    def __getattr__(self, name):
++        raise AssertionError(f"the plan read feature.{name}")
++
++
++@pytest.mark.parametrize("deferred", [False, True])
++def test_the_plan_reads_no_feature(deferred):
++    """Ranks that hold different feature states must plan alike, or their
++    encoder collectives diverge."""
++    mm_schedule.init_mm_embedding_cache(0)
++    model = _FrameGroupModel()
++    plans = []
++    for feature_state in ("tensor", "unreadable"):
++        video = _make_video()
++        if deferred:
++            video.model_specific_data[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
++        if feature_state == "unreadable":
++            video.feature = _Unreadable()
++        req_info = mm_schedule.PerImageRequestInfo(
++            req_idx=0,
++            items=[video],
++            items_offset=list(video.offsets),
++            extend_prefix_len=7,
++            extend_seq_len=7,
++        )
++        with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
++            plan = mm_schedule._plan_frame_groups(
++                model.get_video_feature, req_info, owner_rid="r"
++            )
++        plans.append(None if plan is None else (plan.split, plan.chunk_start))
++
++    assert plans[0] == plans[1]
++    assert plans[0] == (None if deferred else ([True], 7))
++
++
++def _held_tail(rid):
++    mm_schedule._held_video_tails[rid] = mm_schedule._HeldVideoTail(
++        item_key=b"k", group=0, chunk_start=1, epoch=0, rows=torch.zeros(1, HIDDEN)
++    )
++
++
++def _abort_without_session(req):
++    Req.release_mm_inputs_on_abort(req)
++
++
++def _abort_in_session(req):
++    req.session = object()
++    req._session_mm_items = []
++    Req.release_mm_inputs_on_abort(req)
++
++
++def _retract(req):
++    Req.reset_for_retract(req)
++
++
++def _finish(req):
++    Scheduler._release_mm_inputs(MagicMock(), req)
++
++
++@pytest.mark.parametrize(
++    "request_exit", [_abort_without_session, _abort_in_session, _retract, _finish]
++)
++def test_every_request_exit_releases_only_its_own_held_tail(request_exit):
++    """A tail is held between two chunks of one request; a request that stops
++    prefilling there must not keep it, and must not touch another's."""
++    _held_tail("r")
++    _held_tail("other")
++    req = MagicMock(
++        rid="r",
++        retraction_count=0,
++        session=None,
++        multimodal_inputs=None,
++        input_embeds=None,
++    )
++    request_exit(req)
++    assert set(mm_schedule._held_video_tails) == {"other"}
++
++
++def test_closing_a_session_releases_its_turns_held_tails():
++    _held_tail("turn")
++    _held_tail("other")
++    turn = MagicMock(rid="turn", multimodal_inputs=None)
++    controller = MagicMock(
++        sessions={"s": MagicMock(streaming=False, turns={"turn": turn})}
++    )
++    controller._has_live_readers.return_value = False
++    SessionController._close(controller, "s")
++    assert set(mm_schedule._held_video_tails) == {"other"}
++
++
++def test_a_weight_update_drops_every_held_tail():
++    _held_tail("r")
++    epoch = mm_schedule._held_video_tail_epoch
++    SchedulerWeightUpdaterManager.flush_cache_after_weight_update(
++        MagicMock(), MagicMock(flush_cache=False), success=True, message=""
++    )
++    assert mm_schedule._held_video_tails == {}
++    assert mm_schedule._held_video_tail_epoch == epoch + 1
++
++
++class _RecordingCache(mm_schedule.MultiModalStaticCache):
++    def __init__(self, max_size, log, names):
++        super().__init__(max_size)
++        self.log, self.names = log, names
++
++    def set(self, mm_hash, embedding, *args, **kwargs):
++        self.log.append(
++            (
++                "set",
++                self.names.get(mm_hash, "combined"),
++                len(args),
++                tuple(sorted(kwargs)),
++                tuple(embedding.embedding.shape),
++            )
++        )
++        return super().set(mm_hash, embedding, *args, **kwargs)
++
++    def free(self, mm_hash, *args, **kwargs):
++        self.log.append(("free", self.names.get(mm_hash, "combined")))
++        return super().free(mm_hash, *args, **kwargs)
++
++
++class _IsolationModel:
++    """Declares frame groups, so any reach of the new path into images shows."""
++
++    video_frame_group_temporal_patches = 1
++
++    def __init__(self, log, names, features):
++        self.log, self.names, self.features = log, names, features
++
++    def video_embedding_bytes_per_token(self):
++        return HIDDEN * 4
++
++    def encode(self, items):
++        self.log.append(
++            (
++                "encode",
++                tuple(
++                    (
++                        self.names[item.cache_key],
++                        item.feature is self.features[item.cache_key],
++                        tuple(sorted(item.model_specific_data)),
++                    )
++                    for item in items
++                ),
++            )
++        )
++        return torch.cat(
++            [item.feature.reshape(-1, 4, HIDDEN).sum(dim=1) for item in items]
++        )
++
++
++def _image(seed, start, tokens):
++    gen = torch.Generator().manual_seed(seed)
++    return MultimodalDataItem(
++        modality=Modality.IMAGE,
++        hash=5000 + seed,
++        feature=torch.randn(4 * tokens, HIDDEN, generator=gen),
++        offsets=[(start, start + tokens - 1)],
++        model_specific_data={"image_grid_thw": torch.tensor([[1, tokens, 4]])},
++    )
++
++
++def test_images_and_short_videos_keep_main_calls_with_frame_groups_declared(
++    monkeypatch,
++):
++    """With a model that declares frame groups and a patch cap below every
++    item, the image and whole-video passes must make main's calls in main's
++    order and return main's rows."""
++    log = []
++    first, second, third = _image(1, 1, 3), _image(2, 5, 2), _image(3, 2, 4)
++    repeat = _image(1, 7, 3)
++    video = _make_video(seed=9, groups=2)
++    names = {
++        first.cache_key: "first",
++        second.cache_key: "second",
++        third.cache_key: "third",
++        video.cache_key: "video",
++    }
++    features = {item.cache_key: item.feature for item in (first, second, third, video)}
++    model = _IsolationModel(log, names, features)
++    monkeypatch.setattr(
++        mm_schedule, "embedding_cache", _RecordingCache(1 << 20, log, names)
++    )
++    reconstruct = Mock(side_effect=AssertionError("reconstruct"))
++    monkeypatch.setattr(MultimodalDataItem, "reconstruct", reconstruct)
++
++    def run(items_per_req, sizes, prefixes, lens, offsets):
++        log.append("pass")
++        out, _ = mm_schedule._get_chunked_prefill_embedding(
++            model.encode,
++            list(items_per_req),
++            sizes,
++            prefixes,
++            lens,
++            offsets,
++            torch.zeros(sum(lens), dtype=torch.long),
++            owner_rids=[f"r{i}" for i in range(len(lens))],
++        )
++        return out
++
++    with (
++        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(1),
++        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(1),
++    ):
++        image_rows = run(
++            [first, second, third, repeat],
++            [0, 2, 4],
++            [0, 0],
++            [8, 10],
++            [[(1, 3), (5, 6)], [(2, 5), (7, 9)]],
++        )
++        video_rows = run([video], [0, 1], [0], [14], [video.offsets])
++
++    def rows(item):
++        return item.feature.reshape(-1, 4, HIDDEN).sum(dim=1)
++
++    torch.testing.assert_close(
++        image_rows,
++        torch.cat([rows(first), rows(second), rows(third), rows(first)]),
++        rtol=0,
++        atol=0,
++    )
++    torch.testing.assert_close(video_rows, rows(video), rtol=0, atol=0)
++    assert log == [
++        "pass",
++        (
++            "encode",
++            (
++                ("first", True, ("image_grid_thw",)),
++                ("second", True, ("image_grid_thw",)),
++                ("third", True, ("image_grid_thw",)),
++            ),
++        ),
++        ("set", "first", 0, (), (3, HIDDEN)),
++        ("set", "second", 0, (), (2, HIDDEN)),
++        ("set", "third", 0, (), (4, HIDDEN)),
++        "pass",
++        ("encode", (("video", True, ("video_grid_thw",)),)),
++        ("set", "combined", 0, (), (8, HIDDEN)),
++    ]
++    reconstruct.assert_not_called()
+diff --git a/test/registered/unit/disaggregation/test_encode_receiver.py b/test/registered/unit/disaggregation/test_encode_receiver.py
+index fab6b1534d78..7901e50a1949 100644
+--- a/test/registered/unit/disaggregation/test_encode_receiver.py
++++ b/test/registered/unit/disaggregation/test_encode_receiver.py
+@@ -491,6 +491,7 @@ def test_session_retained_items_leave_the_pool_at_request_finish(self):
+         be freed anyway, and the retained embeddings must survive segment reuse."""
+         pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=1024 * 1024)
+         req1, addr1, slot1 = _make_rdma_waiting_req(pool, fill_val=13)
++        rid = req1.rid
+         self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
+         mm_inputs1 = MultimodalInputs.from_processor_output(
+             req1.recv_req.mm_inputs, requires_mm_token_modalities=False
+@@ -500,7 +501,10 @@ def test_session_retained_items_leave_the_pool_at_request_finish(self):
+         gc.collect()
+ 
+         session_req = SimpleNamespace(
+-            multimodal_inputs=mm_inputs1, session=object(), finished_reason=None
++            rid=rid,
++            multimodal_inputs=mm_inputs1,
++            session=object(),
++            finished_reason=None,
+         )
+         Scheduler._release_mm_inputs(None, session_req)
+         gc.collect()
+@@ -655,6 +659,7 @@ def test_lease_invisible_to_identity_wire_encode_and_preserved_by_map_object_fie
+     def test_prepare_mm_inputs_records_lease_even_when_embed_raises(self):
+         pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=1024 * 1024)
+         req1, _, slot1 = _make_rdma_waiting_req(pool, fill_val=8)
++        rid = req1.rid
+         self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
+         mm_inputs1 = MultimodalInputs.from_processor_output(
+             req1.recv_req.mm_inputs, requires_mm_token_modalities=False
+@@ -690,6 +695,7 @@ def _boom(**kw):
+             ),
+             contains_mm_inputs=lambda: True,
+             mm_inputs=[mm_inputs1],
++            rids=[rid],
+             extend_prefix_lens_cpu=[0],
+             extend_seq_lens_cpu=[64],
+         )
+diff --git a/test/registered/unit/managers/test_batch_result_processor_hidden_states.py b/test/registered/unit/managers/test_batch_result_processor_hidden_states.py
+index 18b4a8d4cb69..e9041aada4bf 100644
+--- a/test/registered/unit/managers/test_batch_result_processor_hidden_states.py
++++ b/test/registered/unit/managers/test_batch_result_processor_hidden_states.py
+@@ -420,6 +420,7 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
+     def test_decode_abort_releases_cache_without_committing_token(self):
+         processor = _make_processor(self)
+         req = _DecodeReq()
++        req.rid = "decode-abort"
+         req.output_ids = [7]
+         req.return_sampling_mask = True
+         req.multimodal_inputs = None
+diff --git a/test/registered/unit/mem_cache/test_streaming_session_unit.py b/test/registered/unit/mem_cache/test_streaming_session_unit.py
+index 40741029a58c..21e04c60f7e0 100644
+--- a/test/registered/unit/mem_cache/test_streaming_session_unit.py
++++ b/test/registered/unit/mem_cache/test_streaming_session_unit.py
+@@ -88,6 +88,7 @@ class _FakeReq:
+     def __init__(
+         self, session_id: str, req_pool_idx: int, committed: int, allocated: int
+     ):
++        self.rid = f"{session_id}-{req_pool_idx}"
+         self.session = SimpleNamespace(
+             session_id=session_id,
+             streaming=True,
+diff --git a/test/registered/unit/multimodal/test_vit_cuda_graph_metadata_cuda.py b/test/registered/unit/multimodal/test_vit_cuda_graph_metadata_cuda.py
+index dcd067081e7a..9ddc0fe9e60e 100644
+--- a/test/registered/unit/multimodal/test_vit_cuda_graph_metadata_cuda.py
++++ b/test/registered/unit/multimodal/test_vit_cuda_graph_metadata_cuda.py
+@@ -1,5 +1,6 @@
+ import itertools
+ import sys
++from types import MethodType, SimpleNamespace
+ 
+ import pytest
+ import torch
+@@ -231,5 +232,127 @@ def test_a_cached_encoder_output_survives_a_later_replay_of_its_graph(
+     torch.testing.assert_close(again, first, rtol=0, atol=0)
+ 
+ 
++class _FrameGroupTower:
++    """An encoder that declares frame groups, so a long video is split."""
++
++    video_frame_group_temporal_patches = 1
++
++    def __init__(self, runner):
++        self.encode_items = _encoder(runner)
++
++    def video_embedding_bytes_per_token(self):
++        return _HIDDEN * 4
++
++    def encode(self, items):
++        return self.encode_items(items)
++
++
++def _video_with_grid(seed, frames):
++    item, frames = _media(Modality.VIDEO, seed, frames)
++    # Each frame's patch rows map to its tokens one to one.
++    item.model_specific_data["video_grid_thw"] = torch.tensor([[frames, 2, 3]])
++    return item, frames
++
++
++def _embed_chunk(requests, chunk_starts, chunk_lens, encode):
++    """Embeds one chunk per request; returns the rows of their placeholders."""
++    mm_inputs = [mm_input for mm_input, _ in requests]
++    chunk_tokens = [
++        tokens[start : start + length]
++        for (_, tokens), start, length in zip(requests, chunk_starts, chunk_lens)
++    ]
++    input_ids = torch.tensor(
++        [token for tokens in chunk_tokens for token in tokens], device="cuda"
++    )
++    placeholders = input_ids != 1
++    embeds, _ = embed_mm_inputs(
++        mm_inputs_list=mm_inputs,
++        extend_prefix_lens=list(chunk_starts),
++        extend_seq_lens=list(chunk_lens),
++        input_ids=input_ids,
++        input_embedding=nn.Embedding(4, _HIDDEN, device="cuda"),
++        data_embedding_func_mapping={Modality.VIDEO: encode},
++        owner_rids=[f"r{i}" for i in range(len(requests))],
++    )
++    return embeds[placeholders]
++
++
++@pytest.mark.parametrize("graph", [False, True])
++def test_frame_groups_of_a_chunk_survive_replays_for_other_requests(
++    graph, single_rank_embedding_path
++):
++    """A long video's frame groups, packed four to a call with the graph on,
++    share graph shapes with a one-frame video of another request in the batch."""
++    mm_schedule.init_mm_embedding_cache(0)
++    mm_schedule.drop_held_video_tails()
++    runner = ViTCudaGraphRunner(_DoublingTower()) if graph else None
++    tower = _FrameGroupTower(runner)
++    long_video, one_frame = _video_with_grid(51, 6), _video_with_grid(52, 1)
++    requests = [_request(long_video), _request(one_frame)]
++    # Frame k takes tokens 7k (text) and 7k+1 to 7k+6; 30 cuts frame 4.
++    with (
++        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
++        mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(graph),
++    ):
++        first = _embed_chunk(requests, [0, 0], [30, 7], tower.encode)
++        second = _embed_chunk(requests[:1], [30], [12], tower.encode)
++
++    long_rows, one_frame_rows = long_video[0].feature * 2, one_frame[0].feature * 2
++    torch.testing.assert_close(
++        first, torch.cat([long_rows[:25], one_frame_rows]), rtol=0, atol=0
++    )
++    torch.testing.assert_close(second, long_rows[25:], rtol=0, atol=0)
++    assert mm_schedule._held_video_tails == {}
++
++
++def _qwen3_vl_vision_stub():
++    from sglang.srt.models.qwen3_vl import Qwen3VLMoeVisionModel as Vision
++
++    side, hidden = 48, 16
++    cos, sin = torch.randn(2, 64, 4, device="cuda")
++    vision = SimpleNamespace(
++        device=torch.device("cuda"),
++        dtype=torch.bfloat16,
++        align_corners=False,
++        num_grid_per_side=side,
++        spatial_merge_size=2,
++        pos_embed=nn.Embedding(side * side, hidden).to("cuda", torch.bfloat16),
++        patch_embed=lambda x: x,
++        rotary_pos_emb=SimpleNamespace(get_cos_sin=lambda n: (cos[:n], sin[:n])),
++        graph_runners=SimpleNamespace(run=lambda **kwargs: kwargs),
++    )
++    for name in (
++        "_prepare_graph_inputs",
++        "fast_pos_embed_interpolate",
++        "_get_interpolation_indices",
++        "_calculate_indices_and_weights",
++        "_get_position_embedding",
++        "rot_pos_emb",
++        "forward_with_cuda_graph",
++    ):
++        setattr(vision, name, MethodType(getattr(Vision, name), vision))
++    return vision, hidden
++
++
++def test_qwen3_vl_graph_inputs_do_not_wait_for_queued_work():
++    """Preparing one frame-group pack's vision inputs must not wait for the
++    previous pack's replay still queued on the stream."""
++    vision, hidden = _qwen3_vl_vision_stub()
++    grid = torch.tensor([[4, 16, 20]])
++    inputs = [
++        torch.zeros(4 * 16 * 20, hidden, device="cuda", dtype=torch.bfloat16)
++        for _ in range(2)
++    ]
++    vision.forward_with_cuda_graph(inputs[0], grid)
++    torch.cuda.synchronize()
++
++    torch.cuda._sleep(2_000_000_000)
++    queued = torch.cuda.Event()
++    queued.record()
++    vision.forward_with_cuda_graph(inputs[1], grid)
++    assert not queued.query()
++    torch.cuda.synchronize()
++
++
+ if __name__ == "__main__":
+     sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/unit/spec/test_multimodal_draft_embeddings.py b/test/registered/unit/spec/test_multimodal_draft_embeddings.py
+index 1989a565ab7e..bf21f40f82e3 100644
+--- a/test/registered/unit/spec/test_multimodal_draft_embeddings.py
++++ b/test/registered/unit/spec/test_multimodal_draft_embeddings.py
+@@ -30,6 +30,7 @@ def test_eagle_mm_embeddings_survive_in_place_target_updates(algorithm):
+     forward_batch = SimpleNamespace(
+         forward_mode=ForwardMode.EXTEND,
+         contains_mm_inputs=lambda: True,
++        rids=["draft-mm"],
+         mm_inputs=[SimpleNamespace(mm_items=[])],
+         extend_prefix_lens_cpu=[0],
+         extend_seq_lens_cpu=[4],
