@@ -10,7 +10,7 @@ const categories = new Map([
   ["feature", "新增特性"], ["performance", "特性优化"], ["bugfix", "修复"],
   ["maintenance", "维护"], ["refactor", "重构"], ["removal", "移除"], ["uncertain", "待复核"],
 ]);
-const gradeOrder = ["无需适配", "低难度", "中难度", "高难度", "无法适配（原实现）", "待复核"];
+const gradeOrder = ["低难度", "中难度", "高难度", "待复核"];
 const legacyPerformanceScores = new Map([
   ["高收益", 100], ["中收益", 75], ["低收益", 50], ["收益混合", 25], ["无直接收益", 10], ["负收益", 0],
 ]);

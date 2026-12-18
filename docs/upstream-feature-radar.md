@@ -43,6 +43,8 @@ Codex 阅读实现和测试，依据实际能力变化进行分类。标题和�
 
 以 2026 年 12 月 4 日的日报为例，报告从当天的 Ascend `main` 快照确认 HiSparse 已有独立实现，并记录对应的后端、主机内存池和算子。代码证据链接固定到该日快照，便于复查。[日报示例](../reports/2026-12-04/report.md) · [Ascend 评估规则](../.agents/skills/upstream-feature-radar/references/ascend-assessment.md)
 
+适配等级为「无需适配」或「无法适配（原实现）」的 PR 默认追踪状态为「暂不追踪」，不参与适配优先级评分。
+
 ## 本地文件与复查
 
 每次运行将结果保存到对应的 `reports/YYYY-MM-DD/` 目录。

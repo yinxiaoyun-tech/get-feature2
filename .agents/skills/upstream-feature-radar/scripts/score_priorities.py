@@ -15,8 +15,8 @@ from collect_prs import write_json
 
 CATEGORIES = ("feature", "performance")
 EXCLUDED_STATUSES = ("已覆盖", "已合入", "暂缓追踪", "暂不追踪", "不适配")
-DIFFICULTY_POINTS = {"无需适配": 10, "低难度": 7, "中难度": 4, "高难度": 1,
-                     "无法适配（原实现）": 0, "待复核": 0}
+NON_DIFFICULTY_GRADES = ("无需适配", "无法适配（原实现）")
+DIFFICULTY_POINTS = {"低难度": 7, "中难度": 4, "高难度": 1, "待复核": 0}
 PERFORMANCE_POINTS = {"高收益": 10, "中收益": 6, "低收益": 3, "待验证": 0,
                       "收益混合": 0, "无直接收益": 0, "负收益": 0}
 SMALL_MODEL_TIERS = ((150, 10), (750, 7), (1000, 3))
@@ -34,9 +34,14 @@ def score_pr(row, model_families=TRACKED_MODEL_FAMILIES, status_version=4):
         require_text(change, "reason")
     # Respect later workflow decisions, including explicit reopening.
     status = row.get("status")
+    adaptation_grade = row.get("adaptation", {}).get("grade")
     if status in EXCLUDED_STATUSES:
         priority["reason"] = f"追踪状态为{status}，排除适配优先级计分和排名。"
-        if status == "暂不追踪" and row["category"] not in CATEGORIES:
+        if adaptation_grade in NON_DIFFICULTY_GRADES:
+            priority["reason"] = (
+                f"适配等级为「{adaptation_grade}」，默认暂不追踪，不参与适配优先级计分和排名。"
+            )
+        elif status == "暂不追踪" and row["category"] not in CATEGORIES:
             priority["reason"] = "类别不属于新增特性或特性优化。"
         elif status == "暂缓追踪":
             if "operator_change" in review:
@@ -50,12 +55,23 @@ def score_pr(row, model_families=TRACKED_MODEL_FAMILIES, status_version=4):
             priority["reason"] = f"默认追踪状态为{initial}，不参与适配优先级排名。"
             return priority
 
+    if adaptation_grade in NON_DIFFICULTY_GRADES:
+        priority["reason"] = (
+            f"适配等级为「{adaptation_grade}」，不参与适配优先级计分和排名。"
+        )
+        return priority
+
     difficulty = row.get("adaptation", {}).get("grade", "待复核")
-    if difficulty != "无法适配（原实现）" and "difficulty" in review:
+    if "difficulty" in review:
         override = review["difficulty"]
         evidence_links(override["evidence"])
         require_text(override, "reason")
         difficulty = override["grade"]
+        if difficulty in NON_DIFFICULTY_GRADES:
+            priority["reason"] = (
+                f"复核适配难度为「{difficulty}」，不参与适配优先级计分和排名。"
+            )
+            return priority
         if difficulty not in DIFFICULTY_POINTS:
             raise ValueError(f"invalid reviewed difficulty: {difficulty!r}")
 

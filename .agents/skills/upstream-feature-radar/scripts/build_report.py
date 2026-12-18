@@ -29,7 +29,7 @@ CHOICES = {
 }
 FEATURE_FIELDS = ("name", "value", "assessment", "blocker", "next_step")
 ADAPTATION_GRADES = (
-    "无需适配", "低难度", "中难度", "高难度", "无法适配（原实现）", "待复核",
+    "低难度", "中难度", "高难度", "待复核", "无需适配", "无法适配（原实现）",
 )
 PERFORMANCE_SCORES = {
     "高收益": 100, "中收益": 75, "低收益": 50, "收益混合": 25,
@@ -135,6 +135,9 @@ def default_pr_status(row, model_families=TRACKED_MODEL_FAMILIES, status_version
         adaptation.get("grade", "")
     ).startswith("无法适配"):
         return "无法适配"
+    grade = adaptation.get("grade") if isinstance(adaptation, dict) else None
+    if grade in ("无需适配", "无法适配（原实现）"):
+        return "暂不追踪"
     if status_version >= 3:
         review = row.get("adaptation_priority", {}).get("review", {})
         if row.get("operator_implementations") or review.get("operator_change"):
@@ -290,6 +293,10 @@ def validate_pr_metadata(row, key, contract):
         require_text(notes, field)
     evidence_links(row.get("applicability_evidence"))
     status = require_text(row, "status")
+    if (status_version >= 2 and isinstance(row.get("adaptation"), dict)
+            and row["adaptation"].get("grade") in ("无需适配", "无法适配（原实现）")
+            and status != "暂不追踪"):
+        raise ValueError(f"无需适配或无法适配（原实现） PR 必须为暂不追踪状态: {key}")
     if status_version == 1:
         expected = default_pr_status(row, families, status_version=1, applicability_version=applicability_version)
         if status not in LEGACY_PR_STATUSES or status != expected:
@@ -568,12 +575,14 @@ def adaptation_summary(features, classification_version=None, *, show_feature_de
     lines += [
         f"以下按本报告指定的 Ascend 基线评估，每个特性 PR 一行。{grading_basis}，"
         "不代表目标环境实测；混合 PR 按接通完整能力所需的最高难度归级，单独可复用的部分在表中说明。", "",
-        "“无需适配”要求原修改可在 NPU 路径执行或可跨设备运行，已具备等价能力或仅升配套 vLLM 即可获得；"
         "“低难度”主要涉及小范围源码、补丁、配置接线或独立依赖变更；"
         "“中难度”涉及局部接口、元数据、权重格式或已有 NPU 路径的对接；"
         "“高难度”涉及算子、执行器、分布式通信、内存生命周期或缺失模型/管线的较大改造。"
-        "“无法适配（原实现）”表示上游原修改无法在目标 NPU 执行，Ascend 的独立等价能力另记；"
-        "缺少模型或管线不能单独作为无法适配的依据。“待复核”表示现有证据不足以判断难度。"
+        "“待复核”表示现有证据不足以判断难度。"
+        "“无需适配”表示原修改可在目标 NPU 直接执行或仅升级配套 vLLM 即可获得；"
+        "“无法适配（原实现）”表示上游原修改无法在目标 NPU 执行，Ascend 的独立等价能力另记，"
+        "缺少模型或管线不能单独作为无法适配的依据。"
+        "以上两类默认列为「暂不追踪」，不参与适配优先级评分。"
         "需升版的条目按报告日实际基线记录覆盖状态。", "",
     ]
     if enriched:
