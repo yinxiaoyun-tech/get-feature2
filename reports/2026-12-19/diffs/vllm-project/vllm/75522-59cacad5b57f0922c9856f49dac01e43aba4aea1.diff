@@ -1,0 +1,186 @@
+diff --git a/.buildkite/test_areas/quantization.yaml b/.buildkite/test_areas/quantization.yaml
+index 6139884d844d..f8c4ea881bcd 100644
+--- a/.buildkite/test_areas/quantization.yaml
++++ b/.buildkite/test_areas/quantization.yaml
+@@ -19,6 +19,7 @@ steps:
+   - vllm/models/deepseek_v41/quant_config.py
+   - vllm/utils/humming.py
+   - vllm/v1/attention/ops/int4_per_token_head.py
++  - vllm/v1/attention/ops/turboquant_soa/triton_turboquant_store.py
+   - tests/quantization
+   - tests/single_rank_group.py
+   - requirements/test/quantization_deps_cuda.txt
+@@ -47,6 +48,7 @@ steps:
+       - vllm/model_executor/models/qwen3_dflash.py
+       - vllm/model_executor/models/utils.py
+       - vllm/v1/attention/ops/int4_per_token_head.py
++      - vllm/v1/attention/ops/turboquant_soa/triton_turboquant_store.py
+       - tests/quantization
+       - tests/single_rank_group.py
+       - vllm/_aiter_ops.py
+diff --git a/tests/quantization/test_turboquant.py b/tests/quantization/test_turboquant.py
+index 725f065d194f..670bc1eb820c 100644
+--- a/tests/quantization/test_turboquant.py
++++ b/tests/quantization/test_turboquant.py
+@@ -782,3 +782,35 @@ def test_single_token_roundtrip(self, preset):
+             assert cos_sim > threshold, (
+                 f"Preset {preset} head {h}: cosine_sim={cos_sim:.4f} < {threshold}"
+             )
++
++    @pytest.mark.parametrize("preset", ["turboquant_k8v4", "turboquant_4bit_nc"])
++    def test_soa_store_into_padded_pages(self, preset):
++        """Slot 16 writes block 1 and leaves block 0 and the padding row zero."""
++        from vllm.v1.attention.ops.turboquant_soa import triton_turboquant_store as soa
++
++        cfg = TurboQuantConfig.from_cache_dtype(preset, head_dim=128)
++        device = DEVICE_TYPE
++        storage = torch.zeros(
++            2, 17, 1, cfg.slot_size_aligned, device=device, dtype=torch.uint8
++        )
++        centroids = get_centroids(128, cfg.centroid_bits).to(device)
++        token = torch.arange(128, device=device, dtype=torch.float16).view(1, 1, -1)
++
++        soa.triton_turboquant_store(
++            key=token,
++            value=token,
++            kv_cache=storage[:, :16],
++            slot_mapping=torch.tensor([16], device=device, dtype=torch.int32),
++            PiT=_build_hadamard(128, device),
++            midpoints=(centroids[:-1] + centroids[1:]) / 2,
++            mse_bits=cfg.key_mse_bits,
++            key_packed_size=cfg.key_packed_size,
++            value_quant_bits=cfg.effective_value_quant_bits,
++            key_fp8=cfg.key_fp8,
++            centroids=centroids,
++            norm_correction=cfg.norm_correction,
++        )
++
++        assert not storage[0].any()
++        assert storage[1, 0].any()
++        assert not storage[1, 16].any()
+diff --git a/vllm/model_executor/layers/hpc/rope_norm.py b/vllm/model_executor/layers/hpc/rope_norm.py
+index a3ad115e20dc..a184efbb2159 100644
+--- a/vllm/model_executor/layers/hpc/rope_norm.py
++++ b/vllm/model_executor/layers/hpc/rope_norm.py
+@@ -328,22 +328,24 @@ def _scatter_kv_cache(
+         `cache` is a (num_blocks, block_size, num_kv_heads, head_dim) view
+         with arbitrary block/token/head strides; `src` is the dense
+         (num_tokens, num_kv_heads, head_dim) buffer produced by the fused HPC
+-        kernel. FP8 payloads are moved as raw bytes because `index_copy_`
+-        has no FP8 kernel.
++        kernel. FP8 payloads are moved as raw bytes because the indexed
++        copies have no FP8 kernel.
+ 
+         Padded tokens carry `PAD_SLOT_ID` (-1); clamping sends them to the
+-        reserved null block instead of tripping `index_copy_`'s bounds check.
++        reserved null block instead of tripping the bounds check.
+         This keeps the op CUDA-graph safe (static shape, no host sync), unlike
+         masking the padded rows out.
+         """
+-        # (num_blocks, block_size, ...) -> (num_slots, num_kv_heads, head_dim).
+-        # Valid as a view for any layout whose block stride is a whole number
+-        # of token strides, which holds for every layout the backend accepts.
+-        flat = cache.flatten(0, 1)
+-        if flat.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+-            flat = flat.view(torch.uint8)
++        if cache.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
++            cache = cache.view(torch.uint8)
+             src = src.view(torch.uint8)
+-        flat.index_copy_(0, slot_mapping.clamp_min(NULL_BLOCK_ID), src)
++        slots = slot_mapping.clamp_min(NULL_BLOCK_ID)
++        block_size = cache.shape[1]
++        if cache.stride(0) == block_size * cache.stride(1):
++            cache.flatten(0, 1).index_copy_(0, slots, src)
++        else:
++            # Padded pages cannot be flattened into a view of the cache.
++            cache[slots // block_size, slots % block_size] = src
+ 
+     def _forward_impl(
+         self,
+diff --git a/vllm/v1/attention/backends/turboquant_attn.py b/vllm/v1/attention/backends/turboquant_attn.py
+index 2e2c71a93a8e..e61cce2411cc 100644
+--- a/vllm/v1/attention/backends/turboquant_attn.py
++++ b/vllm/v1/attention/backends/turboquant_attn.py
+@@ -1149,6 +1149,8 @@ def _decode_attention(
+                 and self.head_size == 128
+                 and flydsl_gqa_ok
+                 and kv_cache.shape[1] in (16, 32)
++                # FlyDSL assumes dense pages; padded ones take SoA Triton.
++                and kv_cache.is_contiguous()
+                 and self.sinks is None
+                 and not (self.sliding_window and self.sliding_window > 0)
+             )
+diff --git a/vllm/v1/attention/ops/turboquant_soa/triton_turboquant_store.py b/vllm/v1/attention/ops/turboquant_soa/triton_turboquant_store.py
+index 3463ddc75089..8809bd68a917 100644
+--- a/vllm/v1/attention/ops/turboquant_soa/triton_turboquant_store.py
++++ b/vllm/v1/attention/ops/turboquant_soa/triton_turboquant_store.py
+@@ -125,11 +125,10 @@ def _store_quantized_value(
+ def _tq_fused_store_fp8(
+     Key_ptr,  # [NH, D] float16/bfloat16 — raw keys
+     Value_ptr,  # [NH, D] float16/bfloat16 — raw values
+-    KV_cache_ptr,  # [total_bytes] uint8 (flattened view)
++    KV_cache_ptr,  # uint8 paged cache
+     KV_cache_u16_ptr,  # uint16-aliased view of the same storage (Opt#3)
+     Slot_mapping_ptr,  # [N] int32 — per-token slot indices
+-    # Cache strides (stride_cache_block = bytes per block = bs*H*slot_aligned)
+-    stride_cache_block: tl.constexpr,
++    stride_cache_block: tl.constexpr,  # Bytes between pages, including padding.
+     # Dimensions
+     D: tl.constexpr,
+     H: tl.constexpr,
+@@ -230,11 +229,10 @@ def _tq_fused_store_mse(
+     Midpoints_ptr,  # [n_centroids-1] float32
+     Centroids_ptr,  # [n_centroids] float32 — used only when NORM_CORRECTION=1
+     # Cache and indexing
+-    KV_cache_ptr,  # [total_bytes] uint8 (flattened view)
++    KV_cache_ptr,  # uint8 paged cache
+     KV_cache_u16_ptr,  # uint16-aliased view of the same storage (Opt#3)
+     Slot_mapping_ptr,  # [N] int32 — per-token slot indices
+-    # Cache strides (stride_cache_block = bs*H*slot_aligned, unchanged)
+-    stride_cache_block: tl.constexpr,
++    stride_cache_block: tl.constexpr,  # Bytes between pages, including padding.
+     # Dimensions
+     D: tl.constexpr,
+     H: tl.constexpr,
+@@ -418,9 +416,7 @@ def triton_turboquant_store(
+ 
+     BLOCK_VAL = triton.next_power_of_2(val_data_bytes)
+ 
+-    # Cache strides (element_size=1 for uint8, so stride in bytes = stride()).
+-    # Only stride_cache_block (== bs*H*slot_aligned) is used under Opt#3;
+-    # per-slot and per-head strides are computed from DATA_BYTES_PER_SLOT.
++    # uint8 cache, so stride(0) is in bytes.
+     stride_block = kv_cache.stride(0)
+ 
+     block_grp = triton.next_power_of_2(D // 8) if D >= 8 else 1
+@@ -439,7 +435,7 @@ def triton_turboquant_store(
+ 
+     # uint16-aliased view of the same storage — enables single-instruction
+     # u16 writes for the SoA K-norm / V-scale / V-zero stores. The cache
+-    # bytes are always contiguous and 2-byte aligned under the Opt#3 layout
++    # bytes are always 2-byte aligned under the Opt#3 layout
+     # (MSE_BYTES, VAL_DATA_BYTES, meta_region_offset are all even).
+     kv_cache_u16 = kv_cache.view(torch.uint16)
+ 
+@@ -454,8 +450,8 @@ def triton_turboquant_store(
+         _tq_fused_store_fp8[grid](
+             k_flat,
+             v_flat,
+-            kv_cache.view(-1),
+-            kv_cache_u16.view(-1),
++            kv_cache,
++            kv_cache_u16,
+             slot_mapping,
+             stride_cache_block=stride_block,
+             D=D,
+@@ -498,8 +494,8 @@ def triton_turboquant_store(
+         v_flat,
+         midpoints,
+         centroids_ptr,
+-        kv_cache.view(-1),
+-        kv_cache_u16.view(-1),
++        kv_cache,
++        kv_cache_u16,
+         slot_mapping,
+         stride_cache_block=stride_block,
+         D=D,

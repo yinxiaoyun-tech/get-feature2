@@ -1,0 +1,544 @@
+diff --git a/tests/models/ergo/test_amd_moe.py b/tests/models/ergo/test_amd_moe.py
+index a71bf9c10bc3..9de874577daf 100644
+--- a/tests/models/ergo/test_amd_moe.py
++++ b/tests/models/ergo/test_amd_moe.py
+@@ -4,10 +4,13 @@
+ the per-expert RMSNorm hook, score prompts like its BF16 Triton experts on the
+ same expert weights."""
+ 
++import os
++from functools import partial
+ from pathlib import Path
+ from types import SimpleNamespace
+ 
+ import pytest
++import ray
+ import torch
+ from safetensors.torch import load_file, save_file
+ 
+@@ -20,7 +23,7 @@
+     _spawned_multi_gpu_test,
+     _write_checkpoint,
+ )
+-from tests.utils import multi_gpu_marks
++from tests.utils import multi_gpu_marks, multi_process_parallel
+ from vllm.config.kernel import AmdKernelsConfig
+ from vllm.inputs import TokensPrompt
+ from vllm.platforms import current_platform
+@@ -173,36 +176,71 @@ def test_fused_ep_prefill_config_gating(monkeypatch):
+     assert not fused_ep_prefill_enabled(_dummy_vllm_config(ergo_fused_ep_prefill=True))
+ 
+ 
+-_reduce_scatters = [0]
++_reduce_scatters = {"attention": 0, "moe": 0}
+ 
+ 
+ def _count_reduce_scatters(model) -> None:
+-    """Counts this worker's `sp_reduce_scatter` calls in Ergo's attention and
+-    MoE from here on."""
++    """Counts this worker's `sp_reduce_scatter_fp32` calls in Ergo's attention and
++    in its MoE from here on."""
+     from vllm.models.ergo.amd import attention, moe
+ 
+-    _reduce_scatters[0] = 0
+-    for module in (attention, moe):
+-        reduce_scatter = module.sp_reduce_scatter
++    for name, module in (("attention", attention), ("moe", moe)):
++        _reduce_scatters[name] = 0
++        reduce_scatter = module.sp_reduce_scatter_fp32
+ 
+-        def counted(x: torch.Tensor, reduce_scatter=reduce_scatter) -> torch.Tensor:
+-            _reduce_scatters[0] += 1
++        def counted(x: torch.Tensor, name=name, reduce_scatter=reduce_scatter):
++            _reduce_scatters[name] += 1
+             return reduce_scatter(x)
+ 
+-        module.sp_reduce_scatter = counted
++        module.sp_reduce_scatter_fp32 = counted
+ 
+ 
+-def _num_reduce_scatters(model) -> int:
+-    return _reduce_scatters[0]
++def _num_reduce_scatters(model) -> dict[str, int]:
++    return dict(_reduce_scatters)
++
++
++def _ulysses_weights_built(model) -> bool:
++    from vllm.models.ergo.amd.attention import ErgoAttention
++
++    return all(
++        m.ulysses_weights is not None
++        for m in model.modules()
++        if isinstance(m, ErgoAttention)
++    )
++
++
++def _set_ulysses_min_tokens(model, min_tokens: int) -> None:
++    from vllm.models.ergo.amd.attention import ErgoAttention
++
++    for m in model.modules():
++        if isinstance(m, ErgoAttention):
++            m.ulysses_min_tokens = min_tokens
++
++
++def _reload_refills_ulysses_weights(worker) -> bool:
++    """Reload one layer's O weight, doubled, in kernel format; whether the
++    Ulysses O weight holds it."""
++    from vllm.distributed import get_tensor_model_parallel_rank
++
++    model = worker.model_runner.get_model()
++    attn = model.model.layers[0].attention
++    (name,) = [n for n, p in model.named_parameters() if p is attn.wo.weight]
++    worker.reload_weights([(name, 2 * attn.wo.weight)], is_checkpoint_format=False)
++    tp_size = attn.ulysses_weights[1].shape[1] // attn.wo.weight.shape[1]
++    shard = attn.ulysses_weights[1].chunk(tp_size, dim=1)
++    return torch.equal(shard[get_tensor_model_parallel_rank()], attn.wo.weight)
+ 
+ 
+ @_spawned_multi_gpu_test(num_gpus=2)
+ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monkeypatch):
+     """TP2 + EP scores prompts the same with every forward token-sharded
+-    (reduce-scatter / all-gather) as with the all-reduced residual stream,
+-    including a five-token prompt run alone, which leaves rank 1 a padding
+-    row. The sharded decode steps decode the same captured in CUDA graphs as
+-    run eagerly."""
++    (reduce-scatter / all-gather), with and without Ulysses attention, as with
++    the all-reduced residual stream, including a five-token prompt run alone,
++    which leaves rank 1 a padding row. The sharded decode steps, with and
++    without Ulysses attention, decode the same captured in CUDA graphs as run
++    eagerly (with Ulysses prefill above the captured sizes), a weight reload
++    refills the Ulysses weights, and steps below `ULYSSES_MIN_TOKENS` keep the
++    all-gather and reduce-scatter."""
+     # `apply_model` sends a function to the workers.
+     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+@@ -222,7 +260,15 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
+     )
+     graphs = dict(compilation_config={"cudagraph_capture_sizes": [len(prompts)]})
+     outputs, first, decoded = {}, {}, {}
+-    for min_tokens, eager in ((0, True), (1, True), (1, False)):
++    arms = {
++        "all_reduce": (0, True, "off", False),
++        "sharded": (1, True, "off", False),
++        "ulysses": (1, True, "full", False),
++        "ulysses_below_min": (1, True, "full", True),
++        "graphs": (1, False, "off", False),
++        "ulysses_graphs": (1, False, "full", False),
++    }
++    for arm, (min_tokens, eager, ulysses, below_min) in arms.items():
+         monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", str(min_tokens))
+         with vllm_runner(
+             str(tmp_path),
+@@ -230,29 +276,47 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
+             enable_expert_parallel=True,
+             # Eager forwards run in Python, so the counts below see them.
+             enforce_eager=eager,
++            additional_config={"ulysses_prefill": ulysses},
+             **args,
+             **({} if eager else graphs),
+         ) as llm:
+-            if min_tokens:
+-                decoded[eager] = _greedy(llm.llm.generate(prompts, greedy))
++            built = llm.llm.apply_model(_ulysses_weights_built)
++            assert built == [ulysses == "full"] * 2, built
++            if min_tokens and not below_min:
++                # Prefill runs Ulysses; decode steps, captured or not, stay below.
++                set_min = partial(_set_ulysses_min_tokens, min_tokens=len(prompts) + 1)
++                llm.llm.apply_model(set_min)
++                decoded[ulysses, eager] = _greedy(llm.llm.generate(prompts, greedy))
+             if not eager:
+                 continue
++            if not below_min:
++                llm.llm.apply_model(partial(_set_ulysses_min_tokens, min_tokens=0))
+             llm.llm.apply_model(_count_reduce_scatters)
+-            outputs[min_tokens] = _prompt_logprobs(
+-                llm.llm.generate(prompts, SAMPLING_PARAMS)
+-            )
++            outputs[arm] = _prompt_logprobs(llm.llm.generate(prompts, SAMPLING_PARAMS))
+             (out,) = llm.llm.generate([odd], first_token)[0].outputs
+-            first[min_tokens] = (out.token_ids[0], out.logprobs[0][out.token_ids[0]])
++            first[arm] = (out.token_ids[0], out.logprobs[0][out.token_ids[0]])
+             calls = llm.llm.apply_model(_num_reduce_scatters)
+             assert len(calls) == 2, calls
+-            assert all((n > 0) is (min_tokens > 0) for n in calls), calls
+-    _assert_close(outputs[0], outputs[1])
+-    assert first[0][0] == first[1][0], first
+-    _assert_close(
+-        torch.tensor([first[0][1].logprob]), torch.tensor([first[1][1].logprob])
+-    )
+-    assert decoded[True][0] == decoded[False][0], decoded
+-    _assert_close(decoded[True][1], decoded[False][1])
++            attention_sharded = min_tokens > 0 and (ulysses == "off" or below_min)
++            for n in calls:
++                assert (n["moe"] > 0) is (min_tokens > 0), calls
++                assert (n["attention"] > 0) is attention_sharded, calls
++            if ulysses == "full" and not below_min:
++                refilled = llm.llm.collective_rpc(_reload_refills_ulysses_weights)
++                assert refilled == [True] * 2, refilled
++    ref_token, ref = first["all_reduce"]
++    for arm in ("sharded", "ulysses", "ulysses_below_min"):
++        _assert_close(outputs["all_reduce"], outputs[arm])
++        assert first[arm][0] == ref_token, first
++        _assert_close(
++            torch.tensor([ref.logprob]), torch.tensor([first[arm][1].logprob])
++        )
++    for ulysses in ("off", "full"):
++        (eager_ids, eager_lps), (graph_ids, graph_lps) = (
++            decoded[ulysses, eager] for eager in (True, False)
++        )
++        assert eager_ids == graph_ids, decoded
++        _assert_close(eager_lps, graph_lps)
+ 
+ 
+ def _greedy(request_outputs) -> tuple[list[list[int]], torch.Tensor]:
+@@ -262,6 +326,73 @@ def _greedy(request_outputs) -> tuple[list[list[int]], torch.Tensor]:
+     return [list(o.token_ids) for o in outs], torch.tensor(logprobs)
+ 
+ 
++@ray.remote(num_gpus=1, max_calls=1)
++def _sp_reduce_scatter_fp32_rank(monkeypatch, tp_size, pp_size, rank, port) -> None:
++    from tests.utils import cuda_communicator, init_test_distributed_environment
++    from vllm.distributed import ensure_model_parallel_initialized, get_tp_group
++    from vllm.models.ergo.amd.ops import sequence_parallel
++
++    with monkeypatch.context() as m:
++        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
++        m.delenv("HIP_VISIBLE_DEVICES", raising=False)
++        device = torch.device("cuda", rank)
++        torch.accelerator.set_device_index(device)
++        init_test_distributed_environment(tp_size, pp_size, rank, port)
++        ensure_model_parallel_initialized(tp_size, pp_size)
++        comm = cuda_communicator(get_tp_group())
++        aiter = os.environ["VLLM_ROCM_USE_AITER"] == "1"
++        assert comm.use_aiter_tp_all_gather == aiter
++        reduced: list[tuple[str, torch.dtype]] = []
++
++        def spy(path, reduce_scatter):
++            def wrapped(inp, *args, **kwargs):
++                reduced.append((path, inp.dtype))
++                return reduce_scatter(inp, *args, **kwargs)
++
++            return wrapped
++
++        m.setattr(
++            sequence_parallel,
++            "sp_reduce_scatter",
++            spy("rccl", sequence_parallel.sp_reduce_scatter),
++        )
++        if aiter:
++            assert comm.aiter_ar_comm is not None
++            aiter_comm = comm.aiter_ar_comm
++            rs = spy("aiter", aiter_comm.custom_reduce_scatter)
++            m.setattr(aiter_comm, "custom_reduce_scatter", rs)
++
++        rows = 64 * tp_size
++        partials = [
++            1 + torch.rand(rows, 256, generator=torch.Generator().manual_seed(r))
++            for r in range(tp_size)
++        ]
++        partials = [p.bfloat16() for p in partials]
++        # Sums of up to 8 values in [1, 2) are exact in FP32, so FP32
++        # accumulation rounds once, to the BF16 nearest the exact sum.
++        expected = torch.stack(partials).double().sum(0).bfloat16()
++        expected = expected.chunk(tp_size)[rank].to(device)
++        out = sequence_parallel.sp_reduce_scatter_fp32(partials[rank].to(device))
++        torch.testing.assert_close(out, expected, atol=0, rtol=0)
++        # One reduce-scatter: AITER's of the BF16 partials, or RCCL's of FP32 copies.
++        path = ("aiter", torch.bfloat16) if aiter else ("rccl", torch.float32)
++        assert reduced == [path], reduced
++
++
++@pytest.mark.parametrize("aiter", [False, True], ids=["fp32_copies", "aiter"])
++@pytest.mark.parametrize(
++    "tp_size", [pytest.param(n, marks=multi_gpu_marks(num_gpus=n)) for n in (2, 4, 8)]
++)
++def test_sp_reduce_scatter_fp32_rounds_once(monkeypatch, tp_size: int, aiter: bool):
++    """The sequence-parallel reduce-scatter sums the BF16 partials in FP32 and
++    rounds once, on AITER's reduce-scatter and on FP32 copies elsewhere. From 4
++    ranks up, rounding the running sum to BF16 at every hop misses on a large
++    share of these elements."""
++    monkeypatch.setenv("VLLM_ROCM_USE_AITER", str(int(aiter)))
++    monkeypatch.setenv("VLLM_ROCM_USE_AITER_CUSTOM_AR", "1")
++    multi_process_parallel(monkeypatch, tp_size, 1, _sp_reduce_scatter_fp32_rank)
++
++
+ @pytest.mark.parametrize("num_rows", [64, 333])
+ @_spawned
+ def test_replicated_shared_expert_mxfp8_matches_bf16(monkeypatch, num_rows: int):
+diff --git a/vllm/models/ergo/amd/attention.py b/vllm/models/ergo/amd/attention.py
+index 3cbe586cd603..23b9df38f8bf 100644
+--- a/vllm/models/ergo/amd/attention.py
++++ b/vllm/models/ergo/amd/attention.py
+@@ -8,6 +8,11 @@
+ 
+ from vllm import _custom_ops as ops
+ from vllm.config import CacheConfig, get_current_vllm_config
++from vllm.distributed import (
++    get_tensor_model_parallel_world_size,
++    get_tp_group,
++    tensor_model_parallel_all_gather,
++)
+ from vllm.model_executor.layers.attention import Attention
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import (
+@@ -16,10 +21,15 @@
+ )
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+ from vllm.model_executor.layers.rotary_embedding import get_rope
+-from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
++from vllm.models.common.ops.sequence_parallel import sp_all_gather
+ 
+ from ..configs import ErgoConfig
+ from .akr_attention import ErgoAttentionKernels, decode_only
++from .ops.sequence_parallel import sp_reduce_scatter_fp32
++
++# Smaller token-sharded steps all-gather and reduce-scatter around attention:
++# Ulysses only gets ahead from about 3k tokens at TP8 on MI355X.
++ULYSSES_MIN_TOKENS = 4096
+ 
+ 
+ class ErgoAttention(nn.Module):
+@@ -99,10 +109,29 @@ def __init__(
+                 and not backend.forward_includes_kv_cache_update
+             )
+         self.akr = ErgoAttentionKernels(self, is_local)
++        # Set by `ErgoModel` for `ulysses_prefill`.
++        self.ulysses = False
++        self.ulysses_min_tokens = ULYSSES_MIN_TOKENS
++        self.ulysses_weights: tuple[torch.Tensor, torch.Tensor] | None = None
+ 
+     def process_weights_after_loading(self) -> None:
++        if self.ulysses:
++            self._gather_ulysses_weights()
+         self.akr.load(self)
+ 
++    def _gather_ulysses_weights(self) -> None:
++        """Gather the full QKV (per rank `[q|k|v]`, in rank order) and O weights,
++        before `akr.load` packs them. A reload refills them in place."""
++        if {self.wqkv.weight.dtype, self.wo.weight.dtype} != {torch.bfloat16}:
++            raise ValueError("Ergo ulysses_prefill needs BF16 attention weights.")
++        qkv = tensor_model_parallel_all_gather(self.wqkv.weight.data.contiguous(), 0)
++        o = tensor_model_parallel_all_gather(self.wo.weight.data.contiguous(), 1)
++        if self.ulysses_weights is None:
++            self.ulysses_weights = (qkv, o)
++        else:
++            for held, new in zip(self.ulysses_weights, (qkv, o)):
++                held.copy_(new)
++
+     def forward(
+         self,
+         positions: torch.Tensor,
+@@ -111,10 +140,24 @@ def forward(
+     ) -> torch.Tensor:
+         """With `sequence_parallel`, `x` and the output hold the current rank's
+         `sp_shard` rows."""
++        num_tokens = positions.shape[0]
++        if (
++            sequence_parallel
++            and self.ulysses_weights is not None
++            and num_tokens >= self.ulysses_min_tokens
++        ):
++            qkv_weight, o_weight = self.ulysses_weights
++            qkv = _to_heads(torch.ops.vllm.rocm_unquantized_gemm(x, qkv_weight))
++            qkv = qkv[:num_tokens]
++            self.qk_norm_rope(qkv, positions)
++            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
++            return torch.ops.vllm.rocm_unquantized_gemm(
++                _to_tokens(self.attn(q, k, v), x.shape[0]), o_weight
++            )
+         if sequence_parallel:
+-            x = sp_all_gather(x)[: positions.shape[0]]
++            x = sp_all_gather(x)[:num_tokens]
+         output = self.akr.wo_proj(self, self.core(positions, x))
+-        return sp_reduce_scatter(output) if sequence_parallel else output
++        return sp_reduce_scatter_fp32(output) if sequence_parallel else output
+ 
+     def core(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+         """The attention output before `wo` (its input)."""
+@@ -139,3 +182,27 @@ def qk_norm_rope(self, qkv: torch.Tensor, positions: torch.Tensor) -> None:
+             False,
+             None if rope is None else positions,
+         )
++
++
++def _to_heads(x: torch.Tensor) -> torch.Tensor:
++    """`[rows, tp * cols]` `sp_shard` rows, columns grouped by owning rank ->
++    `[tp * rows, cols]`: every token's columns of the current rank, padding last."""
++    tp = get_tensor_model_parallel_world_size()
++    send = x.view(x.shape[0], tp, -1).transpose(0, 1).contiguous()
++    return _all_to_all(send).flatten(0, 1)
++
++
++def _to_tokens(x: torch.Tensor, rows: int) -> torch.Tensor:
++    """`[num_tokens, cols]` -> `[rows, tp * cols]`: the current rank's `sp_shard`
++    rows with every rank's columns, in rank order."""
++    tp = get_tensor_model_parallel_world_size()
++    x = torch.nn.functional.pad(x, (0, 0, 0, rows * tp - x.shape[0]))
++    send = x.view(tp, rows, -1).contiguous()
++    recv = _all_to_all(send)
++    return recv.transpose(0, 1).reshape(rows, -1)
++
++
++def _all_to_all(x: torch.Tensor) -> torch.Tensor:
++    comm = get_tp_group().device_communicator
++    assert comm is not None
++    return comm.all_to_all_single(x)
+diff --git a/vllm/models/ergo/amd/model.py b/vllm/models/ergo/amd/model.py
+index 1f87194bc724..24cdc5ff39d9 100644
+--- a/vllm/models/ergo/amd/model.py
++++ b/vllm/models/ergo/amd/model.py
+@@ -79,6 +79,26 @@ def sequence_parallel_supported(vllm_config: VllmConfig) -> bool:
+     )
+ 
+ 
++def ulysses_prefill_enabled(vllm_config: VllmConfig) -> bool:
++    """Whether the sequence-parallel steps run Ulysses attention: two all-to-all
++    exchanges swap tokens for heads, and full QKV and O weights replace the
++    all-gather and reduce-scatter around attention."""
++    extra = vllm_config.additional_config
++    mode = extra.get("ulysses_prefill", "off") if isinstance(extra, dict) else "off"
++    if mode not in ("off", "full"):
++        raise ValueError(f'ulysses_prefill must be "off" or "full", got {mode!r}.')
++    if mode == "off":
++        return False
++    if not sequence_parallel_supported(vllm_config):
++        logger.warning(
++            "Ergo ulysses_prefill is ignored: it needs sequence parallelism "
++            "(TP > 1 with expert parallelism, VLLM_RESIDUAL_SP_MIN_TOKENS > 0, no "
++            "QuickReduce quantization, DP / PP / context parallel 1)."
++        )
++        return False
++    return True
++
++
+ class ErgoDecoderLayer(nn.Module):
+     def __init__(
+         self,
+@@ -237,6 +257,9 @@ def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+                     attn or self.sequence_parallel, ffn or self.sequence_parallel
+                 )
+         self.sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
++        self.ulysses_prefill = ulysses_prefill_enabled(vllm_config)
++        for layer in self.layers:
++            layer.attention.ulysses = self.ulysses_prefill
+         self.vocab_table = None
+         self.use_vocab_table = ROUTES.on("ergo_vocab_embed")
+         if self.use_vocab_table and not replicated_vocab_table_enabled():
+@@ -253,6 +276,13 @@ def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+ 
+     def process_weights_after_loading(self) -> None:
+         self._prepare_boundaries()
++        if self.ulysses_prefill:
++            nbytes = sum(
++                w.nbytes for m in self.layers for w in m.attention.ulysses_weights
++            )
++            logger.info_once(
++                "Ergo Ulysses prefill: full QKV/O weights %.2f GiB.", nbytes / 2**30
++            )
+         if self.use_vocab_table:
+             self._prepare_vocab_table()
+ 
+@@ -271,7 +301,10 @@ def _prepare_boundaries(self) -> None:
+                         "Ergo sequence parallelism disabled: the "
+                         "experts reduce their output"
+                     )
+-                    self.sequence_parallel = False
++                    self.sequence_parallel = self.ulysses_prefill = False
++                    for m in self.layers:
++                        m.attention.ulysses = False
++                        m.attention.ulysses_weights = None
+                 ffn.experts.routed_experts.moe_config.skip_final_all_reduce = False
+                 ffn.shared_down_proj.reduce_results = True
+                 layer.ffn_boundary = None
+diff --git a/vllm/models/ergo/amd/moe.py b/vllm/models/ergo/amd/moe.py
+index 8ae53cedc2fa..3be2deff3641 100644
+--- a/vllm/models/ergo/amd/moe.py
++++ b/vllm/models/ergo/amd/moe.py
+@@ -55,7 +55,7 @@
+ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+ from vllm.model_executor.models.utils import sequence_parallel_chunk
+ from vllm.model_executor.utils import set_weight_attrs
+-from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
++from vllm.models.common.ops.sequence_parallel import sp_all_gather
+ from vllm.utils.torch_utils import aux_stream
+ 
+ from ..configs import ErgoConfig
+@@ -70,6 +70,7 @@
+     pack_routes,
+     rocm_aiter_relu2_mxfp4_routes,
+ )
++from .ops.sequence_parallel import sp_reduce_scatter_fp32
+ 
+ logger = init_logger(__name__)
+ 
+@@ -148,7 +149,7 @@ def forward(self, x: torch.Tensor, sequence_parallel: bool = False) -> torch.Ten
+         """With `sequence_parallel`, `x` and the output hold the current rank's
+         `sp_shard` rows."""
+         if sequence_parallel:
+-            return sp_reduce_scatter(self.forward(sp_all_gather(x)))
++            return sp_reduce_scatter_fp32(self.forward(sp_all_gather(x)))
+         if self.akr is not None and self.akr.serves(x):
+             # amd_kernels route `dense_ffn` (decoder relu2_mlp). The partial is
+             # left unreduced when the `ergo_boundary_ffn` route reduces it.
+@@ -672,7 +673,7 @@ def _forward_fused_ep(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
+         if self.replicated_shared is not None:
+             shared = self.replicated_shared(x, self.shared_act_fn)
+         else:
+-            shared = sp_reduce_scatter(self._shared_partial(sp_all_gather(x)))
++            shared = sp_reduce_scatter_fp32(self._shared_partial(sp_all_gather(x)))
+         return routed, shared
+ 
+     def forward(
+@@ -701,13 +702,13 @@ def forward(
+                     routed = self.experts(
+                         hidden_states=x_full, router_logits=router_logits
+                     )
+-                return sp_reduce_scatter(routed), shared
++                return sp_reduce_scatter_fp32(routed), shared
+             if self.akr_experts is not None and self.akr_experts.serves(x_full):
+                 routed, shared = self._forward_amd_kernels(x_full, router_logits)
+             else:
+                 shared = self._shared_expert(x_full)
+                 routed = self.experts(hidden_states=x_full, router_logits=router_logits)
+-            return sp_reduce_scatter(routed), sp_reduce_scatter(shared)
++            return sp_reduce_scatter_fp32(routed), sp_reduce_scatter_fp32(shared)
+         if self.akr_experts is not None and self.akr_experts.serves(x):
+             return self._forward_amd_kernels(x)
+         shared = self._shared_expert(x)
+diff --git a/vllm/models/ergo/amd/ops/sequence_parallel.py b/vllm/models/ergo/amd/ops/sequence_parallel.py
+new file mode 100644
+index 000000000000..92e9185d594e
+--- /dev/null
++++ b/vllm/models/ergo/amd/ops/sequence_parallel.py
+@@ -0,0 +1,31 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++import torch
++
++from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
++from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter
++
++
++def sp_reduce_scatter_fp32(x: torch.Tensor) -> torch.Tensor:
++    """`sp_reduce_scatter` with the 16-bit partials summed in FP32 and rounded
++    once, as the fused all-reduce boundaries of the replicated stream do.
++
++    AITER's custom reduce-scatter reads the 16-bit partials and accumulates in
++    FP32, so where the TP group runs it (as it does the TP all-gather) this
++    moves no more bytes than a 16-bit reduce-scatter. Elsewhere the partials
++    are reduced as FP32 copies.
++    """
++    comm = get_tp_group().device_communicator
++    aiter = getattr(comm, "aiter_ar_comm", None)
++    use_aiter = getattr(comm, "use_aiter_tp_all_gather", False)
++    if use_aiter and aiter is not None and not aiter.disabled:
++        tp_size = get_tensor_model_parallel_world_size()
++        sp_pad = (-x.shape[0]) % tp_size
++        padded = torch.nn.functional.pad(x, (0, 0, 0, sp_pad)) if sp_pad else x
++        padded = padded.contiguous()
++        if aiter.should_custom_rs(padded, 0):
++            out = padded.new_empty((padded.shape[0] // tp_size, *padded.shape[1:]))
++            aiter.custom_reduce_scatter(padded, out, dim=0)
++            return out
++    return sp_reduce_scatter(x.float()).to(x.dtype)

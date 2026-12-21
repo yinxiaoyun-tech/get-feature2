@@ -1,0 +1,533 @@
+diff --git a/python/sglang/srt/layers/logsumexp.py b/python/sglang/srt/layers/logsumexp.py
+index 0d195dc71829..bf27b3920397 100644
+--- a/python/sglang/srt/layers/logsumexp.py
++++ b/python/sglang/srt/layers/logsumexp.py
+@@ -24,21 +24,36 @@
+ FUSED_TOPK_MAX_K = 8
+ 
+ 
++@triton.jit
++def _isnan_fp32_bits(x):
++    """Return boolean mask of IEEE-754 fp32 NaNs via bitmask (all NaN variants)."""
++    return (x.to(tl.uint32, bitcast=True) & 0x7FFFFFFF) > 0x7F800000
++
++
+ @triton.jit
+ def _accumulate_block_lse(x, m_i, l_i):
+     """Fold one block of fp32 values into the running (max, sum_exp).
+ 
+     Per-block max first: a single dominant logit stays exact instead of
+     being renormalized against a stale running max. A +/-inf block max
+-    makes exp(x - m_blk) nan; the true normalized sum_exp there is 1.
++    makes exp(x - m_blk) nan; the true normalized sum_exp there is 1 (unless
++    the block actually contained a NaN, which must stay NaN).
+     Shared by both kernels so their (max, log_sum) outputs are bitwise
+     identical by construction.
+     """
+     m_blk = tl.max(x)
+-    l_blk = tl.sum(tl.exp(x - m_blk))
+-    l_blk = tl.where((m_blk == float("inf")) | (m_blk == float("-inf")), 1.0, l_blk)
++    if (m_blk == float("inf")) | (m_blk == float("-inf")):
++        # Finite blocks cannot produce l_blk = NaN without an input NaN, so
++        # only the rare +/-inf block branch needs the explicit bitmask scan.
++        has_nan = tl.max(_isnan_fp32_bits(x).to(tl.int32)) > 0
++        m_blk = tl.where(has_nan, float("nan"), m_blk)
++        l_blk = tl.where(has_nan, float("nan"), 1.0)
++    else:
++        l_blk = tl.sum(tl.exp(x - m_blk))
++        has_nan = l_blk != l_blk
++        m_blk = tl.where(has_nan, float("nan"), m_blk)
+     m_i, l_i = _combine_lse(m_i, l_i, m_blk, l_blk)
+-    return m_i, l_i, m_blk
++    return m_i, l_i, m_blk, has_nan
+ 
+ 
+ @triton.jit
+@@ -46,9 +61,13 @@ def _combine_lse(m_a, l_a, m_b, l_b):
+     """Merge two (max, sum_exp) accumulators.
+ 
+     The tl.where guards keep fully -inf inputs nan-free: exp(-inf - -inf)
+-    would otherwise poison the sum.
++    would otherwise poison the sum, while any NaN input propagates as NaN.
+     """
+-    m_new = tl.maximum(m_a, m_b)
++    m_new = tl.where(
++        (m_a != m_a) | (m_b != m_b),
++        float("nan"),
++        tl.maximum(m_a, m_b),
++    )
+     l_new = l_a * tl.exp(tl.where(m_a == m_new, 0.0, m_a - m_new)) + l_b * tl.exp(
+         tl.where(m_b == m_new, 0.0, m_b - m_new)
+     )
+@@ -77,7 +96,7 @@ def _row_logsumexp_kernel(
+         x = tl.load(
+             row_ptr + offs * col_stride, mask=offs < num_cols, other=float("-inf")
+         ).to(tl.float32)
+-        m_i, l_i, _ = _accumulate_block_lse(x, m_i, l_i)
++        m_i, l_i, _, _ = _accumulate_block_lse(x, m_i, l_i)
+ 
+     tl.store(out_max_ptr + row, m_i)
+     tl.store(out_log_sum_ptr + row, tl.log(l_i))
+@@ -115,8 +134,10 @@ def _fpval_to_key(x):
+     """fp32 bits (as uint32) -> unsigned key with float order.
+ 
+     The standard sign-flip transform, specialized to 32-bit from
+-    kernels.ops.moe.gate_topk's generic helpers.
++    kernels.ops.moe.gate_topk's generic helpers. Normalizes -0.0 to +0.0
++    so both zeros share a single ranking key and break ties by lowest index.
+     """
++    x = tl.where(x == 0x80000000, 0, x)
+     return x ^ tl.where((x & 0x80000000) != 0, 0xFFFFFFFF, 0x80000000)
+ 
+ 
+@@ -153,6 +174,123 @@ def _unpack_idx(keys):
+     return 2147483647 - (keys & 0x7FFFFFFF).to(tl.int32)
+ 
+ 
++@triton.jit
++def _insert_topk_k2(k0, k1, ck):
++    """Insert one packed key into sorted descending scalars ``k0 >= k1``."""
++    k1 = tl.maximum(k1, tl.minimum(k0, ck))
++    k0 = tl.maximum(k0, ck)
++    return k0, k1
++
++
++@triton.jit
++def _row_logsumexp_topk_small_kernel(
++    x_ptr,
++    out_max_ptr,
++    out_log_sum_ptr,
++    out_top_vals_ptr,
++    out_top_idx_ptr,
++    row_stride,
++    col_stride,
++    # int rather than tl.constexpr so triton does not unroll the loop
++    num_cols,
++    K: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++):
++    """Scalar top-1/top-2 fast path reusing ``m_blk`` without K_PADxSEG reshape."""
++    row = tl.program_id(0).to(tl.int64)
++    row_ptr = x_ptr + row * row_stride
++
++    m_i = float("-inf")
++    l_i = 0.0
++    empty_key = _pack_key(
++        tl.full((), float("-inf"), tl.float32),
++        tl.full((), 2147483647, tl.int32),
++    )
++    k0 = empty_key
++    k1 = empty_key
++
++    for start in range(0, num_cols, BLOCK_N):
++        offs = start + tl.arange(0, BLOCK_N)
++        avail = offs < num_cols
++        x = tl.load(row_ptr + offs * col_stride, mask=avail, other=float("-inf")).to(
++            tl.float32
++        )
++
++        m_i, l_i, m_blk, has_nan = _accumulate_block_lse(x, m_i, l_i)
++        thresh_key = k0 if K == 1 else k1
++        go = (start == 0) | (m_blk > _unpack_val(thresh_key)) | has_nan
++        if go:
++            if has_nan:
++                is_nan = _isnan_fp32_bits(x)
++                nan_const = tl.full((), float("nan"), tl.float32)
++                nan0 = tl.min(tl.where(avail & is_nan, offs, 2147483647))
++                ck0 = _pack_key(nan_const, nan0)
++                if K == 1:
++                    k0 = tl.maximum(k0, ck0)
++                else:
++                    k0, k1 = _insert_topk_k2(k0, k1, ck0)
++                    nan1 = tl.min(
++                        tl.where(avail & is_nan & (offs != nan0), offs, 2147483647)
++                    )
++                    ck1 = tl.where(
++                        nan1 < 2147483647,
++                        _pack_key(nan_const, nan1),
++                        empty_key,
++                    )
++                    k0, k1 = _insert_topk_k2(k0, k1, ck1)
++                    if nan1 == 2147483647:
++                        x_fin = tl.where(is_nan, float("-inf"), x)
++                        m_fin = tl.max(x_fin, axis=0)
++                        idx_fin = tl.min(
++                            tl.where(avail & (~is_nan) & (x == m_fin), offs, 2147483647)
++                        )
++                        k0, k1 = _insert_topk_k2(k0, k1, _pack_key(m_fin, idx_fin))
++            else:
++                idx0 = tl.min(tl.where(avail & (x == m_blk), offs, 2147483647))
++                ck0 = _pack_key(m_blk, idx0)
++                if K == 1:
++                    k0 = tl.maximum(k0, ck0)
++                else:
++                    k0, k1 = _insert_topk_k2(k0, k1, ck0)
++                    # ck0 is the block maximum, so if it did not displace k1
++                    # into slot 1, no other lane in this block can beat k1.
++                    if (start == 0) | (ck0 > k1):
++                        x_rem = tl.where(avail & (offs != idx0), x, float("-inf"))
++                        m2 = tl.max(x_rem, axis=0)
++                        idx1 = tl.min(
++                            tl.where(
++                                avail & (offs != idx0) & (x == m2), offs, 2147483647
++                            )
++                        )
++                        k0, k1 = _insert_topk_k2(k0, k1, _pack_key(m2, idx1))
++
++    tl.store(out_max_ptr + row, m_i)
++    tl.store(out_log_sum_ptr + row, tl.log(l_i))
++    out_v_base = out_top_vals_ptr + row * K
++    out_i_base = out_top_idx_ptr + row * K
++    tl.store(out_v_base, _unpack_val(k0))
++    tl.store(out_i_base, _unpack_idx(k0).to(tl.int64))
++    if K == 2:
++        tl.store(out_v_base + 1, _unpack_val(k1))
++        tl.store(out_i_base + 1, _unpack_idx(k1).to(tl.int64))
++
++
++@triton.jit
++def _merge_topk(run_keys, cand_keys, kth_key, slots, K: tl.constexpr):
++    """Merge a sorted-candidate batch into the running top-K register vector."""
++    go = tl.max(cand_keys) > kth_key
++    if go:
++        # Sorted-sequence merge: max(A, reverse(B)) holds exactly the
++        # top-K_PAD of the union (both inputs sorted descending, keys
++        # distinct), then re-sort. Compare-exchange networks only; no
++        # reductions.
++        cand_sorted = tl.sort(cand_keys, descending=True)
++        merged = tl.maximum(run_keys, tl.flip(cand_sorted, 0))
++        run_keys = tl.sort(merged, descending=True)
++        kth_key = tl.max(tl.where(slots == K - 1, run_keys, -1))
++    return go, run_keys, kth_key
++
++
+ @triton.jit
+ def _row_logsumexp_topk_kernel(
+     x_ptr,
+@@ -191,47 +329,67 @@ def _row_logsumexp_topk_kernel(
+             row_ptr + offs * col_stride, mask=offs < num_cols, other=float("-inf")
+         ).to(tl.float32)
+ 
+-        m_i, l_i, m_blk = _accumulate_block_lse(x, m_i, l_i)
++        m_i, l_i, m_blk, has_nan = _accumulate_block_lse(x, m_i, l_i)
+ 
+         # Top-k maintenance. Blocks are visited in ascending column order and
+         # the wrapper guarantees the first block holds >= K in-row lanes, so
+         # after the first block every running slot carries a genuine index
+         # smaller than any later block's. A later block whose max does not
+-        # strictly beat the running k-th value therefore cannot contribute:
+-        # on equal values the running entry's lower index wins. The first
+-        # block must merge unconditionally to displace the sentinel slots.
++        # strictly beat the running k-th value (and has no NaN) therefore cannot
++        # contribute: on equal values the running entry's lower index wins. The
++        # first block must merge unconditionally to displace the sentinel slots.
+         # View the block as K_PAD contiguous segments of SEG lanes (a
+         # row-major reshape, so no data movement) and surface up to K_PAD
+-        # candidates per pass: the best available lane of each segment, via
+-        # minor-axis reductions. Random rows spread their top-K across
+-        # segments, so a contributing block usually needs one merge pass;
+-        # the worst case (all K in one segment) needs K.
++        # candidates per pass via exact int64 key max-reductions. Operating on
++        # canonicalized int64 keys avoids NaN == NaN misses in float comparisons
++        # that would otherwise fail to retire lanes and hang the loop.
+         SEG: tl.constexpr = BLOCK_N // K_PAD
+-        x2 = tl.reshape(x, (K_PAD, SEG))
+         i2 = start + tl.arange(0, K_PAD)[:, None] * SEG + tl.arange(0, SEG)[None, :]
+         avail2 = i2 < num_cols
+-        go = (start == 0) | (m_blk > _unpack_val(kth_key))
+-        while go:
+-            xa2 = tl.where(avail2, x2, float("-inf"))
+-            cand_vals = tl.max(xa2, axis=1)
+-            attain = avail2 & (xa2 == cand_vals[:, None])
+-            cand_idxs = tl.min(tl.where(attain, i2, 2147483647), axis=1)
+-            # Surfaced lanes are spent either way: winners enter the running
+-            # top-K and losers lost against a set that only ever improves,
+-            # so neither can matter again.
+-            avail2 = avail2 & (i2 != cand_idxs[:, None])
+-
+-            cand_keys = _pack_key(cand_vals, cand_idxs)
+-            go = tl.max(cand_keys) > kth_key
+-            if go:
+-                # Sorted-sequence merge: max(A, reverse(B)) holds exactly the
+-                # top-K_PAD of the union (both inputs sorted descending, keys
+-                # distinct), then re-sort. Compare-exchange networks only; no
+-                # reductions.
+-                cand_sorted = tl.sort(cand_keys, descending=True)
+-                merged = tl.maximum(run_keys, tl.flip(cand_sorted, 0))
+-                run_keys = tl.sort(merged, descending=True)
+-                kth_key = tl.max(tl.where(slots == K - 1, run_keys, -1))
++        go = (start == 0) | (m_blk > _unpack_val(kth_key)) | has_nan
++        if go:
++            if has_nan:
++                x_bits2 = tl.reshape(x, (K_PAD, SEG)).to(tl.uint32, bitcast=True)
++                # Canonicalize all NaNs (+NaN/-NaN/sNaN) to +qNaN (0x7FC00000)
++                # and rank 32-bit unsigned keys so NaN > +inf without NaN == NaN
++                # misses or full-tile int64 reductions.
++                canon_bits2 = tl.where(
++                    (x_bits2 & 0x7FFFFFFF) > 0x7F800000,
++                    tl.full(x_bits2.shape, 0x7FC00000, tl.uint32),
++                    x_bits2,
++                )
++                sort2 = _fpval_to_key(canon_bits2)
++                # 0x007FFFFF is _fpval_to_key(-inf), matching the finite path's
++                # float("-inf") fill so empty masked segments unpack to -inf.
++                empty_sort = tl.full(sort2.shape, 0x007FFFFF, tl.uint32)
++                while go:
++                    sa2 = tl.where(avail2, sort2, empty_sort)
++                    cand_sort = tl.max(sa2, axis=1)
++                    attain = avail2 & (sa2 == cand_sort[:, None])
++                    cand_idxs = tl.min(tl.where(attain, i2, 2147483647), axis=1)
++                    avail2 = avail2 & (i2 != cand_idxs[:, None])
++
++                    cand_vals = _key_to_fpval(cand_sort).to(tl.float32, bitcast=True)
++                    cand_keys = _pack_key(cand_vals, cand_idxs)
++                    go, run_keys, kth_key = _merge_topk(
++                        run_keys, cand_keys, kth_key, slots, K
++                    )
++            else:
++                x2 = tl.reshape(x, (K_PAD, SEG))
++                while go:
++                    xa2 = tl.where(avail2, x2, float("-inf"))
++                    cand_vals = tl.max(xa2, axis=1)
++                    attain = avail2 & (xa2 == cand_vals[:, None])
++                    cand_idxs = tl.min(tl.where(attain, i2, 2147483647), axis=1)
++                    # Surfaced lanes are spent either way: winners enter the running
++                    # top-K and losers lost against a set that only ever improves,
++                    # so neither can matter again.
++                    avail2 = avail2 & (i2 != cand_idxs[:, None])
++
++                    cand_keys = _pack_key(cand_vals, cand_idxs)
++                    go, run_keys, kth_key = _merge_topk(
++                        run_keys, cand_keys, kth_key, slots, K
++                    )
+ 
+     tl.store(out_max_ptr + row, m_i)
+     tl.store(out_log_sum_ptr + row, tl.log(l_i))
+@@ -273,26 +431,40 @@ def row_logsumexp_topk(
+     if num_rows == 0:
+         return out_max, out_log_sum, top_vals, top_idx
+ 
+-    # Floor 2: K_PAD=1 would degenerate the kernel's [K_PAD, SEG] view
+-    # (and flip/sort of single-lane tensors).
+-    k_pad = max(2, triton.next_power_of_2(k))
+-    # next_power_of_2(num_cols) >= num_cols >= k when num_cols < 16384, and
+-    # 16384 > FUSED_TOPK_MAX_K otherwise: the kernel's first block always
+-    # sees at least k in-row lanes. The K_PAD floor keeps SEG =
+-    # BLOCK_N // K_PAD >= 1 for tiny vocabularies.
+-    BLOCK_N = max(triton.next_power_of_2(min(num_cols, 16384)), k_pad)
+-    _row_logsumexp_topk_kernel[(num_rows,)](
+-        x,
+-        out_max,
+-        out_log_sum,
+-        top_vals,
+-        top_idx,
+-        x.stride(0),
+-        x.stride(1),
+-        num_cols,
+-        K=k,
+-        K_PAD=k_pad,
+-        BLOCK_N=BLOCK_N,
+-        num_warps=8,
+-    )
++    if k <= 2:
++        BLOCK_N = max(triton.next_power_of_2(min(num_cols, 16384)), 2)
++        _row_logsumexp_topk_small_kernel[(num_rows,)](
++            x,
++            out_max,
++            out_log_sum,
++            top_vals,
++            top_idx,
++            x.stride(0),
++            x.stride(1),
++            num_cols,
++            K=k,
++            BLOCK_N=BLOCK_N,
++            num_warps=8,
++        )
++    else:
++        k_pad = triton.next_power_of_2(k)
++        # next_power_of_2(num_cols) >= num_cols >= k when num_cols < 16384, and
++        # 16384 > FUSED_TOPK_MAX_K otherwise: the kernel's first block always
++        # sees at least k in-row lanes. The k_pad floor keeps SEG =
++        # BLOCK_N // k_pad >= 1 for tiny vocabularies.
++        BLOCK_N = max(triton.next_power_of_2(min(num_cols, 16384)), k_pad)
++        _row_logsumexp_topk_kernel[(num_rows,)](
++            x,
++            out_max,
++            out_log_sum,
++            top_vals,
++            top_idx,
++            x.stride(0),
++            x.stride(1),
++            num_cols,
++            K=k,
++            K_PAD=k_pad,
++            BLOCK_N=BLOCK_N,
++            num_warps=8,
++        )
+     return out_max, out_log_sum, top_vals, top_idx
+diff --git a/test/registered/unit/layers/test_logprob_fast_input.py b/test/registered/unit/layers/test_logprob_fast_input.py
+index c228d1d54fdd..b8d7cc415e98 100644
+--- a/test/registered/unit/layers/test_logprob_fast_input.py
++++ b/test/registered/unit/layers/test_logprob_fast_input.py
+@@ -7,6 +7,7 @@
+ top-k indices, across chunk splits and heterogeneous per-sequence params.
+ """
+ 
++import math
+ import unittest
+ from types import SimpleNamespace
+ 
+@@ -306,6 +307,20 @@ def test_fused_topk_tie_break_is_lowest_index(self):
+         _, _, _, got_i = row_logsumexp_topk(logits, 3)
+         self.assertEqual(got_i[0].tolist(), [3, 7, 500])
+ 
++        # -0.0 and +0.0 must share the same ranking key both within a segment
++        # and across segments/blocks, breaking ties by lowest index.
++        signed_zeros = torch.tensor([[-0.0, 0.0, -1.0, -2.0]], device="cuda")
++        _, _, _, got_i = row_logsumexp_topk(signed_zeros, 1)
++        self.assertEqual(got_i[0].tolist(), [0])
++        _, _, _, got_i = row_logsumexp_topk(signed_zeros, 2)
++        self.assertEqual(got_i[0].tolist(), [0, 1])
++
++        cross_seg = torch.full((1, 20000), -1.0, device="cuda")
++        cross_seg[0, 10] = -0.0
++        cross_seg[0, 17000] = 0.0
++        _, _, _, got_i = row_logsumexp_topk(cross_seg, 2)
++        self.assertEqual(got_i[0].tolist(), [10, 17000])
++
+     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+     def test_fused_topk_inf_rows(self):
+         from sglang.srt.layers.logsumexp import row_logsumexp_topk
+@@ -317,6 +332,131 @@ def test_fused_topk_inf_rows(self):
+         self.assertEqual(got_i[1, 0].item(), 3)
+         self.assertFalse(got_v.isnan().any().item())
+ 
++    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
++    def test_fused_topk_and_logsumexp_nan_rows(self):
++        from sglang.srt.layers.logsumexp import row_logsumexp, row_logsumexp_topk
++
++        for dtype in (torch.float32, torch.bfloat16, torch.float16):
++            # All-NaN rows (both +NaN and -NaN, padded and multi-block) must
++            # terminate cleanly with NaN normalizers and lowest-index NaNs.
++            for cols in (5, 4096, 20000):
++                for nan_val in (float("nan"), -float("nan")):
++                    logits = torch.full((2, cols), nan_val, dtype=dtype, device="cuda")
++                    ref_m, ref_ls = row_logsumexp(logits)
++                    self.assertTrue(ref_m.isnan().all(), (dtype, cols))
++                    self.assertTrue(ref_ls.isnan().all(), (dtype, cols))
++                    for k in (1, 2, 4, 8):
++                        if k > cols:
++                            continue
++                        got_m, got_ls, got_v, got_i = row_logsumexp_topk(logits, k)
++                        self.assertTrue(got_m.isnan().all(), (dtype, cols, k))
++                        self.assertTrue(got_ls.isnan().all(), (dtype, cols, k))
++                        self.assertTrue(got_v.isnan().all(), (dtype, cols, k))
++                        self.assertEqual(got_i[0].tolist(), list(range(k)))
++
++            # Multi-block mix: NaN only in a later block (> 16384), +/-inf, and
++            # a clean finite row in the same batch.
++            torch.manual_seed(0)
++            mixed = torch.randn(4, 20000, dtype=dtype, device="cuda")
++            mixed[0, 17000] = float("nan")
++            mixed[1, [3, 19000]] = -float("nan")
++            mixed[2, 5] = float("inf")
++            mixed[2, 18000] = float("nan")
++            for k in (1, 3, 8):
++                got_m, got_ls, got_v, got_i = row_logsumexp_topk(mixed, k)
++                ref_m, ref_ls = row_logsumexp(mixed)
++                self.assertTrue(got_m[:3].isnan().all() and ref_m[:3].isnan().all())
++                self.assertTrue(got_ls[:3].isnan().all() and ref_ls[:3].isnan().all())
++                self.assertTrue(torch.equal(got_m[3:], ref_m[3:]))
++                self.assertTrue(torch.equal(got_ls[3:], ref_ls[3:]))
++                self.assertEqual(got_i[0, 0].item(), 17000)
++                self.assertTrue(got_v[0, 0].isnan().item())
++                expected_row1 = [3] if k == 1 else [3, 19000]
++                self.assertEqual(got_i[1, : len(expected_row1)].tolist(), expected_row1)
++                self.assertTrue(got_v[1, : len(expected_row1)].isnan().all())
++                self.assertEqual(got_i[2, 0].item(), 18000)
++                self.assertTrue(got_v[2, 0].isnan().item())
++                if k >= 2:
++                    self.assertEqual(got_i[2, 1].item(), 5)
++                    self.assertEqual(got_v[2, 1].item(), float("inf"))
++                ref_v, _ = torch.topk(mixed[3:], k, dim=-1, sorted=True)
++                self.assertTrue(torch.equal(got_v[3:], ref_v.float()))
++
++        # Non-contiguous sliced rows with NaN exercise row/col stride handling.
++        base = torch.randn(8, 20000, device="cuda", dtype=torch.bfloat16)
++        base[2, 17000] = float("nan")
++        view = base[::2]
++        got_m, got_ls, got_v, got_i = row_logsumexp_topk(view, 4)
++        self.assertTrue(got_m[1].isnan().item())
++        self.assertTrue(got_ls[1].isnan().item())
++        self.assertTrue(got_v[1, 0].isnan().item())
++        self.assertEqual(got_i[1, 0].item(), 17000)
++        self.assertFalse(got_m[0].isnan().item() or got_m[2].isnan().item())
++
++        # Explicit signaling-NaN (sNaN) bit patterns across fp32, bf16, and fp16
++        # (both finite+sNaN and +inf+sNaN rows) must canonicalize top_vals to
++        # +qNaN (0x7FC00000) and propagate NaN normalizers.
++        snan_specs = (
++            (torch.float32, torch.int32, (0x7F800001, -0x007FFFFF)),
++            (torch.bfloat16, torch.int16, (0x7F81, -0x007F)),
++            (torch.float16, torch.int16, (0x7C01, -0x03FF)),
++        )
++        for dtype, idtype, bit_vals in snan_specs:
++            for bits in bit_vals:
++                snan_scalar = torch.tensor(bits, dtype=idtype, device="cuda").view(
++                    dtype
++                )
++                snan_rows = torch.zeros(2, 20000, dtype=dtype, device="cuda")
++                snan_rows[0, 17000] = snan_scalar
++                snan_rows[1, 5] = float("inf")
++                snan_rows[1, 17000] = snan_scalar
++                ref_m, ref_ls = row_logsumexp(snan_rows)
++                self.assertTrue(ref_m.isnan().all(), (dtype, hex(bits)))
++                self.assertTrue(ref_ls.isnan().all(), (dtype, hex(bits)))
++                got_m, got_ls, got_v, got_i = row_logsumexp_topk(snan_rows, 2)
++                self.assertTrue(got_m.isnan().all(), (dtype, hex(bits)))
++                self.assertTrue(got_ls.isnan().all(), (dtype, hex(bits)))
++                self.assertEqual(got_i[:, 0].tolist(), [17000, 17000])
++                self.assertEqual(got_i[1, 1].item(), 5)
++                self.assertEqual(got_v[1, 1].item(), float("inf"))
++                self.assertEqual(
++                    got_v[:, 0].view(torch.int32).tolist(),
++                    [0x7FC00000, 0x7FC00000],
++                )
++
++    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
++    def test_fast_input_logprobs_nan_logits_on_cuda(self):
++        pruned_states, sample_indices, input_lp_idx, t2s, metadata = _build_batch(
++            [(3, 0), (3, 0)], torch.bfloat16
++        )
++        pruned_states = pruned_states.cuda()
++        pruned_states[1, 4] = float("nan")
++        pruned_states[4, 7] = float("nan")
++        metadata.extend_input_logprob_token_ids_gpu = (
++            metadata.extend_input_logprob_token_ids_gpu.cuda()
++        )
++        batch = (
++            pruned_states,
++            sample_indices.cuda(),
++            input_lp_idx.cuda(),
++            t2s,
++            metadata,
++        )
++        truth = torch.log_softmax(pruned_states.double(), dim=-1)
++        proc = InputLogprobProcessor(vocab_size=VOCAB)
++        for chunk_size in (None, 2):
++            got, got_sampled = _run(proc, batch, True, chunk_size)
++            self.assertTrue(got.token_logprobs[[1, 4]].isnan().all())
++            self.assertFalse(got.token_logprobs[[0, 2, 3, 5]].isnan().any())
++            self.assertEqual(got.top_logprobs_idx[0][1][0], 4)
++            self.assertTrue(all(math.isnan(v) for v in got.top_logprobs_val[0][1]))
++            for row_idx in (0, 2):
++                for v, i in zip(
++                    got.top_logprobs_val[0][row_idx], got.top_logprobs_idx[0][row_idx]
++                ):
++                    self.assertAlmostEqual(v, truth[row_idx, i].item(), delta=1e-4)
++            self.assertFalse(got_sampled.isnan().any())
++
+     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+     def test_row_logsumexp_kernel_matches_reference(self):
+         from sglang.srt.layers.logsumexp import row_logsumexp

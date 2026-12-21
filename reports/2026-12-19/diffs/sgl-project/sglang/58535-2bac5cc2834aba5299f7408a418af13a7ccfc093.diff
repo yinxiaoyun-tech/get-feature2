@@ -1,0 +1,1329 @@
+diff --git a/python/sglang/multimodal_gen/runtime/managers/memory_managers/auto_residency.py b/python/sglang/multimodal_gen/runtime/managers/memory_managers/auto_residency.py
+index 9839da1cccfa..4fd82105a72c 100644
+--- a/python/sglang/multimodal_gen/runtime/managers/memory_managers/auto_residency.py
++++ b/python/sglang/multimodal_gen/runtime/managers/memory_managers/auto_residency.py
+@@ -7,12 +7,14 @@
+ 
+ from __future__ import annotations
+ 
++import math
+ import statistics
+ import time
+ from itertools import chain, product
+ from typing import TYPE_CHECKING, Callable, Collection, Iterable, Mapping, Sequence
+ 
+ import msgspec
++import torch
+ import torch.nn as nn
+ 
+ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+@@ -32,6 +34,7 @@
+     estimate_layer_weight_bytes,
+     is_layerwise_offloaded_module,
+     iter_materialized_weights,
++    release_unused_pinned_memory,
+ )
+ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+     RESIDENCY_POLICIES,
+@@ -119,6 +122,66 @@ def describe_error(error: BaseException) -> str:
+     return f"{type(error).__name__}: {text}" if text else type(error).__name__
+ 
+ 
++class H2DBandwidth(msgspec.Struct, frozen=True):
++    """Host-to-device copy rates for the transfer model.
++
++    The defaults are the constants above, used until a measurement from
++    ``measure_h2d_bandwidth`` is passed in.
++    """
++
++    pinned_bytes_per_second: float = ESTIMATED_PINNED_H2D_BYTES_PER_SECOND
++    pageable_bytes_per_second: float = (
++        ESTIMATED_PINNED_H2D_BYTES_PER_SECOND / PAGEABLE_H2D_COST_MULTIPLIER
++    )
++
++    def pageable_cost_multiplier(self) -> float:
++        """Pinned-copy work of one pageable byte."""
++        return self.pinned_bytes_per_second / self.pageable_bytes_per_second
++
++    def transfer_ns(self, pinned_equivalent_bytes: float) -> int:
++        return int(
++            pinned_equivalent_bytes / self.pinned_bytes_per_second * 1_000_000_000
++        )
++
++
++DEFAULT_H2D_BANDWIDTH = H2DBandwidth()
++
++
++def measure_h2d_bandwidth(
++    device: torch.device | str | int | None = None,
++    *,
++    num_bytes: int = 256 * 1024**2,
++    repeats: int = 3,
++) -> H2DBandwidth:
++    """Time pinned and pageable host-to-device copies on a CUDA ``device``.
++
++    Each kind gets one untimed copy, then the median of ``repeats`` timed
++    copies. Pageable rates move with host memory contention, so the result
++    describes the host at the time of the call.
++    """
++    device = torch.device("cuda" if device is None else device)
++    destination = torch.empty(num_bytes, dtype=torch.uint8, device=device)
++    rates = []
++    try:
++        for pin_memory in (True, False):
++            source = torch.ones(num_bytes, dtype=torch.uint8, pin_memory=pin_memory)
++            destination.copy_(source, non_blocking=pin_memory)
++            torch.cuda.synchronize(device)
++            samples = []
++            for _ in range(repeats):
++                start = time.perf_counter()
++                destination.copy_(source, non_blocking=pin_memory)
++                torch.cuda.synchronize(device)
++                samples.append(num_bytes / (time.perf_counter() - start))
++            rates.append(statistics.median(samples))
++    finally:
++        source = None  # drop the pinned buffer before emptying the host cache
++        release_unused_pinned_memory()
++    return H2DBandwidth(
++        pinned_bytes_per_second=rates[0], pageable_bytes_per_second=rates[1]
++    )
++
++
+ class WarmupMemoryRecord(msgspec.Struct, frozen=True):
+     """Per-rank memory measurement of one server warmup forward."""
+ 
+@@ -260,6 +323,10 @@ class RankResidencyReport(msgspec.Struct, frozen=True):
+     # future growth: the current placement was measured against the physical
+     # budget and must not become retroactively infeasible after a rollback.
+     planning_headroom_correction_bytes: int = 0
++    # Allocation ceilings fixed by the first successful calibration, kept
++    # apart from the card budget so a later probe cannot raise them.
++    peak_allocation_limit_bytes: int | None = None
++    phase_allocation_limit_bytes: dict[str, int] = {}
+     target_workload_measured: bool = False
+     observed_reserved_bytes: int = 0
+     estimated_peak_bytes_by_phase: dict[str, int] = {}
+@@ -382,13 +449,13 @@ def estimate_layerwise_layer_uses(
+     target_units: int | None,
+     target_num_inference_steps: int,
+ ) -> dict[str, dict[str, tuple[int, ...]]]:
+-    """Estimate per-request layer calls from the calibration forward.
++    """Estimate per-request layer calls from the calibration forwards.
+ 
+-    A full-shape memory probe deliberately runs only a few denoise steps.
+-    Stage-attributed calls use that stage's measured and target iteration
+-    counts, so independent shape, paint, refiner, and chunk loops are not all
+-    multiplied by one request-wide ratio. Legacy records retain the repeated
+-    DiT-layer heuristic.
++    Calibration runs only a few denoise steps. When the largest measured shape
++    ran at two or more step counts, each layer's calls are fitted as
++    c(N) = a + b*N and read at the target N. Layers without two such points
++    scale each stage by its measured and target iteration counts, or by the
++    repeated DiT-layer heuristic for records without stage counts.
+     """
+     successful = [record for record in records if record.succeeded]
+     if target_units is not None:
+@@ -397,6 +464,9 @@ def estimate_layerwise_layer_uses(
+         ]
+         if covering:
+             successful = covering
++    fitted = _fit_layerwise_layer_uses(
++        _same_shape_as_largest(successful), max(1, target_num_inference_steps)
++    )
+ 
+     estimated: dict[str, dict[str, list[int]]] = {}
+     for record in successful:
+@@ -461,12 +531,87 @@ def estimate_layerwise_layer_uses(
+                                 count * target_num_inference_steps + source_steps - 1
+                             ) // source_steps
+                     target[layer_index] = max(target[layer_index], scaled)
+-    return {
++    scaled_layers = sorted(
++        f"{component_name}.{layer_name}"
++        for component_name, groups in estimated.items()
++        for layer_name in groups
++        if layer_name not in fitted.get(component_name, {})
++    )
++    if scaled_layers:
++        logger.debug(
++            "Layer calls of %s lack two step counts at the largest shape; "
++            "scaling them by iteration ratios instead of a fit",
++            ", ".join(scaled_layers),
++        )
++    estimates = {
+         component_name: {
+             layer_name: tuple(counts) for layer_name, counts in groups.items()
+         }
+         for component_name, groups in estimated.items()
+     }
++    for component_name, groups in fitted.items():
++        estimates.setdefault(component_name, {}).update(groups)
++    return estimates
++
++
++def _same_shape_as_largest(
++    records: Sequence[WarmupMemoryRecord],
++) -> list[WarmupMemoryRecord]:
++    if not records:
++        return []
++    largest = max(records, key=WarmupMemoryRecord.workload_units)
++    shape = (largest.width, largest.height, largest.num_frames)
++    return [
++        record
++        for record in records
++        if (record.width, record.height, record.num_frames) == shape
++    ]
++
++
++def _affine_at(points: Mapping[int, float], target: int) -> float:
++    """Least-squares a + b*N through points keyed by step count, read at target."""
++    slope, intercept = statistics.linear_regression(list(points), list(points.values()))
++    return intercept + slope * target
++
++
++def _fit_layerwise_layer_uses(
++    series: Sequence[WarmupMemoryRecord], target_num_inference_steps: int
++) -> dict[str, dict[str, tuple[int, ...]]]:
++    """Fit each layer's calls over the step counts measured at one shape.
++
++    Fitting a layer's total equals summing per-stage fits: every stage's calls
++    are part of the total at the same step counts. Records repeated at one
++    step count keep the larger count.
++    """
++    points: dict[tuple[str, str], dict[int, tuple[int, ...]]] = {}
++    for record in series:
++        for component_name, groups in record.layerwise_layer_uses.items():
++            for layer_name, counts in groups.items():
++                by_steps = points.setdefault((component_name, layer_name), {})
++                previous = by_steps.get(record.num_inference_steps, counts)
++                if len(previous) == len(counts):
++                    by_steps[record.num_inference_steps] = tuple(
++                        map(max, previous, counts)
++                    )
++    fitted: dict[str, dict[str, tuple[int, ...]]] = {}
++    for (component_name, layer_name), by_steps in points.items():
++        lengths = {len(counts) for counts in by_steps.values()}
++        if len(by_steps) < 2 or len(lengths) != 1:
++            continue
++        fitted.setdefault(component_name, {})[layer_name] = tuple(
++            max(
++                0,
++                math.ceil(
++                    _affine_at(
++                        {steps: counts[index] for steps, counts in by_steps.items()},
++                        target_num_inference_steps,
++                    )
++                    - 1e-6
++                ),
++            )
++            for index in range(lengths.pop())
++        )
++    return fitted
+ 
+ 
+ def _component_stages(
+@@ -541,10 +686,12 @@ def estimate_default_workload_timing(
+ ) -> tuple[int, dict[str, int], dict[str, tuple[str, ...]]]:
+     """Estimate full-request and stage durations from the warmup workload.
+ 
+-    Repeated stages scale by their own measured/default iteration counts. The
+-    full-shape probe intentionally executes only a few steps, so using its raw
+-    total would make every one-shot encoder transfer look important relative
+-    to a long video request.
++    The full-shape probe intentionally executes only a few steps, so using its
++    raw total would make every one-shot encoder transfer look important
++    relative to a long video request. When the largest measured shape was
++    timed at two or more step counts, every stage and the untimed remainder
++    are fitted as T(N) = a + b*N. Otherwise repeated stages scale by their own
++    measured/default iteration counts.
+     """
+     successful = [record for record in records if record.succeeded]
+     if not successful:
+@@ -555,6 +702,17 @@ def estimate_default_workload_timing(
+         ]
+         if at_target:
+             successful = at_target
++    series = [
++        record
++        for record in _same_shape_as_largest(successful)
++        if record.total_duration_ms > 0 and record.stage_duration_ms
++    ]
++    if len({record.num_inference_steps for record in series}) > 1:
++        return _fit_workload_timing(series, max(1, target_num_inference_steps))
++    logger.debug(
++        "Warmup timing lacks two step counts at the largest shape; scaling "
++        "stages by iteration ratios instead of a fit"
++    )
+     representative = max(
+         successful,
+         key=lambda record: (
+@@ -610,6 +768,68 @@ def estimate_default_workload_timing(
+     )
+ 
+ 
++def _fit_workload_timing(
++    series: Sequence[WarmupMemoryRecord], target_num_inference_steps: int
++) -> tuple[int, dict[str, int], dict[str, tuple[str, ...]]]:
++    """Fit stage and untimed request time over step counts at one shape.
++
++    Records repeated at one step count keep the fastest, so a warm repeat
++    replaces a cold first request.
++    """
++    stage_points: dict[str, dict[int, float]] = {}
++    untracked_points: dict[int, float] = {}
++    component_stages: dict[str, set[str]] = {}
++    for record in series:
++        steps = record.num_inference_steps
++        for stage_name, duration_ms in record.stage_duration_ms.items():
++            by_steps = stage_points.setdefault(stage_name, {})
++            by_steps[steps] = min(duration_ms, by_steps.get(steps, duration_ms))
++        untracked_ms = max(
++            0.0, record.total_duration_ms - sum(record.stage_duration_ms.values())
++        )
++        untracked_points[steps] = min(
++            untracked_ms, untracked_points.get(steps, untracked_ms)
++        )
++        for component_name, stage_names in _component_stages(
++            record, timed_stage_names=set(record.stage_duration_ms)
++        ).items():
++            component_stages.setdefault(component_name, set()).update(stage_names)
++
++    single_point = sorted(
++        stage_name for stage_name, by_steps in stage_points.items() if len(by_steps) < 2
++    )
++    if single_point:
++        logger.debug(
++            "Stages %s were timed at one step count; keeping their measured duration",
++            ", ".join(single_point),
++        )
++    stage_duration_ns = {
++        stage_name: max(
++            0,
++            int(
++                (
++                    _affine_at(by_steps, target_num_inference_steps)
++                    if len(by_steps) > 1
++                    else min(by_steps.values())
++                )
++                * 1_000_000
++            ),
++        )
++        for stage_name, by_steps in stage_points.items()
++    }
++    untracked_ns = max(
++        0, int(_affine_at(untracked_points, target_num_inference_steps) * 1_000_000)
++    )
++    return (
++        sum(stage_duration_ns.values()) + untracked_ns,
++        stage_duration_ns,
++        {
++            component_name: tuple(sorted(stage_names))
++            for component_name, stage_names in component_stages.items()
++        },
++    )
++
++
+ def estimate_candidate_latency_savings_ns(
+     *,
+     candidates: Iterable[ResidencyTarget],
+@@ -617,6 +837,7 @@ def estimate_candidate_latency_savings_ns(
+     stage_duration_ns: Mapping[str, int] | None = None,
+     component_stages: Mapping[str, tuple[str, ...]] | None = None,
+     repeated_components: Iterable[str] = (),
++    h2d_bandwidth: H2DBandwidth = DEFAULT_H2D_BANDWIDTH,
+ ) -> dict[str, int]:
+     """Estimate each complete placement relative to the measured one.
+ 
+@@ -669,10 +890,8 @@ def estimate_candidate_latency_savings_ns(
+             else component_stage_duration_ns or request_duration_ns
+         )
+         for candidate in component_candidates:
+-            relative_savings_ns = int(
+-                (candidate.h2d_bytes_per_request - current.h2d_bytes_per_request)
+-                / ESTIMATED_PINNED_H2D_BYTES_PER_SECOND
+-                * 1_000_000_000
++            relative_savings_ns = h2d_bandwidth.transfer_ns(
++                candidate.h2d_bytes_per_request - current.h2d_bytes_per_request
+             )
+             # A measured stage bounds how much latency a placement can remove,
+             # but not how much an unmeasured mechanism can add. Clipping both
+@@ -688,18 +907,12 @@ def estimate_candidate_latency_savings_ns(
+             continue
+         component_maximum_bytes = maximum_h2d_bytes[candidate.component_name]
+         if component_maximum_bytes <= 0:
+-            estimates[candidate.option_key()] = int(
++            estimates[candidate.option_key()] = h2d_bandwidth.transfer_ns(
+                 candidate.h2d_bytes_per_request
+-                / ESTIMATED_PINNED_H2D_BYTES_PER_SECOND
+-                * 1_000_000_000
+             )
+             continue
+ 
+-        transfer_upper_bound_ns = int(
+-            component_maximum_bytes
+-            / ESTIMATED_PINNED_H2D_BYTES_PER_SECOND
+-            * 1_000_000_000
+-        )
++        transfer_upper_bound_ns = h2d_bandwidth.transfer_ns(component_maximum_bytes)
+         component_stage_duration_ns = sum(
+             stage_duration_ns.get(stage_name, 0)
+             for stage_name in component_stages.get(candidate.component_name, ())
+@@ -732,11 +945,7 @@ def estimate_candidate_latency_savings_ns(
+             remaining_transfer_bytes = max(
+                 0, component_maximum_bytes - candidate.h2d_bytes_per_request
+             )
+-            remaining_transfer_ns = int(
+-                remaining_transfer_bytes
+-                / ESTIMATED_PINNED_H2D_BYTES_PER_SECOND
+-                * 1_000_000_000
+-            )
++            remaining_transfer_ns = h2d_bandwidth.transfer_ns(remaining_transfer_bytes)
+             estimates[candidate.option_key()] = max(
+                 0,
+                 transfer_upper_bound_ns
+@@ -1203,12 +1412,14 @@ def _layerwise_transfer_work_bytes(
+     pinned_layers: tuple[tuple[int, ...], ...],
+     uses_per_streamed_layer: int,
+     layer_uses: tuple[tuple[int, ...], ...] | None = None,
++    pageable_cost_multiplier: float,
+ ) -> int:
+     """Relative transfer work for one request under a layerwise placement.
+ 
+-    Pageable copies are weighted 2x: the CUDA driver stages them through an
+-    internal pinned buffer and the copy cannot run ahead of compute. This is a
+-    conservative ordering metric rather than a latency prediction.
++    Pageable bytes count ``pageable_cost_multiplier`` times: the CUDA driver
++    stages them through an internal pinned buffer and the copy cannot run
++    ahead of compute. This is a conservative ordering metric rather than a
++    latency prediction.
+     """
+     policies = _resolve_layerwise_policies(managers, residency_policies)
+     resolved_uses = _resolve_layerwise_uses(
+@@ -1216,7 +1427,7 @@ def _layerwise_transfer_work_bytes(
+         layer_uses=layer_uses,
+         fallback_uses=uses_per_streamed_layer,
+     )
+-    total = 0
++    pinned_total = pageable_total = 0
+     for manager, resident_count, policy, pinned_indices, manager_uses in zip(
+         managers, resident_layers, policies, pinned_layers, resolved_uses
+     ):
+@@ -1231,11 +1442,11 @@ def _layerwise_transfer_work_bytes(
+         for layer_idx, weight_bytes in manager.layer_weight_bytes().items():
+             observed_uses = manager_uses[layer_idx]
+             uses = observed_uses if layer_idx in streamed else min(1, observed_uses)
+-            transfer_multiplier = (
+-                1 if layer_idx in pinned else PAGEABLE_H2D_COST_MULTIPLIER
+-            )
+-            total += uses * transfer_multiplier * weight_bytes
+-    return total
++            if layer_idx in pinned:
++                pinned_total += uses * weight_bytes
++            else:
++                pageable_total += uses * weight_bytes
++    return pinned_total + round(pageable_cost_multiplier * pageable_total)
+ 
+ 
+ def _resolve_layerwise_uses(
+@@ -1894,6 +2105,7 @@ def _unconfigured_layerwise_targets(
+     tune_residency_policy: bool,
+     component_used: bool,
+     layer_uses_by_name: Mapping[str, tuple[int, ...]] | None,
++    pageable_cost_multiplier: float,
+ ) -> tuple[list[ResidencyTarget], int]:
+     """Virtual layerwise frontier for a component still using coarse offload.
+ 
+@@ -1932,9 +2144,10 @@ def _unconfigured_layerwise_targets(
+         pinned_layers=empty_pins,
+         uses_per_streamed_layer=uses_per_request,
+         layer_uses=layer_uses,
++        pageable_cost_multiplier=pageable_cost_multiplier,
+     )
+     coarse_transfer_work = (
+-        PAGEABLE_H2D_COST_MULTIPLIER * full_weight_bytes if component_used else 0
++        round(pageable_cost_multiplier * full_weight_bytes) if component_used else 0
+     )
+     coarse_savings = max(0, maximum_transfer_work - coarse_transfer_work)
+     current_resident = current_mode == RESIDENT
+@@ -1949,13 +2162,33 @@ def _unconfigured_layerwise_targets(
+         if current_resident
+         else max(layer_host_store_bytes, default=0)
+     )
++    policy_frontiers = [
++        (
++            resident_layers,
++            _layerwise_policy_targets(
++                managers=managers,
++                resident_layers=resident_layers,
++                tune_policy=tune_residency_policy,
++            ),
++        )
++        for resident_layers in _layerwise_resident_targets(
++            managers, layer_uses=layer_uses
++        )
++    ]
++    # Same budget as the configured frontier. Every distinct layer size is a
++    # separate HostPin group, so a component with uneven layers would
++    # otherwise build a pin frontier too large to search at startup.
++    max_pin_targets = min(
++        MAX_LAYERWISE_PIN_TARGETS,
++        max(
++            1,
++            MAX_LAYERWISE_COMPONENT_TARGETS
++            // max(1, sum(len(policies) for _, policies in policy_frontiers)),
++        ),
++    )
+     targets = []
+-    for resident_layers in _layerwise_resident_targets(managers, layer_uses=layer_uses):
+-        for policies in _layerwise_policy_targets(
+-            managers=managers,
+-            resident_layers=resident_layers,
+-            tune_policy=tune_residency_policy,
+-        ):
++    for resident_layers, policy_frontier in policy_frontiers:
++        for policies in policy_frontier:
+             resident_bytes = sum(
+                 manager.resident_weight_bytes(count, policy)
+                 for manager, count, policy in zip(managers, resident_layers, policies)
+@@ -1974,6 +2207,7 @@ def _unconfigured_layerwise_targets(
+                     current_pinned_layers=empty_pins,
+                     uses_per_streamed_layer=uses_per_request,
+                     layer_uses=layer_uses,
++                    max_targets=max_pin_targets,
+                 )
+                 if allow_host_pin_reallocation
+                 else [empty_pins]
+@@ -1993,6 +2227,7 @@ def _unconfigured_layerwise_targets(
+                     pinned_layers=pinned_layers,
+                     uses_per_streamed_layer=uses_per_request,
+                     layer_uses=layer_uses,
++                    pageable_cost_multiplier=pageable_cost_multiplier,
+                 )
+                 targets.append(
+                     ResidencyTarget(
+@@ -2087,6 +2322,7 @@ def collect_residency_targets(
+     host_pin_headroom_bytes: int | None = None,
+     request_duration_ns: int = 0,
+     latency_upper_bound_ns_by_component: Mapping[str, int] | None = None,
++    h2d_bandwidth: H2DBandwidth = DEFAULT_H2D_BANDWIDTH,
+ ) -> list[ResidencyTarget]:
+     """Build bounded target-state frontiers for auto-managed components.
+ 
+@@ -2101,6 +2337,7 @@ def collect_residency_targets(
+     Other large layerwise frontiers retain bounded samples across device, host,
+     transition-scratch, and transfer-utility tradeoffs.
+     """
++    pageable_cost_multiplier = h2d_bandwidth.pageable_cost_multiplier()
+     custom_names = set(custom_strategy_names)
+     mixed_dtype_names = set(mixed_dtype_components)
+     required_resident_names = set(required_resident_components)
+@@ -2236,6 +2473,7 @@ def collect_residency_targets(
+                         tune_residency_policy=tune_residency_policy,
+                         component_used=component_used,
+                         layer_uses_by_name=component_layer_uses,
++                        pageable_cost_multiplier=pageable_cost_multiplier,
+                     )
+                 )
+             uses_per_request = (
+@@ -2244,7 +2482,7 @@ def collect_residency_targets(
+                 else int(component_used)
+             )
+             component_transfer_work = (
+-                PAGEABLE_H2D_COST_MULTIPLIER * weight_bytes if component_used else 0
++                round(pageable_cost_multiplier * weight_bytes) if component_used else 0
+             )
+             candidates.extend(
+                 [
+@@ -2356,11 +2594,12 @@ def collect_residency_targets(
+             pinned_layers=tuple(() for _ in managers),
+             uses_per_streamed_layer=uses_per_request,
+             layer_uses=layer_uses,
++            pageable_cost_multiplier=pageable_cost_multiplier,
+         )
+         full_weight_bytes = max(_module_weight_bytes(module), managed_weight_bytes)
+         unmanaged_weight_bytes = max(0, full_weight_bytes - managed_weight_bytes)
+         component_transfer_work = (
+-            PAGEABLE_H2D_COST_MULTIPLIER * full_weight_bytes if component_used else 0
++            round(pageable_cost_multiplier * full_weight_bytes) if component_used else 0
+         )
+         maximum_transfer_work = max(
+             layerwise_maximum_transfer_work, component_transfer_work
+@@ -2372,11 +2611,7 @@ def collect_residency_targets(
+             )
+         pin_utility_cannot_saturate = (
+             latency_upper_bound_ns > 0
+-            and int(
+-                maximum_transfer_work
+-                / ESTIMATED_PINNED_H2D_BYTES_PER_SECOND
+-                * 1_000_000_000
+-            )
++            and h2d_bandwidth.transfer_ns(maximum_transfer_work)
+             <= latency_upper_bound_ns
+         )
+ 
+@@ -2489,6 +2724,7 @@ def collect_residency_targets(
+                     pinned_layers=target_pinned_layers,
+                     uses_per_streamed_layer=uses_per_request,
+                     layer_uses=layer_uses,
++                    pageable_cost_multiplier=pageable_cost_multiplier,
+                 )
+                 unpin_scratch, pin_scratch = _layerwise_host_transition_bytes(
+                     managers=managers,
+@@ -2667,7 +2903,7 @@ def _vram_reserve_bytes(budget_bytes: int, *, target_workload_measured: bool) ->
+ def current_placement_reserve_shortfall_bytes(
+     reports: Iterable[RankResidencyReport],
+ ) -> int:
+-    """Return the largest reserve deficit of the measured placement.
++    """Return the largest allocation or reserve deficit of the measured placement.
+ 
+     This checks the placement that just executed without regenerating a
+     candidate frontier or running the optimizer. It is therefore suitable for
+@@ -2699,12 +2935,32 @@ def current_placement_reserve_shortfall_bytes(
+         # must still leave the same reserve for the next request.
+         realized_footprint = max(measured_peak, report.observed_reserved_bytes)
+         shortfalls.append(realized_footprint + reserve - report.budget_bytes)
++        if report.peak_allocation_limit_bytes is not None:
++            shortfalls.append(measured_peak - report.peak_allocation_limit_bytes)
++        for phase_name, phase_peak in report.estimated_peak_bytes_by_phase.items():
++            phase_limit = report.phase_allocation_limit_bytes.get(
++                _phase_base_name(phase_name)
++            )
++            if phase_limit is not None:
++                shortfalls.append(phase_peak - phase_limit)
+     return max(0, max(shortfalls, default=0))
+ 
+ 
++def _phase_base_name(phase_name: str) -> str:
++    return phase_name.split(":layout:", 1)[0]
++
++
++def _phase_allocation_limit(report: RankResidencyReport, phase_name: str) -> int | None:
++    return report.phase_allocation_limit_bytes.get(
++        _phase_base_name(phase_name), report.peak_allocation_limit_bytes
++    )
++
++
+ def _binding_phase_constraints(
+     report: RankResidencyReport,
+     candidate_component_names: set[str],
++    *,
++    reserve_bytes: int,
+ ) -> list[
+     tuple[
+         str,
+@@ -2719,9 +2975,11 @@ def _binding_phase_constraints(
+     """Keep the binding measured and conservative unobserved phases.
+ 
+     Every candidate has the same device delta in phases with the same active
+-    component set. The lower peaks are therefore provably redundant; removing
+-    them reduces the exact optimizer's resource dimension without changing
+-    its feasible placements. A short calibration may not reach a later
++    component set, so only the phase with the least remaining budget binds;
++    removing the others reduces the exact optimizer's resource dimension
++    without changing its feasible placements. The remaining budget includes a
++    frozen allocation limit, so a smaller peak can still bind. A short
++    calibration may not reach a later
+     timestep-routed component (for example the second DiT in a two-stage
+     denoiser), so give each unobserved candidate a synthetic phase at the
+     measured request peak. This prevents permanent residents from being
+@@ -2741,6 +2999,14 @@ def _binding_phase_constraints(
+     )
+     current_device_bytes = dict(report.current_device_weight_bytes_by_component)
+     current_active_bytes = dict(report.current_active_weight_bytes_by_component)
++
++    def tightness(phase_name: str, peak: int) -> tuple[int, str]:
++        limit = report.budget_bytes - reserve_bytes
++        allocation_limit = _phase_allocation_limit(report, phase_name)
++        if allocation_limit is not None:
++            limit = min(limit, allocation_limit)
++        return peak - limit, phase_name
++
+     for candidate in report.candidates:
+         if (
+             candidate.current_placement
+@@ -2828,7 +3094,7 @@ def _binding_phase_constraints(
+         measured = tuple(sorted(measured_components & candidate_component_names))
+         layout = (present, measured, used, prefetched, full_weight_transitions)
+         current = binding.get(layout)
+-        if current is None or (phase_peak, phase_name) > (current[1], current[0]):
++        if current is None or tightness(phase_name, phase_peak) > tightness(*current):
+             binding[layout] = (phase_name, phase_peak)
+     observed_components = {
+         component_name
+@@ -2872,7 +3138,7 @@ def _binding_phase_constraints(
+             ),
+         )
+         current = binding.get(layout)
+-        if current is None or synthetic[1] > current[1]:
++        if current is None or tightness(*synthetic)[0] > tightness(*current)[0]:
+             binding[layout] = synthetic
+     return [
+         (
+@@ -3068,7 +3334,11 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
+ 
+     candidate_component_names = {candidate.component_name for candidate in candidates}
+     phase_constraints = {
+-        report.rank: _binding_phase_constraints(report, candidate_component_names)
++        report.rank: _binding_phase_constraints(
++            report,
++            candidate_component_names,
++            reserve_bytes=reserves_by_rank[report.rank],
++        )
+         for report in reports
+     }
+     current_placement_reserve_shortfall = max(
+@@ -3101,6 +3371,16 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
+                 - reserves_by_rank[report.rank]
+                 - report.planning_headroom_correction_bytes
+             )
++            allocation_limit = _phase_allocation_limit(
++                report, resource_name.removeprefix(f"gpu:rank{report.rank}:")
++            )
++            if allocation_limit is not None:
++                available = min(
++                    available,
++                    allocation_limit
++                    - phase_peak
++                    - report.planning_headroom_correction_bytes,
++                )
+             # A successful measured placement remains a feasible zero-delta
+             # baseline even when it consumed the reserve. An OOM placement is
+             # different: preserving the negative shortfall forces the complete
+@@ -3116,11 +3396,13 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
+     )
+     if has_device_transition_options:
+         for report in reports:
++            transition_limit = report.budget_bytes - reserves_by_rank[report.rank]
++            if report.peak_allocation_limit_bytes is not None:
++                transition_limit = min(
++                    transition_limit, report.peak_allocation_limit_bytes
++                )
+             resource_budgets[f"gpu:rank{report.rank}:placement-transition"] = max(
+-                0,
+-                report.budget_bytes
+-                - report.device_transition_allocated_bytes
+-                - reserves_by_rank[report.rank],
++                0, transition_limit - report.device_transition_allocated_bytes
+             )
+     has_host_resources = any(
+         candidate.pinned_host_delta_bytes != 0
+diff --git a/python/sglang/multimodal_gen/test/unit/test_auto_residency.py b/python/sglang/multimodal_gen/test/unit/test_auto_residency.py
+index a2769e94fe34..aa459581239e 100644
+--- a/python/sglang/multimodal_gen/test/unit/test_auto_residency.py
++++ b/python/sglang/multimodal_gen/test/unit/test_auto_residency.py
+@@ -12,15 +12,20 @@
+ from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
+ from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+ from sglang.multimodal_gen.configs.task_type import ModelTaskType
++from sglang.multimodal_gen.runtime.managers.memory_managers import auto_residency
+ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
+     ACTIVATION_EXTRAPOLATION_MARGIN,
++    DEFAULT_H2D_BANDWIDTH,
+     GIB_BYTES,
++    MAX_LAYERWISE_COMPONENT_TARGETS,
++    MAX_LAYERWISE_PIN_TARGETS,
+     MAX_LAYERWISE_POLICY_TARGETS,
+     MAX_LAYERWISE_RESIDENT_TARGETS,
+     MIN_VRAM_RESERVE_BYTES,
+     PAGEABLE_H2D_COST_MULTIPLIER,
+     AutoResidencyPlan,
+     DefaultWorkload,
++    H2DBandwidth,
+     RankResidencyReport,
+     ResidencyTarget,
+     WarmupMemoryRecord,
+@@ -37,6 +42,7 @@
+     estimate_default_workload_timing,
+     estimate_layerwise_layer_uses,
+     estimate_workload_phase_peaks,
++    measure_h2d_bandwidth,
+     measured_failed_workload_phase_peaks,
+     plan_auto_residency,
+     rank_candidates_by_h2d_savings,
+@@ -113,6 +119,16 @@ def _record(
+     )
+ 
+ 
++def _debug_messages(monkeypatch) -> list[str]:
++    messages: list[str] = []
++    monkeypatch.setattr(
++        auto_residency.logger,
++        "debug",
++        lambda message, *args: messages.append(message % args),
++    )
++    return messages
++
++
+ class TestEstimateDefaultWorkloadTiming:
+     @staticmethod
+     def _timing(record, steps):
+@@ -156,6 +172,54 @@ def test_scales_only_denoising_with_target_steps(self):
+             "transformer": ("DenoisingStage",),
+         }
+ 
++    def test_fits_stage_time_over_two_step_counts(self, monkeypatch):
++        messages = _debug_messages(monkeypatch)
++
++        def record(steps, step_ms=20):
++            stages = {"TextEncodingStage": 100, "CustomStage": 10 + step_ms * steps}
++            return _record(
++                num_inference_steps=steps,
++                total_duration_ms=sum(stages.values()) + 5,
++                stage_duration_ms=stages,
++                phase_active_components={
++                    "0:TextEncodingStage:use:text_encoder": ("text_encoder",),
++                    "1:CustomStage:use:custom_refiner": ("custom_refiner",),
++                },
++            )
++
++        # A cold first request at the same step count gives way to its repeat.
++        records = [record(2, step_ms=200), record(2), record(4)]
++        request_ns, stage_ns, component_stages = estimate_default_workload_timing(
++            records=records,
++            target_units=records[0].workload_units(),
++            target_num_inference_steps=50,
++        )
++
++        # No name or suffix marks CustomStage as repeated; the fit finds it.
++        assert stage_ns == {
++            "TextEncodingStage": 100_000_000,
++            "CustomStage": 1_010_000_000,
++        }
++        assert request_ns == 1_115_000_000
++        assert component_stages == {
++            "text_encoder": ("TextEncodingStage",),
++            "custom_refiner": ("CustomStage",),
++        }
++        assert not messages
++
++    def test_one_step_count_logs_the_ratio_fallback(self, monkeypatch):
++        messages = _debug_messages(monkeypatch)
++        record = _record(
++            num_inference_steps=2,
++            total_duration_ms=1_000,
++            stage_duration_ms={"DenoisingStage": 1_000},
++        )
++
++        _, stage_ns, _ = self._timing(record, 40)
++
++        assert stage_ns == {"DenoisingStage": 20_000_000_000}
++        assert any("two step counts" in message for message in messages)
++
+     def test_uses_steady_step_instead_of_scaling_first_step_setup(self):
+         record = _record(
+             num_inference_steps=2,
+@@ -336,6 +400,98 @@ def test_transfer_savings_uses_component_stage_as_cross_component_cap(self):
+         assert transformer_ns > 400_000_000
+         assert cold_ns < 0
+ 
++    @pytest.mark.parametrize(
++        "pinned_gib_per_second,expected_ns", [(24, 250_000_000), (12, 500_000_000)]
++    )
++    def test_savings_convert_bytes_at_the_measured_pinned_rate(
++        self, pinned_gib_per_second, expected_ns
++    ):
++        (savings_ns,) = self._savings(
++            [_candidate("text_encoder", weight_gib=6)],
++            request_ns=0,
++            stage_ns={},
++            component_stages={},
++            h2d_bandwidth=H2DBandwidth(
++                pinned_bytes_per_second=pinned_gib_per_second * GIB_BYTES
++            ),
++        )
++        assert savings_ns == expected_ns
++
++
++class _FixedClock:
++    """Hands out `perf_counter` readings from a list, so timings are fixed."""
++
++    def __init__(self, readings):
++        self._readings = iter(readings)
++
++    def perf_counter(self):
++        return next(self._readings)
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
++def test_measure_h2d_bandwidth_reports_rates_it_timed():
++    """The probe must report what it timed, not the fallback constants.
++
++    Positive rates alone cannot tell those apart: the fallbacks are 24 and
++    8 GiB/s, so a probe that timed nothing and returned `H2DBandwidth()`
++    would pass. A median of timed copies never lands on either constant.
++    The range spans PCIe 3 to NVLink-C2C, so it catches a unit slip rather
++    than a slow machine; how the two rates compare is not asserted here,
++    since that is the hardware's business.
++    """
++    bandwidth = measure_h2d_bandwidth(num_bytes=16 * 1024**2, repeats=2)
++
++    assert bandwidth != DEFAULT_H2D_BANDWIDTH
++    for rate in (
++        bandwidth.pinned_bytes_per_second,
++        bandwidth.pageable_bytes_per_second,
++    ):
++        assert GIB_BYTES < rate < 2000 * GIB_BYTES
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
++def test_measure_h2d_bandwidth_divides_the_bytes_by_the_time_it_measured(monkeypatch):
++    """Fixed timings, so this pins the arithmetic and not the hardware.
++
++    Pinned copies are the faster kind, but one of them can lose a scheduling
++    race on a shared runner, so the order they come out in is not something
++    to assert against a live machine.
++    """
++    num_bytes = 4 * 1024**2
++    monkeypatch.setattr(
++        auto_residency,
++        "time",
++        _FixedClock([0.0, 0.001, 0.0, 0.001, 0.0, 0.004, 0.0, 0.004]),
++    )
++
++    bandwidth = measure_h2d_bandwidth(num_bytes=num_bytes, repeats=2)
++
++    assert bandwidth.pinned_bytes_per_second == num_bytes / 0.001
++    assert bandwidth.pageable_bytes_per_second == num_bytes / 0.004
++    assert bandwidth.pageable_cost_multiplier() == 4
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
++def test_measure_h2d_bandwidth_copies_from_each_kind_of_host_buffer(monkeypatch):
++    """One warmup and two timed copies per kind, host to device each time.
++
++    The rates alone cannot show which buffer a copy read or which way it
++    went, so a probe that timed one kind twice, or timed a copy that never
++    crossed the bus, would read as an ordinary slow machine.
++    """
++    copies = []
++    copy_ = torch.Tensor.copy_
++
++    def record(self, source, *args, **kwargs):
++        copies.append((source.is_pinned(), self.device.type))
++        return copy_(self, source, *args, **kwargs)
++
++    monkeypatch.setattr(torch.Tensor, "copy_", record)
++
++    measure_h2d_bandwidth(num_bytes=4 * 1024**2, repeats=2)
++
++    assert copies == [(True, "cuda")] * 3 + [(False, "cuda")] * 3
++
+ 
+ class TestEstimateLayerwiseLayerUses:
+     @staticmethod
+@@ -408,6 +564,170 @@ def test_scales_each_stage_calls_with_its_own_iteration_target(self):
+         assert uses["transformer"]["blocks"] == (81, 81)
+         assert uses["transformer"]["one_shot"] == (2, 2)
+ 
++    def test_fits_calls_over_two_step_counts_at_one_shape(self, monkeypatch):
++        messages = _debug_messages(monkeypatch)
++        records = [
++            _record(
++                num_inference_steps=steps,
++                layerwise_layer_uses={
++                    "custom_refiner": {"blocks": (2 * steps + 1,), "head": (1,)}
++                },
++            )
++            for steps in (2, 4)
++        ]
++
++        uses = estimate_layerwise_layer_uses(
++            records=records,
++            target_units=records[0].workload_units(),
++            target_num_inference_steps=50,
++        )
++
++        # No DiT name or stage counts: the two points alone give c(N) = 2N + 1.
++        assert uses["custom_refiner"] == {"blocks": (101,), "head": (1,)}
++        assert not messages
++
++    def test_largest_shape_at_one_step_count_logs_the_ratio_fallback(self, monkeypatch):
++        messages = _debug_messages(monkeypatch)
++        records = [
++            _record(
++                width=1280,
++                num_inference_steps=2,
++                layerwise_layer_uses={"transformer": {"blocks": (6,)}},
++            ),
++            *(
++                _record(
++                    num_inference_steps=steps,
++                    layerwise_layer_uses={"transformer": {"blocks": (2 * steps,)}},
++                )
++                for steps in (2, 4)
++            ),
++        ]
++
++        uses = estimate_layerwise_layer_uses(
++            records=records, target_units=None, target_num_inference_steps=10
++        )
++
++        # The smaller shape's fit (20 calls) does not stand in for the largest.
++        assert uses["transformer"]["blocks"] == (30,)
++        assert any("transformer.blocks" in message for message in messages)
++
++
++def _single_step_count_records():
++    phases = {
++        "0:TextEncodingStage:use:text_encoder": ("text_encoder",),
++        "1:DenoisingStage:use:transformer": ("transformer",),
++    }
++    return [
++        # Warm and cold requests at the largest shape, both at 2 steps.
++        _record(
++            num_inference_steps=2,
++            total_duration_ms=1_200,
++            stage_duration_ms={"TextEncodingStage": 100, "DenoisingStage": 1_000},
++            step_duration_ms=(600, 200),
++            phase_active_components=phases,
++            layerwise_layer_uses={
++                "transformer": {"blocks": (6, 6), "token_refiner": (1, 1)},
++                "custom_refiner": {"blocks": (4,)},
++            },
++        ),
++        _record(
++            num_inference_steps=2,
++            total_duration_ms=3_000,
++            stage_duration_ms={"TextEncodingStage": 400, "DenoisingStage": 2_500},
++            phase_active_components=phases,
++            layerwise_layer_uses={
++                "transformer": {"blocks": (7, 6), "token_refiner": (1, 1)}
++            },
++        ),
++        # A smaller shape at 4 steps with declared per-stage iterations.
++        _record(
++            width=512,
++            height=512,
++            num_frames=1,
++            num_inference_steps=4,
++            total_duration_ms=500,
++            stage_duration_ms={"PaintStage": 300, "DecodingStage": 100},
++            stage_iterations={"PaintStage": (4, 30)},
++            phase_used_components={"0:PaintStage:use:paint_dit": ("paint_dit",)},
++            layerwise_layer_uses={"paint_dit": {"blocks": (9, 9), "head": (2, 2)}},
++            layerwise_layer_uses_by_stage={
++                "PaintStage": {"paint_dit": {"blocks": (4, 4), "head": (1, 1)}}
++            },
++        ),
++    ]
++
++
++_MAIN_TIMING_AT = {
++    50: (
++        63_000_000_000,
++        {"TextEncodingStage": 400_000_000, "DenoisingStage": 62_500_000_000},
++    ),
++    8: (
++        10_500_000_000,
++        {"TextEncodingStage": 400_000_000, "DenoisingStage": 10_000_000_000},
++    ),
++}
++
++
++@pytest.mark.parametrize(
++    "target_units,steps,expected_uses",
++    [
++        (
++            None,
++            50,
++            {
++                "transformer": {"blocks": (175, 150), "token_refiner": (1, 1)},
++                "custom_refiner": {"blocks": (4,)},
++                "paint_dit": {"blocks": (35, 35), "head": (2, 2)},
++            },
++        ),
++        (
++            832 * 480 * 17,
++            8,
++            {
++                "transformer": {"blocks": (28, 24), "token_refiner": (1, 1)},
++                "custom_refiner": {"blocks": (4,)},
++            },
++        ),
++    ],
++)
++def test_one_step_count_per_shape_matches_the_ratio_scaling_on_main(
++    target_units, steps, expected_uses
++):
++    """Expected values are origin/main's output before the step-count fit.
++
++    Runtime re-planning only has ordinary warmups, one step count per shape,
++    so this path must stay bit-identical. These estimates therefore still
++    pass against main; the debug log that marks the fallback is a separate
++    test, so that this one keeps saying only "nothing moved".
++    """
++    records = _single_step_count_records()
++    kwargs = dict(
++        records=records, target_units=target_units, target_num_inference_steps=steps
++    )
++
++    uses = estimate_layerwise_layer_uses(**kwargs)
++    request_ns, stage_ns, component_stages = estimate_default_workload_timing(**kwargs)
++
++    assert uses == expected_uses
++    assert (request_ns, stage_ns) == _MAIN_TIMING_AT[steps]
++    assert component_stages == {
++        "text_encoder": ("TextEncodingStage",),
++        "transformer": ("DenoisingStage",),
++    }
++
++
++def test_one_step_count_per_shape_logs_the_fallback_once_per_estimator(monkeypatch):
++    """Both estimators say they fell back, which main does not do."""
++    messages = _debug_messages(monkeypatch)
++    records = _single_step_count_records()
++    kwargs = dict(records=records, target_units=None, target_num_inference_steps=50)
++
++    estimate_layerwise_layer_uses(**kwargs)
++    estimate_default_workload_timing(**kwargs)
++
++    assert sum("two step counts" in message for message in messages) == 2
++
+ 
+ class TestEstimateDefaultWorkloadPeak:
+     def test_same_shape_uses_measured_peak(self):
+@@ -814,6 +1134,8 @@ def _report(
+     budget_gib: float = 100,
+     estimated_gib: float | None = 50,
+     planning_headroom_correction_gib: int = 0,
++    peak_allocation_limit_gib: float | None = None,
++    phase_allocation_limits_gib: dict[str, float] | None = None,
+     observed_reserved_gib: float = 0,
+     candidates: list[ResidencyTarget] | None = None,
+     skip_reason: str | None = None,
+@@ -845,6 +1167,15 @@ def _report(
+         planning_headroom_correction_bytes=(
+             planning_headroom_correction_gib * GIB_BYTES
+         ),
++        peak_allocation_limit_bytes=(
++            None
++            if peak_allocation_limit_gib is None
++            else int(peak_allocation_limit_gib * GIB_BYTES)
++        ),
++        phase_allocation_limit_bytes={
++            name: int(value * GIB_BYTES)
++            for name, value in (phase_allocation_limits_gib or {}).items()
++        },
+         target_workload_measured=target_workload_measured,
+         observed_reserved_bytes=observed_reserved_gib * GIB_BYTES,
+         estimated_peak_bytes_by_phase={
+@@ -982,6 +1313,144 @@ def test_does_not_replace_explicit_default_shape(self):
+ 
+ 
+ class TestPlanAutoResidency:
++    def test_smaller_phase_with_tighter_frozen_limit_remains_binding(self):
++        plan = plan_auto_residency(
++            reports=[
++                _report(
++                    budget_gib=180,
++                    estimated_gib=50,
++                    peak_allocation_limit_gib=50,
++                    phase_allocation_limits_gib={"encode": 50, "wide": 30, "tight": 20},
++                    phase_peaks_gib={"encode": 50, "wide": 29, "tight": 20},
++                    phase_components={
++                        "encode": ("encoder",),
++                        "wide": ("transformer",),
++                        "tight": ("transformer",),
++                    },
++                    candidates=[_candidate("encoder", weight_gib=1)],
++                )
++            ]
++        )
++        assert not plan.changes
++        assert plan.resource_budget_bytes["gpu:rank0:tight"] == 0
++
++    @pytest.mark.parametrize("suffix", ["", ":layout:0"])
++    def test_encoding_headroom_cannot_increase_a_cached_denoising_request(self, suffix):
++        plan = plan_auto_residency(
++            reports=[
++                _report(
++                    budget_gib=180,
++                    estimated_gib=30,
++                    peak_allocation_limit_gib=30,
++                    phase_allocation_limits_gib={"denoise": 20, "encode": 30},
++                    phase_peaks_gib={f"denoise{suffix}": 20, "encode": 30},
++                    phase_components={
++                        f"denoise{suffix}": ("transformer",),
++                        "encode": ("encoder",),
++                    },
++                    candidates=[_candidate("encoder", weight_gib=5)],
++                )
++            ]
++        )
++        assert not plan.changes
++
++    @pytest.mark.parametrize(
++        "report,expected_gib",
++        [
++            # A phase limit binds below the global allocation limit.
++            *(
++                (
++                    dict(
++                        estimated_gib=30,
++                        peak_allocation_limit_gib=30,
++                        phase_allocation_limits_gib={"denoise": 20},
++                        phase_peaks_gib={f"denoise{suffix}": 25},
++                    ),
++                    5,
++                )
++                for suffix in ("", ":layout:0")
++            ),
++            # The allocated limit is checked apart from the reserved pool.
++            *(
++                (
++                    dict(
++                        estimated_gib=allocated_gib,
++                        peak_allocation_limit_gib=20,
++                        observed_reserved_gib=30,
++                        target_workload_measured=True,
++                    ),
++                    expected_gib,
++                )
++                for allocated_gib, expected_gib in ((20, 0), (21, 1))
++            ),
++        ],
++    )
++    def test_validation_enforces_allocation_limits(self, report, expected_gib):
++        shortfall = current_placement_reserve_shortfall_bytes(
++            [_report(budget_gib=180, **report)]
++        )
++        assert shortfall == expected_gib * GIB_BYTES
++
++    @pytest.mark.parametrize(
++        "peak_gib,limit_gib,expected", [(30, 30, False), (20, 30, True)]
++    )
++    def test_allocated_peak_budget_limits_resident_promotions(
++        self, peak_gib, limit_gib, expected
++    ):
++        plan = plan_auto_residency(
++            reports=[
++                _report(
++                    budget_gib=180,
++                    estimated_gib=limit_gib,
++                    peak_allocation_limit_gib=limit_gib,
++                    phase_peaks_gib={"denoise": peak_gib, "encode": limit_gib},
++                    phase_components={
++                        "denoise": ("transformer",),
++                        "encode": ("encoder",),
++                    },
++                    candidates=[_candidate("encoder", weight_gib=5)],
++                )
++            ]
++        )
++        assert bool(plan.changes) is expected
++
++    def test_allocated_peak_budget_must_fit_every_rank(self):
++        plan = plan_auto_residency(
++            reports=[
++                _report(
++                    rank=rank,
++                    budget_gib=180,
++                    estimated_gib=peak,
++                    peak_allocation_limit_gib=30,
++                    candidates=[_candidate("encoder", weight_gib=5)],
++                )
++                for rank, peak in [(0, 10), (1, 30)]
++            ]
++        )
++        assert not plan.changes
++
++    def test_allocated_peak_budget_also_limits_materialization(self):
++        candidate = ResidencyTarget(
++            component_name="encoder",
++            residency_mode=COMPONENT_OFFLOAD,
++            target_residency_mode=RESIDENT,
++            target_resident_weight_bytes=5 * GIB_BYTES,
++            h2d_bytes_per_request=5 * GIB_BYTES,
++            device_transition_delta_bytes=5 * GIB_BYTES,
++        )
++        plan = plan_auto_residency(
++            reports=[
++                _report(
++                    budget_gib=180,
++                    estimated_gib=10,
++                    peak_allocation_limit_gib=20,
++                    device_transition_allocated_gib=19,
++                    candidates=[candidate],
++                )
++            ]
++        )
++        assert not plan.changes
++
+     def test_rank_skip_reason_propagates(self):
+         plan = plan_auto_residency(
+             reports=[_report(), _report(rank=1, skip_reason="no measurements")]
+@@ -2424,6 +2893,17 @@ def configure_layerwise_offload(
+         self.layerwise_offload_managers = [_FakeLayerwiseManager(tensors)]
+ 
+ 
++class _UnevenLazyLayerwiseDit(_FakeLazyLayerwiseDit):
++    """Lazy layerwise component whose layers differ in size."""
++
++    def __init__(self, num_layers: int):
++        nn.Module.__init__(self)
++        self.layers = nn.ModuleList(
++            nn.Linear(4, 4 + index) for index in range(num_layers)
++        )
++        self.layerwise_offload_managers = []
++
++
+ def _manager(num_layers: int, prefix: str = "layers", **kwargs):
+     return _FakeLayerwiseManager(
+         {f"{prefix}.{index}.w": torch.zeros(16) for index in range(num_layers)},
+@@ -2753,6 +3233,56 @@ def test_filters_and_sizes(self):
+             for candidate in candidates
+         )
+ 
++    @pytest.mark.parametrize("pageable_gib_per_second,multiplier", [(8, 3), (4, 6)])
++    def test_pageable_transfer_cost_follows_measured_bandwidth(
++        self, pageable_gib_per_second, multiplier
++    ):
++        dit = _FakeLayerwiseDit(
++            [_FakeLayerwiseManager({"layers.0.w": torch.zeros(1024)})]
++        )
++        candidates = self._collect(
++            "transformer",
++            dit,
++            LAYERWISE_OFFLOAD,
++            h2d_bandwidth=H2DBandwidth(
++                pinned_bytes_per_second=24 * GIB_BYTES,
++                pageable_bytes_per_second=pageable_gib_per_second * GIB_BYTES,
++            ),
++        )
++        resident = next(c for c in candidates if c.permanent_residency)
++        # All-pageable layers re-stream every step at the measured cost ratio.
++        assert resident.h2d_bytes_per_request == (
++            resident.target_resident_weight_bytes * 10 * multiplier
++        )
++
++    def test_lazy_layerwise_frontier_stays_bounded_for_uneven_layers(self):
++        """Layers of unequal size each form their own HostPin group.
++
++        The pin frontier grows by a factor per group. Without the configured
++        frontier's per-layout budget one layout here keeps 340 pin states, and
++        LTX-2's search outlasted the startup deadline.
++        """
++        candidates = self._collect(
++            "transformer",
++            _UnevenLazyLayerwiseDit(num_layers=14),
++            COMPONENT_OFFLOAD,
++            layerwise_tuning_of=_tuning(0.0),
++        )
++
++        layerwise = _targets_of(candidates, LAYERWISE_OFFLOAD)
++        assert layerwise
++        assert len(candidates) <= MAX_LAYERWISE_COMPONENT_TARGETS
++        pin_states: dict[tuple, set] = {}
++        for candidate in layerwise:
++            layout = (
++                candidate.target_layerwise_resident_layers,
++                candidate.target_layerwise_residency_policies,
++            )
++            pin_states.setdefault(layout, set()).add(
++                candidate.target_layerwise_pinned_layers
++            )
++        assert max(map(len, pin_states.values())) <= MAX_LAYERWISE_PIN_TARGETS
++
+     def test_mechanism_mismatch_is_not_a_candidate(self):
+         # A module the compile window manages layerwise while its configured
+         # mode says component-offload: adjustment would be a silent no-op.

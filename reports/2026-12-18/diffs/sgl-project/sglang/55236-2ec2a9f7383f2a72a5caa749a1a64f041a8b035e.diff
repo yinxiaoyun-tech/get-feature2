@@ -1,0 +1,1667 @@
+diff --git a/python/sglang/kernels/ops/attention/__init__.py b/python/sglang/kernels/ops/attention/__init__.py
+index ab23ccdfbe76..2bebe26656cd 100644
+--- a/python/sglang/kernels/ops/attention/__init__.py
++++ b/python/sglang/kernels/ops/attention/__init__.py
+@@ -383,6 +383,15 @@ def qwen38_qsa_sm121_varlen(
+         module="minimax_sparse.decode.indexer_cp",
+     )
+ del _fn
++# Only the MiniMax-M3.1 TP8 contract on SM90 with float8_e4m3fn KV / index-K caches;
++# the generic Triton kernels above serve every other configuration
++# (gate: srt minimax_sparse_ops/sm90_sparse_attn).
++register_op(
++    "attention.flash_prefill_union_tile_fp8_sm90",
++    KernelBackend.TRITON,
++    spec.CUDA_SM90_ONLY,
++    module="minimax_sparse.prefill.union_tile_fp8_sm90",
++)
+ register_op(
+     "attention.gluon_sparse_prefill",
+     KernelBackend.AITER,
+diff --git a/python/sglang/kernels/ops/attention/minimax_sparse/prefill/_union_tile_fp8_sm90_kernels.py b/python/sglang/kernels/ops/attention/minimax_sparse/prefill/_union_tile_fp8_sm90_kernels.py
+index ce8b90a807d1..fd1237ca1d26 100644
+--- a/python/sglang/kernels/ops/attention/minimax_sparse/prefill/_union_tile_fp8_sm90_kernels.py
++++ b/python/sglang/kernels/ops/attention/minimax_sparse/prefill/_union_tile_fp8_sm90_kernels.py
+@@ -2,14 +2,18 @@
+ 
+ The contract, dispatch and launch chain are documented in ``union_tile_fp8_sm90``;
+ these are launched only from there. Scalars that vary per batch (request count,
+-query-group counts, cache size) are not specialized, nor is the
++query-group counts, widening rows, cache size) are not specialized, nor is the
+ alignment of the per-request metadata, so a kernel's compiled variants follow from
+ its constexprs and per-server constants alone (``union_tile_fp8_precompile``).
+ 
+ Attention tiles are ragged: request b owns tile ids [off_b, off_b + cdiv(extend_b, G)),
+ off_b = sum of cdiv(extend_i, G) over i < b, so tile buffers and tile grids scale with
+ the batch's total extend tokens (one tile id per program, ``_locate`` finds its
+-request) instead of requests x tiles of the longest extend.
++request) instead of requests x tiles of the longest extend. The TMA attention reads
++its tile's (request, tile in request) from a map its predecessor wrote instead:
++values reduced across threads put the TMA pipeline's control and shared-memory
++addressing off ptxas' uniform datapath (R2UR before every wgmma: dense calls measured
++30-40% slower on H200), loaded scalars keep it there.
+ """
+ 
+ from __future__ import annotations
+@@ -51,6 +55,21 @@ def _locate(cu_seqlens, n_req, x, G_: tl.constexpr, BY_TILE: tl.constexpr):
+     return b, off
+ 
+ 
++@triton.jit
++def _write_tile_map(
++    tile_map, tile, b, t, q_start, q_len, cu_seqlens, n_req, n_tiles, G_: tl.constexpr
++):
++    # tile_map[tile] = (b, t) for tile t of request b; the batch's last tile also writes (n_req, 0) to the ids after
++    # it up to n_tiles (a grid's tile ids past the batch: the map persists across calls)
++    tl.store(tile_map + 2 * tile, b)
++    tl.store(tile_map + 2 * tile + 1, t)
++    if ((t + 1) * G_ >= q_len) & (tile + 1 < n_tiles):
++        if q_start + q_len == tl.load(cu_seqlens + n_req):
++            offs = tl.arange(0, 32)
++            for t0 in range(tile + 1, n_tiles, 32):
++                tl.store(tile_map + 2 * (t0 + offs), n_req, mask=t0 + offs < n_tiles)
++
++
+ @triton.jit(
+     do_not_specialize=["NQG", "max_slots"],
+     do_not_specialize_on_alignment=[
+@@ -89,7 +108,7 @@ def _score_kernel(
+     # those scores (every NQG-th tile from the first one that needs them). The query-group index is the fastest grid
+     # dimension, so programs are issued in decreasing-work order (low key blocks are read by the most rows):
+     # longest-first scheduling shortens the tail.
+-    gdc_launch_dependents()  # PDL: the select grid may start (it waits before reading scores)
++    gdc_launch_dependents()  # PDL: the select grid may start (its K / V widening needs no score)
+     j = tl.program_id(1) * KS
+     pid_g = tl.program_id(0)
+     pid_b = tl.program_id(2)
+@@ -174,8 +193,13 @@ def _row_keys(srow, offs, n_ok):
+ 
+ 
+ @triton.jit(
+-    do_not_specialize=["n_req"],
+-    do_not_specialize_on_alignment=["cu_seqlens", "prefix_lens"],
++    do_not_specialize=["n_req", "w_rows", "max_slots", "n_tiles"],
++    do_not_specialize_on_alignment=[
++        "cu_seqlens",
++        "seq_lens",
++        "prefix_lens",
++        "slot_ids",
++    ],
+ )
+ def _select_row_kernel(
+     score_ptr,
+@@ -189,6 +213,21 @@ def _select_row_kernel(
+     prefix_lens,
+     stride_sn,
+     n_req,
++    k_ptr,
++    v_ptr,
++    kw_ptr,
++    vw_ptr,
++    r2t_ptr,
++    seq_lens,
++    slot_ids,
++    stride_ks,
++    stride_vs,
++    stride_r2t,
++    kstride,
++    w_rows,
++    max_slots,
++    tile_map,
++    n_tiles,
+     NA: tl.constexpr,
+     NT: tl.constexpr,
+     NBM: tl.constexpr,
+@@ -198,6 +237,9 @@ def _select_row_kernel(
+     G_TILE: tl.constexpr,
+     UCAP_: tl.constexpr,
+     FUSE_UNION: tl.constexpr,
++    WIDEN: tl.constexpr,
++    WB: tl.constexpr,
++    WRITE_TOPK: tl.constexpr,
+     PREFIX: tl.constexpr = 0,
+ ):
+     # one program per extend token (row); the row's blocks are held as a power-of-two head [0, NA) plus a short
+@@ -208,10 +250,46 @@ def _select_row_kernel(
+     # to zero (the workspace is kept all-zero between calls: no memset and no union launch). Without FUSE_UNION (very
+     # long rows, where that compaction would serialise at the end of each tile) _union_kernel does it as a separate
+     # pass.
++    # WIDEN (dense attention path): program g also widens the request-major dense rows [g * w_rows, (g + 1) * w_rows)
++    # ([n_req, kstride] fp16 K / V; w_rows is a multiple of WB and kstride of BLK, so a WB chunk lies in one request):
++    # memory traffic riding in this latency-bound kernel instead of a separate pass; and with several requests the
++    # first row of each tile writes the tile's (request, tile in request) for _attn_tma_kernel, the batch's last tile
++    # marks the ids after it up to n_tiles as past the batch (request n_req).
+     # PDL: launched as a dependent of the score kernel; everything before gdc_wait() reads only inputs and writes
+     # only buffers the score kernel does not touch.
+     gdc_launch_dependents()
+     g = tl.program_id(0)
++    if WIDEN:
++        offs_w = tl.arange(0, WB)
++        offs_dw = tl.arange(0, 128)
++        for w0 in range(g * w_rows, (g + 1) * w_rows, WB):
++            bw = w0 // kstride
++            p0 = w0 - bw * kstride
++            if bw < n_req:
++                seq_len = tl.load(seq_lens + bw)
++                if p0 < tl.cdiv(seq_len, BLK) * BLK:
++                    sid = tl.load(slot_ids + bw).to(tl.int64)
++                    pw = p0 + offs_w
++                    pm = pw < seq_len
++                    sl = _wrap_slot(
++                        tl.load(r2t_ptr + sid * stride_r2t + pw, mask=pm, other=0).to(
++                            tl.int64
++                        ),
++                        max_slots,
++                    )
++                    row = (w0.to(tl.int64) + offs_w)[:, None] * 128 + offs_dw[None, :]
++                    kx = tl.load(
++                        k_ptr + sl[:, None] * stride_ks + offs_dw[None, :],
++                        mask=pm[:, None],
++                        other=0.0,
++                    )
++                    tl.store(kw_ptr + row, kx.to(tl.float16))
++                    vx = tl.load(
++                        v_ptr + sl[:, None] * stride_vs + offs_dw[None, :],
++                        mask=pm[:, None],
++                        other=0.0,
++                    )
++                    tl.store(vw_ptr + row, vx.to(tl.float16))
+     pid_b, tile0 = _locate(cu_seqlens, n_req, g, G_TILE, False)
+     if pid_b >= n_req:
+         return
+@@ -220,6 +298,20 @@ def _select_row_kernel(
+     r = g - q_start
+     if r >= q_len:
+         return
++    if WIDEN:
++        if (n_req > 1) & (r % G_TILE == 0):
++            _write_tile_map(
++                tile_map,
++                tile0 + r // G_TILE,
++                pid_b,
++                r // G_TILE,
++                q_start,
++                q_len,
++                cu_seqlens,
++                n_req,
++                n_tiles,
++                G_TILE,
++            )
+     gdc_wait()  # scores complete and visible
+     prefix = tl.load(prefix_lens + pid_b)
+     nb = (prefix + r) // BLK + 1
+@@ -229,7 +321,8 @@ def _select_row_kernel(
+     bitv = 1 << (r % G_TILE)
+     if nb <= TOPK_:
+         offs_t = tl.arange(0, TOPK_)
+-        tl.store(t_row + offs_t, tl.where(offs_t < nb, offs_t, -1))
++        if WRITE_TOPK:
++            tl.store(t_row + offs_t, tl.where(offs_t < nb, offs_t, -1))
+         tl.atomic_or(
+             bm + offs_t,
+             tl.zeros((TOPK_,), dtype=tl.int32) + bitv,
+@@ -249,6 +342,7 @@ def _select_row_kernel(
+             NT,
+             K_NONLOCAL,
+             PREFIX,
++            WRITE_TOPK,
+         )
+     if not FUSE_UNION:
+         return
+@@ -305,6 +399,7 @@ def _select_row_hard(
+     NT: tl.constexpr,
+     K_NONLOCAL: tl.constexpr,
+     PREFIX: tl.constexpr,
++    WRITE_TOPK: tl.constexpr,
+ ):
+     srow = score_ptr + row.to(tl.int64) * stride_sn
+     offs_a = tl.arange(0, NA)
+@@ -362,11 +457,12 @@ def _select_row_hard(
+         sel_b = (kb > ans) | keep_b
+     sel_a = sel_a | (offs_a == nb - 1)  # forced local block
+     sel_b = sel_b | (offs_b == nb - 1)
+-    n_a = tl.sum(sel_a.to(tl.int32), axis=0)
+-    tl.store(t_row + tl.cumsum(sel_a.to(tl.int32), axis=0) - 1, offs_a, mask=sel_a)
+-    tl.store(
+-        t_row + n_a + tl.cumsum(sel_b.to(tl.int32), axis=0) - 1, offs_b, mask=sel_b
+-    )
++    if WRITE_TOPK:
++        n_a = tl.sum(sel_a.to(tl.int32), axis=0)
++        tl.store(t_row + tl.cumsum(sel_a.to(tl.int32), axis=0) - 1, offs_a, mask=sel_a)
++        tl.store(
++            t_row + n_a + tl.cumsum(sel_b.to(tl.int32), axis=0) - 1, offs_b, mask=sel_b
++        )
+     tl.atomic_or(
+         bm + offs_a, tl.zeros((NA,), dtype=tl.int32) + bitv, mask=sel_a, sem="relaxed"
+     )
+@@ -423,3 +519,229 @@ def _union_kernel(
+     tl.store(umem_ptr + base + pos_b, mem_b, mask=u_b)
+     tl.store(bm + offs_b, tl.zeros((NT,), dtype=tl.int32), mask=u_b)
+     tl.store(ucnt_ptr + tile, n_ua + tl.sum(u_b.to(tl.int32), axis=0))
++
++
++@triton.jit(
++    do_not_specialize=["max_slots", "n_req", "n_tiles"],
++    do_not_specialize_on_alignment=[
++        "cu_seqlens",
++        "seq_lens",
++        "prefix_lens",
++        "slot_ids",
++    ],
++)
++def _widen_kernel(
++    k_ptr,
++    v_ptr,
++    kw_ptr,
++    vw_ptr,
++    r2t_ptr,
++    seq_lens,
++    slot_ids,
++    stride_ks,
++    stride_vs,
++    stride_r2t,
++    max_k,
++    max_slots,
++    topk_ptr,
++    uid_ptr,
++    umem_ptr,
++    ucnt_ptr,
++    cu_seqlens,
++    prefix_lens,
++    n_req,
++    tile_map,
++    n_tiles,
++    BT: tl.constexpr,
++    D: tl.constexpr,
++    BLK: tl.constexpr,
++    TRIVIAL: tl.constexpr,
++    G_: tl.constexpr,
++    TOPK_: tl.constexpr,
++    UCAP_: tl.constexpr,
++    WRITE_TOPK: tl.constexpr,
++):
++    # e4m3 K / V of every position of a request -> dense position-indexed fp16 [B, max_k, D] (exact)
++    # positions seq_len .. round_up(seq_len, BLK) - 1 are written as zeros (the TMA tiles read whole sub-blocks)
++    pid = tl.program_id(0)
++    pid_b = tl.program_id(1)
++    if TRIVIAL:
++        # every row has <= TOPK_ visible blocks, so no score / select pass ran: write topk_idx if asked,
++        # each attention tile's union (blocks 0 .. the tile's last, every token a member; causality masks the
++        # blocks after a token's own) and, with several requests, its tile_map entry here, program pid taking tiles
++        # pid, pid + grid, ...
++        q_start = tl.load(cu_seqlens + pid_b)
++        q_len = tl.load(cu_seqlens + pid_b + 1) - q_start
++        if pid * G_ < q_len:
++            prefix = tl.load(prefix_lens + pid_b)
++            _, tile0 = _locate(cu_seqlens, n_req, q_start, G_, False)
++            offs_tk = tl.arange(0, TOPK_)
++            offs_g = tl.arange(0, G_)
++            for t in range(pid, tl.cdiv(q_len, G_), tl.num_programs(0)):
++                if WRITE_TOPK:
++                    rows = t * G_ + offs_g
++                    nb_g = (prefix + rows) // BLK + 1
++                    ids = tl.where(
++                        offs_tk[None, :] < nb_g[:, None], offs_tk[None, :], -1
++                    )
++                    tl.store(
++                        topk_ptr
++                        + (q_start + rows).to(tl.int64)[:, None] * TOPK_
++                        + offs_tk[None, :],
++                        ids,
++                        mask=(rows < q_len)[:, None],
++                    )
++                uc = (prefix + tl.minimum(q_len, (t + 1) * G_) - 1) // BLK + 1
++                tile = tile0 + t
++                ub = tile.to(tl.int64) * UCAP_
++                tl.store(uid_ptr + ub + offs_tk, offs_tk, mask=offs_tk < uc)
++                tl.store(
++                    umem_ptr + ub + offs_tk,
++                    tl.full((TOPK_,), 255, tl.int32),
++                    mask=offs_tk < uc,
++                )
++                tl.store(ucnt_ptr + tile, uc)
++                if n_req > 1:
++                    _write_tile_map(
++                        tile_map,
++                        tile,
++                        pid_b,
++                        t,
++                        q_start,
++                        q_len,
++                        cu_seqlens,
++                        n_req,
++                        n_tiles,
++                        G_,
++                    )
++    seq_len = tl.load(seq_lens + pid_b)
++    seq_pad = tl.cdiv(seq_len, BLK) * BLK
++    if pid * BT >= seq_pad:
++        return
++    sid = tl.load(slot_ids + pid_b).to(tl.int64)
++    pos = pid * BT + tl.arange(0, BT)
++    pm = pos < seq_len
++    wm = pos < seq_pad
++    offs_d = tl.arange(0, D)
++    slots = _wrap_slot(
++        tl.load(r2t_ptr + sid * stride_r2t + pos, mask=pm, other=0).to(tl.int64),
++        max_slots,
++    )
++    row = (pid_b.to(tl.int64) * max_k + pos)[:, None] * D + offs_d[None, :]
++    k = tl.load(
++        k_ptr + slots[:, None] * stride_ks + offs_d[None, :],
++        mask=pm[:, None],
++        other=0.0,
++    )
++    tl.store(kw_ptr + row, k.to(tl.float16), mask=wm[:, None])
++    v = tl.load(
++        v_ptr + slots[:, None] * stride_vs + offs_d[None, :],
++        mask=pm[:, None],
++        other=0.0,
++    )
++    tl.store(vw_ptr + row, v.to(tl.float16), mask=wm[:, None])
++
++
++@triton.jit(
++    do_not_specialize=["n_req"],
++    do_not_specialize_on_alignment=["cu_seqlens", "seq_lens", "prefix_lens"],
++)
++def _attn_tma_kernel(
++    q_ptr,
++    kw_desc,
++    vw_desc,
++    o_ptr,
++    uid_ptr,
++    umem_ptr,
++    ucnt_ptr,
++    cu_seqlens,
++    seq_lens,
++    prefix_lens,
++    stride_qn,
++    stride_qh,
++    stride_on,
++    stride_oh,
++    max_k,
++    n_req,
++    qk_scale,
++    tile_map,
++    G_: tl.constexpr,
++    H: tl.constexpr,
++    D: tl.constexpr,
++    BLK: tl.constexpr,
++    UCAP_: tl.constexpr,
++    SUBK: tl.constexpr,
++    NUM_STAGES: tl.constexpr,
++):
++    # As _attn_kernel, over the dense position-indexed fp16 K / V written by the widening pass: each 64-key step
++    # is one TMA tile load per K and V straight into the wgmma shared-memory operands (3-stage pipeline). Rows
++    # past seq_len inside the last block are zeros written by the widening and masked here. The tile's request comes
++    # from tile_map (written by the select / widening launch before this one; see the module docstring).
++    # order as _attn_kernel: requests in batch order, each request's latest tiles first
++    t_asc = tl.program_id(0)
++    pid_b = n_req * 0
++    if n_req > 1:
++        pid_b = tl.load(tile_map + 2 * t_asc)
++        t_asc = tl.load(tile_map + 2 * t_asc + 1)
++    if pid_b >= n_req:
++        return
++    q_start = tl.load(cu_seqlens + pid_b)
++    q_len = tl.load(cu_seqlens + pid_b + 1) - q_start
++    pid_t = tl.cdiv(q_len, G_) - 1 - t_asc
++    if pid_t < 0:
++        return
++    tile = tl.program_id(0) - t_asc + pid_t
++    prefix = tl.load(prefix_lens + pid_b)
++    ucnt = tl.load(ucnt_ptr + tile)
++    ubase = tile.to(tl.int64) * UCAP_
++    rbase = pid_b * max_k
++    M: tl.constexpr = G_ * H
++    offs_m = tl.arange(0, M)
++    tok = pid_t * G_ + offs_m // H
++    head = offs_m % H
++    tok_ok = tok < q_len
++    offs_d = tl.arange(0, D)
++    row_q = (q_start + tok).to(tl.int64) * stride_qn + head * stride_qh
++    q = tl.load(
++        q_ptr + row_q[:, None] + offs_d[None, :], mask=tok_ok[:, None], other=0.0
++    ).to(tl.float16)
++    pos_r = prefix + tok
++    tbit = offs_m // H
++    offs_k = tl.arange(0, SUBK)
++    NSUB: tl.constexpr = BLK // SUBK
++    m_i = tl.full((M,), -1.0e30, dtype=tl.float32)
++    l_i = tl.zeros((M,), dtype=tl.float32)
++    acc = tl.zeros((M, D), dtype=tl.float32)
++    p_last = prefix + tl.minimum(q_len, (pid_t + 1) * G_) - 1
++    blk_last = tl.load(uid_ptr + ubase + ucnt - 1)
++    n_skip = tl.maximum(NSUB - 1 - (p_last - blk_last * BLK) // SUBK, 0)
++    n_it = ucnt * NSUB - n_skip
++    for it in tl.range(0, n_it, num_stages=NUM_STAGES):
++        i_c = it // NSUB
++        blk = tl.load(uid_ptr + ubase + i_c)
++        mem = tl.load(umem_ptr + ubase + i_c)
++        p0 = blk * BLK + (it % NSUB) * SUBK
++        k = kw_desc.load([rbase + p0, 0])  # [SUBK, D]
++        qk = tl.dot(
++            q, tl.trans(k)
++        )  # raw scores; the softmax scale is applied inside the exponent (one FFMA)
++        # row r keeps key column c iff its token selects the block and p0 + c <= pos_r (one compare per element)
++        lim = tl.where(((mem >> tbit) & 1) != 0, pos_r - p0, -1)
++        qk = tl.where(offs_k[None, :] <= lim[:, None], qk, float("-inf"))
++        m_new = tl.maximum(m_i, tl.max(qk, axis=1))
++        m_s = m_new * qk_scale
++        p = tl.exp2(qk * qk_scale - m_s[:, None])
++        alpha = tl.exp2(m_i * qk_scale - m_s)
++        l_i = l_i * alpha + tl.sum(p, axis=1)
++        acc = acc * alpha[:, None]
++        v = vw_desc.load([rbase + p0, 0])  # [SUBK, D]
++        acc = tl.dot(p.to(tl.float16), v, acc)
++        m_i = m_new
++    l_safe = tl.where(l_i > 0, l_i, 1.0)
++    out = acc / l_safe[:, None]
++    row_o = (q_start + tok).to(tl.int64) * stride_on + head * stride_oh
++    tl.store(
++        o_ptr + row_o[:, None] + offs_d[None, :],
++        out.to(o_ptr.dtype.element_ty),
++        mask=tok_ok[:, None],
++    )
+diff --git a/python/sglang/kernels/ops/attention/minimax_sparse/prefill/union_tile_fp8_sm90.py b/python/sglang/kernels/ops/attention/minimax_sparse/prefill/union_tile_fp8_sm90.py
+index b824f982b06f..ec4c3cdef553 100644
+--- a/python/sglang/kernels/ops/attention/minimax_sparse/prefill/union_tile_fp8_sm90.py
++++ b/python/sglang/kernels/ops/attention/minimax_sparse/prefill/union_tile_fp8_sm90.py
+@@ -1,15 +1,18 @@
+-"""MiniMax-M3.1 sparse prefill block selection over an FP8 (e4m3) index-K cache for SM90.
+-
+-Indexer + top-k of one prefill call for bf16 index Q and a float8_e4m3fn index K at
+-unit scale (the stored value is the value), 1 index head, head dim 128, page = sparse
+-block = 128 tokens, top-16 blocks with the query's own block forced (init 0, local
+-1), max block score, block_size_q 1, contexts up to 140000 tokens
+-(``MAX_CONTEXT_TOKENS`` is the coverage bound). Index K widens to bf16 exactly (bf16
+-x bf16 MMA, fp32 accumulation, as the generic indexer). Selection differs from the
+-bitonic top-k only on exact score ties at the rank-15/16 boundary (lower block id
+-kept); NaN scores rank like the bitonic kernel's (-1e30).
+-
+-Launch chain of a call with more than 16 blocks (``_score_select``):
++"""Fused MiniMax-M3.1 sparse prefill over FP8 (e4m3) KV and index-K caches for SM90.
++
++Indexer + top-k + sparse attention of one prefill call for bf16 Q / index Q, float8_e4m3fn main K / V and index K with
++unit per-tensor scales (the stored value is the value), 8 Q heads sharing 1 KV
++head, 1 index head, head dims 128, page = sparse block = 128 tokens, top-16 blocks
++with the query's own block forced (init 0, local 1), max block score, no sinks, no
++index V, block_size_q 1. Verified on H200 for extends up to 8192 tokens per
++request and contexts up to 140000 tokens (``MAX_CONTEXT_TOKENS`` is the coverage
++bound; the caller falls back above it). Index K widens to bf16 exactly (bf16 x bf16
++MMA, fp32 accumulation, as the generic indexer); K / V widen to fp16 exactly and P
++is rounded to fp16 before P.V. Selection differs from the bitonic top-k only on
++exact score ties at the rank-15/16 boundary (lower block id kept); NaN scores rank
++like the bitonic kernel's (-1e30).
++
++Launch chain (every dispatch choice comes from the batch metadata):
+   1. ``_score_kernel``: exact block-max index scores into [T, nblk] fp32 (rows padded
+      to 16 entries), only the entries the selection reads. K-stationary: a program owns 2 key blocks of one
+      request, widens their index K once and streams the idx_q tiles that read them
+@@ -19,21 +22,29 @@
+      threshold search on order-preserving int32 keys. Each row ORs its bit into its
+      tile's bitmap in a persistent all-zero workspace; the tile's last row compacts it
+      into the tile's union list + 8-bit membership masks and re-zeroes it (rows of
+-     >= 1024 blocks use a separate ``_union_kernel`` pass).
+-The unions are what the union-tile attention reads: a tile (G = 8 tokens of one
+-request) reads each union block's K / V once for its 8 rows. Tiles are numbered
+-ragged: request b owns tile ids [off_b, off_b + cdiv(extend_b, G)) with off_b the
+-tiles of the requests before it, so the tile buffers scale with the batch's total
+-extend tokens: a reservation of ``max_tokens`` tiles holds every batch of at most
+-``max_tokens`` tokens. The select launch uses programmatic dependent launch where
+-the architecture supports it. Scratch (``UnionTileFp8Scratch``: scores, unions, the
+-all-zero select bitmaps) is caller-owned and passed as fixed views;
+-``union_tile_fp8_plan`` gives each call's sizes, ``union_tile_fp8_capacity`` a
+-reservation's. The zero buffer must start all-zero and every call restores it.
+-Launches go through a compiled-kernel cache (``_launch``) that skips Triton's
+-per-call argument binding (~17 -> ~5 us per launch). The kernels specialize only on
+-constexprs and per-server constants, so ``union_tile_fp8_precompile`` compiles every
+-variant a reservation can reach before serving.
++     >= 1024 blocks use a separate ``_union_kernel`` pass). On the dense path each
++     program also widens a slice of K / V into the dense fp16 buffers.
++  1 + 2 are skipped when every row has <= 16 blocks (trivial selection).
++  3. Attention: ``_attn_tma_kernel`` over the dense position-indexed fp16 K / V
++     (TMA tiles), after ``_widen_kernel`` for a trivial selection.
++Batches with too few tiles or too much widening per tile for the dense path have
++no plan (``union_tile_fp8_plan`` returns None): the caller keeps the generic kernels.
++Attention tiles (G tokens of one request) are numbered ragged: request b owns tile ids
++[off_b, off_b + cdiv(extend_b, G)) with off_b the tiles of the requests before it, so
++the tile buffers and the tile grids (one program per tile id) scale with the batch's
++total extend tokens, never requests x the longest extend: a reservation of
++``max_tokens`` tiles holds every batch of at most ``max_tokens`` tokens. Every
++launch after the first uses programmatic dependent launch where the architecture
++supports it. Scratch (``UnionTileFp8Scratch``: scores, unions,
++dense K / V, the all-zero select bitmaps) is caller-owned
++and passed as fixed views, so a call slices nothing; ``union_tile_fp8_plan`` gives
++each call's sizes, ``union_tile_fp8_capacity`` a reservation's. The zero
++buffer must start all-zero and every call restores it. Launches go through a
++compiled-kernel cache (``_launch``) that skips Triton's per-call argument binding
++(~17 -> ~5 us per launch): short extends are host-bound. The kernels specialize only
++on constexprs and per-server constants (the score rows are padded to 16 entries),
++so ``union_tile_fp8_precompile`` compiles every variant a reservation can reach
++before serving.
+ """
+ 
+ from __future__ import annotations
+@@ -50,9 +61,11 @@
+ 
+ from sglang.kernels.jit.utils import is_arch_support_pdl
+ from sglang.kernels.ops.attention.minimax_sparse.prefill._union_tile_fp8_sm90_kernels import (
++    _attn_tma_kernel,
+     _score_kernel,
+     _select_row_kernel,
+     _union_kernel,
++    _widen_kernel,
+ )
+ 
+ try:
+@@ -63,27 +76,39 @@
+ 
+ BLOCK = 128  # sparse block = page
+ TOPK = 16
++NUM_Q_HEADS = 8
+ HEAD_DIM = 128
+-G = 8  # tokens per union tile (G * 8 heads = 64 MMA rows of the attention)
++G = 8  # tokens per attention tile (G * 8 heads = 64 MMA rows, one warpgroup)
+ UCAP = G * TOPK  # union capacity per tile
++LOG2E = 1.4426950408889634
+ # Coverage bound of the select's lanes (2048 blocks); verified up to 140000 tokens.
+ MAX_CONTEXT_TOKENS = 2048 * BLOCK
+ # Launch configs (tuned on H200 on MiniMax-M3.1 TP8 FP8-KV prefill shapes).
+ SCORE_CFG = {"BQ": 64, "KS": 2, "NUM_STAGES": 3, "num_warps": 4, "TARGET_PROGS": 528}
+-# per-row select: 1 warp, 2 from 1024 blocks (then a separate union pass)
++# per-row select: 1 warp, 2 from 1024 blocks (then a separate union pass); on the
++# dense path each program widens >= min_widen_rows K / V rows
+ SEL_ROW_CFG = {
+     "num_warps": 1,
+     "num_warps_long": 2,
+     "long_nb": 1024,
+     "union_warps": 4,
++    "min_widen_rows": 16,
+ }
++DENSE_CFG = {"BT": 64, "widen_warps": 4, "SUBK": 64, "NUM_STAGES": 3, "num_warps": 4}
+ SCORE_WAVE_FILL = 0.9  # one request: fewest query groups filling >= 90% of a wave
++DENSE_MIN_WAVES = 0.5  # dense when >= half a wave of tiles at one CTA per SM
++DENSE_MAX_ROWS_PER_TILE = 256  # ... and <= this many widened K / V rows per tile
++DENSE_WIDEN_PER_TOKEN = 4  # ... or (short prefix) <= 4 widened rows per extend token
++DENSE_MAX_TOKENS = 1 << 18  # B * max_seqlen_k bound of the dense fp16 K / V buffers
+ SCRATCH_DTYPES = (
+     torch.float32,  # score: [T, nblk rounded up to 16] index block scores
+     torch.int32,  # uid: [tiles, UCAP] union block ids
+     torch.int32,  # umem: [tiles, UCAP] union 8-bit token membership
+     torch.int32,  # ucnt: [tiles] union sizes
+     torch.int32,  # select_zero: [tiles, NB + 1] all-zero select bitmaps + counters
++    torch.float16,  # dense_k: [B * nblk * 128, 128] dense widened K
++    torch.float16,  # dense_v
++    torch.int32,  # tile_map: [tiles, 2] (request, tile in request), dense, B > 1
+ )
+ 
+ 
+@@ -95,7 +120,10 @@ class UnionTileFp8Scratch(NamedTuple):
+     umem: torch.Tensor
+     ucnt: torch.Tensor
+     select_zero: torch.Tensor
+-    caps: tuple  # element counts of the five buffers
++    dense_k: torch.Tensor
++    dense_v: torch.Tensor
++    tile_map: torch.Tensor
++    caps: tuple  # element counts of the eight buffers
+ 
+ 
+ # ---------------------------------------------------------------- host launch path
+@@ -212,69 +240,120 @@ def _num_sms(dev: torch.device) -> int:
+ 
+ 
+ class UnionTileFp8Plan(NamedTuple):
+-    """Selection of one call (host math on the batch metadata) and its scratch."""
++    """Dispatch of one call (host math on the batch metadata) and its scratch."""
+ 
++    path: str  # trivial_dense / dense
++    trivial: bool
++    dense: bool
+     nblk: int
+     # ragged tile ids the tile grids cover: >= the batch's sum of cdiv(extend_i, G)
+     n_tiles: int
++    widen_rows: int  # dense K / V rows widened per select program (0: not dense)
+     numels: tuple  # element counts per UnionTileFp8Scratch buffer
+ 
+ 
+-def _plan_numels(*, T, nblk, n_tiles):
++def _plan_numels(*, T, B, nblk, n_tiles, trivial, dense):
++    unions = n_tiles if dense or not trivial else 0
++    dense_n = B * nblk * BLOCK * HEAD_DIM if dense else 0
+     return (
+-        T * _score_stride(nblk),
+-        n_tiles * UCAP,
+-        n_tiles * UCAP,
+-        n_tiles,
+-        n_tiles * (max(_pow2(nblk), 16) + 1),
++        0 if trivial else T * _score_stride(nblk),
++        unions * UCAP,
++        unions * UCAP,
++        unions,
++        0 if trivial else n_tiles * (max(_pow2(nblk), 16) + 1),
++        dense_n,
++        dense_n,
++        2 * n_tiles if dense and B > 1 else 0,
+     )
+ 
+ 
++def _widen_rows(*, T: int, dense_tokens: int) -> int:
++    """Dense K / V rows per select program (one per extend token): at least
++    ``min_widen_rows``, a multiple of the chunk width WB (16, or 32 above 16 rows) so
++    a chunk never straddles two requests' rows."""
++    rows = max(SEL_ROW_CFG["min_widen_rows"], _cdiv(dense_tokens, T))
++    wb = 16 if rows <= 16 else 32
++    return _cdiv(rows, wb) * wb
++
++
+ def union_tile_fp8_plan(
+-    *, num_tokens: int, batch: int, max_seqlen_q: int, max_seqlen_k: int
++    *, num_tokens: int, batch: int, max_seqlen_q: int, max_seqlen_k: int, num_sms: int
+ ) -> Optional[UnionTileFp8Plan]:
+-    """None when every row has <= 16 blocks (nothing to select)."""
+     T, B = num_tokens, batch
+     nblk = _cdiv(max_seqlen_k, BLOCK)
+-    if nblk <= TOPK:
+-        return None
+     # sum of cdiv(extend_i, G) <= both bounds; equal to cdiv(T, G) for one request
+     n_tiles = min(B * _cdiv(max_seqlen_q, G), (T + B * (G - 1)) // G)
++    trivial = nblk <= TOPK
++    dense_tokens = B * nblk * BLOCK
++    dense = dense_tokens <= DENSE_MAX_TOKENS and (
++        (
++            T >= DENSE_MIN_WAVES * num_sms * G
++            and dense_tokens * G <= DENSE_MAX_ROWS_PER_TILE * T
++        )
++        or dense_tokens <= DENSE_WIDEN_PER_TOKEN * T
++    )
++    if not dense:
++        return None  # in-register shapes: the caller keeps the generic kernels
++    widen_rows = _widen_rows(T=T, dense_tokens=dense_tokens)
++    path = "trivial_dense" if trivial else "dense"
++    numels = _plan_numels(
++        T=T,
++        B=B,
++        nblk=nblk,
++        n_tiles=n_tiles,
++        trivial=trivial,
++        dense=dense,
++    )
+     return UnionTileFp8Plan(
+-        nblk, n_tiles, _plan_numels(T=T, nblk=nblk, n_tiles=n_tiles)
++        path,
++        trivial,
++        dense,
++        nblk,
++        n_tiles,
++        widen_rows,
++        numels,
+     )
+ 
+ 
+-def union_tile_fp8_capacity(*, max_tokens: int, max_seqlen_k: int) -> tuple:
++def union_tile_fp8_capacity(
++    *, max_tokens: int, max_seqlen_k: int, num_sms: int
++) -> tuple:
+     """Element counts per scratch buffer covering every plan with T <= max_tokens
+     and max_seqlen_k up to the given bound (a ragged tile holds >= 1 token, so
+     ``max_tokens`` tiles)."""
+     nblk = _cdiv(max_seqlen_k, BLOCK)
+     max_tiles = max_tokens
++    dense_n = DENSE_MAX_TOKENS * HEAD_DIM
+     return (
+         max_tokens * _score_stride(nblk),
+         max_tiles * UCAP,
+         max_tiles * UCAP,
+         max_tiles,
+         max_tiles * (max(_pow2(nblk), 16) + 1),
++        dense_n,
++        dense_n,
++        2 * max_tiles,
+     )
+ 
+ 
+-def _check_inputs(idx_q, idx_k_cache, cu_seqlens):
+-    if idx_q.dtype != torch.bfloat16 or idx_q.shape[1:] != (1, HEAD_DIM):
+-        raise ValueError(
+-            f"idx_q: expected bf16 [T, 1, {HEAD_DIM}], got {idx_q.dtype} {tuple(idx_q.shape)}"
+-        )
+-    if idx_q.stride(2) != 1 or idx_k_cache.stride(2) != 1:
+-        raise ValueError("idx_q / idx_k_cache need a unit last stride")
+-    if idx_k_cache.dtype != torch.float8_e4m3fn or idx_k_cache.shape[1:] != (
+-        1,
+-        HEAD_DIM,
+-    ):
++def _check_inputs(q, idx_q, k_cache, v_cache, idx_k_cache, cu_seqlens):
++    if q.dtype != torch.bfloat16 or idx_q.dtype != torch.bfloat16:
++        raise ValueError(f"q / idx_q must be bf16, got {q.dtype} / {idx_q.dtype}")
++    if q.shape[1:] != (NUM_Q_HEADS, HEAD_DIM) or idx_q.shape[1:] != (1, HEAD_DIM):
+         raise ValueError(
+-            f"expected a float8_e4m3fn [S, 1, {HEAD_DIM}] index-K cache, "
+-            f"got {idx_k_cache.dtype} {tuple(idx_k_cache.shape)}"
++            f"q {tuple(q.shape)} / idx_q {tuple(idx_q.shape)}: expected "
++            f"[T, {NUM_Q_HEADS}, {HEAD_DIM}] / [T, 1, {HEAD_DIM}]"
+         )
++    if q.stride(2) != 1 or idx_q.stride(2) != 1 or idx_q.shape[0] != q.shape[0]:
++        raise ValueError("q / idx_q need unit last stride and equal token counts")
++    for t in (k_cache, v_cache, idx_k_cache):
++        if t.dtype != torch.float8_e4m3fn or t.shape[1:] != (1, HEAD_DIM):
++            raise ValueError(
++                f"expected float8_e4m3fn [S, 1, {HEAD_DIM}] caches, "
++                f"got {t.dtype} {tuple(t.shape)}"
++            )
++        if t.stride(2) != 1:
++            raise ValueError("caches need a unit last stride")
+     if cu_seqlens.dtype != torch.int32:
+         raise ValueError(f"cu_seqlens must be int32, got {cu_seqlens.dtype}")
+ 
+@@ -295,7 +374,164 @@ def _score_groups(*, T, B, max_q, n_kp, num_sms):
+     return nqg
+ 
+ 
+-# ---------------------------------------------------------------- selection
++# ---------------------------------------------------------------- entry point
++
++
++def flash_prefill_union_tile_fp8_sm90(
++    q: torch.Tensor,  # [T, 8, 128] bf16
++    idx_q: torch.Tensor,  # [T, 1, 128] bf16
++    k_cache: torch.Tensor,  # [S, 1, 128] float8_e4m3fn, paged by 128-token pages
++    v_cache: torch.Tensor,  # [S, 1, 128] float8_e4m3fn
++    idx_k_cache: torch.Tensor,  # [S, 1, 128] float8_e4m3fn
++    req_to_token: torch.Tensor,  # [max_reqs, max_kv_len] int32
++    slot_ids: torch.Tensor,  # [B] int64
++    cu_seqlens: torch.Tensor,  # [B + 1] int32, extend tokens
++    seq_lens: torch.Tensor,  # [B] int32, prefix + extend
++    prefix_lens: torch.Tensor,  # [B] int32
++    max_seqlen_q: int,
++    max_seqlen_k: int,
++    sm_scale: float,
++    scratch: UnionTileFp8Scratch,
++    # a plan the caller already fitted to this scratch (else planned and checked here)
++    plan: Optional[UnionTileFp8Plan] = None,
++    return_topk_idx: bool = False,
++) -> tuple:
++    """Sparse prefill attention and its block selection over FP8 caches.
++
++    Returns ``o`` [T, 8, 128] bf16 and, with ``return_topk_idx``, ``topk_idx``
++    [1, T, 16] int32 (selected block ids ascending, -1 tail; the layout
++    ``flash_prefill_with_topk_index`` returns for one index head with block_size_q
++    1), else None: the attention reads the tile unions, never the top-k.
++    """
++    _check_inputs(q, idx_q, k_cache, v_cache, idx_k_cache, cu_seqlens)
++    T, H, D = q.shape
++    dev = q.device
++    topk_idx = (
++        torch.empty((1, T, TOPK), dtype=torch.int32, device=dev)
++        if return_topk_idx
++        else None
++    )
++    o = torch.empty((T, H, D), dtype=q.dtype, device=dev)
++    if T == 0:
++        return o, topk_idx
++    if max_seqlen_k > MAX_CONTEXT_TOKENS:
++        raise ValueError(f"max_seqlen_k {max_seqlen_k} > {MAX_CONTEXT_TOKENS}")
++    num_sms = _num_sms(dev)
++    if plan is None:
++        plan = union_tile_fp8_plan(
++            num_tokens=T,
++            batch=cu_seqlens.shape[0] - 1,
++            max_seqlen_q=max_seqlen_q,
++            max_seqlen_k=max_seqlen_k,
++            num_sms=num_sms,
++        )
++        if plan is None:
++            raise ValueError("batch outside the dense paths: use the generic kernels")
++        if any(n > cap for n, cap in zip(plan.numels, scratch.caps)):
++            raise ValueError(f"scratch too small for plan {plan}")
++    pdl = is_arch_support_pdl()
++    if plan.dense and plan.trivial:
++        _widen_trivial(
++            plan=plan,
++            k_cache=k_cache,
++            v_cache=v_cache,
++            r2t=req_to_token,
++            cu=cu_seqlens,
++            seq_lens=seq_lens,
++            prefix_lens=prefix_lens,
++            slot_ids=slot_ids,
++            topk_idx=topk_idx,
++            scratch=scratch,
++        )
++    if not plan.trivial:
++        _score_select(
++            plan=plan,
++            idx_q=idx_q,
++            idx_k_cache=idx_k_cache,
++            k_cache=k_cache,
++            v_cache=v_cache,
++            r2t=req_to_token,
++            cu=cu_seqlens,
++            seq_lens=seq_lens,
++            prefix_lens=prefix_lens,
++            slot_ids=slot_ids,
++            topk_idx=topk_idx,
++            scratch=scratch,
++            max_seqlen_q=max_seqlen_q,
++            num_sms=num_sms,
++            pdl=pdl,
++        )
++    qk_scale = sm_scale * LOG2E
++    if plan.dense:
++        _dense_attention(
++            plan=plan,
++            q=q,
++            o=o,
++            cu=cu_seqlens,
++            seq_lens=seq_lens,
++            prefix_lens=prefix_lens,
++            qk_scale=qk_scale,
++            scratch=scratch,
++        )
++    return o, topk_idx
++
++
++def _topk_arg(topk_idx, scratch):
++    """The kernels' top-k pointer; without WRITE_TOPK it is never dereferenced."""
++    return scratch.uid if topk_idx is None else topk_idx
++
++
++def _widen_trivial(
++    *,
++    plan,
++    k_cache,
++    v_cache,
++    r2t,
++    cu,
++    seq_lens,
++    prefix_lens,
++    slot_ids,
++    topk_idx,
++    scratch,
++):
++    """Dense path, trivial selection: widen K / V, write the unions (+ topk_idx)."""
++    B = cu.shape[0] - 1
++    kstride = plan.nblk * BLOCK  # per-request rows of the dense K / V, whole blocks
++    bt = DENSE_CFG["BT"]
++    _launch(
++        _widen_kernel,
++        (_cdiv(kstride, bt), B),
++        k_cache,
++        v_cache,
++        scratch.dense_k,
++        scratch.dense_v,
++        r2t,
++        seq_lens,
++        slot_ids,
++        k_cache.stride(0),
++        v_cache.stride(0),
++        r2t.stride(0),
++        kstride,
++        k_cache.shape[0],
++        _topk_arg(topk_idx, scratch),
++        scratch.uid,
++        scratch.umem,
++        scratch.ucnt,
++        cu,
++        prefix_lens,
++        B,
++        scratch.tile_map,
++        plan.n_tiles,
++        BT=bt,
++        D=HEAD_DIM,
++        BLK=BLOCK,
++        TRIVIAL=True,
++        G_=G,
++        TOPK_=TOPK,
++        UCAP_=UCAP,
++        WRITE_TOPK=topk_idx is not None,
++        num_warps=DENSE_CFG["widen_warps"],
++    )
+ 
+ 
+ def _score_select(
+@@ -303,6 +539,8 @@ def _score_select(
+     plan,
+     idx_q,
+     idx_k_cache,
++    k_cache,
++    v_cache,
+     r2t,
+     cu,
+     seq_lens,
+@@ -315,13 +553,11 @@ def _score_select(
+     pdl,
+     q_tma=None,  # precompile: force the idx_q load variant
+ ):
+-    """Score + per-row select (+ union) launches: ``topk_idx`` [1, T, 16] (selected
+-    block ids ascending), the tile unions in ``scratch``."""
+-    _check_inputs(idx_q, idx_k_cache, cu)
++    """Score + per-row select (+ union) launches of a non-trivial selection."""
+     T = idx_q.shape[0]
+     B = cu.shape[0] - 1
+     nblk, n_tiles = plan.nblk, plan.n_tiles
+-    max_slots = idx_k_cache.shape[0]
++    max_slots = k_cache.shape[0]
+     stride_sn = _score_stride(nblk)
+     sbq, sks = SCORE_CFG["BQ"], SCORE_CFG["KS"]
+     n_kp = _cdiv(nblk, sks)
+@@ -368,13 +604,15 @@ def _score_select(
+     )
+     nb = max(_pow2(nblk), 16)
+     long_rows = nb >= SEL_ROW_CFG["long_nb"]
++    kstride = nblk * BLOCK
++    w_rows = plan.widen_rows
+     na = nb // 2  # largest power of two < nblk (head), the rest in a short tail
+     nt = max(16, _pow2(max(1, nblk - na)))
+     _launch(
+         _select_row_kernel,
+         (T,),
+         scratch.score,
+-        topk_idx,
++        _topk_arg(topk_idx, scratch),
+         scratch.select_zero,
+         n_tiles * nb,
+         scratch.uid,
+@@ -384,6 +622,21 @@ def _score_select(
+         prefix_lens,
+         stride_sn,
+         B,
++        k_cache,
++        v_cache,
++        scratch.dense_k,
++        scratch.dense_v,
++        r2t,
++        seq_lens,
++        slot_ids,
++        k_cache.stride(0),
++        v_cache.stride(0),
++        r2t.stride(0),
++        kstride if plan.dense else 0,
++        w_rows,
++        max_slots,
++        scratch.tile_map,
++        n_tiles,
+         NA=na,
+         NT=nt,
+         NBM=nb,
+@@ -393,6 +646,9 @@ def _score_select(
+         G_TILE=G,
+         UCAP_=UCAP,
+         FUSE_UNION=not long_rows,
++        WIDEN=plan.dense,
++        WB=16 if w_rows <= 16 else 32,
++        WRITE_TOPK=topk_idx is not None,
+         PREFIX=na >= 16,
+         num_warps=SEL_ROW_CFG["num_warps_long" if long_rows else "num_warps"],
+         launch_pdl=pdl,
+@@ -417,24 +673,74 @@ def _score_select(
+         )
+ 
+ 
++def _dense_attention(*, plan, q, o, cu, seq_lens, prefix_lens, qk_scale, scratch):
++    """TMA union-tile attention over the dense fp16 K / V, one program per tile."""
++    B = cu.shape[0] - 1
++    _, H, D = q.shape
++    n_tiles = plan.n_tiles
++    kstride = plan.nblk * BLOCK
++    subk = DENSE_CFG["SUBK"]
++    rows = B * kstride
++    kw_desc = TensorDescriptor(scratch.dense_k, [rows, D], [D, 1], [subk, D])
++    vw_desc = TensorDescriptor(scratch.dense_v, [rows, D], [D, 1], [subk, D])
++    _launch(
++        _attn_tma_kernel,
++        (n_tiles,),
++        q,
++        kw_desc,
++        vw_desc,
++        o,
++        scratch.uid,
++        scratch.umem,
++        scratch.ucnt,
++        cu,
++        seq_lens,
++        prefix_lens,
++        q.stride(0),
++        q.stride(1),
++        o.stride(0),
++        o.stride(1),
++        kstride,
++        B,
++        qk_scale,
++        scratch.tile_map,
++        G_=G,
++        H=H,
++        D=D,
++        BLK=BLOCK,
++        UCAP_=UCAP,
++        SUBK=subk,
++        NUM_STAGES=DENSE_CFG["NUM_STAGES"],
++        num_warps=DENSE_CFG["num_warps"],
++    )
++
++
+ # ---------------------------------------------------------------- precompile
+ 
+ 
+-def _precompile_plan(*, nblk):
+-    """A plan carrying only the fields the launch helper reads (no batch behind it)."""
+-    return UnionTileFp8Plan(nblk, 1, ())
++def _precompile_plan(*, nblk, trivial=False, dense=False, tiles=1, widen=0):
++    """A plan carrying only the fields the launch helpers read (no batch behind it)."""
++    return UnionTileFp8Plan("precompile", trivial, dense, nblk, tiles, widen, ())
++
+ 
++def _precompile_launches(*, max_tokens: int, max_seqlen_k: int, num_sms: int) -> list:
++    """(launch helper, plan, max_seqlen_q, forced q_tma) per kernel variant a call with
++    at most ``max_tokens`` tokens and contexts up to ``max_seqlen_k`` can reach.
+ 
+-def _precompile_launches(*, max_seqlen_k: int) -> list:
+-    """(plan, forced q_tma) per variant a call with contexts up to ``max_seqlen_k`` can
+-    reach. Batch-dependent scalars are not specialized, so a variant is its constexprs:
++    Batch-dependent scalars are not specialized, so a variant is its constexprs:
+       * score: QTMA (both);
+       * per-row select (+ union pass from 1024 blocks): the block bucket
+-        NBM = pow2(nblk) from 32 to pow2(max blocks) and its tail NT (powers of two up
+-        to nblk - NBM / 2).
++        NBM = pow2(nblk) from 32 to pow2(max blocks), its tail NT (powers of two up to
++        nblk - NBM / 2), and the dense widening WIDEN / WB: in chunks of 32 rows (< 8 extend tokens per context block) or 16
++        (>= 8); dense needs >= 4 extend tokens per block, so those are skipped where
++        no batch within max_tokens has them;
++      * attention: trivial-dense widening and dense TMA.
+     """
+     max_nblk = _cdiv(min(max_seqlen_k, MAX_CONTEXT_TOKENS), BLOCK)
+-    out = []
++    out = [
++        (_widen_trivial, _precompile_plan(nblk=1, trivial=True, dense=True), 1, None),
++        (_dense_attention, _precompile_plan(nblk=1, trivial=True, dense=True), 1, None),
++    ]
+     nb = 2 * TOPK
+     while max_nblk > TOPK and nb <= _pow2(max_nblk):
+         na, hi = nb // 2, min(nb, max_nblk)
+@@ -445,11 +751,15 @@ def _precompile_launches(*, max_seqlen_k: int) -> list:
+             nblk = na + (nt // 2 if nt > 16 else 0) + 1
+             if nblk > hi:
+                 break
+-            out.append((_precompile_plan(nblk=nblk), False))
++            if 4 * nblk <= max_tokens:
++                for widen in (32, 16) if 8 * nblk <= max_tokens else (32,):
++                    dense = _precompile_plan(nblk=nblk, dense=True, widen=widen)
++                    out.append((_score_select, dense, 1, False))
+             nt *= 2
+         nb *= 2
+     if max_nblk > TOPK:
+-        out.append((_precompile_plan(nblk=TOPK + 1), True))
++        qtma = _precompile_plan(nblk=TOPK + 1, dense=True, widen=32)
++        out.append((_score_select, qtma, 1, True))
+     return out
+ 
+ 
+@@ -457,25 +767,40 @@ def union_tile_fp8_precompile(
+     *,
+     req_to_token: torch.Tensor,
+     scratch: UnionTileFp8Scratch,
++    max_tokens: int,
+     max_seqlen_k: int,
+ ) -> int:
+-    """Compile every selection variant that calls with contexts up to ``max_seqlen_k``
+-    can launch, so serving never compiles; returns the number of launches prepared.
++    """Compile every kernel variant that calls within a scratch reservation can launch
++    (extends of at most ``max_tokens`` tokens, contexts up to ``max_seqlen_k``), so
++    serving never compiles; returns the number of launches prepared. Only the variants
++    without the top-k output are compiled: serving on these caches never asks for it.
+ 
+     Call once per device before serving, with the server's ``req_to_token`` (its row
+     stride is specialized) and the scratch the calls will use. Nothing runs on the
+-    GPU: ``_score_select`` is called on metadata-only inputs (the cache layout, dtypes
+-    and alignment of the contract) and compiles its variant; compilations run in
+-    parallel where Triton supports it, and a warm Triton cache only loads them.
++    GPU: each launch helper is called on metadata-only inputs (the cache layout,
++    dtypes and alignment of the contract) and compiles its variant; compilations run
++    in parallel where Triton supports it, and a warm Triton cache only loads them.
+     """
+     dev = req_to_token.device
+-    launches = _precompile_launches(max_seqlen_k=max_seqlen_k)
+-    if not launches:
+-        return 0
++    launches = _precompile_launches(
++        max_tokens=max_tokens, max_seqlen_k=max_seqlen_k, num_sms=_num_sms(dev)
++    )
++    bf16 = dict(dtype=torch.bfloat16, device=dev)
+     i32 = dict(dtype=torch.int32, device=dev)
+     cache = torch.zeros((BLOCK, 1, HEAD_DIM), dtype=torch.float8_e4m3fn, device=dev)
+-    idx_q = torch.zeros((1, 1, HEAD_DIM), dtype=torch.bfloat16, device=dev)
++    q = torch.zeros((1, NUM_Q_HEADS, HEAD_DIM), **bf16)
++    idx_q = torch.zeros((1, 1, HEAD_DIM), **bf16)
+     num_sms = _num_sms(dev)
++    meta = dict(
++        r2t=req_to_token,
++        cu=torch.zeros(2, **i32),
++        seq_lens=torch.zeros(1, **i32),
++        prefix_lens=torch.zeros(1, **i32),
++        slot_ids=torch.zeros(1, dtype=torch.int64, device=dev),
++        topk_idx=None,
++        scratch=scratch,
++    )
++    kv = dict(k_cache=cache, v_cache=cache)
+     pdl = is_arch_support_pdl()
+     global _COMPILE_ONLY
+     async_compile = getattr(triton, "AsyncCompileMode", None)
+@@ -483,23 +808,32 @@ def union_tile_fp8_precompile(
+         _COMPILE_ONLY = True
+         try:
+             with async_compile(pool) if async_compile else nullcontext():
+-                for plan, q_tma in launches:
+-                    _score_select(
+-                        plan=plan,
+-                        idx_q=idx_q,
+-                        idx_k_cache=cache,
+-                        r2t=req_to_token,
+-                        cu=torch.zeros(2, **i32),
+-                        seq_lens=torch.zeros(1, **i32),
+-                        prefix_lens=torch.zeros(1, **i32),
+-                        slot_ids=torch.zeros(1, dtype=torch.int64, device=dev),
+-                        topk_idx=torch.zeros((1, 1, TOPK), **i32),
+-                        scratch=scratch,
+-                        max_seqlen_q=1,
+-                        num_sms=num_sms,
+-                        pdl=pdl,
+-                        q_tma=q_tma,
+-                    )
++                for helper, plan, max_q, q_tma in launches:
++                    if helper is _widen_trivial:
++                        helper(plan=plan, **kv, **meta)
++                    elif helper is _score_select:
++                        helper(
++                            plan=plan,
++                            idx_q=idx_q,
++                            idx_k_cache=cache,
++                            **kv,
++                            **meta,
++                            max_seqlen_q=max_q,
++                            num_sms=num_sms,
++                            pdl=pdl,
++                            q_tma=q_tma,
++                        )
++                    else:
++                        helper(
++                            plan=plan,
++                            q=q,
++                            o=q,  # same dtype and layout as the output
++                            cu=meta["cu"],
++                            seq_lens=meta["seq_lens"],
++                            prefix_lens=meta["prefix_lens"],
++                            qk_scale=1.0,
++                            scratch=scratch,
++                        )
+         finally:
+             _COMPILE_ONLY = False
+     return len(launches)
+diff --git a/test/registered/kernels/ops/attention/test_minimax_sm90_sparse_attn.py b/test/registered/kernels/ops/attention/test_minimax_sm90_sparse_attn.py
+index a0640521f1c1..6c288c2e4cab 100644
+--- a/test/registered/kernels/ops/attention/test_minimax_sm90_sparse_attn.py
++++ b/test/registered/kernels/ops/attention/test_minimax_sm90_sparse_attn.py
+@@ -1,12 +1,13 @@
+-"""The SM90 MiniMax-M3.1 fp8 prefill selection must select what the generic path selects.
+-
+-``_score_select`` (index scores, per-row top-16, per-tile unions) replaces the
+-generic indexer + top-k for one config (1 index head, 128-token pages, top-16,
+-local 1) with a float8_e4m3fn index-K cache at unit scale. Index tensors sit on an
+-integer grid (exact in e4m3), so every block score is exact in fp32 and the top-16
+-is unique except on exact boundary ties; tied rows are excluded, every other row
+-must match block for block. Each tile's union must be exactly the blocks its rows
+-selected, with each row's bit set.
++"""The SM90 MiniMax-M3.1 sparse kernels must select what the generic path selects.
++
++The fused prefill and the grouped verify replace the generic indexer + top-k +
++sparse attention for one config (TP8: 8 Q heads, 1 KV head, 1 index head,
++128-token pages, top-16, local 1) with float8_e4m3fn KV + index K at unit scales.
++Index tensors sit on an integer grid (exact in e4m3), so every block score is
++exact in fp32 and the top-16 is unique except on exact boundary ties; tied rows
++are excluded, every other row must match block for block. Outputs are held to the
++kernels' contract bound (atol 8e-3, rtol 1.6e-2) against an fp32 attention over
++the generic path's selection.
+ """
+ 
+ import math
+@@ -14,14 +15,13 @@
+ import pytest
+ import torch
+ 
+-from sglang.kernels.jit.utils import is_arch_support_pdl
+ from sglang.kernels.ops.attention.minimax_sparse.prefill import (
+     _union_tile_fp8_sm90_kernels as fp8_prefill_kernels,
+ )
+ from sglang.kernels.ops.attention.minimax_sparse.prefill.union_tile_fp8_sm90 import (
+     SCRATCH_DTYPES,
+     UnionTileFp8Scratch,
+-    _score_select,
++    flash_prefill_union_tile_fp8_sm90,
+     union_tile_fp8_capacity,
+     union_tile_fp8_plan,
+     union_tile_fp8_precompile,
+@@ -31,10 +31,13 @@
+ )
+ from sglang.test.ci.ci_register import register_cuda_ci
+ 
+-register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-large")
++register_cuda_ci(est_time=195, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+ 
+-BLOCK, TOPK, HQ, D, G = 128, 16, 8, 128, 8
+-UCAP = G * TOPK
++BLOCK, TOPK, HQ, D, NUM_DRAFT = 128, 16, 8, 128, 8
++# Each kernel is within atol 8e-3 / rtol 1.6e-2 of an fp32 reference (the kernels'
++# contract bound); two of them compared against each other can differ by the sum.
++REF_ATOL, REF_RTOL = 8.0e-3, 1.6e-2
++ATOL, RTOL = 2 * REF_ATOL, 2 * REF_RTOL
+ FP8 = torch.float8_e4m3fn
+ 
+ requires_sm90 = pytest.mark.skipif(
+@@ -126,13 +129,59 @@ def _fp8_caches(meta):
+     return out
+ 
+ 
++def _sparse_attention_ref(q, k, v, r2t, slot_ids, row_lens, topk, sm_scale):
++    """fp32 attention of each row over its selected blocks, causal to its length."""
++    rows = q.shape[0]
++    out = torch.empty((rows, HQ, D), dtype=torch.float32, device="cuda")
++    tok = torch.arange(BLOCK, device="cuda")
++    for r0 in range(0, rows, 256):
++        r = slice(r0, min(r0 + 256, rows))
++        blk = topk[r].long()  # [n, 16], -1 tail
++        pos = (blk.clamp(min=0)[:, :, None] * BLOCK + tok).reshape(blk.shape[0], -1)
++        ok = (blk >= 0).repeat_interleave(BLOCK, dim=1) & (pos < row_lens[r, None])
++        slots = r2t[slot_ids[r].long()[:, None], pos.clamp(max=r2t.shape[1] - 1)].long()
++        kk = k[slots, 0].float()  # [n, 2048, 128]
++        vv = v[slots, 0].float()
++        s = torch.einsum("nhd,ntd->nht", q[r].float(), kk) * sm_scale
++        s = s.masked_fill(~ok[:, None, :], float("-inf"))
++        out[r] = torch.einsum("nht,ntd->nhd", torch.softmax(s, dim=-1), vv)
++    return out
++
++
++def _assert_fp8_match(o, topk, topk_generic, o_ref, tied):
++    ok = ~tied
++    assert ok.float().mean() > 0.5, "too few tie-free rows to be meaningful"
++    torch.testing.assert_close(
++        topk.reshape(-1, TOPK)[ok],
++        topk_generic.reshape(-1, TOPK)[ok],
++        rtol=0,
++        atol=0,
++    )
++    assert torch.isfinite(o).all()
++    torch.testing.assert_close(o[ok].float(), o_ref[ok], atol=REF_ATOL, rtol=REF_RTOL)
++
++
++def _prefill_row_meta(meta):
++    """Per-token (slot id, causal length) of a prefill batch."""
++    cu = meta["cu_seqlens"].tolist()
++    slot_rows, lens = [], []
++    for b in range(len(cu) - 1):
++        n = cu[b + 1] - cu[b]
++        p = int(meta["prefix_lens"][b])
++        slot_rows.append(meta["slot_ids"][b].repeat(n))
++        lens.append(torch.arange(p + 1, p + n + 1, device="cuda"))
++    return torch.cat(slot_rows), torch.cat(lens)
++
++
+ def _num_sms():
+     return torch.cuda.get_device_properties(0).multi_processor_count
+ 
+ 
+ def _scratch(max_tokens, max_ctx):
+-    caps = union_tile_fp8_capacity(max_tokens=max_tokens, max_seqlen_k=max_ctx)
+-    # all-zero: the select bitmaps and counters must start zeroed
++    caps = union_tile_fp8_capacity(
++        max_tokens=max_tokens, max_seqlen_k=max_ctx, num_sms=_num_sms()
++    )
++    # all-zero: the select counters must start zeroed
+     return UnionTileFp8Scratch(
+         *(
+             torch.zeros(max(n, 1), dtype=t, device="cuda")
+@@ -142,6 +191,35 @@ def _scratch(max_tokens, max_ctx):
+     )
+ 
+ 
++def _fp8_prefill(meta, scratch, plan=None, return_topk_idx=True):
++    return flash_prefill_union_tile_fp8_sm90(
++        **{
++            k: meta[k]
++            for k in (
++                "q",
++                "idx_q",
++                "k_cache",
++                "v_cache",
++                "idx_k_cache",
++                "req_to_token",
++                "slot_ids",
++                "cu_seqlens",
++                "seq_lens",
++                "prefix_lens",
++                "max_seqlen_q",
++                "max_seqlen_k",
++            )
++        },
++        sm_scale=D**-0.5,
++        scratch=scratch,
++        plan=plan,
++        return_topk_idx=return_topk_idx,
++    )
++
++
++# ---------------------------------------------------------------- prefill
++
++
+ def _prefill_case(extend, prefix, nan_block=None):
+     gen = torch.Generator(device="cuda").manual_seed(sum(extend) * 7 + sum(prefix))
+     lengths = [p + e for p, e in zip(prefix, extend)]
+@@ -191,104 +269,83 @@ def _prefill_case(extend, prefix, nan_block=None):
+     return meta, torch.cat(tied)
+ 
+ 
+-def _select(meta, scratch):
+-    T = meta["idx_q"].shape[0]
+-    plan = union_tile_fp8_plan(
+-        num_tokens=T,
+-        batch=meta["cu_seqlens"].shape[0] - 1,
+-        max_seqlen_q=meta["max_seqlen_q"],
+-        max_seqlen_k=meta["max_seqlen_k"],
+-    )
+-    assert plan is not None
+-    assert all(n <= cap for n, cap in zip(plan.numels, scratch.caps))
+-    topk = torch.empty((1, T, TOPK), dtype=torch.int32, device="cuda")
+-    _score_select(
+-        plan=plan,
+-        idx_q=meta["idx_q"],
+-        idx_k_cache=meta["idx_k_cache"],
+-        r2t=meta["req_to_token"],
+-        cu=meta["cu_seqlens"],
+-        seq_lens=meta["seq_lens"],
+-        prefix_lens=meta["prefix_lens"],
+-        slot_ids=meta["slot_ids"],
+-        topk_idx=topk,
+-        scratch=scratch,
+-        max_seqlen_q=meta["max_seqlen_q"],
+-        num_sms=_num_sms(),
+-        pdl=is_arch_support_pdl(),
+-    )
+-    return topk
+-
+-
+-def _assert_unions(scratch, topk, cu):
+-    """Ragged tile t of request b holds G rows; its union is the ascending set of the
+-    blocks they selected, bit r of a block's mask set when row r selected it."""
+-    topk, cu = topk[0].tolist(), cu.tolist()
+-    uid, umem, ucnt = scratch.uid.tolist(), scratch.umem.tolist(), scratch.ucnt.tolist()
+-    tile = 0
+-    for b in range(len(cu) - 1):
+-        for t0 in range(cu[b], cu[b + 1], G):
+-            mem = {}
+-            for r in range(t0, min(t0 + G, cu[b + 1])):
+-                for blk in topk[r]:
+-                    if blk >= 0:
+-                        mem[blk] = mem.get(blk, 0) | (1 << (r - t0))
+-            n, base = ucnt[tile], tile * UCAP
+-            assert n == len(mem), f"tile {tile}"
+-            assert uid[base : base + n] == sorted(mem), f"tile {tile}"
+-            assert umem[base : base + n] == [mem[k] for k in sorted(mem)], (
+-                f"tile {tile}"
+-            )
+-            tile += 1
+-
+-
+ @requires_sm90
+ @pytest.mark.parametrize(
+-    "extend,prefix",
++    "extend,prefix,path",
+     [
+-        ([1500, 700, 900], [0, 2560, 512]),
+-        ([3000], [0]),
++        ([1000], [0], "trivial_dense"),
++        ([1500, 700, 900], [0, 2560, 512], "dense"),
++        ([3000], [0], "dense"),
+         # mixed batches: radix-hit follow-ups next to a long fresh chunk (ragged tiles)
+-        ([64] * 8 + [7168], [4096] * 8 + [0]),
+-        # 45 short requests (one ragged tile each)
+-        ([17] * 45, [4000] * 45),
+-        ([1100], [40000]),
+-        # >= 1024 blocks: the separate union pass
+-        ([1237], [140000 - 1237]),
++        ([300, 5, 700], [0, 100, 0], "trivial_dense"),
++        ([64] * 8 + [7168], [4096] * 8 + [0], "dense"),
+     ],
+ )
+-def test_fp8_select_matches_generic_topk(extend, prefix):
++def test_fp8_prefill_matches_generic_path(extend, prefix, path):
++    """Regression (mixed batches): the workspace held 4x the tiles of max_tokens
++    counted as requests x tiles of the longest extend, so 8 short extends next to
++    a 7168-token chunk (9 x 896 tiles) took the generic path."""
+     meta, tied = _prefill_case(extend, prefix)
+     meta = _fp8_caches(meta)
++    plan = union_tile_fp8_plan(
++        num_tokens=sum(extend),
++        batch=len(extend),
++        max_seqlen_q=max(extend),
++        max_seqlen_k=meta["max_seqlen_k"],
++        num_sms=_num_sms(),
++    )
++    assert plan.path == path
+     scratch = _scratch(8192, 140000)
+-    _, _, topk_generic = minimax_sparse_prefill(**meta)
+-    topk = _select(meta, scratch)
+-    ok = ~tied
+-    assert ok.float().mean() > 0.5, "too few tie-free rows to be meaningful"
+-    torch.testing.assert_close(topk[0][ok], topk_generic[0][ok], rtol=0, atol=0)
+-    _assert_unions(scratch, topk, meta["cu_seqlens"])
+-    # the select restores its all-zero bitmaps and counters
++    _, o_generic, topk_generic = minimax_sparse_prefill(**meta)
++    scratch.tile_map.fill_(-7)
++    o, topk = _fp8_prefill(meta, scratch, plan)
++    # the attention reads the unions alone: leaving the top-k out changes nothing
++    o_only, no_topk = _fp8_prefill(meta, scratch, plan, return_topk_idx=False)
++    assert no_topk is None
++    torch.testing.assert_close(o_only, o, rtol=0, atol=0)
++    # one request needs no tile map: the kernels leave it alone
++    if len(extend) == 1:
++        assert (scratch.tile_map == -7).all()
++    assert topk.shape == (1, sum(extend), TOPK)
++    slot_rows, lens = _prefill_row_meta(meta)
++    o_ref = _sparse_attention_ref(
++        meta["q"],
++        meta["k_cache"],
++        meta["v_cache"],
++        meta["req_to_token"],
++        slot_rows,
++        lens,
++        topk_generic[0],
++        D**-0.5,
++    )
++    _assert_fp8_match(o, topk, topk_generic, o_ref, tied)
++    torch.testing.assert_close(
++        o[~tied].float(), o_generic[~tied].float(), atol=ATOL, rtol=RTOL
++    )
++    # every kernel restores the all-zero select counters
+     assert not scratch.select_zero.any()
+ 
+ 
+ @requires_sm90
+-def test_fp8_select_nan_index_block_ranks_last():
++def test_fp8_prefill_nan_index_block_ranks_last():
+     """A NaN index block ranks below every finite block, as in the bitonic top-k."""
+     meta, tied = _prefill_case([1237], [4096], nan_block=(0, 5))
+     meta = _fp8_caches(meta)
+     _, _, topk_generic = minimax_sparse_prefill(**meta)
+-    topk = _select(meta, _scratch(8192, 8192))
++    o, topk = _fp8_prefill(meta, _scratch(8192, 8192))
+     ok = ~tied
+     torch.testing.assert_close(topk[0][ok], topk_generic[0][ok], rtol=0, atol=0)
++    assert torch.isfinite(o).all()
+ 
+ 
+ @requires_sm90
+ def test_fp8_select_keeps_blocks_above_a_boundary_tie():
+     """Blocks 0-14 tie and block 15 scores higher: block 15 is kept, and the
+     remaining slots go to the lowest-index tied blocks."""
+-    meta, _ = _prefill_case([64], [2496])
++    # 640 extend rows: enough for the dense path; rows sit in blocks 19..24
++    meta, _ = _prefill_case([640], [2496])
+     r2t, idx_k = meta["req_to_token"], meta["idx_k_cache"]
+-    tokens = r2t[1, :2560].long()
++    tokens = r2t[1, :3136].long()
+     idx_k[tokens] = 0
+     unit = torch.zeros(D, device="cuda")
+     unit[0] = 1.0
+@@ -300,12 +357,12 @@ def test_fp8_select_keeps_blocks_above_a_boundary_tie():
+         (18, 0.5),
+     ]:
+         idx_k[tokens[blk * BLOCK], 0] = (unit * scale).bfloat16()
+-    meta["idx_q"] = (unit * 0.125).expand(64, 1, D).bfloat16().contiguous()
++    meta["idx_q"] = (unit * 0.125).expand(640, 1, D).bfloat16().contiguous()
+     meta = _fp8_caches(meta)
+-    topk = _select(meta, _scratch(8192, 8192))
+-    expected = sorted([*range(14), 15, 19])
+-    for row in topk[0].tolist():
+-        assert sorted(b for b in row if b >= 0) == expected
++    _, topk = _fp8_prefill(meta, _scratch(8192, 8192))
++    for i, row in enumerate(topk[0].tolist()):
++        local = (2496 + i) // BLOCK
++        assert sorted(b for b in row if b >= 0) == sorted([*range(14), 15, local])
+ 
+ 
+ @requires_sm90
+@@ -319,49 +376,65 @@ def test_fp8_select_picks_top_scores_on_tied_rows():
+     tokens = meta["req_to_token"][1, :4060].long()
+     scores = _block_scores(meta["idx_q"][:, 0], meta["idx_k_cache"][tokens, 0], lens)
+     meta = _fp8_caches(meta)
+-    topk = _select(meta, _scratch(8192, 8192))
++    _, topk = _fp8_prefill(meta, _scratch(8192, 8192))
+     top = scores.sort(dim=1, descending=True).values
+     assert (top[:, TOPK - 2] == top[:, TOPK - 1]).float().mean() > 0.3
+     _assert_top_scores(topk[0], scores)
+ 
+ 
+ @pytest.mark.parametrize(
+-    "extend,prefix", [([1000], [0]), ([300, 5, 700], [0, 100, 0]), ([8], [2040])]
++    "extend,prefix",
++    [([17] * 45, [1900] * 45), ([100, 100, 100], [1500, 0, 0]), ([1100], [40000])],
+ )
+-def test_fp8_select_has_no_plan_without_a_selection(extend, prefix):
+-    """Every row with <= 16 blocks selects all of them: no selection to launch."""
++def test_fp8_prefill_has_no_plan_outside_the_dense_paths(extend, prefix):
+     plan = union_tile_fp8_plan(
+         num_tokens=sum(extend),
+         batch=len(extend),
+         max_seqlen_q=max(extend),
+         max_seqlen_k=max(p + e for p, e in zip(prefix, extend)),
++        num_sms=132,
+     )
+     assert plan is None
+ 
+ 
+ def _no_compile_batches(max_tokens, max_ctx):
+-    """(extends, prefixes): every block bucket and tail (one 8-token row per context
+-    length in blocks, on and off page boundaries), the TMA idx_q load, mixed batches
+-    and the separate union pass."""
+-    yield [3000], [0]
+-    yield [8192], [0]
+-    yield [64] * 8 + [7168], [4096] * 8 + [0]
+-    yield [1237], [max_ctx - 1237]
+-    for nblk in range(TOPK + 1, -(-max_ctx // BLOCK) + 1):
++    """(extends, prefixes): every dispatch path, and at every context length in
++    blocks the in-register, dense (< 8 extend tokens per block) and dense (>= 8)
++    selections; contexts end on and off page boundaries."""
++    yield [1000], [0]  # trivial_dense
++    yield [17] * 45, [1900] * 45  # trivial_inreg
++    yield [1100], [40000]  # inreg
++    yield [1237], [max_ctx - 1237]  # inreg, separate union pass
++    for extend in (1000, 2000, 4000, 8000):  # one long request per tile bucket: dense
++        yield [extend], [4096]
++    yield [64] * 8 + [7168], [32000] * 8 + [0]  # mixed: inreg
++    yield [64] * 8 + [7168], [4096] * 8 + [0]  # mixed: dense
++    wave_tokens = _num_sms() * 4  # half a wave of 8-token tiles
++    for nblk in range(1, -(-max_ctx // BLOCK) + 1):
+         ctx = min(nblk * BLOCK - nblk % 7, max_ctx)
+         yield [8], [ctx - 8]
++        for per_block in (4, 8):
++            q = per_block * nblk
++            n = -(-wave_tokens // q)
++            if n * q <= max_tokens:
++                yield [q] * n, [ctx - q] * n
+ 
+ 
+ @requires_sm90
+-def test_fp8_select_compiles_nothing_after_precompile():
+-    """``union_tile_fp8_precompile`` compiles every selection variant: calls across
+-    every block bucket afterwards compile nothing."""
++def test_fp8_prefill_compiles_nothing_after_precompile():
++    """``union_tile_fp8_precompile`` compiles every fp8 prefill kernel variant: calls
++    across every block bucket and dispatch path afterwards compile nothing.
++
++    Regression: the kernels specialized on batch-dependent scalars (block count
++    modulo 16, one tile, one query group) and each new block bucket compiled on
++    first use while serving, stalling the first long prefills of a cold server.
++    """
+     max_tokens, max_ctx = 8192, 140000
+     gen = torch.Generator(device="cuda").manual_seed(5)
+     scratch = _scratch(max_tokens, max_ctx)
+     r2t = torch.arange(max_ctx, dtype=torch.int32, device="cuda").repeat(45, 1)
+-    assert union_tile_fp8_precompile(
+-        req_to_token=r2t, scratch=scratch, max_seqlen_k=max_ctx
++    union_tile_fp8_precompile(
++        req_to_token=r2t, scratch=scratch, max_tokens=max_tokens, max_seqlen_k=max_ctx
+     )
+     jit = [
+         getattr(fp8_prefill_kernels, n)
+@@ -373,23 +446,45 @@ def compiled():  # entries of Triton's per-device kernel caches
+         return sum(len(c[0]) for k in jit for c in k.device_caches.values())
+ 
+     before = compiled()
+-    idx_k = _to_fp8(torch.randn((max_ctx, 1, D), generator=gen, device="cuda"))
+-    _, idx_q = _queries(gen, max_tokens)
++
++    k, v, idx_k = (
++        _to_fp8(torch.randn((max_ctx, 1, D), generator=gen, device="cuda"))
++        for _ in range(3)
++    )
++    q, idx_q = _queries(gen, max_tokens)
++    paths = set()
+     for extend, prefix in _no_compile_batches(max_tokens, max_ctx):
+         seq = [p + e for p, e in zip(prefix, extend)]
+-        meta = dict(
++        plan = union_tile_fp8_plan(
++            num_tokens=sum(extend),
++            batch=len(extend),
++            max_seqlen_q=max(extend),
++            max_seqlen_k=max(seq),
++            num_sms=_num_sms(),
++        )
++        if plan is None:  # in-register shapes keep the generic kernels
++            continue
++        paths.add(plan.path)
++        cu = torch.tensor([0] + extend, dtype=torch.int32, device="cuda").cumsum(0)
++        flash_prefill_union_tile_fp8_sm90(
++            q=q[: sum(extend)],
+             idx_q=idx_q[: sum(extend)],
++            k_cache=k,
++            v_cache=v,
+             idx_k_cache=idx_k,
+             req_to_token=r2t,
+             slot_ids=torch.arange(len(extend), device="cuda") % r2t.shape[0],
+-            cu_seqlens=torch.tensor([0] + extend, device="cuda").cumsum(0).int(),
++            cu_seqlens=cu.int(),
+             seq_lens=torch.tensor(seq, dtype=torch.int32, device="cuda"),
+             prefix_lens=torch.tensor(prefix, dtype=torch.int32, device="cuda"),
+             max_seqlen_q=max(extend),
+             max_seqlen_k=max(seq),
++            sm_scale=D**-0.5,
++            scratch=scratch,
++            plan=plan,
+         )
+-        _select(meta, scratch)
+     torch.cuda.synchronize()
++    assert paths == {"dense", "trivial_dense"}
+     assert compiled() == before
+ 
+ 

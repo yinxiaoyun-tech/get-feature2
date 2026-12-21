@@ -1,0 +1,1305 @@
+diff --git a/python/sglang/srt/distributed/parallel_state.py b/python/sglang/srt/distributed/parallel_state.py
+index a3f37eb20070..638119dcd685 100644
+--- a/python/sglang/srt/distributed/parallel_state.py
++++ b/python/sglang/srt/distributed/parallel_state.py
+@@ -107,6 +107,11 @@
+ # (128 KiB of payload at world_size 8).
+ _FUSED_AR_RMS_1STAGE_MAX_TOKENS = 80
+ _FUSED_AR_RMS_1STAGE_MAX_READ_BYTES = 8 * 128 * 1024
++# Set by initialize_model_parallel: under DCP the per-layer context-gather
++# prefetch runs beside the critical-path collectives, which then need the
++# HIGH-priority HCCL stream to stay ahead of it. Group options consult this
++# flag at creation.
++_DCP_PG_PRIORITY = False
+ 
+ 
+ # WORLD active_ranks handle (WORLD PG has no GroupCoordinator wrapper).
+@@ -126,17 +131,48 @@ def get_torch_distributed_pg_options(group_name=None):
+     if not _is_npu:
+         return None
+ 
+-    # Only create HCCL options for default group or MoE-related groups
+-    if group_name is not None and "moe" not in group_name:
++    # Give attention-TP and MoE priority when the DCP gather runs concurrently.
++    # The DCP group keeps its default stream priority and buffer size.
++    # Full-width attention TP reuses the main TP process group.
++    is_attn_tp = group_name in ("tp", "attention_tp")
++    if (
++        group_name is not None
++        and "moe" not in group_name
++        and not (is_attn_tp and _DCP_PG_PRIORITY)
++    ):
+         return None
+ 
+     import torch_npu
+ 
+     options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
+-    hccl_buffer_size = int(
+-        os.environ.get("DEEPEP_HCCL_BUFFSIZE") or os.environ.get("HCCL_BUFFSIZE") or 200
+-    )
+-    options.hccl_config = {"hccl_buffer_size": hccl_buffer_size}
++    # The attention-TP group gets priority only: its pre-DCP traffic ran on the
++    # HCCL default buffer, and a buffer change there is unmeasured for every
++    # non-DCP attention-TP user.
++    if not is_attn_tp:
++        hccl_buffer_size = int(
++            os.environ.get("DEEPEP_HCCL_BUFFSIZE")
++            or os.environ.get("HCCL_BUFFSIZE")
++            or 200
++        )
++        options.hccl_config = {"hccl_buffer_size": hccl_buffer_size}
++    # Under DCP the critical-path collectives -- the attention-TP chunk
++    # exchange that feeds every layer's indexer, and MoE dispatch/combine --
++    # get their HCCL communication on a HIGH-priority stream, so the AIV
++    # scheduler serves them ahead of the DCP context-gather prefetch. Fail-
++    # soft: a torch_npu build whose Options lack the field logs once and runs
++    # unboosted.
++    is_moe = group_name is not None and "moe" in group_name
++    if _DCP_PG_PRIORITY and (is_attn_tp or is_moe):
++        try:
++            options.is_high_priority_stream = True
++        except (AttributeError, TypeError) as err:
++            logger.warning(
++                "DCP pg priority: this torch_npu build's "
++                "ProcessGroupHCCL.Options has no is_high_priority_stream "
++                "(%s); group %r runs at default priority",
++                err,
++                group_name,
++            )
+     return options
+ 
+ 
+@@ -2877,6 +2913,8 @@ def initialize_model_parallel(
+     backend = backend or torch.distributed.get_backend(get_world_group().device_group)
+ 
+     parallel = get_parallel()
++    global _DCP_PG_PRIORITY
++    _DCP_PG_PRIORITY = parallel.attn_dcp_size > 1
+     tensor_model_parallel_size = parallel.tp_size
+     expert_model_parallel_size = parallel.moe_ep_size
+     pipeline_model_parallel_size = parallel.pp_size
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
+index 2264c3051728..df58fad3e1df 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py
+@@ -47,6 +47,7 @@
+ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
+     NPUDecodeContextParallelMetadata,
+     build_dcp_extend_gather_plan,
++    dcp_packed_kv_lens,
+ )
+ from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
+ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
+@@ -68,7 +69,11 @@
+ )
+ from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
+ from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
+-from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
++from sglang.srt.layers.dcp.layout import (
++    DcpPackedReadPlan,
++    get_dcp_chain_spec_lens,
++    get_dcp_lens,
++)
+ from sglang.srt.layers.radix_attention import AttentionType
+ from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
+ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+@@ -1116,6 +1121,10 @@ def init_forward_metadata(self, forward_batch: ForwardBatch):
+                     interleave_size=1,
+                     device=self.device,
+                 )
++                if isinstance(dcp_metadata.extend_gather_plan, DcpPackedReadPlan):
++                    dcp_packed_kv_lens(
++                        forward_batch, dcp_metadata.extend_gather_plan, self.device
++                    )
+ 
+         if (
+             self.use_mla
+@@ -1770,7 +1779,24 @@ def _forward_sparse_dcp_gathered(
+             topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
+         seq_lengths_kv = dcp_metadata.dcp_kv_indptr[1:]
+         sparse_mode = 3
+-        if dsa_token_shard_plan is not None:
++        # Token sharding slices only the query and its top-k; the gathered KV
++        # stays full-width, so a packed read still owns the KV length and causal
++        # mode. In particular, plan.rows includes any rank-padding rows that the
++        # position-ordered dcp_kv_indptr does not.
++        gather_plan = dcp_metadata.extend_gather_plan
++        if isinstance(gather_plan, DcpPackedReadPlan):
++            # C1: the buffer is the all-gather's own rank-major output, so a
++            # row's index no longer says anything about its position -- and
++            # both conventions below are about position. The top-k was remapped
++            # to rows by the model, the whole buffer is one request, and the
++            # operator's causal crop has to go: sparse_mode 3 aligns query i to
++            # key K - Q + i, which is meaningless once the keys are permuted.
++            # Causality is not lost, it moves upstream to the indexer.
++            seq_lengths_kv = dcp_packed_kv_lens(
++                forward_batch, gather_plan, q_nope.device
++            )
++            sparse_mode = 0
++        elif dsa_token_shard_plan is not None:
+             if dcp_metadata.extend_crop_free:
+                 # Full per-request KV lengths, no crop: no request's start moves.
+                 sparse_mode = 0
+diff --git a/python/sglang/srt/hardware_backend/npu/dcp_extend_gather.py b/python/sglang/srt/hardware_backend/npu/dcp_extend_gather.py
+index fe0a78084488..c1f4332c88b0 100644
+--- a/python/sglang/srt/hardware_backend/npu/dcp_extend_gather.py
++++ b/python/sglang/srt/hardware_backend/npu/dcp_extend_gather.py
+@@ -25,7 +25,12 @@
+ 
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
+-from sglang.srt.layers.dcp.layout import dcp_local_row, get_dcp_lens
++from sglang.srt.layers.dcp.layout import (
++    DcpPackedReadPlan,
++    dcp_local_row,
++    get_dcp_lens,
++    plan_dcp_packed_read,
++)
+ from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
+ from sglang.srt.runtime_context import get_parallel
+ from sglang.srt.utils import print_info_once
+@@ -68,14 +73,21 @@ class DcpExtendGatherPlan(NamedTuple):
+ class NPUDecodeContextParallelMetadata(DecodeContextParallelMetadata):
+     # Set once per forward by build_dcp_extend_gather_plan and only read by the
+     # layers. None means this forward takes the query gather instead.
+-    extend_gather_plan: Optional[DcpExtendGatherPlan] = None
++    extend_gather_plan: Optional[DcpExtendGatherPlan | DcpPackedReadPlan] = None
+     # The current layer's gathered (latent, rope) KV. NPU keeps the two apart
+     # in the pool and in npu_sparse_flash_attention, so not dcp_kv_buffer.
+     extend_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+     # Whether the gathered-KV operator may drop its causal crop (sparse_mode
+     # 0), computed once at prepare: only when every prefix reaches index_topk.
+-    # The token shard and the sparse operator read it per forward.
++    # The token shard, the packed read and the sparse operator read it.
+     extend_crop_free: bool = False
++    # The next packed prefix and the event that makes it readable.
++    packed_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor, torch.Event]] = None
++    packed_started: bool = False
++    # Keep logical positions for index sharing and reuse their packed mapping.
++    packed_topk: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
++    # Cached rank-major kv lens for the packed read; see dcp_packed_kv_lens.
++    packed_kv_lens: Optional[torch.Tensor] = None
+ 
+ 
+ def dcp_extend_crop_free(prefix_lens: Sequence[int], index_topk: Optional[int]) -> bool:
+@@ -172,7 +184,7 @@ def build_dcp_extend_gather_plan(
+     forward_batch: "ForwardBatch",
+     interleave_size: int,
+     device: torch.device,
+-) -> Optional[DcpExtendGatherPlan]:
++) -> Optional[DcpExtendGatherPlan | DcpPackedReadPlan]:
+     """This rank's plan if this forward gathers the prefix KV, else None.
+ 
+     The one place that decides per forward; the layers only test the result,
+@@ -184,12 +196,26 @@ def build_dcp_extend_gather_plan(
+         not mode.is_extend()
+         or mode.is_target_verify()
+         or dsa_use_prefill_cp(forward_batch)
++        or not forward_batch.extend_seq_lens_cpu
++        or forward_batch.extend_prefix_lens_cpu is None
+     ):
+         return None
+     parallel = get_parallel()
++    prefix_lens = forward_batch.extend_prefix_lens_cpu
++    extend_lens = forward_batch.extend_seq_lens_cpu
++    metadata = forward_batch.attn_dcp_metadata
++    if (
++        isinstance(metadata, NPUDecodeContextParallelMetadata)
++        and metadata.extend_crop_free
++        and len(extend_lens) == len(prefix_lens) == 1
++        and prefix_lens[0] > 0
++    ):
++        return plan_dcp_packed_read(
++            prefix_lens[0], extend_lens[0], parallel.dcp_size, interleave_size
++        )
+     plan = plan_dcp_extend_gather(
+-        forward_batch.extend_prefix_lens_cpu,
+-        forward_batch.extend_seq_lens_cpu,
++        prefix_lens,
++        extend_lens,
+         parallel.dcp_size,
+         parallel.dcp_rank,
+         DCP_EXTEND_GATHER_PIECE_ROWS,
+@@ -334,3 +360,107 @@ def _dcp_extend_gather_piece(
+         index=torch.cat(index),
+         scratch_rows=gathered_rows + extend_end - extend_start,
+     )
++
++
++def dcp_packed_kv_lens(forward_batch, plan: DcpPackedReadPlan, device) -> torch.Tensor:
++    """The operator's ``actual_seq_lengths_kv`` for a packed read, built once.
++
++    One request, so one entry, and it is the whole buffer: with the causal crop
++    off there is nothing to shorten, and the padding rows the ranks sent to keep
++    their sends equal are never named by any remapped index.
++
++    Cached on the DCP metadata rather than built where it is used, because that
++    use is once per layer and ``torch.tensor(list, device=npu)`` is a blocking
++    host-to-device copy -- 78 of them a forward, each draining the queue.
++    """
++    md = forward_batch.attn_dcp_metadata
++    cached = md.packed_kv_lens
++    if cached is None:
++        cached = torch.tensor([plan.rows], dtype=torch.int32, device=device)
++        md.packed_kv_lens = cached
++    return cached
++
++
++def dcp_issue_gather_chunks(
++    group, out: torch.Tensor, send: torch.Tensor, plan: DcpPackedReadPlan
++) -> None:
++    """Fill ``out``'s prefix region with the all-gather of ``send``.
++
++    D2v2: ``plan.chunks > 1`` issues one sub-all-gather per chunk instead of
++    one monolithic collective. Chunk k moves local rows [st, st + sz) of every
++    rank -- the first chunks-1 hold q = send_rows // chunks rows, the last
++    q + send_rows % chunks -- and each lands in the CONTIGUOUS slice
++    ``out[C*st : C*(st + sz)]`` of the very buffer the packed read expects
++    (chunk-major, see DcpPackedReadPlan), so no extra buffer and no copy. With
++    ``plan.chunks == 1`` this is exactly the old single collective.
++
++    The point is not the bytes (they are the same) but the AIV episode: the
++    monolithic gather was one 9-16 ms AIV kernel (93% MTE2) that starved the
++    compute stream's own AIV work for its whole flight; N sub-collectives of
++    roughly 1-2 ms leave the inter-collective windows in which that work runs.
++    See _DCP_GATHER_CHUNKS in layers/dcp/layout.py for the measurement.
++
++    Wait for each chunk on the calling stream before it records the ready
++    event. HCCL's default wait enqueues a completion dependency on that stream.
++    """
++    c = plan.dcp_size
++    if plan.chunks <= 1:
++        group.all_gather_into_tensor(out[: plan.gathered_rows], send)
++        return
++    q, rem = divmod(plan.send_rows, plan.chunks)
++    n = plan.chunks
++    works = []
++    st = 0
++    for k in range(n):
++        sz = q + (rem if k == n - 1 else 0)
++        works.append(
++            torch.distributed.all_gather_into_tensor(
++                out[c * st : c * (st + sz)],
++                send[st : st + sz],
++                group=group.device_group,
++                async_op=True,
++            )
++        )
++        st += sz
++    for work in works:
++        if work is not None:
++            work.wait()
++
++
++def runtime_gather_reserve_bytes(
++    model,
++    tokens,
++    *,
++    context_tokens=0,
++    kv_element_size=2,
++    page_size=128,
++):
++    """Device bytes the DCP extend gather needs beyond the KV pool, so the
++    pool sizing leaves them free. The caller gates on DCP enabled.
++    """
++    row_bytes = 0
++    prefix_row_bytes = 0
++    for layer in model.modules():
++        projection = getattr(layer, "w_vc", None)
++        if projection is not None and getattr(layer, "use_dsa", False):
++            hidden = layer.o_proj.output_size
++            row_bytes = max(row_bytes, 2 * tokens * hidden * projection.element_size())
++            prefix_row_bytes = max(
++                prefix_row_bytes,
++                (layer.kv_lora_rank + layer.qk_rope_head_dim) * kv_element_size,
++            )
++    if not prefix_row_bytes or not context_tokens:
++        return 0
++    parallel = get_parallel()
++    # Only one request uses the packed buffers. Charge both persistent slots
++    # and their transient local reads/padding alongside the existing budget
++    # for the position-ordered fallback.
++    dcp_size = parallel.dcp_size
++    cycle = page_size * dcp_size
++    padded_context = context_tokens + page_size * (dcp_size - 1)
++    local_rows = ((context_tokens + cycle - 1) // cycle) * page_size
++    prefix_bytes = 2 * padded_context * prefix_row_bytes
++    local_sends = 4 * local_rows * prefix_row_bytes
++    # Native EP kernels also need non-Torch memory.
++    native_headroom = (1 << 30) if parallel.moe_ep_size > 1 else 0
++    return row_bytes + prefix_bytes + local_sends + native_headroom
+diff --git a/python/sglang/srt/hardware_backend/npu/modules/deepseek_v2_attention_mla_npu.py b/python/sglang/srt/hardware_backend/npu/modules/deepseek_v2_attention_mla_npu.py
+index d8223048dc77..076779cad143 100644
+--- a/python/sglang/srt/hardware_backend/npu/modules/deepseek_v2_attention_mla_npu.py
++++ b/python/sglang/srt/hardware_backend/npu/modules/deepseek_v2_attention_mla_npu.py
+@@ -1,3 +1,4 @@
++import os
+ from dataclasses import fields
+ from typing import TYPE_CHECKING, Optional, Tuple
+ 
+@@ -27,6 +28,7 @@
+     dcp_extend_crop_free,
+     dcp_extend_gather_buffer,
+     dcp_extend_gathers_kv,
++    dcp_issue_gather_chunks,
+ )
+ from sglang.srt.layers.attention.dsa.dsa_npu_indexer import scattered_to_tp_attn_full
+ from sglang.srt.layers.attention.dsa.dsa_token_shard import (
+@@ -38,16 +40,19 @@
+ from sglang.srt.layers.attention.dsa.utils import (
+     dsa_use_prefill_cp,
+ )
++from sglang.srt.layers.dcp.layout import DcpPackedReadPlan, remap_topk_to_packed
+ from sglang.srt.layers.dcp.planner import prepare_decode_context_parallel_metadata
+ from sglang.srt.layers.layer_boundary import get_attn_tp_context
++from sglang.srt.layers.moe.utils import is_tbo_enabled
+ from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+-from sglang.srt.runtime_context import get_disagg
++from sglang.srt.runtime_context import get_disagg, get_parallel
+ from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
+     from sglang.srt.utils import BumpAllocator
++
+ _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
+ 
+ 
+@@ -62,7 +67,7 @@ def _dsa_dcp_extend_gathers_kv(forward_batch: "ForwardBatch") -> bool:
+         isinstance(dcp_metadata, NPUDecodeContextParallelMetadata)
+         and dcp_metadata.extend_gather_plan is not None
+         # Per model, not per batch: never the draft model's layers.
+-        and not forward_context.get_attn_backend().is_draft_worker
++        and not get_mla_dcp_backend(forward_context.get_attn_backend()).is_draft_worker
+     )
+ 
+ 
+@@ -422,6 +427,11 @@ def forward_dsa_prepare_npu(
+     dynamic_scale = None
+     # Resolved here so the core can read the cached plan back.
+     get_dsa_token_shard_plan(forward_batch)
++    # Prime the first packed prefix before QKV and indexer work is issued.
++    if _dsa_dcp_extend_gathers_kv(forward_batch):
++        metadata = forward_batch.attn_dcp_metadata
++        if isinstance(metadata.extend_gather_plan, DcpPackedReadPlan):
++            _dcp_gather_prefetcher_get().prime(m, metadata, metadata.extend_gather_plan)
+     mla_preprocess_used = (
+         is_mla_preprocess_enabled()
+         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+@@ -587,8 +597,9 @@ def prepare_dcp_extend_metadata_npu(
+     NPU decode and short-tail extends gather the query and read rank-local
+     metadata off the attention backend instead.
+     """
++    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+     # Draft KV is replicated and never uses this target KV gather plan.
+-    if get_mla_dcp_backend(forward_context.get_attn_backend()).is_draft_worker:
++    if backend.is_draft_worker:
+         return None
+ 
+     # The gathered-KV operator path is bf16/fp16 only; any other KV dtype keeps
+@@ -598,6 +609,10 @@ def prepare_dcp_extend_metadata_npu(
+         torch.float16,
+     ):
+         return None
++    pool = getattr(backend, "token_to_kv_pool", None)
++    # The gathered operator reads separate latent and RoPE buffers.
++    if getattr(pool, "dsa_kv_cache_store_fp8", False) or not m.config.qk_rope_head_dim:
++        return None
+     parallel = runtime_context.get_parallel()
+     prefix_sum = sum(int(p) for p in extend_prefix_lens_cpu)
+     if not dcp_extend_gathers_kv(
+@@ -609,10 +624,6 @@ def prepare_dcp_extend_metadata_npu(
+         kv_cache_dtype.itemsize,
+     ):
+         return None
+-    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+-    # Draft workers keep a replicated KV pool even with a DCP target.
+-    if getattr(backend, "is_draft_worker", False):
+-        return None
+     metadata = prepare_decode_context_parallel_metadata(
+         kv_cache_dtype=kv_cache_dtype,
+         seq_lens_sum=seq_lens_sum,
+@@ -646,6 +657,141 @@ def _pad_dcp_extend_send(shards: torch.Tensor, plan) -> torch.Tensor:
+     return send
+ 
+ 
++class _DcpGatherPrefetcher:
++    """Gather packed prefixes on a side stream into two layer-parity slots."""
++
++    def __init__(self) -> None:
++        self.stream = torch.npu.Stream(priority=0)
++        # HCCL's default wait enqueues a dependency on the current NPU stream.
++        # With blocking wait enabled, prefetch would stall the host before it
++        # can enqueue the layer's compute. Gather on demand in that mode.
++        # Match ProcessGroupHCCL's getCvarBool aliases and variable precedence.
++        blocking_wait = os.getenv("TORCH_HCCL_BLOCKING_WAIT")
++        if blocking_wait is None:
++            blocking_wait = os.getenv("HCCL_BLOCKING_WAIT", "0")
++        blocking_wait_enabled = blocking_wait.lower() in ("1", "true", "t", "yes", "y")
++        self.prefetch = not (blocking_wait_enabled or is_tbo_enabled())
++
++    def _gather_prefix(self, m, metadata, plan, layer_id):
++        slot = layer_id % 2
++        pool = get_token_to_kv_pool()
++        compute_stream = torch.npu.current_stream()
++        # The previous reader of this slot and the prefix's pool writes must
++        # finish before the side stream reuses the storage.
++        self.stream.wait_stream(compute_stream)
++        with torch.npu.stream(self.stream):
++            read_kwargs = (
++                {}
++                if layer_id == m.attn_mqa.layer_id
++                else {"layer_id_override": layer_id}
++            )
++            send_nope, send_rope = pool.get_mla_kv_buffer(
++                m.attn_mqa, metadata.dcp_local_prefix_kv_indices, **read_kwargs
++            )
++            parallel = get_parallel()
++            send_nope = _pad_dcp_packed_send(send_nope, plan, parallel.dcp_rank)
++            send_rope = _pad_dcp_packed_send(send_rope, plan, parallel.dcp_rank)
++            out_nope = dcp_extend_gather_buffer(
++                f"packed_latent_{slot}", send_nope, plan.rows
++            )
++            out_rope = dcp_extend_gather_buffer(
++                f"packed_rope_{slot}", send_rope, plan.rows
++            )
++            dcp_issue_gather_chunks(parallel.dcp_group, out_nope, send_nope, plan)
++            dcp_issue_gather_chunks(parallel.dcp_group, out_rope, send_rope, plan)
++            ready = self.stream.record_event()
++        return layer_id, out_nope, out_rope, ready
++
++    def prime(self, m, metadata, plan) -> None:
++        if self.prefetch and not metadata.packed_started:
++            metadata.packed_pending = self._gather_prefix(m, metadata, plan, m.layer_id)
++            metadata.packed_started = True
++
++    def take(self, m, metadata, plan, k_nope, k_pe):
++        pending = metadata.packed_pending
++        if pending is None or pending[0] != m.layer_id:
++            pending = self._gather_prefix(m, metadata, plan, m.layer_id)
++        metadata.packed_started = True
++        metadata.packed_pending = None
++        _, out_nope, out_rope, ready = pending
++        compute_stream = torch.npu.current_stream()
++        compute_stream.wait_event(ready)
++        # Slot allocations belong to the side stream. A later resize may drop
++        # the buffer's cached reference while attention still holds its data.
++        out_nope.record_stream(compute_stream)
++        out_rope.record_stream(compute_stream)
++        _write_packed_extend_tail(out_nope, out_rope, k_nope, k_pe, plan)
++
++        if self.prefetch:
++            pool = get_token_to_kv_pool()
++            k_buffer = getattr(pool, "k_buffer", None)
++            next_layer = m.layer_id + 1
++            # Only prefetch through direct pools with a complete local layer
++            # range. Routed or layer-split pools read on demand.
++            if (
++                k_buffer is not None
++                and len(k_buffer) == pool.layer_num
++                and next_layer < pool.start_layer + pool.layer_num
++            ):
++                metadata.packed_pending = self._gather_prefix(
++                    m, metadata, plan, next_layer
++                )
++        return out_nope, out_rope
++
++
++_dcp_gather_prefetcher: Optional[_DcpGatherPrefetcher] = None
++
++
++def _dcp_gather_prefetcher_get() -> _DcpGatherPrefetcher:
++    global _dcp_gather_prefetcher
++    if _dcp_gather_prefetcher is None:
++        _dcp_gather_prefetcher = _DcpGatherPrefetcher()
++    return _dcp_gather_prefetcher
++
++
++def _write_packed_extend_tail(
++    out_nope: torch.Tensor,
++    out_rope: torch.Tensor,
++    k_nope: torch.Tensor,
++    k_pe: torch.Tensor,
++    plan: "DcpPackedReadPlan",
++) -> None:
++    """This chunk's own KV, after the gathered prefix. Not gathered: identical
++    on every rank.
++
++    ``k_nope`` can be WIDER than the request's token count (the batch is padded
++    to a multiple of attn_tp_size), so take only the first plan.extend_len rows.
++    The operator is given true query lengths, so it never reads a padded query
++    row, and a real query's top-k only names positions below prefix+extend.
++    """
++    n = plan.extend_len
++    assert k_nope.shape[0] >= n, (
++        f"DCP packed read: this chunk's KV has {k_nope.shape[0]} rows but the "
++        f"plan expects at least {n}. The plan comes from extend_seq_lens_cpu; "
++        "if the batch is now NARROWER than that, the two no longer describe "
++        "the same forward."
++    )
++    out_nope[plan.gathered_rows :] = k_nope[:n]
++    out_rope[plan.gathered_rows :] = k_pe[:n]
++
++
++def _pad_dcp_packed_send(
++    shards: torch.Tensor, plan: "DcpPackedReadPlan", dcp_rank: int
++) -> torch.Tensor:
++    """Pad this rank's page-interleaved prefix to the collective's send size."""
++    local_len = plan.local_lens[dcp_rank]
++    assert shards.shape[0] == local_len, (
++        f"DCP packed read: rank {dcp_rank} holds {shards.shape[0]} prefix rows "
++        f"but the plan computes {local_len} from prefix_len={plan.prefix_len} "
++        f"over {plan.dcp_size} ranks"
++    )
++    if local_len == plan.send_rows:
++        return shards.contiguous()
++    send = shards.new_zeros((plan.send_rows, *shards.shape[1:]))
++    send[:local_len] = shards[:local_len]
++    return send
++
++
+ def _dcp_gather_extend_kv_npu(
+     m: "DeepseekV2AttentionMLA",
+     metadata: NPUDecodeContextParallelMetadata,
+@@ -730,10 +876,23 @@ def forward_dsa_core_npu(
+     # The backend's sparse operator reads this in place of the paged pool.
+     dcp_gathers_kv = _dsa_dcp_extend_gathers_kv(forward_batch)
+     dcp_metadata = forward_batch.attn_dcp_metadata
++    attn_topk_indices = topk_indices
+     if dcp_gathers_kv:
+-        dcp_metadata.extend_kv = _dcp_gather_extend_kv_npu(
+-            m, dcp_metadata, k_nope, k_pe
+-        )
++        gather_plan = dcp_metadata.extend_gather_plan
++        if isinstance(gather_plan, DcpPackedReadPlan):
++            assert topk_indices is not None
++            cached = dcp_metadata.packed_topk
++            if cached is None or cached[0] is not topk_indices:
++                cached = topk_indices, remap_topk_to_packed(topk_indices, gather_plan)
++                dcp_metadata.packed_topk = cached
++            attn_topk_indices = cached[1]
++            dcp_metadata.extend_kv = _dcp_gather_prefetcher_get().take(
++                m, dcp_metadata, gather_plan, k_nope, k_pe
++            )
++        else:
++            dcp_metadata.extend_kv = _dcp_gather_extend_kv_npu(
++                m, dcp_metadata, k_nope, k_pe
++            )
+     backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+     # Under DCP, set only for an extend that gathers the KV: the plan refuses
+     # the query gather, so a forward never takes both paths.
+@@ -748,12 +907,9 @@ def forward_dsa_core_npu(
+             q_pe.contiguous(),
+             k_pe.contiguous(),
+             save_kv_cache=not mla_preprocess_used,
+-            topk_indices=topk_indices,
++            topk_indices=attn_topk_indices,
+         )
+     else:
+-        # Not forward_mla_attention_npu: no DCP partials to merge, and that
+-        # helper's closing view assumes per-rank heads, not the full-head
+-        # token slice this attention returns.
+         if topk_indices is None or m.attn_mqa_for_dsa_token_shard is None:
+             raise RuntimeError(
+                 "DSA token-shard planned this forward but the layer is not set up for "
+@@ -794,10 +950,9 @@ def forward_dsa_core_npu(
+                     f"{topk_indices.shape[0]} rows, not the plan's "
+                     f"{dsa_token_shard_plan.rows}"
+                 )
+-            attn_topk_indices = topk_indices
+         else:
+             attn_topk_indices = dsa_token_shard_slice(
+-                topk_indices, dsa_token_shard_plan
++                attn_topk_indices, dsa_token_shard_plan
+             )
+         attn_output = m.attn_mqa_for_dsa_token_shard(
+             q_nope_out.contiguous(),
+diff --git a/python/sglang/srt/layers/dcp/layout.py b/python/sglang/srt/layers/dcp/layout.py
+index 6eba8aaf073e..26faeb45e222 100644
+--- a/python/sglang/srt/layers/dcp/layout.py
++++ b/python/sglang/srt/layers/dcp/layout.py
+@@ -15,7 +15,7 @@
+ """Decode context parallel (DCP) layout: per-rank lengths, the owner-rule
+ local-index filter, and the LSE base of each MLA backend's partials."""
+ 
+-from typing import Optional
++from typing import NamedTuple, Optional
+ 
+ import torch
+ 
+@@ -284,3 +284,143 @@ def update_local_kv_lens_for_dcp(kv_len_arr):
+     if not parallel.dcp_enabled:
+         return
+     kv_len_arr.copy_(get_dcp_lens(kv_len_arr, parallel.dcp_size, parallel.dcp_rank))
++
++
++class DcpPackedReadPlan(NamedTuple):
++    """Where each KV position of a ONE-REQUEST extend lives in the packed buffer.
++
++    ``plan_dcp_extend_gather`` permutes the all-gather's rank-major output back
++    into position order so the sparse operator can read it. That permutation is
++    a context-sized ``index_select`` -- 784 launches x 0.275 ms = 216 ms a
++    forward -- plus the position-ordered output buffer it writes into, ~1.04 GiB
++    a rank at a 972k context. Neither is needed: the operator reads the KV
++    through ``sparse_indices``, so it does not care what order the rows are in,
++    only that the indices point at the right ones. Remapping a ``[tokens, k]``
++    index tensor is arithmetic on a few million integers; permuting the KV is a
++    gigabyte of traffic. (An open CUDA PR explores the same idea for SM120:
++    sgl-project/sglang#39215.)
++
++    The packed buffer is exactly what the collective produces, in one piece::
++
++        [ rank 0's send rows | rank 1's | ... | rank C-1's ][ this chunk's KV ]
++          <--- send_rows ---> each                            <-- extend_len -->
++
++    For interleave size B, position p belongs to rank ``(p // B) % C`` at
++    local row ``(p // (B * C)) * B + p % B``. Each rank pads its local prefix
++    to the length held by rank 0. Extend rows follow the gathered prefix.
++
++    **ONE REQUEST ONLY, and the reason is the same one DSA-CP has.** With two
++    requests the all-gather still lays out rank-major over the whole send, so a
++    request's rows land in C separate blocks and the operator's cumulative
++    ``actual_seq_lengths_kv`` -- which needs each request contiguous -- cannot
++    describe them. Multi-request extends keep the permuting path. That covers
++    87% of the tokens in the AISBench run as measured on 2026-09-18.
++    """
++
++    prefix_len: int
++    extend_len: int
++    dcp_size: int
++    send_rows: int
++    gathered_rows: int
++    rows: int
++    interleave_size: int
++    local_lens: tuple[int, ...]
++    # D2v2: the sub-all-gather count the buffer was (or will be) filled with.
++    # 1 is the monolithic rank-major layout above; above 1 the prefix part is
++    # chunk-major (chunk, then rank, then row) and the remap gains a chunk-major
++    # branch. See dcp_gather_chunks_for.
++    chunks: int = 1
++
++
++# D2v2: split the per-layer context all-gather into this many sub-all-gathers.
++# Measured on GLM-5.2/A3 (DCP16, 972k context): the monolithic gather was one
++# 9-16 ms AIV episode (93% MTE2) that starved the compute stream's own AIV work;
++# 8 sub-collectives leave the inter-collective windows for it. 1 = monolithic.
++_DCP_GATHER_CHUNKS = 8
++
++
++def plan_dcp_packed_read(
++    prefix_len: int, extend_len: int, dcp_size: int, interleave_size: int = 1
++) -> DcpPackedReadPlan:
++    """Sizes of the packed rank-major buffer for a one-request extend."""
++    prefix_len = int(prefix_len)
++    extend_len = int(extend_len)
++    b = interleave_size
++    cycles, tail = divmod(prefix_len, dcp_size * b)
++    local_lens = tuple(
++        cycles * b + max(0, min(b, tail - rank * b)) for rank in range(dcp_size)
++    )
++    send_rows = local_lens[0]
++    gathered_rows = send_rows * dcp_size
++    return DcpPackedReadPlan(
++        prefix_len=prefix_len,
++        extend_len=extend_len,
++        dcp_size=dcp_size,
++        send_rows=send_rows,
++        gathered_rows=gathered_rows,
++        rows=gathered_rows + extend_len,
++        interleave_size=b,
++        local_lens=local_lens,
++        chunks=dcp_gather_chunks_for(send_rows),
++    )
++
++
++def dcp_gather_chunks_for(send_rows: int) -> int:
++    """The effective D2v2 sub-all-gather count for a send this long.
++
++    The configured chunk count clamped to what the send can actually be cut
++    into: a chunk of zero rows would be a collective with nothing in it, and
++    one row per chunk (send shorter than the count) keeps the arithmetic honest
++    rather than being a special case. 1 is "off": the monolithic collective and
++    the rank-major layout, bit for bit.
++    """
++    chunks = _DCP_GATHER_CHUNKS
++    if chunks <= 1:
++        return 1
++    return min(chunks, max(1, int(send_rows)))
++
++
++def _chunk_bounds(plan: DcpPackedReadPlan):
++    """(q, rem, n): the D2v2 chunk sizes.
++
++    The first ``n - 1`` chunks hold ``q = send_rows // n`` local rows each; the
++    last holds ``q + send_rows % n``. ``n`` is 1 only for the monolithic plan,
++    where this is never called.
++    """
++    n = plan.chunks
++    q, rem = divmod(plan.send_rows, n)
++    return q, rem, n
++
++
++def remap_topk_to_packed(
++    topk_indices: torch.Tensor, plan: DcpPackedReadPlan
++) -> torch.Tensor:
++    """Top-k positions within a request -> rows of the packed buffer.
++
++    Shape and dtype are preserved, and so are the negatives: ``_pad_topk_indices``
++    fills unused slots with -1 and the operator reads that tail as "no more
++    entries", so mapping them into a real row would silently add keys. Every
++    branch here is elementwise, which is what keeps this ~ a millisecond against
++    the 216 ms it replaces.
++    """
++    c = plan.dcp_size
++    b = plan.interleave_size
++    block = torch.div(topk_indices, b, rounding_mode="floor")
++    rank = block % c
++    local_row = torch.div(block, c, rounding_mode="floor") * b + topk_indices % b
++    if plan.chunks == 1:
++        prefix_row = rank * plan.send_rows + local_row
++    else:
++        # D2v2 chunk-major: local row i of rank r sits in chunk k = i // q
++        # (the last chunk absorbs the remainder) at in-chunk row j, and chunk
++        # k's block starts c * (k * q) rows in. The arithmetic is fused into
++        # where/clamp because this runs on a [tokens, k] tensor 21 times a
++        # forward.
++        q, rem, n = _chunk_bounds(plan)
++        k = torch.div(local_row, q, rounding_mode="floor").clamp(max=n - 1)
++        j = torch.where(k == n - 1, local_row - (n - 1) * q, local_row - k * q)
++        sk = q + (k == n - 1).to(local_row.dtype) * rem
++        prefix_row = c * (k * q) + rank * sk + j
++    extend_row = plan.gathered_rows + (topk_indices - plan.prefix_len)
++    packed = torch.where(topk_indices < plan.prefix_len, prefix_row, extend_row)
++    return torch.where(topk_indices < 0, topk_indices, packed)
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+index e4bbbb6988b0..e8bf018fc73f 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -3749,6 +3749,37 @@ def _profile_available_bytes(self, pre_model_load_memory: int) -> int:
+         )
+ 
+         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
++        if (
++            self.device == "npu"
++            and not self.is_draft_worker
++            and get_parallel().dcp_enabled
++            and self.kv_cache_dtype in (torch.bfloat16, torch.float16)
++            and is_deepseek_dsa(self.model_config.hf_config)
++        ):
++            from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
++                runtime_gather_reserve_bytes,
++            )
++
++            context_tokens = self.model_config.context_len
++            if (max_total_tokens := get_schedule().max_total_tokens) is not None:
++                context_tokens = min(
++                    context_tokens,
++                    self.logical_token_capacity(max_total_num_tokens=max_total_tokens),
++                )
++            gather_bytes = runtime_gather_reserve_bytes(
++                self.model,
++                max(
++                    get_schedule().chunked_prefill_size or 0,
++                    get_schedule().max_prefill_tokens or 0,
++                ),
++                context_tokens=context_tokens,
++                kv_element_size=self.kv_cache_dtype.itemsize,
++                page_size=get_schedule().page_size,
++            )
++            slack_gb += gather_bytes / (1 << 30)
++            logger.info(
++                "NPU DCP runtime gather reserve: %.3f GiB", gather_bytes / (1 << 30)
++            )
+         # Every prefill batch fits a captured bucket when batches are capped at the
+         # request slots; the exemption also needs an explicit Mamba size: a larger
+         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.
+diff --git a/test/registered/dcp/test_dcp_extend_gather_plan.py b/test/registered/dcp/test_dcp_extend_gather_plan.py
+index 45a12ae3341a..0742a9edc555 100644
+--- a/test/registered/dcp/test_dcp_extend_gather_plan.py
++++ b/test/registered/dcp/test_dcp_extend_gather_plan.py
+@@ -301,6 +301,7 @@ def _batch(self, *, extend=True, target_verify=False, extend_lens=(3,)):
+         return SimpleNamespace(
+             forward_mode=mode,
+             attn_cp_metadata=None,
++            attn_dcp_metadata=None,
+             extend_prefix_lens_cpu=[16],
+             extend_seq_lens_cpu=None if extend_lens is None else list(extend_lens),
+         )
+diff --git a/test/registered/dcp/test_dcp_packed_read.py b/test/registered/dcp/test_dcp_packed_read.py
+new file mode 100644
+index 000000000000..6c8697bc1f17
+--- /dev/null
++++ b/test/registered/dcp/test_dcp_packed_read.py
+@@ -0,0 +1,328 @@
++"""CPU unit tests for the DCP packed read (C1 + D2v2 + admission + reserve).
++
++1. Layout: ``remap_topk_to_packed`` (the tensor form the indexer remap runs)
++   must be element-identical to ``packed_row_of`` (the per-position reference)
++   for every prefix length / dcp size / chunk count combination probed,
++   including the -1 pad sentinels and the extend tail.
++2. Admission: the per-forward planner selects packed, position-ordered,
++   or query gathering before any layer reads the plan.
++3. Chunked gather protocol: ``dcp_issue_gather_chunks`` must order every
++   sub-collective's completion before the caller consumes the prefix or
++   records its ready event, and chunks == 1 must stay synchronous.
++4. Reserve: ``runtime_gather_reserve_bytes`` sizes the headroom the KV pool
++   leaves free for the packed read and the two prefetch slots.
++
++Usage:
++    python -m pytest test_dcp_packed_read.py -v
++    python test_dcp_packed_read.py
++"""
++
++import unittest
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import torch
++
++from sglang.srt.hardware_backend.npu import dcp_extend_gather
++from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
++    DcpExtendGatherPlan,
++    NPUDecodeContextParallelMetadata,
++    build_dcp_extend_gather_plan,
++    dcp_issue_gather_chunks,
++    dcp_packed_kv_lens,
++)
++from sglang.srt.layers.dcp import layout
++from sglang.srt.layers.dcp.layout import (
++    DcpPackedReadPlan,
++    plan_dcp_packed_read,
++    remap_topk_to_packed,
++)
++from sglang.test.ci.ci_register import register_cpu_ci
++
++register_cpu_ci(est_time=8, suite="base-a-test-cpu")
++
++
++def packed_row_of(pos: int, plan: DcpPackedReadPlan) -> int:
++    """Independent scalar oracle for the packed row remapping."""
++    if pos < 0:
++        return pos
++    if pos < plan.prefix_len:
++        c = plan.dcp_size
++        b = plan.interleave_size
++        block, offset = divmod(pos, b)
++        i = block // c * b + offset
++        r = block % c
++        if plan.chunks == 1:
++            return r * plan.send_rows + i
++        q, rem = divmod(plan.send_rows, plan.chunks)
++        n = plan.chunks
++        if i < (n - 1) * q:
++            k = i // q
++            j = i - k * q
++            sk = q
++        else:
++            k = n - 1
++            j = i - (n - 1) * q
++            sk = q + rem
++        return c * (k * q) + r * sk + j
++    return plan.gathered_rows + (pos - plan.prefix_len)
++
++
++class TestPackedRowOf(unittest.TestCase):
++    def test_remap_reads_page_interleaved_collective_output(self):
++        for prefix_len, dcp_size, interleave in (
++            (65, 2, 1),
++            (300, 4, 4),
++            (2048, 16, 128),
++            (2049, 16, 128),
++            (2175, 16, 128),
++            (6007, 16, 128),
++        ):
++            extend_len = 11
++            plan = plan_dcp_packed_read(prefix_len, extend_len, dcp_size, interleave)
++            # Build each rank's actual send rows by streaming each page run
++            # to its owner. Distinct position tags catch wrong reads or padding.
++            sends = [[] for _ in range(dcp_size)]
++            for page, start in enumerate(range(0, prefix_len, interleave)):
++                sends[page % dcp_size].extend(
++                    range(start, min(start + interleave, prefix_len))
++                )
++            self.assertEqual(plan.local_lens, tuple(map(len, sends)))
++            self.assertEqual(plan.send_rows, max(map(len, sends)))
++            for send in sends:
++                send.extend([-99] * (plan.send_rows - len(send)))
++            for chunks in {1, plan.chunks}:
++                with self.subTest(
++                    prefix_len=prefix_len, chunks=chunks, interleave=interleave
++                ):
++                    plan = plan._replace(chunks=chunks)
++                    chunk_size, remainder = divmod(plan.send_rows, chunks)
++                    packed = []
++                    for chunk in range(chunks):
++                        start = chunk * chunk_size
++                        end = start + chunk_size
++                        if chunk == chunks - 1:
++                            end += remainder
++                        for send in sends:
++                            packed.extend(send[start:end])
++                    expected = torch.arange(prefix_len + extend_len, dtype=torch.int32)
++                    packed.extend(range(prefix_len, prefix_len + extend_len))
++                    packed = torch.tensor(packed, dtype=expected.dtype)
++                    rows = remap_topk_to_packed(expected.unsqueeze(0), plan).flatten()
++                    self.assertTrue(torch.equal(packed[rows.long()], expected))
++                    self.assertEqual(
++                        rows.tolist(),
++                        [packed_row_of(p, plan) for p in expected.tolist()],
++                    )
++
++
++class TestRemapTopkToPacked(unittest.TestCase):
++    def test_tensor_matches_scalar(self):
++        gen = torch.Generator().manual_seed(0)
++        for prefix_len, extend_len, dcp_size in [(64, 16, 2), (67, 5, 8), (300, 40, 4)]:
++            plan = plan_dcp_packed_read(prefix_len, extend_len, dcp_size)
++            for chunks in {1, plan.chunks}:
++                mine = plan._replace(chunks=chunks)
++                tokens, k = 7, 5
++                # Random positions in [-1, prefix+extend): -1 pads stay -1.
++                pos = torch.randint(
++                    -1, prefix_len + extend_len, (tokens, k), generator=gen
++                )
++                remapped = remap_topk_to_packed(pos, mine)
++                ref = torch.tensor(
++                    [[packed_row_of(int(p), mine) for p in row] for row in pos.tolist()]
++                )
++                self.assertTrue(torch.equal(remapped, ref))
++
++    def test_negative_sentinels_pass_through(self):
++        plan = plan_dcp_packed_read(64, 16, 4)
++        pos = torch.tensor([[-1, -1, 0, 65, 79]])
++        out = remap_topk_to_packed(pos, plan)
++        self.assertEqual(out[0, :2].tolist(), [-1, -1])
++        self.assertEqual(int(out[0, 2]), packed_row_of(0, plan))
++        self.assertEqual(int(out[0, 3]), packed_row_of(65, plan))
++        self.assertEqual(int(out[0, 4]), packed_row_of(79, plan))
++
++
++class TestChunkCountSeam(unittest.TestCase):
++    def test_chunk_constant_reaches_the_plan(self):
++        # layout.py holds the chunk count in a module constant so tests can
++        # probe other layouts; if the plan stopped reading it, every layout
++        # probe above would silently exercise the shipped constant only. The
++        # per-position layout itself is pinned by TestPackedRowOf.
++        with patch.object(layout, "_DCP_GATHER_CHUNKS", 1):
++            plan = plan_dcp_packed_read(64, 16, 4)
++        self.assertEqual(plan.chunks, 1)
++
++
++class TestPlanSizes(unittest.TestCase):
++    def test_sizes(self):
++        plan = plan_dcp_packed_read(100, 10, 4)
++        self.assertEqual(plan.send_rows, 25)
++        self.assertEqual(plan.gathered_rows, 100)
++        self.assertEqual(plan.rows, 110)
++        plan = plan_dcp_packed_read(101, 10, 4)
++        self.assertEqual(plan.send_rows, 26)
++        self.assertEqual(plan.gathered_rows, 104)
++        self.assertEqual(plan.rows, 114)
++
++    def test_chunks_clamped_to_send_rows(self):
++        plan = plan_dcp_packed_read(2, 1, 4)  # send_rows=1 < any chunk count
++        self.assertEqual(plan.chunks, 1)
++
++
++class TestPackedReadAdmission(unittest.TestCase):
++    def _plan(
++        self,
++        prefix_lens,
++        extend_lens,
++        *,
++        crop_free=True,
++        prefill_cp=False,
++        mode_extend=True,
++    ):
++        metadata = NPUDecodeContextParallelMetadata(extend_crop_free=crop_free)
++        batch = SimpleNamespace(
++            attn_dcp_metadata=metadata,
++            extend_prefix_lens_cpu=prefix_lens,
++            extend_seq_lens_cpu=extend_lens,
++            forward_mode=SimpleNamespace(
++                is_extend=lambda: mode_extend, is_target_verify=lambda: False
++            ),
++        )
++        with (
++            patch.object(
++                dcp_extend_gather,
++                "get_parallel",
++                return_value=SimpleNamespace(dcp_size=4, dcp_rank=0),
++            ),
++            patch.object(
++                dcp_extend_gather, "dsa_use_prefill_cp", return_value=prefill_cp
++            ),
++        ):
++            metadata.extend_gather_plan = build_dcp_extend_gather_plan(
++                batch, interleave_size=128, device=torch.device("cpu")
++            )
++        return batch
++
++    def test_single_request_uses_page_interleave_without_permutation_plan(self):
++        with patch.object(
++            dcp_extend_gather, "plan_dcp_extend_gather"
++        ) as build_permutation:
++            batch = self._plan([2049], [10])
++        build_permutation.assert_not_called()
++        plan = batch.attn_dcp_metadata.extend_gather_plan
++        self.assertIsInstance(plan, DcpPackedReadPlan)
++        self.assertEqual(
++            (plan.interleave_size, plan.local_lens), (128, (513, 512, 512, 512))
++        )
++        lens = dcp_packed_kv_lens(batch, plan, torch.device("cpu"))
++        self.assertEqual(lens.tolist(), [plan.rows])
++        self.assertIs(dcp_packed_kv_lens(batch, plan, torch.device("cpu")), lens)
++
++    def test_multi_request_short_prefix_and_no_prefix_use_position_order(self):
++        for prefixes, extends, crop_free in (
++            ([4096, 4096], [10, 5], True),
++            ([1024], [10], False),
++            ([0], [10], True),
++        ):
++            with self.subTest(prefixes=prefixes, extends=extends, crop_free=crop_free):
++                batch = self._plan(prefixes, extends, crop_free=crop_free)
++                self.assertIsInstance(
++                    batch.attn_dcp_metadata.extend_gather_plan, DcpExtendGatherPlan
++                )
++
++    def test_prefill_cp_non_extend_and_missing_lengths_skip_kv_gather(self):
++        for batch in (
++            self._plan([4096], [10], prefill_cp=True),
++            self._plan([4096], [10], mode_extend=False),
++            self._plan(None, [10]),
++            self._plan([4096], None),
++        ):
++            self.assertIsNone(batch.attn_dcp_metadata.extend_gather_plan)
++
++
++class _DelayedGroup:
++    """Stands in for the dcp GroupCoordinator: two fake ranks whose gathered
++    bytes land only on wait() -- the protocol the ready event relies on."""
++
++    device_group = None
++
++    def __init__(self):
++        self.waited = 0
++
++    def all_gather_into_tensor(self, out, send):
++        out.copy_(torch.cat([send, send + 100]))
++
++
++def _delayed_async(group):
++    def impl(out, send, **kwargs):
++        def wait():
++            group.waited += 1
++            group.all_gather_into_tensor(out, send)
++
++        return SimpleNamespace(wait=wait)
++
++    return impl
++
++
++class TestPackedGatherCompletion(unittest.TestCase):
++    def test_chunked_output_is_ready_for_inline_read_or_ready_event(self):
++        group = _DelayedGroup()
++        out = torch.full((10, 1), -777)
++        send = torch.arange(5).view(-1, 1)
++        plan = SimpleNamespace(dcp_size=2, send_rows=5, gathered_rows=10, chunks=3)
++        with patch("torch.distributed.all_gather_into_tensor", _delayed_async(group)):
++            dcp_issue_gather_chunks(group, out, send, plan)
++        expected = torch.tensor([0, 100, 1, 101, 2, 3, 4, 102, 103, 104]).view(-1, 1)
++        self.assertTrue(torch.equal(out, expected))
++        self.assertEqual(group.waited, 3)
++
++    def test_single_chunk_preserves_synchronous_path(self):
++        group = _DelayedGroup()
++        out = torch.empty((10, 1), dtype=torch.int64)
++        send = torch.arange(5).view(-1, 1)
++        plan = SimpleNamespace(dcp_size=2, send_rows=5, gathered_rows=10, chunks=1)
++        dcp_issue_gather_chunks(group, out, send, plan)
++        self.assertTrue(torch.equal(out, torch.cat([send, send + 100])))
++        self.assertEqual(group.waited, 0)
++
++
++class TestRuntimeReserve(unittest.TestCase):
++    def reserve(self, *, kv_element_size=2, dcp=16, context_tokens=1048576):
++        layer = SimpleNamespace(
++            use_dsa=True,
++            o_proj=SimpleNamespace(output_size=7168),
++            kv_lora_rank=512,
++            qk_rope_head_dim=64,
++            w_vc=torch.empty(1, dtype=torch.bfloat16),
++        )
++        parallel = SimpleNamespace(attn_tp_size=16, dcp_size=dcp, moe_ep_size=1)
++        with patch.object(dcp_extend_gather, "get_parallel", return_value=parallel):
++            return dcp_extend_gather.runtime_gather_reserve_bytes(
++                SimpleNamespace(modules=lambda: [layer]),
++                8192,
++                context_tokens=context_tokens,
++                kv_element_size=kv_element_size,
++            )
++
++    def test_dcp_size_not_attention_tp_sizes_prefix_shards(self):
++        # TP16/DCP2 must reserve each rank's DCP-half prefix send, not a
++        # TP-sixteenth: using attn_tp_size here under-reserves the gather.
++        self.assertGreater(self.reserve(dcp=2), self.reserve(dcp=16))
++
++    def test_reserve_covers_two_padded_slots_and_local_sends(self):
++        context = 2048
++        kv_row_bytes = (512 + 64) * 2
++        staging = 2 * 8192 * 7168 * 2
++        packed = 2 * (context + 15 * 128) * kv_row_bytes
++        sends = 4 * 128 * kv_row_bytes
++        self.assertEqual(self.reserve(context_tokens=context), staging + packed + sends)
++        self.assertEqual(
++            self.reserve(context_tokens=context, kv_element_size=4),
++            staging + 2 * (packed + sends),
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/managers/test_scheduler_hicache_mamba_rollback.py b/test/registered/unit/managers/test_scheduler_hicache_mamba_rollback.py
+index 44cf302ca7df..b02741f496fc 100644
+--- a/test/registered/unit/managers/test_scheduler_hicache_mamba_rollback.py
++++ b/test/registered/unit/managers/test_scheduler_hicache_mamba_rollback.py
+@@ -114,7 +114,9 @@ def alloc_group_end(self):
+         )
+ 
+         fake_adder = SimpleNamespace(
++            chunked_req_waits=False,
+             can_run_list=[],
++            counted_reqs=[],
+             preempt_list=[],
+             memory_budget=SimpleNamespace(has_state_slots=False),
+             budget_state=lambda: AddReqResult.CONTINUE,
+diff --git a/test/registered/unit/npu/attention/test_npu_dcp.py b/test/registered/unit/npu/attention/test_npu_dcp.py
+index 87ba4891eee2..985afde239d0 100644
+--- a/test/registered/unit/npu/attention/test_npu_dcp.py
++++ b/test/registered/unit/npu/attention/test_npu_dcp.py
+@@ -7,6 +7,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ import unittest
+ from types import SimpleNamespace
+ from unittest.mock import MagicMock, patch
+@@ -46,6 +47,7 @@
+         get_dcp_chain_spec_lens,
+         get_dcp_lens,
+         localize_dcp_indices,
++        plan_dcp_packed_read,
+         remap_dcp_sparse_indices,
+     )
+     from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
+@@ -108,6 +110,94 @@ def test_draft_worker_skips_dcp_metadata(self):
+             )
+         self.assertIsNone(metadata)
+ 
++    def test_packed_fp8_store_skips_split_kv_gather(self):
++        backend = SimpleNamespace(
++            is_draft_worker=False,
++            token_to_kv_pool=SimpleNamespace(dsa_kv_cache_store_fp8=True),
++        )
++        with forward_context(ForwardContext(attn_backend=backend)):
++            metadata = mla_npu.prepare_dcp_extend_metadata_npu(
++                SimpleNamespace(use_dsa=True),
++                kv_cache_dtype=torch.bfloat16,
++                seq_lens_sum=4,
++                extend_prefix_lens_cpu=[0],
++            )
++        self.assertIsNone(metadata)
++
++    def test_rope_free_cache_skips_split_kv_gather(self):
++        backend = SimpleNamespace(is_draft_worker=False)
++        model = SimpleNamespace(
++            use_dsa=True, config=SimpleNamespace(qk_rope_head_dim=0)
++        )
++        with forward_context(ForwardContext(attn_backend=backend)):
++            metadata = mla_npu.prepare_dcp_extend_metadata_npu(
++                model,
++                kv_cache_dtype=torch.bfloat16,
++                seq_lens_sum=4,
++                extend_prefix_lens_cpu=[0],
++            )
++        self.assertIsNone(metadata)
++
++
++class TestNpuDcpPackedForward(CustomTestCase):
++    def test_partial_page_run_pads_the_actual_rank_lengths(self):
++        plan = plan_dcp_packed_read(257, 1, 2, interleave_size=128)
++        for rank, actual in enumerate((129, 128)):
++            with self.subTest(rank=rank):
++                local = torch.arange(1, actual + 1)
++                padded = mla_npu._pad_dcp_packed_send(local, plan, rank)
++                self.assertEqual(padded.shape, (129,))
++                self.assertTrue(torch.equal(padded[:actual], local))
++                self.assertEqual(padded[actual:].tolist(), [0] * (129 - actual))
++
++    def test_packed_attention_receives_rows_and_index_sharing_keeps_positions(self):
++        backend = SimpleNamespace(is_draft_worker=False)
++        model = SimpleNamespace(
++            layer_id=0,
++            next_skip_topk=True,
++            num_local_heads=1,
++            v_head_dim=2,
++            w_vc=torch.empty(1),
++            o_proj=lambda x: (x, None),
++        )
++        plan = plan_dcp_packed_read(32, 1, 2, interleave_size=2)._replace(chunks=1)
++        metadata = mla_npu.NPUDecodeContextParallelMetadata(extend_gather_plan=plan)
++        batch = SimpleNamespace(attn_dcp_metadata=metadata)
++        positions = torch.tensor([[2, 4, 32, -1]], dtype=torch.int32)
++        kv = torch.zeros(1, 1, 2)
++        with (
++            forward_context(ForwardContext(attn_backend=backend)),
++            patch.object(mla_npu, "get_dsa_token_shard_plan", return_value=None),
++            patch.object(mla_npu, "_dcp_gather_prefetcher_get"),
++            patch.object(mla_npu, "forward_mla_attention_npu", return_value=kv) as attn,
++            patch.object(mla_npu, "batch_matmul_transpose", return_value=kv),
++        ):
++            for _ in range(2):
++                _, shared = mla_npu.forward_dsa_core_npu(
++                    model, kv, kv, kv, kv, positions, batch, None, None, False
++                )
++                self.assertIs(shared, positions)
++        first, second = [call.kwargs["topk_indices"] for call in attn.call_args_list]
++        self.assertEqual(first.tolist(), [[16, 2, 32, -1]])
++        self.assertIs(first, second)
++
++    def test_blocking_hccl_wait_disables_prefetch(self):
++        npu = SimpleNamespace(Stream=MagicMock())
++        for environment, expected in (
++            ({}, True),
++            ({"TORCH_HCCL_BLOCKING_WAIT": "1"}, False),
++            ({"TORCH_HCCL_BLOCKING_WAIT": "YES"}, False),
++            ({"HCCL_BLOCKING_WAIT": "t"}, False),
++            ({"TORCH_HCCL_BLOCKING_WAIT": "0", "HCCL_BLOCKING_WAIT": "1"}, True),
++        ):
++            with (
++                self.subTest(environment=environment),
++                patch.dict(os.environ, environment, clear=True),
++                patch.object(torch, "npu", npu, create=True),
++                patch.object(mla_npu, "is_tbo_enabled", return_value=False),
++            ):
++                self.assertEqual(mla_npu._DcpGatherPrefetcher().prefetch, expected)
++
+ 
+ class _Mode:
+     def __init__(self, target_verify: bool):
+diff --git a/test/registered/unit/npu/modules/test_npu_deepseek_v2_attention_mla.py b/test/registered/unit/npu/modules/test_npu_deepseek_v2_attention_mla.py
+index a8e0ea1a3219..46a1e42f2d67 100644
+--- a/test/registered/unit/npu/modules/test_npu_deepseek_v2_attention_mla.py
++++ b/test/registered/unit/npu/modules/test_npu_deepseek_v2_attention_mla.py
+@@ -772,7 +772,8 @@ def _all_gather(output, send):
+ 
+ class TestForwardDsaCore(CustomTestCase):
+     def _run(self, m, *, gathers_kv=False, topk: Any = "topk"):
+-        metadata = SimpleNamespace()
++        # None selects the piecewise _dcp_gather_extend_kv_npu path.
++        metadata = SimpleNamespace(extend_gather_plan=None)
+ 
+         def _run_attention(*args, **kwargs):
+             return _zeros(_TOKENS, _HEADS, _KV_LORA)

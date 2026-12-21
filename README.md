@@ -66,6 +66,9 @@ Skill 由 `SKILL.md` 中的执行步骤、`references/` 中的判断规则和 `s
 
 | 日期 | 日报 | 结构化分析 |
 | --- | --- | --- |
+| 2026-12-20 | [合入与 Ascend 适用性日报](reports/2026-12-20/report.md) | [analysis.json](reports/2026-12-20/analysis.json) |
+| 2026-12-19 | [合入与 Ascend 适用性日报](reports/2026-12-19/report.md) | [analysis.json](reports/2026-12-19/analysis.json) |
+| 2026-12-18 | [合入与 Ascend 适用性日报](reports/2026-12-18/report.md) | [analysis.json](reports/2026-12-18/analysis.json) |
 | 2026-12-17 | [合入与 Ascend 适用性日报](reports/2026-12-17/report.md) | [analysis.json](reports/2026-12-17/analysis.json) |
 | 2026-12-16 | [合入与 Ascend 适用性日报](reports/2026-12-16/report.md) | [analysis.json](reports/2026-12-16/analysis.json) |
 | 2026-12-15 | [合入与 Ascend 适用性日报](reports/2026-12-15/report.md) | [analysis.json](reports/2026-12-15/analysis.json) |
