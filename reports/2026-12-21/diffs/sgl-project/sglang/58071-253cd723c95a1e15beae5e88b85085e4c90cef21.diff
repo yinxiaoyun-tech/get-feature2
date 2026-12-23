@@ -1,0 +1,2746 @@
+diff --git a/docs/cookbook/autoregressive/Mistral/Mistral-Large-4.mdx b/docs/cookbook/autoregressive/Mistral/Mistral-Large-4.mdx
+index 240bd2473c50..75b142cfa6b1 100644
+--- a/docs/cookbook/autoregressive/Mistral/Mistral-Large-4.mdx
++++ b/docs/cookbook/autoregressive/Mistral/Mistral-Large-4.mdx
+@@ -123,7 +123,7 @@ Accuracy uses `sgl-eval` at temperature 1.0, top-p 0.95, at most 8,192 output to
+ - **Parsers.** `auto` resolves to the `mistral` reasoning and tool-call parsers; `--reasoning-parser mistral --tool-call-parser mistral` is equivalent. Without a reasoning parser the reasoning stays inline in `content` as `[THINK]…[/THINK]`; without a tool-call parser tool calls come back as `[TOOL_CALLS]…` text.
+ - **Tokenizer.** By default the server tokenizes with the checkpoint's `tokenizer.json` and renders `chat_template.jinja`, which is token-identical to `mistral-common` for chat prompts. `--tokenizer-mode mistral` tokenizes through `mistral-common` instead. Either way `mistral-common` 1.13.0 or later is required: earlier versions cannot load the checkpoints' `tekken.json`.
+ - **Context and KV cache.** Leave `--context-length` unset for the native 1,048,576 tokens. The KV cache defaults to FP8 (E4M3) on Blackwell and Vera Rubin and BF16 on Hopper; on 8× B300 at `--mem-fraction-static 0.85` the FP8 KV pool holds about 2.49M tokens, and about 1.34M with `--kv-cache-dtype bfloat16`.
+-- **DSpark.** The server loads the bundled draft from the checkpoint (3 drafted tokens, 4-token verify step); do not pass `--speculative-draft-model-path` or draft-length flags. With speculative decoding `--max-running-requests` defaults to 48. For bursts of short requests, `--max-running-requests 64` raises throughput (the GB300 Low Latency recipe sets it); keep 48 or lower for long-context traffic.
++- **DSpark.** The server loads the bundled draft from the checkpoint (3 drafted tokens, 4-token verify step); do not pass `--speculative-draft-model-path` or draft-length flags. With speculative decoding `--max-running-requests` defaults to 48. For bursts of short requests, `--max-running-requests 64` raises throughput (the GB300 Low Latency recipe sets it); keep 48 or lower for long-context traffic. On SM100 GPUs (B200, B300, GB200, GB300) the draft's three 2,048-token sliding-window layers keep their KV in a per-request ring (draft attention on `trtllm_mha`), so the target KV pool gets the memory a full-length draft pool would take. DCP, prefill CP and DP attention keep the full-length pool, as does `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0`; a PD pair takes the ring only with `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1` on both servers.
+ - **Long prompts.** Prefill CP 2 (Playground → **Attention** → **Prefill CP**) on top of the Low Latency recipe lowers long-prompt TTFT at a small decode cost.
+ - **KV capacity.** **Decode Context Parallel (DCP)** and **HiSparse** in the Playground hold more tokens at a decode-throughput cost. Neither combines with prefill CP.
+ - **Vera Rubin.** The generated commands carry the environment variables of the measured runs; tokenizer, context and KV dtype resolve from the checkpoint like on other hardware. The `mistral-large-4` image is multi-arch (amd64 + arm64).
+diff --git a/python/sglang/kernels/ops/speculative/__init__.py b/python/sglang/kernels/ops/speculative/__init__.py
+index 14c4c5c3f03c..c57eae7d59b7 100644
+--- a/python/sglang/kernels/ops/speculative/__init__.py
++++ b/python/sglang/kernels/ops/speculative/__init__.py
+@@ -121,6 +121,16 @@
+         capabilities=spec.CUDA_SM100_TO_SM103,
+     )
+ 
++# MLA DSpark draft attention: fused QKV RoPE, k_pe broadcast and V zero-pad.
++for _fn in ("fused_dspark_mla_qkv_rope_pad", "fused_dspark_mla_context_kv"):
++    register_op(
++        f"speculative.{_fn}",
++        KernelBackend.TRITON,
++        spec.CUDA_ONLY,
++        module="dspark_mla_qkv_rope_pad",
++    )
++del _fn
++
+ register_op(
+     "speculative.plan_dfly_inputs",
+     KernelBackend.TRITON,
+diff --git a/python/sglang/kernels/ops/speculative/dspark_mla_qkv_rope_pad.py b/python/sglang/kernels/ops/speculative/dspark_mla_qkv_rope_pad.py
+new file mode 100644
+index 000000000000..ede0bc5170d8
+--- /dev/null
++++ b/python/sglang/kernels/ops/speculative/dspark_mla_qkv_rope_pad.py
+@@ -0,0 +1,231 @@
++"""Fused Triton QKV RoPE + broadcast + V zero-pad for MLA DSpark draft attention.
++
++Replaces the 7-8 separate split / contiguous / pad / dummy_q / rotary_emb / expand /
++cat launches per draft layer in ``MistralDSparkMLAAttention`` with a single launch.
++"""
++
++from __future__ import annotations
++
++from typing import Tuple
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _dspark_mla_qkv_rope_pad_kernel(
++    q_in_ptr,  # [T, H, D_NOPE + D_ROPE] or unused when HAS_Q=False
++    kv_in_ptr,  # [T, H, D_NOPE + D_V]
++    k_pe_ptr,  # [T, D_ROPE]
++    pos_ptr,  # [T]
++    cos_sin_ptr,  # [max_pos, D_ROPE]
++    q_out_ptr,  # [T, H, HEAD_DIM] or unused
++    k_out_ptr,  # [T, H, HEAD_DIM]
++    v_out_ptr,  # [T, H, HEAD_DIM]
++    stride_qi_t,
++    stride_qi_h,
++    stride_kv_t,
++    stride_kv_h,
++    stride_kpe_t,
++    stride_cs_p,
++    stride_qo_t,
++    stride_qo_h,
++    stride_ko_t,
++    stride_ko_h,
++    stride_vo_t,
++    stride_vo_h,
++    HAS_Q: tl.constexpr,
++    IS_NEOX: tl.constexpr,
++    D_NOPE: tl.constexpr,
++    D_ROPE: tl.constexpr,
++    D_V: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    HALF_ROPE: tl.constexpr,
++    D_NOPE_PAD: tl.constexpr,
++    D_V_PAD: tl.constexpr,
++    PAD_TAIL: tl.constexpr,
++):
++    t = tl.program_id(0).to(tl.int64)
++    h = tl.program_id(1).to(tl.int64)
++    pos = tl.load(pos_ptr + t).to(tl.int64)
++
++    offs_half = tl.arange(0, HALF_ROPE)
++    cos = tl.load(cos_sin_ptr + pos * stride_cs_p + offs_half).to(tl.float32)
++    sin = tl.load(cos_sin_ptr + pos * stride_cs_p + HALF_ROPE + offs_half).to(
++        tl.float32
++    )
++
++    # Rotate shared k_pe
++    kpe_row = k_pe_ptr + t * stride_kpe_t
++    if IS_NEOX:
++        k0 = tl.load(kpe_row + offs_half).to(tl.float32)
++        k1 = tl.load(kpe_row + HALF_ROPE + offs_half).to(tl.float32)
++    else:
++        k0 = tl.load(kpe_row + 2 * offs_half).to(tl.float32)
++        k1 = tl.load(kpe_row + 2 * offs_half + 1).to(tl.float32)
++    kr0 = k0 * cos - k1 * sin
++    kr1 = k0 * sin + k1 * cos
++
++    # Copy k_nope -> k_out[:, :D_NOPE] and rotated k_pe -> k_out[:, D_NOPE:]
++    kv_row = kv_in_ptr + t * stride_kv_t + h * stride_kv_h
++    ko_row = k_out_ptr + t * stride_ko_t + h * stride_ko_h
++    offs_nope = tl.arange(0, D_NOPE_PAD)
++    nope_mask = offs_nope < D_NOPE
++    k_nope = tl.load(kv_row + offs_nope, mask=nope_mask, other=0.0)
++    tl.store(ko_row + offs_nope, k_nope, mask=nope_mask)
++    if IS_NEOX:
++        tl.store(ko_row + D_NOPE + offs_half, kr0.to(k_nope.dtype))
++        tl.store(ko_row + D_NOPE + HALF_ROPE + offs_half, kr1.to(k_nope.dtype))
++    else:
++        tl.store(ko_row + D_NOPE + 2 * offs_half, kr0.to(k_nope.dtype))
++        tl.store(ko_row + D_NOPE + 2 * offs_half + 1, kr1.to(k_nope.dtype))
++
++    # Copy v -> v_out[:, :D_V] and zero-pad v_out[:, D_V:HEAD_DIM]
++    vo_row = v_out_ptr + t * stride_vo_t + h * stride_vo_h
++    offs_v = tl.arange(0, D_V_PAD)
++    v_mask = offs_v < D_V
++    v_vals = tl.load(kv_row + D_NOPE + offs_v, mask=v_mask, other=0.0)
++    tl.store(vo_row + offs_v, v_vals, mask=v_mask)
++    if PAD_TAIL > 0:
++        offs_pad = tl.arange(0, PAD_TAIL)
++        pad_mask = (D_V + offs_pad) < HEAD_DIM
++        tl.store(
++            vo_row + D_V + offs_pad,
++            tl.zeros([PAD_TAIL], dtype=v_vals.dtype),
++            mask=pad_mask,
++        )
++
++    # Optionally copy q_nope and rotate q_pe -> q_out
++    if HAS_Q:
++        qi_row = q_in_ptr + t * stride_qi_t + h * stride_qi_h
++        qo_row = q_out_ptr + t * stride_qo_t + h * stride_qo_h
++        q_nope = tl.load(qi_row + offs_nope, mask=nope_mask, other=0.0)
++        tl.store(qo_row + offs_nope, q_nope, mask=nope_mask)
++        if IS_NEOX:
++            q0 = tl.load(qi_row + D_NOPE + offs_half).to(tl.float32)
++            q1 = tl.load(qi_row + D_NOPE + HALF_ROPE + offs_half).to(tl.float32)
++            qr0 = q0 * cos - q1 * sin
++            qr1 = q0 * sin + q1 * cos
++            tl.store(qo_row + D_NOPE + offs_half, qr0.to(q_nope.dtype))
++            tl.store(qo_row + D_NOPE + HALF_ROPE + offs_half, qr1.to(q_nope.dtype))
++        else:
++            q0 = tl.load(qi_row + D_NOPE + 2 * offs_half).to(tl.float32)
++            q1 = tl.load(qi_row + D_NOPE + 2 * offs_half + 1).to(tl.float32)
++            qr0 = q0 * cos - q1 * sin
++            qr1 = q0 * sin + q1 * cos
++            tl.store(qo_row + D_NOPE + 2 * offs_half, qr0.to(q_nope.dtype))
++            tl.store(qo_row + D_NOPE + 2 * offs_half + 1, qr1.to(q_nope.dtype))
++
++
++def _next_pow2(n: int) -> int:
++    return 1 if n <= 1 else 1 << (n - 1).bit_length()
++
++
++def fused_dspark_mla_context_kv(
++    kv: torch.Tensor,
++    k_pe: torch.Tensor,
++    positions: torch.Tensor,
++    cos_sin_cache: torch.Tensor,
++    *,
++    qk_nope_head_dim: int,
++    qk_rope_head_dim: int,
++    v_head_dim: int,
++    is_neox_style: bool,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    t, h, _ = kv.shape
++    head_dim = qk_nope_head_dim + qk_rope_head_dim
++    k_out = torch.empty((t, h, head_dim), dtype=kv.dtype, device=kv.device)
++    v_out = torch.empty((t, h, head_dim), dtype=kv.dtype, device=kv.device)
++    if t == 0:
++        return k_out, v_out
++    pad_tail = _next_pow2(head_dim - v_head_dim) if head_dim > v_head_dim else 0
++    _dspark_mla_qkv_rope_pad_kernel[(t, h)](
++        kv,
++        kv,
++        k_pe,
++        positions,
++        cos_sin_cache,
++        k_out,
++        k_out,
++        v_out,
++        0,
++        0,
++        kv.stride(0),
++        kv.stride(1),
++        k_pe.stride(0),
++        cos_sin_cache.stride(0),
++        0,
++        0,
++        k_out.stride(0),
++        k_out.stride(1),
++        v_out.stride(0),
++        v_out.stride(1),
++        HAS_Q=False,
++        IS_NEOX=is_neox_style,
++        D_NOPE=qk_nope_head_dim,
++        D_ROPE=qk_rope_head_dim,
++        D_V=v_head_dim,
++        HEAD_DIM=head_dim,
++        HALF_ROPE=qk_rope_head_dim // 2,
++        D_NOPE_PAD=_next_pow2(qk_nope_head_dim),
++        D_V_PAD=_next_pow2(v_head_dim),
++        PAD_TAIL=pad_tail,
++        num_warps=2,
++    )
++    return k_out, v_out
++
++
++def fused_dspark_mla_qkv_rope_pad(
++    q_raw: torch.Tensor,
++    kv: torch.Tensor,
++    k_pe: torch.Tensor,
++    positions: torch.Tensor,
++    cos_sin_cache: torch.Tensor,
++    *,
++    qk_nope_head_dim: int,
++    qk_rope_head_dim: int,
++    v_head_dim: int,
++    is_neox_style: bool,
++) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    t, h, head_dim = q_raw.shape
++    q_out = torch.empty((t, h, head_dim), dtype=q_raw.dtype, device=q_raw.device)
++    k_out = torch.empty((t, h, head_dim), dtype=kv.dtype, device=kv.device)
++    v_out = torch.empty((t, h, head_dim), dtype=kv.dtype, device=kv.device)
++    if t == 0:
++        return q_out, k_out, v_out
++    pad_tail = _next_pow2(head_dim - v_head_dim) if head_dim > v_head_dim else 0
++    _dspark_mla_qkv_rope_pad_kernel[(t, h)](
++        q_raw,
++        kv,
++        k_pe,
++        positions,
++        cos_sin_cache,
++        q_out,
++        k_out,
++        v_out,
++        q_raw.stride(0),
++        q_raw.stride(1),
++        kv.stride(0),
++        kv.stride(1),
++        k_pe.stride(0),
++        cos_sin_cache.stride(0),
++        q_out.stride(0),
++        q_out.stride(1),
++        k_out.stride(0),
++        k_out.stride(1),
++        v_out.stride(0),
++        v_out.stride(1),
++        HAS_Q=True,
++        IS_NEOX=is_neox_style,
++        D_NOPE=qk_nope_head_dim,
++        D_ROPE=qk_rope_head_dim,
++        D_V=v_head_dim,
++        HEAD_DIM=head_dim,
++        HALF_ROPE=qk_rope_head_dim // 2,
++        D_NOPE_PAD=_next_pow2(qk_nope_head_dim),
++        D_V_PAD=_next_pow2(v_head_dim),
++        PAD_TAIL=pad_tail,
++        num_warps=2,
++    )
++    return q_out, k_out, v_out
+diff --git a/python/sglang/srt/arg_groups/fields/spec.py b/python/sglang/srt/arg_groups/fields/spec.py
+index 0b1385972263..769da8bd648b 100644
+--- a/python/sglang/srt/arg_groups/fields/spec.py
++++ b/python/sglang/srt/arg_groups/fields/spec.py
+@@ -175,9 +175,10 @@ class Spec(msgspec.Struct):
+             "target lm_head; the weight is quantized once and cached (about one extra "
+             "byte per lm_head parameter). 'fp8' runs torch._scaled_mm and requires "
+             "gfx95x; 'mxfp8' runs FlashInfer's CuTe DSL mm_mxfp8 and requires "
+-            "Blackwell. Target verify logits are unaffected. Default keeps the "
+-            "lm_head's own dtype.",
+-            choices=["fp8", "mxfp8"],
++            "Blackwell; 'none' keeps the lm_head's own dtype even when a model "
++            "defaults to a quantized dtype (e.g. Mistral Large 4 on SM100 defaults "
++            "to 'mxfp8'). Target verify logits are unaffected.",
++            choices=["none", "fp8", "mxfp8"],
+             resolvable=True,
+         ),
+     ] = None
+@@ -190,9 +191,11 @@ class Spec(msgspec.Struct):
+         Arg(
+             help="(Resolved) A DFLASH draft keeps its KV in a per-request ring of "
+             "window + verify-block rows. On for an all-sliding-window MLA draft on "
+-            "trtllm_mla / cutedsl_mla, and for an all-sliding-window MHA draft on "
+-            "trtllm_mha / fa3 / fa4, unless SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0. "
+-            "Under PD, both roles must resolve it the same way.",
++            "trtllm_mla / cutedsl_mla, for an all-sliding-window MHA draft on "
++            "trtllm_mha / fa3 / fa4, and for the Mistral Large 4 DSpark draft on "
++            "SM100 with trtllm_mha. Set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 "
++            "to disable. Under PD, both roles must agree. To enable the ring for "
++            "Mistral Large 4, set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1 on both roles.",
+             no_cli=True,
+             resolvable=True,
+         ),
+diff --git a/python/sglang/srt/arg_groups/speculative_hook.py b/python/sglang/srt/arg_groups/speculative_hook.py
+index c64ea06b2b18..158d90c951cb 100644
+--- a/python/sglang/srt/arg_groups/speculative_hook.py
++++ b/python/sglang/srt/arg_groups/speculative_hook.py
+@@ -4,13 +4,14 @@
+ import logging
+ import os
+ from functools import cache
+-from typing import TYPE_CHECKING, Optional
++from typing import TYPE_CHECKING, Any, Callable, Optional
+ 
+ from sglang.srt.arg_groups.choices import (
+     DFLASH_MLA_ONLY_DRAFT_BACKENDS,
+     DRAFT_ATTENTION_BACKEND_CHOICES,
+ )
+ from sglang.srt.arg_groups.model_override_base import (
++    ResolvingConfig,
+     attention_backends_of,
+     dspark_dp_a2a_backends,
+     model_config_of,
+@@ -865,6 +866,23 @@ def _target_checkpoint_dspark_subfolder(
+ def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
+     dtype = resolving_view(server_args).speculative_dspark_lm_head_dtype
+     if dtype is None:
++        from sglang.srt.configs.model_config import is_mistral_large_4
++
++        if get_platform().is_sm100 and is_mistral_large_4(
++            model_config_of(server_args).hf_config
++        ):
++            declare_resolution(
++                server_args,
++                "_resolve_dspark_lm_head_dtype",
++                speculative_dspark_lm_head_dtype="mxfp8",
++            )
++        return
++    if dtype == "none":
++        declare_resolution(
++            server_args,
++            "_resolve_dspark_lm_head_dtype",
++            speculative_dspark_lm_head_dtype=None,
++        )
+         return
+     probe = _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES[dtype]
+     if not getattr(get_platform(), probe):
+@@ -1120,6 +1138,8 @@ def _handle_dspark(server_args: ServerArgs) -> None:
+             "will be a no-op."
+         )
+ 
++    _resolve_dspark_draft_kv_ring(server_args)
++
+ 
+ def _load_draft_hf_config(cfg):
+     from sglang.srt.hf_transformers import get_config
+@@ -1349,18 +1369,95 @@ def _resolve_dflash_mla_draft_window(server_args: ServerArgs) -> None:
+ 
+ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
+     """Runs after the draft backend is final, which it reads."""
+-    from sglang.srt.speculative.dflash_draft_ring import (
+-        draft_kv_ring_unsupported_reason,
+-    )
+-
+     switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
+     if not switch.get():
+         logger.info("DFLASH draft KV ring: off, SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0.")
+         return
+     cfg = resolving_view(server_args)
+-    reason = draft_kv_ring_unsupported_reason(
+-        lambda: _load_draft_hf_config(cfg),
++    reason = _draft_kv_ring_unsupported_reason(
++        cfg,
+         draft_backend=cfg.speculative_draft_attention_backend,
++        load_draft_hf_config=lambda: _load_draft_hf_config(cfg),
++    )
++    if reason is not None:
++        if switch.is_set():
++            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
++        logger.info("DFLASH draft KV ring: off, %s.", reason)
++        return
++    logger.info("DFLASH draft KV ring: on.")
++    declare_resolution(
++        server_args,
++        "_resolve_dflash_draft_kv_ring",
++        speculative_dflash_draft_kv_ring=True,
++    )
++
++
++def _resolve_dspark_draft_kv_ring(server_args: ServerArgs) -> None:
++    """Mistral Large 4's all-sliding-window DSpark draft keeps its KV in the DFLASH
++    ring on SM100 with a trtllm_mha draft; other DSpark drafts never do."""
++    from sglang.srt.configs.model_config import is_mistral_large_4
++    from sglang.srt.speculative.dspark_components.dspark_config import (
++        normalize_dspark_draft_hf_config,
++    )
++
++    switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
++    if not switch.get() or not is_mistral_large_4(
++        model_config_of(server_args).hf_config
++    ):
++        return
++    cfg = resolving_view(server_args)
++    # PD peers resolve the ring on their own flags, so a pair must ask for it on both.
++    if not switch.is_set() and cfg.disaggregation_mode != "null":
++        logger.info(
++            "DSpark draft KV ring: off; SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1 asks "
++            "for it under disaggregation mode %s.",
++            cfg.disaggregation_mode,
++        )
++        return
++    draft_backend = cfg.speculative_draft_attention_backend or "trtllm_mha"
++    reason = (
++        "the DSpark draft KV ring runs only on SM100 with a trtllm_mha draft"
++        if not get_platform().is_sm100 or draft_backend != "trtllm_mha"
++        else _draft_kv_ring_unsupported_reason(
++            cfg,
++            draft_backend=draft_backend,
++            load_draft_hf_config=lambda: normalize_dspark_draft_hf_config(
++                _load_draft_hf_config(cfg)
++            ),
++        )
++    )
++    if reason is not None:
++        if switch.is_set():
++            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
++        logger.info("DSpark draft KV ring: off, %s.", reason)
++        return
++    if cfg.speculative_draft_attention_backend is None:
++        declare_resolution(
++            server_args,
++            "_resolve_dspark_draft_kv_ring",
++            speculative_draft_attention_backend=draft_backend,
++        )
++    logger.info("DSpark draft KV ring: on, draft attention backend %s.", draft_backend)
++    declare_resolution(
++        server_args,
++        "_resolve_dspark_draft_kv_ring",
++        speculative_dflash_draft_kv_ring=True,
++    )
++
++
++def _draft_kv_ring_unsupported_reason(
++    cfg: ResolvingConfig,
++    *,
++    draft_backend: Optional[str],
++    load_draft_hf_config: Callable[[], Any],
++) -> Optional[str]:
++    from sglang.srt.speculative.dflash_draft_ring import (
++        draft_kv_ring_unsupported_reason,
++    )
++
++    return draft_kv_ring_unsupported_reason(
++        load_draft_hf_config,
++        draft_backend=draft_backend,
+         page_size=cfg.page_size,
+         disaggregation_mode=cfg.disaggregation_mode,
+         disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
+@@ -1375,17 +1472,6 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
+         draft_window_size=cfg.speculative_draft_window_size,
+         is_cuda=current_platform.is_cuda(),
+     )
+-    if reason is not None:
+-        if switch.is_set():
+-            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+-        logger.info("DFLASH draft KV ring: off, %s.", reason)
+-        return
+-    logger.info("DFLASH draft KV ring: on.")
+-    declare_resolution(
+-        server_args,
+-        "_resolve_dflash_draft_kv_ring",
+-        speculative_dflash_draft_kv_ring=True,
+-    )
+ 
+ 
+ def _handle_hy4_dfly(server_args: ServerArgs) -> None:
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 1d761d53add5..8a614f59d770 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -674,6 +674,12 @@ class Envs:
+     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
+     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
+     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
++    # Run the Mistral Large 4 DSpark draft's BF16 projections as block-FP8 copies
++    # built at load (SM100 DeepGEMM UE8M0).
++    SGLANG_DSPARK_DRAFT_FP8 = EnvBool(True)
++    # Mistral Large 4 DSpark with the draft KV ring: static verify epilogue, fused
++    # accept tail and sampling accept graph.
++    SGLANG_ML4_DSPARK_STATIC_RUNTIME = EnvBool(True)
+     # Walk a vanilla rank-256 markov head with the fused int8 kernel in the folded
+     # draft graph (sm_90, graph buckets bs <= 64); near-tie draft tokens can differ
+     # from the bf16 walk.
+@@ -2111,7 +2117,8 @@ class Envs:
+     # on by default wherever it is supported.
+     SGLANG_DISABLE_DFLASH2_FUSED_SELECT = EnvBool(False)
+     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
+-    # startup to off where it does not fit, unless set explicitly.
++    # startup to off where it does not fit, unless set explicitly (also on for
++    # Mistral Large 4 DSpark on SM100 trtllm_mha outside PD).
+     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(True)
+     # DFLASH sampled verify on each row's top-k support, all-gathered from the
+     # target's vocab shards instead of the full logits; batches the support
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+index a04f7d49104d..bb3f9f237e51 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -3398,7 +3398,12 @@ def _build_hybrid_linear_kv_pool(
+         return token_to_kv_pool
+ 
+     def _dflash_draft_kv_ring_bytes(self) -> int:
+-        if self.is_draft_worker or not get_spec().speculative_dflash_draft_kv_ring:
++        # Only the last PP stage builds the draft.
++        if (
++            self.is_draft_worker
++            or not get_spec().speculative_dflash_draft_kv_ring
++            or (self.pp_size > 1 and not self.pp_group.is_last_rank)
++        ):
+             return 0
+         from sglang.srt.speculative.dflash_draft_ring import (
+             draft_kv_ring_pool_rows_from_config,
+diff --git a/python/sglang/srt/models/dspark.py b/python/sglang/srt/models/dspark.py
+index 52a8f2b0606c..f482f91f7883 100644
+--- a/python/sglang/srt/models/dspark.py
++++ b/python/sglang/srt/models/dspark.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import weakref
+ from abc import ABC, abstractmethod
+ from typing import TYPE_CHECKING, Callable, Iterable, Optional, Tuple
+ 
+@@ -53,6 +54,16 @@ def _fp8_quant_per_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+     return x_fp8, scale
+ 
+ 
++# Quantized weight copies per owning module: (key, q, scale).
++_mxfp8_weight_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
++
++
++def _weight_cache_key(weight: torch.Tensor) -> tuple:
++    # A row slice of markov_w2 starts at a fixed offset into its base weight, so its
++    # data_ptr (and this key) stays the same across calls.
++    return weight.data_ptr(), weight.shape, weight._version
++
++
+ def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+     """logits = hidden @ weight.T computed in fp8 via torch._scaled_mm."""
+     weight = lm_head.weight  # [N(vocab_slice), K(hidden)]
+@@ -74,25 +85,46 @@ def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tenso
+     )
+ 
+ 
+-def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+-    from flashinfer import block_scale_interleave, mm_mxfp8, mxfp8_quantize
++def _mxfp8_quantize_weight(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
++    from flashinfer import block_scale_interleave, mxfp8_quantize
++
++    n, k = weight.shape
++    w_q, w_sf = mxfp8_quantize(weight.to(torch.bfloat16), is_sf_swizzled_layout=False)
++    w_sf = block_scale_interleave(
++        w_sf.view(torch.uint8).reshape(n, k // 32).contiguous()
++    ).contiguous()
++    return w_q, w_sf
++
++
++def _refresh_mxfp8_weight_cache(*, weight: torch.Tensor, owner: nn.Module) -> None:
++    # An in-place weight write keeps the cache key, and captured graphs read the cached tensors.
++    cache = _mxfp8_weight_cache.get(owner)
++    if cache is None:
++        return
++    _, w_q, w_sf = cache
++    new_q, new_sf = _mxfp8_quantize_weight(weight)
++    w_q.copy_(new_q)
++    w_sf.copy_(new_sf)
++    _mxfp8_weight_cache[owner] = (_weight_cache_key(weight), w_q, w_sf)
++
++
++def _mxfp8_weight_matmul(
++    hidden: torch.Tensor, weight: torch.Tensor, owner: nn.Module
++) -> torch.Tensor:
++    from flashinfer import mm_mxfp8, mxfp8_quantize
+ 
+     from sglang.srt.layers.quantization.batch_invariant_quant import (
+         use_flashinfer_bi_quantizers,
+     )
+ 
+-    weight = lm_head.weight
+-    cache = getattr(lm_head, "_mxfp8_weight_cache", None)
+-    if cache is None or cache[0].shape != weight.shape:
+-        n, k = weight.shape
+-        w_q, w_sf = mxfp8_quantize(
+-            weight.to(torch.bfloat16), is_sf_swizzled_layout=False
+-        )
+-        w_sf = block_scale_interleave(
+-            w_sf.view(torch.uint8).reshape(n, k // 32).contiguous()
+-        ).contiguous()
+-        cache = (w_q, w_sf)
+-        lm_head._mxfp8_weight_cache = cache
++    key = _weight_cache_key(weight)
++    cache = _mxfp8_weight_cache.get(owner)
++    if cache is None or cache[0] != key:
++        w_q, w_sf = _mxfp8_quantize_weight(weight)
++        if not (weight.is_cuda and torch.cuda.is_current_stream_capturing()):
++            _mxfp8_weight_cache[owner] = (key, w_q, w_sf)
++    else:
++        _, w_q, w_sf = cache
+     hidden_bf16 = hidden.to(torch.bfloat16)
+     # The deterministic mode runs the quantizer and the GEMM on FlashInfer's
+     # batch-invariant kernels, which take the "auto" backend only.
+@@ -102,15 +134,19 @@ def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Ten
+     )
+     logits = mm_mxfp8(
+         h_q,
+-        cache[0].t(),
++        w_q.t(),
+         h_sf,
+-        cache[1],
++        w_sf,
+         backend="auto" if batch_invariant else "cute-dsl",
+         batch_invariant=batch_invariant,
+     )
+     return logits if logits.dtype == hidden.dtype else logits.to(hidden.dtype)
+ 
+ 
++def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
++    return _mxfp8_weight_matmul(hidden, lm_head.weight, lm_head)
++
++
+ def _is_pow2(n: int) -> bool:
+     return n > 0 and n & (n - 1) == 0
+ 
+@@ -240,6 +276,8 @@ def step_latent(
+ class VanillaMarkov(BaseDSparkMarkovHead):
+     # This rank's lm_head vocab rows of markov_w2; None biases the whole vocab.
+     _w2_rows: Optional[slice] = None
++    # "mxfp8" quantizes the markov_w2 bias projection; None keeps it as is.
++    bias_quant_dtype: Optional[str] = None
+ 
+     def __init__(self, *, vocab_size: int, markov_rank: int) -> None:
+         super().__init__()
+@@ -292,8 +330,30 @@ def configure_tp_shard(self, *, lm_head: nn.Module, prefer_nvlink: bool) -> None
+     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
+         return self.markov_w1(token_ids.long())
+ 
++    def _w2_weight(self) -> torch.Tensor:
++        if self._w2_rows is None:
++            return self.markov_w2.weight
++        return self.markov_w2.weight[self._w2_rows]
++
++    def refresh_mxfp8_bias_weight(self) -> None:
++        _refresh_mxfp8_weight_cache(weight=self._w2_weight(), owner=self.markov_w2)
++
+     def project_bias(self, latent_states: torch.Tensor) -> torch.Tensor:
+-        return self.markov_w2(latent_states)
++        weight = self._w2_weight()
++        dtype = self.bias_quant_dtype
++        if (
++            dtype == "mxfp8"
++            and latent_states.is_cuda
++            and weight.is_floating_point()
++            and latent_states.ndim == 2
++            and latent_states.shape[0] > 0
++            and weight.shape[-1] % 32 == 0
++            and weight.shape[0] % 128 == 0
++        ):
++            return _mxfp8_weight_matmul(latent_states, weight, self.markov_w2)
++        if self._w2_rows is None:
++            return self.markov_w2(latent_states)
++        return F.linear(latent_states, weight)
+ 
+     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:
+         # The bias comes out in the embedding's dtype.
+@@ -308,9 +368,7 @@ def step_bias(
+     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+         del hidden_states
+         latent = self.get_prev_embeddings(prev_tokens)
+-        if self._w2_rows is None:
+-            return self.project_bias(latent), state
+-        return F.linear(latent, self.markov_w2.weight[self._w2_rows]), state
++        return self.project_bias(latent), state
+ 
+     def greedy_w2_weight(self) -> Optional[torch.Tensor]:
+         # The fused kernel picks a token from its own columns, no cross-rank exchange.
+@@ -436,7 +494,9 @@ def step_bias(
+         return bias, state
+ 
+ 
+-def build_markov_head(config) -> Optional[nn.Module]:
++def build_markov_head(
++    config, *, rnn_head_cls: type[RNNHead] = RNNHead
++) -> Optional[nn.Module]:
+     markov_rank = int(getattr(config, "markov_rank", 0))
+     if markov_rank <= 0:
+         raise ValueError(
+@@ -453,7 +513,7 @@ def build_markov_head(config) -> Optional[nn.Module]:
+             vocab_size=vocab_size, markov_rank=markov_rank, hidden_size=hidden_size
+         )
+     if markov_head_type == "rnn":
+-        return RNNHead(
++        return rnn_head_cls(
+             vocab_size=vocab_size, markov_rank=markov_rank, hidden_size=hidden_size
+         )
+     raise ValueError(f"Unsupported DSpark markov_head_type={markov_head_type!r}.")
+@@ -572,6 +632,11 @@ class DSparkDraftMixin:
+     # Drafts whose base logits leave the vocab-parallel lm_head via a TP-sharded
+     # VanillaMarkov step (per-shard candidates) or the multimem all-gather.
+     supports_vocab_parallel_draft_logits = False
++    # Markov heads whose markov_w2 is TP-sharded with the lm_head vocab.
++    vocab_sharded_markov_heads: Tuple[type, ...] = (VanillaMarkov,)
++    # --speculative-dspark-lm-head-dtype also quantizes the markov_w2 bias projection.
++    quantize_markov_bias = False
++    rnn_head_cls: type[RNNHead] = RNNHead
+ 
+     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
+@@ -591,7 +656,7 @@ def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+                 config, quant_config, prefix
+             )
+         else:
+-            self.markov_head = build_markov_head(config)
++            self.markov_head = build_markov_head(config, rnn_head_cls=self.rnn_head_cls)
+         self.confidence_head = build_confidence_head(config)
+         self.lm_head: Optional[nn.Module] = None
+         self._glm_dspark_quarot_config = None
+@@ -651,13 +716,17 @@ def attach_shared_modules(
+         if hasattr(self, "configure_embed_dtype"):
+             self.configure_embed_dtype(self.embed_tokens)
+         self.lm_head = lm_head
++        if self.quantize_markov_bias and isinstance(self.markov_head, VanillaMarkov):
++            self.markov_head.bias_quant_dtype = (
++                get_spec().speculative_dspark_lm_head_dtype
++            )
+         if (
+             not self.supports_vocab_parallel_draft_logits
+             or int(getattr(lm_head, "tp_size", 1)) <= 1
+         ):
+             return
+         if (
+-            type(self.markov_head) is VanillaMarkov
++            type(self.markov_head) in self.vocab_sharded_markov_heads
+             and envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
+         ):
+             self.markov_head.configure_tp_shard(
+diff --git a/python/sglang/srt/models/dspark_mla.py b/python/sglang/srt/models/dspark_mla.py
+index 0b79da056908..c7bd93e18e49 100644
+--- a/python/sglang/srt/models/dspark_mla.py
++++ b/python/sglang/srt/models/dspark_mla.py
+@@ -4,14 +4,28 @@
+ from __future__ import annotations
+ 
+ import re
+-from typing import Iterable, Optional, Tuple
++from typing import Callable, Iterable, NamedTuple, Optional, Tuple, Union
+ 
+ import torch
+ import torch.nn.functional as F
+ from torch import nn
+ 
++from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
++from sglang.kernels.ops.speculative.inkling2_mtp import rnn_gates
+ from sglang.srt.configs.model_config import compute_mla_mscale_scaling
++from sglang.srt.distributed.communication_op import tensor_model_parallel_all_reduce
++from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
++    MultimemAllGatherer,
++    recommended_max_tokens,
++)
++from sglang.srt.distributed.utils import get_group_rank_size
++from sglang.srt.environ import envs
+ from sglang.srt.hf_transformers import get_rope_config
++from sglang.srt.layers import deep_gemm_wrapper
++from sglang.srt.layers.dp_attention import is_dp_attention_enabled
++from sglang.srt.layers.layer_boundary.residual.add_norm import (
++    flashinfer_ar_fusion_applies,
++)
+ from sglang.srt.layers.layernorm import RMSNorm
+ from sglang.srt.layers.linear import (
+     ColumnParallelLinear,
+@@ -20,8 +34,15 @@
+     ReplicatedLinear,
+     RowParallelLinear,
+ )
++from sglang.srt.layers.logits_processor import LogitsProcessorOutput
++from sglang.srt.layers.quantization.fp8_utils import (
++    deepgemm_w8a8_block_fp8_linear_with_fallback,
++    quant_weight_ue8m0,
++    transform_scale_ue8m0,
++)
++from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+ from sglang.srt.layers.radix_attention import RadixAttention
+-from sglang.srt.layers.rotary_embedding import get_rope
++from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
+ from sglang.srt.layers.rotary_embedding.rope_variant import (
+     DeepseekScalingRotaryEmbedding,
+ )
+@@ -31,13 +52,106 @@
+ from sglang.srt.models.dflash import (
+     DFlashDecoderLayer,
+     DFlashDraftModel,
++    DFlashMLP,
+     _get_dflash_layer_attention_params,
+ )
+-from sglang.srt.models.dspark import DSparkDraftMixin, DSparkDraftModel
+-from sglang.srt.runtime_context import get_parallel
++from sglang.srt.models.dspark import (
++    DSparkDraftMixin,
++    DSparkDraftModel,
++    GatedMarkovHead,
++    RNNHead,
++    VanillaMarkov,
++)
++from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
++
++
++def _attn_tp_allreduce_add_rmsnorm(
++    norm: RMSNorm,
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    *,
++    use_ar_fusion: bool,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    if use_ar_fusion:
++        return norm.forward_with_allreduce_fusion(x, residual, use_attn_tp_group=True)
++    return norm(get_parallel().attn_tp_group.all_reduce(x), residual)
++
++
++def _dspark_draft_fp8_available() -> bool:
++    return (
++        envs.SGLANG_DSPARK_DRAFT_FP8.get()
++        and get_platform().is_sm100
++        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
++        and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
++    )
++
++
++def _reuse_storage(old: Optional[torch.Tensor], new: torch.Tensor) -> torch.Tensor:
++    # A weight reload copies into the old tensor, which captured CUDA graphs still read.
++    if (
++        old is None
++        or old.shape != new.shape
++        or old.stride() != new.stride()
++        or old.dtype != new.dtype
++    ):
++        return new
++    old.copy_(new)
++    return old
++
++
++class _Fp8BlockDraftWeight:
++    """Load-time [128, 128] UE8M0 block-FP8 copy of a BF16 drafter projection."""
++
++    __slots__ = ("weight", "scale")
++
++    def __init__(self, weight: torch.Tensor, scale: torch.Tensor) -> None:
++        self.weight = weight
++        self.scale = scale
++
++    @classmethod
++    def maybe_pack(
++        cls, weight: torch.Tensor, *, into: Optional[_Fp8BlockDraftWeight] = None
++    ) -> Optional[_Fp8BlockDraftWeight]:
++        if (
++            not _dspark_draft_fp8_available()
++            or weight.ndim != 2
++            or not weight.is_cuda
++            or weight.dtype != torch.bfloat16
++            or weight.shape[0] % 64 != 0
++            or weight.shape[1] % 128 != 0
++        ):
++            return None
++        qweight, scale = quant_weight_ue8m0(weight.detach().contiguous(), [128, 128])
++        scale = transform_scale_ue8m0(scale, mn=qweight.shape[-2], block_mn=128)
++        if into is not None:
++            qweight = _reuse_storage(old=into.weight, new=qweight)
++            scale = _reuse_storage(old=into.scale, new=scale)
++        return cls(qweight, scale)
++
++    def linear(self, x: torch.Tensor) -> torch.Tensor:
++        return deepgemm_w8a8_block_fp8_linear_with_fallback(
++            x, self.weight, [128, 128], self.scale
++        )
++
++
++def _fp8_linear(
++    x: torch.Tensor,
++    fp8_copy: Optional[_Fp8BlockDraftWeight],
++    fallback: Callable[[torch.Tensor], torch.Tensor],
++    *,
++    all_reduce: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
++) -> torch.Tensor:
++    """fallback(x), run on the block-FP8 copy for a CUDA BF16 x; all_reduce then
++    stands in for the reduction a row-parallel fallback does itself."""
++    if fp8_copy is None or not x.is_cuda or x.dtype != torch.bfloat16:
++        return fallback(x)
++    out = fp8_copy.linear(x)
++    return out if all_reduce is None else all_reduce(out)
+ 
+ 
+ class MistralDSparkMLAAttention(nn.Module):
++    build_rotary_emb: bool = True
++
+     def __init__(
+         self, config, layer_id: int, quant_config=None, prefix: str = ""
+     ) -> None:
+@@ -52,6 +166,7 @@ def __init__(
+                 f"MLA DSpark draft needs num_attention_heads={self.total_num_heads} "
+                 f"divisible by the attention TP size {attn_tp_size}."
+             )
++        self.hidden_size = hidden_size
+         self.num_heads = self.total_num_heads // attn_tp_size
+         self.num_kv_heads = self.num_heads
+         self.kv_lora_rank = int(config.kv_lora_rank)
+@@ -59,6 +174,9 @@ def __init__(
+         self.qk_rope_head_dim = int(config.qk_rope_head_dim)
+         self.v_head_dim = int(config.v_head_dim)
+         self.head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
++        self.q_size = self.num_heads * self.head_dim
++        self._q_kv_a_weight: Optional[torch.Tensor] = None
++        self._q_kv_a_fp8: Optional[_Fp8BlockDraftWeight] = None
+         if self.v_head_dim > self.head_dim:
+             raise ValueError(
+                 f"MLA DSpark draft caches V in the K head dim {self.head_dim}; "
+@@ -104,14 +222,17 @@ def sub(name: str) -> str:
+         )
+ 
+         rope_theta, rope_scaling = get_rope_config(config)
+-        self.rotary_emb = get_rope(
+-            self.qk_rope_head_dim,
+-            rotary_dim=self.qk_rope_head_dim,
+-            max_position=int(getattr(config, "max_position_embeddings", 32768)),
+-            base=rope_theta,
+-            rope_scaling=rope_scaling,
+-            is_neox_style=not getattr(config, "rope_interleave", True),
+-        )
++        if self.build_rotary_emb:
++            self.rotary_emb = get_rope(
++                self.qk_rope_head_dim,
++                rotary_dim=self.qk_rope_head_dim,
++                max_position=int(getattr(config, "max_position_embeddings", 32768)),
++                base=rope_theta,
++                rope_scaling=rope_scaling,
++                is_neox_style=not getattr(config, "rope_interleave", True),
++            )
++        else:
++            self.rotary_emb = None
+         self.scaling = self.head_dim**-0.5
+         if rope_scaling and rope_scaling.get("apply_yarn_scaling", True):
+             self.scaling = compute_mla_mscale_scaling(rope_scaling, self.scaling)
+@@ -130,54 +251,164 @@ def sub(name: str) -> str:
+             quant_config=quant_config,
+         )
+ 
++    def build_merged_q_kv_a_weight(self) -> None:
++        """Pack [q_proj; kv_a_proj_with_mqa] into one contiguous weight for a single GEMM."""
++        previous, self._q_kv_a_weight = self._q_kv_a_weight, None
++        if not (
++            isinstance(self.q_proj.quant_method, UnquantizedLinearMethod)
++            and isinstance(
++                self.kv_a_proj_with_mqa.quant_method, UnquantizedLinearMethod
++            )
++        ):
++            return
++        qw, kw = self.q_proj.weight, self.kv_a_proj_with_mqa.weight
++        if (
++            self.q_proj.bias is None
++            and self.kv_a_proj_with_mqa.bias is None
++            and qw.dtype == kw.dtype
++            and qw.dtype in (torch.bfloat16, torch.float16)
++            and qw.shape == (self.q_size, self.hidden_size)
++            and kw.shape
++            == (self.kv_lora_rank + self.qk_rope_head_dim, self.hidden_size)
++        ):
++            merged = _reuse_storage(
++                old=previous, new=torch.cat([qw.data, kw.data], dim=0).contiguous()
++            )
++            self.q_proj.weight.data = merged[: self.q_size]
++            self.kv_a_proj_with_mqa.weight.data = merged[self.q_size :]
++            self._q_kv_a_weight = merged
++
+     def project_q(self, hidden_states: torch.Tensor) -> torch.Tensor:
+         q, _ = self.q_proj(hidden_states)
+         return q.view(-1, self.num_heads, self.head_dim)
+ 
++    def _project_kv_raw(
++        self, latent_pe: torch.Tensor
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        latent, k_pe = latent_pe.split([self.kv_lora_rank, self.qk_rope_head_dim], -1)
++        # RMSNorm takes the row-strided latent slice without a copy.
++        kv, _ = self.kv_b_proj(self.kv_a_layernorm(latent))
++        return kv.view(
++            -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
++        ), k_pe
++
++    def _project_kv_from_latent_pe(
++        self, latent_pe: torch.Tensor
++    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        kv, k_pe = self._project_kv_raw(latent_pe)
++        k_nope, v = kv.split([self.qk_nope_head_dim, self.v_head_dim], -1)
++        if self.v_head_dim < self.head_dim:
++            v = F.pad(v, (0, self.head_dim - self.v_head_dim))
++        else:
++            v = v.contiguous()
++        return k_nope, k_pe.unsqueeze(1).contiguous(), v
++
+     def project_kv(
+         self, hidden_states: torch.Tensor
+     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         """Per-head K without RoPE, the shared un-rotated k_pe, and padded V."""
+         latent_pe, _ = self.kv_a_proj_with_mqa(hidden_states)
+-        latent, k_pe = latent_pe.split([self.kv_lora_rank, self.qk_rope_head_dim], -1)
+-        kv, _ = self.kv_b_proj(self.kv_a_layernorm(latent.contiguous()))
+-        k_nope, v = kv.view(
+-            -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
+-        ).split([self.qk_nope_head_dim, self.v_head_dim], -1)
+-        v = F.pad(v, (0, self.head_dim - self.v_head_dim))
+-        return k_nope, k_pe.unsqueeze(1).contiguous(), v
++        return self._project_kv_from_latent_pe(latent_pe)
+ 
+     def assemble_k(self, k_nope: torch.Tensor, k_pe: torch.Tensor) -> torch.Tensor:
+         return torch.cat([k_nope, k_pe.expand(-1, self.num_heads, -1)], dim=-1)
+ 
+-    def context_kv(
+-        self, positions: torch.Tensor, hidden_states: torch.Tensor
++    def _can_use_fused_qkv_rope_pad(self, x: torch.Tensor) -> bool:
++        return (
++            x.is_cuda
++            and isinstance(self.rotary_emb, RotaryEmbedding)
++            and self.rotary_emb.cos_sin_cache.is_cuda
++            and self.qk_rope_head_dim > 0
++            and (self.qk_rope_head_dim & (self.qk_rope_head_dim - 1)) == 0
++            and not torch.compiler.is_compiling()
++        )
++
++    def context_kv_from_latent_pe(
++        self, positions: torch.Tensor, latent_pe: torch.Tensor
+     ) -> Tuple[torch.Tensor, torch.Tensor]:
+-        k_nope, k_pe, v = self.project_kv(hidden_states)
++        if self._can_use_fused_qkv_rope_pad(latent_pe):
++            from sglang.kernels.ops.speculative.dspark_mla_qkv_rope_pad import (
++                fused_dspark_mla_context_kv,
++            )
++
++            kv, k_pe = self._project_kv_raw(latent_pe)
++            return fused_dspark_mla_context_kv(
++                kv,
++                k_pe,
++                positions,
++                self.rotary_emb.cos_sin_cache,
++                qk_nope_head_dim=self.qk_nope_head_dim,
++                qk_rope_head_dim=self.qk_rope_head_dim,
++                v_head_dim=self.v_head_dim,
++                is_neox_style=self.rotary_emb.is_neox_style,
++            )
++        k_nope, k_pe, v = self._project_kv_from_latent_pe(latent_pe)
+         dummy_q = k_pe.new_empty(k_pe.shape)
+         _, k_pe = self.rotary_emb(positions, dummy_q, k_pe)
+         return self.assemble_k(k_nope, k_pe), v
+ 
++    def context_kv(
++        self, positions: torch.Tensor, hidden_states: torch.Tensor
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        latent_pe, _ = self.kv_a_proj_with_mqa(hidden_states)
++        return self.context_kv_from_latent_pe(positions, latent_pe)
++
++    def build_fp8_weight_copies(self) -> None:
++        self._q_kv_a_fp8 = (
++            _Fp8BlockDraftWeight.maybe_pack(self._q_kv_a_weight, into=self._q_kv_a_fp8)
++            if self._q_kv_a_weight is not None
++            else None
++        )
++
+     def forward(
+         self,
+         positions: torch.Tensor,
+         hidden_states: torch.Tensor,
+         forward_batch: ForwardBatch,
+     ) -> torch.Tensor:
+-        q = self.project_q(hidden_states)
+-        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], -1)
+-        k_nope, k_pe, v = self.project_kv(hidden_states)
+-        q_pe, k_pe = self.rotary_emb(positions, q_pe.contiguous(), k_pe)
+-        q = torch.cat([q_nope, q_pe], dim=-1)
+-        k = self.assemble_k(k_nope, k_pe)
++        if self._q_kv_a_weight is not None:
++            q_kv_a = _fp8_linear(
++                hidden_states,
++                self._q_kv_a_fp8,
++                lambda x: F.linear(x, self._q_kv_a_weight),
++            )
++            q_flat, latent_pe = q_kv_a.split(
++                [self.q_size, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
++            )
++            q = q_flat.view(-1, self.num_heads, self.head_dim)
++        else:
++            q = self.project_q(hidden_states)
++            latent_pe, _ = self.kv_a_proj_with_mqa(hidden_states)
++        if self._can_use_fused_qkv_rope_pad(hidden_states):
++            from sglang.kernels.ops.speculative.dspark_mla_qkv_rope_pad import (
++                fused_dspark_mla_qkv_rope_pad,
++            )
++
++            kv, k_pe = self._project_kv_raw(latent_pe)
++            q, k, v = fused_dspark_mla_qkv_rope_pad(
++                q,
++                kv,
++                k_pe,
++                positions,
++                self.rotary_emb.cos_sin_cache,
++                qk_nope_head_dim=self.qk_nope_head_dim,
++                qk_rope_head_dim=self.qk_rope_head_dim,
++                v_head_dim=self.v_head_dim,
++                is_neox_style=self.rotary_emb.is_neox_style,
++            )
++        else:
++            k_nope, k_pe, v = self._project_kv_from_latent_pe(latent_pe)
++            q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], -1)
++            q_pe, k_pe = self.rotary_emb(positions, q_pe.contiguous(), k_pe)
++            q = torch.cat([q_nope, q_pe], dim=-1)
++            k = self.assemble_k(k_nope, k_pe)
+         attn_output = self.attn(q, k, v, forward_batch)
+-        attn_output = attn_output.view(-1, self.num_heads, self.head_dim)[
+-            ..., : self.v_head_dim
+-        ]
+-        output, _ = self.o_proj(
+-            attn_output.reshape(-1, self.num_heads * self.v_head_dim)
+-        )
+-        return output
++        if self.v_head_dim < self.head_dim:
++            attn_output = attn_output.view(-1, self.num_heads, self.head_dim)[
++                ..., : self.v_head_dim
++            ]
++        attn_flat = attn_output.reshape(-1, self.num_heads * self.v_head_dim)
++        return self.o_proj(attn_flat)[0]
+ 
+ 
+ class MistralDSparkMLADecoderLayer(DFlashDecoderLayer):
+@@ -250,6 +481,8 @@ def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+             raise ValueError(
+                 f"MLA DSpark draft checkpoint is missing weights: {missing}."
+             )
++        for layer in self.layers:
++            layer.self_attn.build_merged_q_kv_a_weight()
+ 
+ 
+ def _checkpoint_shape(
+@@ -263,6 +496,48 @@ def _checkpoint_shape(
+ 
+ 
+ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
++    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
++        super().__init__(config, quant_config=quant_config, prefix=prefix)
++        self._stacked_kv_a_weight: Optional[torch.Tensor] = None
++        self._stacked_kv_a_fp8: Optional[_Fp8BlockDraftWeight] = None
++        self._stacked_kv_a_width: int = 0
++
++    def _build_stacked_kv_a_weight(self) -> None:
++        if (
++            len(self.layers) <= 1
++            or type(self).prepare_context_hidden_for_kv
++            is not DFlashDraftModel.prepare_context_hidden_for_kv
++        ):
++            self._stacked_kv_a_weight = None
++            return
++        weights = []
++        width = None
++        dtype = None
++        for layer in self.layers:
++            attn = layer.self_attn
++            proj = attn.kv_a_proj_with_mqa
++            if not isinstance(proj.quant_method, UnquantizedLinearMethod):
++                self._stacked_kv_a_weight = None
++                return
++            w = proj.weight
++            w_dim = attn.kv_lora_rank + attn.qk_rope_head_dim
++            if (
++                proj.bias is not None
++                or w.dtype not in (torch.bfloat16, torch.float16)
++                or w.shape != (w_dim, attn.hidden_size)
++                or (width is not None and w_dim != width)
++                or (dtype is not None and w.dtype != dtype)
++            ):
++                self._stacked_kv_a_weight = None
++                return
++            width = w_dim
++            dtype = w.dtype
++            weights.append(w.data)
++        self._stacked_kv_a_weight = _reuse_storage(
++            old=self._stacked_kv_a_weight, new=torch.cat(weights, dim=0).contiguous()
++        )
++        self._stacked_kv_a_width = int(width)
++
+     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+         weights = list(weights)
+         super().load_weights(weights)
+@@ -276,8 +551,23 @@ def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+             raise ValueError(
+                 f"MLA DSpark draft checkpoint is missing Markov head weights: {missing}."
+             )
++        self._refresh_derived_weights()
++
++    def _refresh_derived_weights(self) -> None:
++        self._build_stacked_kv_a_weight()
++        if isinstance(self.markov_head, VanillaMarkov):
++            self.markov_head.refresh_mxfp8_bias_weight()
++        if isinstance(self.markov_head, MistralLarge4RNNHead):
++            self.markov_head.refresh_split_joint_weights()
+ 
+-    prune_to_ctx_kv_injection = DSparkDraftModel.prune_to_ctx_kv_injection
++    def _refresh_after_direct_weight_update(self) -> None:
++        # Direct tensor updates write param.data without going through load_weights.
++        self._refresh_derived_weights()
++
++    def prune_to_ctx_kv_injection(self) -> None:
++        for layer in self.layers:
++            layer.self_attn._q_kv_a_fp8 = None
++        DSparkDraftModel.prune_to_ctx_kv_injection(self)
+ 
+     def write_target_hidden_kv(
+         self,
+@@ -296,11 +586,28 @@ def write_target_hidden_kv(
+             if target_hidden_is_projected
+             else self.project_target_hidden(target_hidden)
+         )
+-        for layer in self.layers:
+-            attn = layer.self_attn
+-            k, v = attn.context_kv(
+-                positions, self.prepare_context_hidden_for_kv(layer, ctx_hidden)
++        stacked_kv_a_weight = self._stacked_kv_a_weight
++        latent_pe_all = (
++            None
++            if stacked_kv_a_weight is None
++            else _fp8_linear(
++                ctx_hidden,
++                self._stacked_kv_a_fp8,
++                lambda x: F.linear(x, stacked_kv_a_weight),
+             )
++        )
++        kv_a_width = self._stacked_kv_a_width
++        for i, layer in enumerate(self.layers):
++            attn = layer.self_attn
++            if latent_pe_all is not None:
++                k, v = attn.context_kv_from_latent_pe(
++                    positions,
++                    latent_pe_all[:, i * kv_a_width : (i + 1) * kv_a_width],
++                )
++            else:
++                k, v = attn.context_kv(
++                    positions, self.prepare_context_hidden_for_kv(layer, ctx_hidden)
++                )
+             if cache_loc_2d is not None and commit_lens is not None:
+                 pool.layer_router.layer(attn.attn.layer_id).store_prefix(
+                     attn.attn,
+@@ -401,6 +708,182 @@ def _plain_yarn_rope(config) -> DeepseekScalingRotaryEmbedding:
+     )
+ 
+ 
++class _MistralLarge4DSparkMLP(DFlashMLP):
++    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
++        super().__init__(config, quant_config=quant_config, prefix=prefix)
++        self._gate_up_proj_fp8: Optional[_Fp8BlockDraftWeight] = None
++        self._down_proj_fp8: Optional[_Fp8BlockDraftWeight] = None
++
++    def build_fp8_weight_copies(self) -> None:
++        self._gate_up_proj_fp8 = (
++            _Fp8BlockDraftWeight.maybe_pack(
++                self.gate_up_proj.weight, into=self._gate_up_proj_fp8
++            )
++            if isinstance(self.gate_up_proj.quant_method, UnquantizedLinearMethod)
++            and self.gate_up_proj.bias is None
++            else None
++        )
++        self._down_proj_fp8 = (
++            _Fp8BlockDraftWeight.maybe_pack(
++                self.down_proj.weight, into=self._down_proj_fp8
++            )
++            if isinstance(self.down_proj.quant_method, UnquantizedLinearMethod)
++            and self.down_proj.bias is None
++            else None
++        )
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        gate_up = _fp8_linear(
++            x, self._gate_up_proj_fp8, lambda t: self.gate_up_proj(t)[0]
++        )
++        return _fp8_linear(
++            self.act_fn(gate_up),
++            self._down_proj_fp8,
++            lambda t: self.down_proj(t)[0],
++            all_reduce=(
++                tensor_model_parallel_all_reduce
++                if self.down_proj.reduce_results
++                and get_group_rank_size(self.down_proj.tp_group)[1] > 1
++                else None
++            ),
++        )
++
++
++class _MistralLarge4DSparkMLAAttention(MistralDSparkMLAAttention):
++    build_rotary_emb = False
++
++
++class _MistralLarge4DSparkMLADecoderLayer(MistralDSparkMLADecoderLayer):
++    attention_cls = _MistralLarge4DSparkMLAAttention
++
++    def __init__(
++        self,
++        config,
++        layer_id,
++        attention_cls,
++        *args,
++        quant_config=None,
++        prefix="",
++        **kwargs,
++    ):
++        super().__init__(
++            config,
++            layer_id,
++            attention_cls,
++            *args,
++            quant_config=quant_config,
++            prefix=prefix,
++            **kwargs,
++        )
++        mlp_prefix = f"{prefix}.mlp" if prefix else ""
++        self.mlp = _MistralLarge4DSparkMLP(
++            config=config, quant_config=quant_config, prefix=mlp_prefix
++        )
++
++
++class RNNHeadState(NamedTuple):
++    # [bs, markov_rank]; None before the block's first step.
++    state: Optional[torch.Tensor]
++    # [bs, steps, 3 * markov_rank]: joint_proj of each step's hidden, bias included.
++    hidden_proj: torch.Tensor
++    step: int
++
++
++class MistralLarge4RNNHead(RNNHead):
++    """RNNHead that projects a whole block's hidden states once in init_state."""
++
++    _split_joint_weights: Optional[
++        Tuple[Tuple[int, int], torch.Tensor, torch.Tensor, torch.Tensor]
++    ] = None
++
++    def _get_split_joint_weights(
++        self,
++    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        w = self.joint_proj.weight
++        key = (w.data_ptr(), w._version)
++        cached = self._split_joint_weights
++        if cached is not None and cached[0] == key:
++            return cached[1], cached[2], cached[3]
++        r = self.markov_rank
++        w_state_prev = w[:, : 2 * r].contiguous()
++        w_prev = w_state_prev[:, r : 2 * r].contiguous()
++        w_hidden = w[:, 2 * r :].contiguous()
++        if not (w.is_cuda and torch.cuda.is_current_stream_capturing()):
++            self._split_joint_weights = (key, w_state_prev, w_prev, w_hidden)
++        return w_state_prev, w_prev, w_hidden
++
++    def refresh_split_joint_weights(self) -> None:
++        """Refresh cached split copies in place after load_weights updates param.data."""
++        if self._split_joint_weights is None:
++            return
++        w = self.joint_proj.weight
++        r = self.markov_rank
++        _, old_state_prev, old_prev, old_hidden = self._split_joint_weights
++        w_state_prev = _reuse_storage(
++            old=old_state_prev, new=w[:, : 2 * r].contiguous()
++        )
++        w_prev = _reuse_storage(
++            old=old_prev, new=w_state_prev[:, r : 2 * r].contiguous()
++        )
++        w_hidden = _reuse_storage(old=old_hidden, new=w[:, 2 * r :].contiguous())
++        self._split_joint_weights = (
++            (w.data_ptr(), w._version),
++            w_state_prev,
++            w_prev,
++            w_hidden,
++        )
++
++    def init_state(
++        self, hidden_states: Optional[torch.Tensor]
++    ) -> Union[torch.Tensor, RNNHeadState]:
++        if hidden_states is None or hidden_states.ndim != 3:
++            return super().init_state(hidden_states)
++        _, _, w_hidden = self._get_split_joint_weights()
++        hidden_proj = F.linear(hidden_states, w_hidden, self.joint_proj.bias)
++        return RNNHeadState(state=None, hidden_proj=hidden_proj, step=0)
++
++    @staticmethod
++    def _gates(
++        proj: torch.Tensor, state: torch.Tensor
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        # rnn_gates rounds each op to BF16 like the eager BF16 ops below.
++        if (
++            proj.is_cuda
++            and proj.dtype == torch.bfloat16
++            and not torch.compiler.is_compiling()
++        ):
++            return rnn_gates(proj, state)
++        gate_raw, candidate_raw, output_raw = proj.chunk(3, dim=-1)
++        gate = torch.sigmoid(gate_raw)
++        candidate = torch.tanh(candidate_raw)
++        return gate * state + (1.0 - gate) * candidate, torch.tanh(output_raw)
++
++    def step_bias(
++        self,
++        prev_tokens: torch.Tensor,
++        *,
++        hidden_states: Optional[torch.Tensor],
++        state: Union[torch.Tensor, RNNHeadState],
++    ) -> Tuple[torch.Tensor, Union[torch.Tensor, RNNHeadState]]:
++        if not isinstance(state, RNNHeadState):
++            return super().step_bias(
++                prev_tokens, hidden_states=hidden_states, state=state
++            )
++        prev_emb = self.get_prev_embeddings(prev_tokens)
++        w_state_prev, w_prev, _ = self._get_split_joint_weights()
++        hidden_proj = state.hidden_proj[:, state.step]
++        if state.state is None:
++            proj = torch.addmm(hidden_proj, prev_emb, w_prev.t())
++            rnn_state = proj.new_zeros(proj.shape[0], self.markov_rank)
++        else:
++            rnn_in = torch.cat([state.state, prev_emb], dim=-1)
++            proj = torch.addmm(hidden_proj, rnn_in, w_state_prev.t())
++            rnn_state = state.state
++        new_state, latent = self._gates(proj, rnn_state)
++        next_state = state._replace(state=new_state, step=state.step + 1)
++        return self.project_bias(latent), next_state
++
++
+ class MistralLarge4DSparkModel(MLADSparkModel):
+     """The DSpark draft bundled in a Mistral Large 4 checkpoint (``mtp_dspark.*``).
+ 
+@@ -409,9 +892,40 @@ class MistralLarge4DSparkModel(MLADSparkModel):
+     soft cap before the Markov bias is added.
+     """
+ 
++    decoder_layer_cls = _MistralLarge4DSparkMLADecoderLayer
++    supports_vocab_parallel_draft_logits = True
++    vocab_sharded_markov_heads = (VanillaMarkov, GatedMarkovHead, MistralLarge4RNNHead)
++    quantize_markov_bias = True
++    rnn_head_cls = MistralLarge4RNNHead
++    supports_pre_gather_target_hidden_projection = False
++
+     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+         super().__init__(config, quant_config=quant_config, prefix=prefix)
+         hidden_size = int(config.hidden_size)
++        parallel = get_parallel()
++        # Under DP attention draft_tp_context clears attn_dp_enabled, while
++        # is_dp_attention_enabled() still reports it.
++        plain_tp = (
++            not parallel.attn_dp_enabled
++            and not is_dp_attention_enabled()
++            and parallel.attn_cp_size == 1
++            and parallel.tp_size > 1
++        )
++        self._fc_fp8: Optional[_Fp8BlockDraftWeight] = None
++        self._fc_gatherer: Optional[MultimemAllGatherer] = None
++        if plain_tp and hidden_size % parallel.tp_size == 0:
++            self.fc = ColumnParallelLinear(
++                self.num_context_features * hidden_size,
++                hidden_size,
++                bias=False,
++                gather_output=False,
++                quant_config=quant_config,
++                prefix=f"{prefix}.fc" if prefix else "fc",
++            )
++            # Rows are the injected target tokens, up to a prefill chunk (as DSparkMiniMax).
++            self._fc_gatherer = MultimemAllGatherer(
++                max_tokens=recommended_max_tokens(include_prefill=True, floor=512)
++            )
+         mask_shape = (hidden_size,)
+         if config.dspark_draft_input == "position_specific":
+             mask_shape = (int(config.dspark_block_size) - 1, hidden_size)
+@@ -420,6 +934,54 @@ def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+         rotary_emb = _plain_yarn_rope(config)
+         for layer in self.layers:
+             layer.self_attn.rotary_emb = rotary_emb
++        self._use_fused_allreduce_norm = (
++            plain_tp
++            and get_exec().comm.flashinfer_allreduce_fusion_backend is not None
++            and parallel.attn_tp_size == parallel.tp_size
++            and isinstance(self.norm, RMSNorm)
++            and all(
++                layer.attention_conv is None
++                and layer.mlp_conv is None
++                and layer.post_self_attn_layernorm is None
++                and layer.post_feedforward_layernorm is None
++                and isinstance(layer.input_layernorm, RMSNorm)
++                and isinstance(layer.post_attention_layernorm, RMSNorm)
++                for layer in self.layers
++            )
++        )
++        if self._use_fused_allreduce_norm:
++            for layer in self.layers:
++                layer.self_attn.o_proj.reduce_results = False
++                layer.mlp.down_proj.reduce_results = False
++
++    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
++        if self._fc_gatherer is None and self._fc_fp8 is None:
++            return super().project_target_hidden(target_hidden)
++        if (
++            target_hidden.ndim != 2
++            or int(target_hidden.shape[-1]) != self.fc.input_size
++        ):
++            raise ValueError(
++                "DFLASH target_hidden feature dim mismatch. "
++                f"Expected shape [N, {self.fc.input_size}], "
++                f"but got shape={tuple(target_hidden.shape)}."
++            )
++        fc_out = _fp8_linear(target_hidden, self._fc_fp8, lambda x: self.fc(x)[0])
++        if self._fc_gatherer is not None:
++            fc_out = self._fc_gatherer(fc_out)
++        return self.hidden_norm(fc_out)
++
++    def attach_shared_modules(
++        self, *, embed_tokens: nn.Module, lm_head: nn.Module
++    ) -> None:
++        super().attach_shared_modules(embed_tokens=embed_tokens, lm_head=lm_head)
++        target_dtype = embed_tokens.weight.dtype
++        if self.mask_embedding.dtype != target_dtype:
++            self.mask_embedding.data = self.mask_embedding.data.to(dtype=target_dtype)
++
++    def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
++        block_size = self.gamma if self.sample_from_anchor else self.gamma + 1
++        return self.embed_blocks(input_ids, block_size)
+ 
+     def embed_blocks(self, input_ids: torch.Tensor, block_size: int) -> torch.Tensor:
+         if self.mask_embedding.ndim == 2 and block_size != len(self.mask_embedding) + 1:
+@@ -430,9 +992,10 @@ def embed_blocks(self, input_ids: torch.Tensor, block_size: int) -> torch.Tensor
+             )
+         blocks = input_ids.view(-1, block_size)
+         anchors = self.embed_tokens(blocks[:, 0].contiguous())
+-        masks = self.mask_embedding.to(anchors.dtype).expand(
+-            anchors.shape[0], block_size - 1, -1
+-        )
++        mask = self.mask_embedding
++        if mask.dtype != anchors.dtype:
++            mask = mask.to(anchors.dtype)
++        masks = mask.expand(anchors.shape[0], block_size - 1, -1)
+         return torch.cat((anchors.unsqueeze(1), masks), dim=1).flatten(0, 1)
+ 
+     def forward(self, input_ids, positions, forward_batch, input_embeds=None, **kwargs):
+@@ -441,8 +1004,47 @@ def forward(self, input_ids, positions, forward_batch, input_embeds=None, **kwar
+             input_embeds = self.embed_blocks(
+                 input_ids, input_ids.numel() // forward_batch.batch_size
+             )
+-        return super().forward(
+-            input_ids, positions, forward_batch, input_embeds=input_embeds, **kwargs
++        if not self._use_fused_allreduce_norm:
++            return super().forward(
++                input_ids, positions, forward_batch, input_embeds=input_embeds, **kwargs
++            )
++        hidden_states = input_embeds
++        if hidden_states is None:
++            hidden_states = self.forward_embed(input_ids)
++        if hidden_states.numel() == 0:
++            return LogitsProcessorOutput(
++                next_token_logits=None, hidden_states=hidden_states
++            )
++        use_ar_fusion = flashinfer_ar_fusion_applies(hidden_states.shape[0])
++        residual: Optional[torch.Tensor] = None
++        for layer in self.layers:
++            if residual is None:
++                residual = hidden_states
++                hidden_states = layer.input_layernorm(hidden_states)
++            else:
++                hidden_states, residual = _attn_tp_allreduce_add_rmsnorm(
++                    layer.input_layernorm,
++                    hidden_states,
++                    residual,
++                    use_ar_fusion=use_ar_fusion,
++                )
++            attn_out = layer.self_attn(
++                positions=positions,
++                hidden_states=hidden_states,
++                forward_batch=forward_batch,
++            )
++            hidden_states, residual = _attn_tp_allreduce_add_rmsnorm(
++                layer.post_attention_layernorm,
++                attn_out,
++                residual,
++                use_ar_fusion=use_ar_fusion,
++            )
++            hidden_states = layer.mlp(hidden_states)
++        hidden_states, _ = _attn_tp_allreduce_add_rmsnorm(
++            self.norm, hidden_states, residual, use_ar_fusion=use_ar_fusion
++        )
++        return LogitsProcessorOutput(
++            next_token_logits=None, hidden_states=hidden_states
+         )
+ 
+     def compute_base_logits(
+@@ -451,7 +1053,10 @@ def compute_base_logits(
+         base_logits, confidence_features = super().compute_base_logits(hidden)
+         cap = self.final_logit_softcapping
+         if cap:
+-            base_logits = torch.tanh(base_logits / cap) * cap
++            if base_logits.is_cuda:
++                softcap_inplace_logits(base_logits, cap)
++            else:
++                base_logits = torch.tanh(base_logits / cap) * cap
+         return base_logits, confidence_features
+ 
+     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+@@ -461,5 +1066,31 @@ def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+             if (target := mistral_large_4_dspark_weight_name(name)) is not None
+         )
+ 
++    def _refresh_derived_weights(self) -> None:
++        super()._refresh_derived_weights()
++        self._build_fp8_weight_copies()
++
++    def _build_fp8_weight_copies(self) -> None:
++        for layer in self.layers:
++            # prune_to_ctx_kv_injection drops o_proj and the MLP; fc and KV-a still inject context.
++            if layer.self_attn.o_proj is not None:
++                layer.self_attn.build_fp8_weight_copies()
++            if isinstance(layer.mlp, _MistralLarge4DSparkMLP):
++                layer.mlp.build_fp8_weight_copies()
++        self._stacked_kv_a_fp8 = (
++            _Fp8BlockDraftWeight.maybe_pack(
++                self._stacked_kv_a_weight, into=self._stacked_kv_a_fp8
++            )
++            if self._stacked_kv_a_weight is not None
++            else None
++        )
++        self._fc_fp8 = (
++            _Fp8BlockDraftWeight.maybe_pack(self.fc.weight, into=self._fc_fp8)
++            if isinstance(self.fc, LinearBase)
++            and isinstance(self.fc.quant_method, UnquantizedLinearMethod)
++            and self.fc.bias is None
++            else None
++        )
++
+ 
+ EntryClass = [MistralLarge4DSparkModel]
+diff --git a/python/sglang/srt/speculative/dflash_draft_ring.py b/python/sglang/srt/speculative/dflash_draft_ring.py
+index 4d622607f81f..21d26ec77a76 100644
+--- a/python/sglang/srt/speculative/dflash_draft_ring.py
++++ b/python/sglang/srt/speculative/dflash_draft_ring.py
+@@ -1,4 +1,4 @@
+-"""A per-request ring of draft KV rows for an all-sliding-window DFLASH draft.
++"""A per-request ring of draft KV rows for an all-sliding-window DFLASH-family draft.
+ 
+ The draft reads only the last ``window_left + 1`` positions, and a position's
+ draft KV depends on its own target hidden state alone, so each request keeps
+@@ -28,6 +28,7 @@
+ its rows are relative to only from that transfer.
+ """
+ 
++import logging
+ from contextlib import nullcontext
+ from typing import Any, Callable, List, Optional, Tuple
+ 
+@@ -43,6 +44,8 @@
+     get_spec,
+ )
+ 
++logger = logging.getLogger(__name__)
++
+ DFLASH_MHA_RING_DRAFT_BACKENDS = ("trtllm_mha", "fa3", "fa4")
+ 
+ 
+@@ -412,3 +415,41 @@ def floor_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
+             [self.min_pos.nbytes],
+             [self.min_pos.element_size()],
+         )
++
++
++def build_draft_kv_ring(
++    *,
++    pool,
++    draft_hf_config,
++    req_to_token_rows: int,
++    block_size: int,
++    device: torch.device,
++) -> DFlashDraftKVRing:
++    """The ring over a draft runner's ``pool``, its block locs warmed for every
++    batch size; ``block_size`` is the draft block the worker writes per step."""
++    from sglang.srt.speculative.dflash_utils import (
++        get_dflash_attention_sliding_window_size,
++    )
++
++    parallel = get_parallel()
++    ring = DFlashDraftKVRing(
++        rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
++        dcp_size=parallel.attn_dcp_size,
++        req_to_token_rows=req_to_token_rows,
++        device=device,
++        window_left=get_dflash_attention_sliding_window_size(draft_hf_config),
++        dcp_rank=parallel.attn_dcp_rank,
++        pool=pool,
++        page_size=pool.page_size if draft_kv_ring_is_paged(draft_hf_config) else None,
++    )
++    ring.warm_block_locs(req_to_token_rows, block_size)
++    if parallel.tp_rank == 0:
++        logger.info(
++            "DFLASH draft KV ring: %d rows per request per rank (%d positions), "
++            "%d req_to_token rows, draft pool %d rows.",
++            ring.rows_per_req,
++            ring.span,
++            req_to_token_rows,
++            pool.size,
++        )
++    return ring
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_config.py b/python/sglang/srt/speculative/dspark_components/dspark_config.py
+index 2534489cc12f..57a3d064dfa8 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_config.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_config.py
+@@ -158,6 +158,25 @@ def resolve_runtime_config(
+     )
+ 
+ 
++def normalize_dspark_draft_hf_config(draft_hf_config: Any) -> Any:
++    """The draft's own config, from the config its checkpoint path loads; a
++    draft bundled in the target checkpoint takes its config from the target's."""
++    if _cfg_get(draft_hf_config, "architectures", []) == ["DSparkMiniMaxDraftModel"]:
++        from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark
++
++        return configure_minimax_m3_dspark(draft_hf_config)
++    text_config = _get_text_config(draft_hf_config)
++    if _cfg_get(
++        text_config, "model_type"
++    ) == "mistral_large_4" and checkpoint_bundles_dspark_draft(text_config):
++        from sglang.srt.hf_transformers.mistral_utils import (
++            mistral_large_4_dspark_draft_config,
++        )
++
++        return mistral_large_4_dspark_draft_config(text_config)
++    return draft_hf_config
++
++
+ def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfig:
+     """Load and normalize the DSpark draft checkpoint configuration.
+ 
+@@ -178,11 +197,9 @@ def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfi
+         target_model_path=getattr(resolving, "model_path", None),
+         target_revision=getattr(resolving, "revision", None),
+     )
+-    if _cfg_get(draft_hf_config, "architectures", []) == ["DSparkMiniMaxDraftModel"]:
+-        from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark
+-
+-        draft_hf_config = configure_minimax_m3_dspark(draft_hf_config)
+-    return parse_dspark_draft_config(draft_hf_config=draft_hf_config)
++    return parse_dspark_draft_config(
++        draft_hf_config=normalize_dspark_draft_hf_config(draft_hf_config)
++    )
+ 
+ 
+ def checkpoint_bundles_dspark_draft(hf_config: Any) -> bool:
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_draft.py b/python/sglang/srt/speculative/dspark_components/dspark_draft.py
+index 173b4b14828c..f327559b00d0 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_draft.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_draft.py
+@@ -771,6 +771,12 @@ def _run_forward(
+             self.draft_model_runner.runner_ids,
+             cols=slice(0, query_token_num),
+         )
++        draft_ring_locs = getattr(verify_window, "draft_ring_locs", None)
++        if draft_ring_locs is not None:
++            draft_forward_batch.out_cache_loc = draft_ring_locs.view(bs, -1)[
++                :, :query_token_num
++            ].reshape(-1)
++            draft_forward_batch.out_cache_loc_virtual = None
+         self._fill_dp_moe_sync_metadata(draft_forward_batch, batch)
+         graph_runner = self.draft_model_runner.decode_cuda_graph_runner
+         runs_graph = graph_runner is not None and graph_runner.can_run_graph(
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_draft_sampler.py b/python/sglang/srt/speculative/dspark_components/dspark_draft_sampler.py
+index 91f9a87daa05..721e87246bba 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_draft_sampler.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_draft_sampler.py
+@@ -63,6 +63,7 @@ def __init__(
+         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+         markov_walker: Optional[MarkovWalker] = None,
+         base_logits_layout: Optional[DraftParallelLayout] = None,
++        fold_verify_ids: bool = False,
+         verify_ids_out: Optional[torch.Tensor] = None,
+     ):
+         self.model = model
+@@ -83,7 +84,7 @@ def __init__(
+         # [max_bs, gamma + 1] verify ids ([anchor | draft tokens]) written by the
+         # graph tail, so the step skips its eager concat (SGLANG_OPT_DSV41_DSPARK_MID_FOLD).
+         self.verify_ids: Optional[torch.Tensor] = None
+-        if envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get():
++        if envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get() or fold_verify_ids:
+             if verify_ids_out is not None:
+                 assert verify_ids_out.shape == (self.max_bs, self.gamma + 1)
+                 assert verify_ids_out.dtype == torch.int64
+@@ -307,6 +308,7 @@ def maybe_build_draft_sampler(
+     out=None,
+     acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+     base_logits_layout: Optional[DraftParallelLayout] = None,
++    fold_verify_ids: bool = False,
+     verify_ids_out: Optional[torch.Tensor] = None,
+ ) -> Optional[DsparkDraftSampler]:
+     """Build the graph-folded draft sampler, or None (reason logged) when the
+@@ -347,6 +349,7 @@ def _eager(reason):
+         acceptance_estimator=acceptance_estimator,
+         markov_walker=markov_walker,
+         base_logits_layout=base_logits_layout,
++        fold_verify_ids=fold_verify_ids,
+         verify_ids_out=verify_ids_out,
+     )
+     if tp_rank == 0:
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_kv_inject.py b/python/sglang/srt/speculative/dspark_components/dspark_kv_inject.py
+index 640f40797a00..41615cb5528b 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_kv_inject.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_kv_inject.py
+@@ -1,4 +1,4 @@
+-from typing import NamedTuple, Optional
++from typing import TYPE_CHECKING, NamedTuple, Optional
+ 
+ import torch
+ 
+@@ -19,6 +19,9 @@
+ from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+ from sglang.srt.utils import is_pin_memory_available
+ 
++if TYPE_CHECKING:
++    from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
++
+ 
+ class PrefillPlacement(NamedTuple):
+     """Per-token placement of a prefill's target hidden in the draft pool."""
+@@ -62,6 +65,8 @@ def __init__(
+         self.device = device
+         self.verify_num_draft_tokens = verify_num_draft_tokens
+         self._block_pos_offsets = block_pos_offsets
++        # Set once the draft pool exists, when the draft KV lives in a ring.
++        self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
+ 
+     @property
+     def swa_ring_size(self) -> Optional[int]:
+@@ -101,6 +106,19 @@ def place_prefill(self, batch: ScheduleBatch) -> PrefillPlacement:
+             ctx_lens,
+             int(sum(batch.extend_lens)),
+         )
++        if self.draft_kv_ring is not None:
++            self.draft_kv_ring.record_floors(
++                batch.reqs,
++                batch.prefix_lens,
++                self.model_runner.req_to_token_pool.req_generation,
++            )
++            cache_loc = self.draft_kv_ring.extend_locs(
++                req_pool_indices=batch.req_pool_indices,
++                positions=positions,
++                extend_lens=ctx_lens,
++                seq_ends=draft_seq_lens + ctx_lens,
++            )
++            return PrefillPlacement(cache_loc, positions, None, None, None)
+         # A SWA ring is keyed by (draft req slot, position); thread the per-token
+         # state_slot + the req's final position so the injector keeps only the
+         # last SWA window (older prefill tokens share a ring slot and would race).
+@@ -426,6 +444,7 @@ def inject_ragged(
+         commit_lens: torch.Tensor,
+         bs: int,
+         iteration_ids: IterationIds,
++        draft_ring_locs: Optional[torch.Tensor] = None,
+     ) -> None:
+         stride = self.verify_num_draft_tokens
+         prefix_lens = batch.seq_lens
+@@ -464,7 +483,9 @@ def inject_ragged(
+             return
+ 
+         positions_2d = prefix_lens.unsqueeze(1) + self._block_pos_offsets
+-        verify_cache_loc = self.ids_for(iteration_ids)
++        verify_cache_loc = draft_ring_locs
++        if verify_cache_loc is None:
++            verify_cache_loc = self.ids_for(iteration_ids)
+         verify_cache_loc_2d = verify_cache_loc.view(bs, stride)
+         self.inject_target_hidden(
+             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_planner.py b/python/sglang/srt/speculative/dspark_components/dspark_planner.py
+index ee2fd6d68839..29858a46d906 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_planner.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_planner.py
+@@ -1,7 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
+-from typing import Optional, Union
++from typing import TYPE_CHECKING, Optional, Union
+ 
+ import msgspec
+ import torch
+@@ -51,6 +51,9 @@
+     resolve_level,
+ )
+ 
++if TYPE_CHECKING:
++    from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
++
+ logger = logging.getLogger(__name__)
+ 
+ # Scheduled verify lengths must not exceed the per-step token budget.
+@@ -64,6 +67,9 @@ class VerifyWindow(msgspec.Struct, frozen=True):
+     # The iteration's plan of `verify_cache_loc`: the draft block, the verify
+     # and the target-hidden KV writes all take their ids from it.
+     iteration_ids: IterationIds
++    # With a draft KV ring, the window's draft pool rows: the draft block and the
++    # target-hidden KV writes go there instead of to the plan's ids.
++    draft_ring_locs: Optional[torch.Tensor] = None
+ 
+ 
+ class VerifyTierResolution(msgspec.Struct, frozen=True):
+@@ -886,6 +892,7 @@ def alloc_verify_window(
+     seq_lens_cpu: Optional[torch.Tensor],
+     bonus: Optional[torch.Tensor] = None,
+     anchor_ids: Optional[torch.Tensor] = None,
++    draft_kv_ring: Optional[DFlashDraftKVRing] = None,
+ ) -> VerifyWindow:
+     """``seq_lens_cpu``: a host bound on ``batch.seq_lens``, which sizes the
+     plan's read table. ``anchor_ids``, when given, gets ``bonus`` in column 0
+@@ -914,6 +921,13 @@ def alloc_verify_window(
+         verify_cache_loc=verify_cache_loc,
+         verify_cache_loc_2d=verify_cache_loc.view(bs, verify_w),
+         iteration_ids=plan,
++        draft_ring_locs=(
++            None
++            if draft_kv_ring is None
++            else draft_kv_ring.block_locs(
++                batch.req_pool_indices, positions_2d.reshape(-1), verify_w
++            )
++        ),
+     )
+ 
+ 
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_verify.py b/python/sglang/srt/speculative/dspark_components/dspark_verify.py
+index d52ae9e5e191..ec138bbbf56a 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_verify.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_verify.py
+@@ -469,6 +469,7 @@ def commit_hidden(
+                 commit_lens=commit_lens,
+                 bs=bs,
+                 iteration_ids=verify_window.iteration_ids,
++                draft_ring_locs=getattr(verify_window, "draft_ring_locs", None),
+             )
+             return
+         hidden = logits_output.hidden_states
+@@ -485,7 +486,9 @@ def commit_hidden(
+             state_slot = (
+                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
+             )
+-        cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
++        cache_loc = getattr(verify_window, "draft_ring_locs", None)
++        if cache_loc is None:
++            cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
+         extra = {}
+         pending, self._pending_commit_kv = self._pending_commit_kv, None
+         if pending is not None:
+@@ -810,9 +813,15 @@ def _static_epilogue(self, out, forward_batch) -> None:
+                     stride=self.stride,
+                     valid=gated_commit_lens > 0,
+                 )
+-        cache_loc = forward_batch.out_cache_loc
++        draft_kv_ring = getattr(self.commit_ctx.kv_injector, "draft_kv_ring", None)
++        if draft_kv_ring is not None:
++            cache_loc = draft_kv_ring.block_locs(
++                forward_batch.req_pool_indices, forward_batch.positions, self.stride
++            )
++        else:
++            cache_loc = forward_batch.out_cache_loc
+         state_slot = None
+-        if self.commit_ctx.kv_injector.swa_ring_size is not None:
++        if getattr(self.commit_ctx.kv_injector, "swa_ring_size", None) is not None:
+             state_slot = (
+                 forward_batch.req_pool_indices.view(-1, 1)
+                 .expand(bs, self.stride)
+@@ -927,7 +936,13 @@ def _resolve_draft_folds_static_commit(self) -> bool:
+     def folds_static_commit(self) -> bool:
+         if self._folds_static_commit_cache is None:
+             self._folds_static_commit_cache = (
+-                self.folds_commit or self._draft_folds_static_commit
++                self.folds_commit
++                or self._draft_folds_static_commit
++                or (
++                    self.commit_ctx is not None
++                    and getattr(self.commit_ctx.kv_injector, "draft_kv_ring", None)
++                    is not None
++                )
+             )
+         return self._folds_static_commit_cache
+ 
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+index c75208afef8f..0d854d59e5c8 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+@@ -36,7 +36,11 @@
+ from sglang.srt.sampling.verify_accept import BlockAccept
+ from sglang.srt.sampling.verify_rows import VerifyRows
+ from sglang.srt.server_args import ServerArgs
+-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
++from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
++from sglang.srt.speculative.dflash_draft_ring import (
++    DFlashDraftKVRing,
++    build_draft_kv_ring,
++)
+ from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+ from sglang.srt.speculative.dflash_utils import dspark_split_accept_group
+ from sglang.srt.speculative.dp_spec_prefill_coordination import (
+@@ -187,6 +191,18 @@ class DSparkWorkerV2(BaseSpecWorker):
+     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
+         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
+ 
++    def refresh_weight_copies(self) -> None:
++        if not self._hosts_draft:
++            return
++
++        from sglang.srt.models.dspark import _refresh_mxfp8_weight_cache
++        from sglang.srt.models.dspark_mla import MLADSparkModel
++
++        if isinstance(self.draft_model, MLADSparkModel):
++            head = self.draft_model.lm_head
++            if head is not None:
++                _refresh_mxfp8_weight_cache(weight=head.weight, owner=head)
++
+     def __init__(
+         self,
+         server_args: ServerArgs,
+@@ -204,6 +220,7 @@ def __init__(
+         self.page_size = get_schedule().page_size
+         self.device = target_worker.device
+         self._draft_worker = None
++        self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
+         self.enable_dp_spec_prefill_coordination = (
+             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
+         )
+@@ -490,15 +507,34 @@ def __init__(
+             and get_parallel().pp_size == 1
+         )
+         dsv41_static = static_mode and target_is_dsv41 and self._draft_is_moe
++        from sglang.srt.models.dspark_mla import MLADSparkModel
++
++        self._enable_ring_static_epilogue = (
++            static_mode
++            and not dsv41_static
++            and is_cuda()
++            and get_spec().speculative_dflash_draft_kv_ring
++            and isinstance(self.draft_model, MLADSparkModel)
++            and envs.SGLANG_ML4_DSPARK_STATIC_RUNTIME.get()
++        )
++        if self._enable_ring_static_epilogue:
++            self._prepare_inputs_once = True
++            if self._rejection_noise is None:
++                self._rejection_noise = make_rejection_noise(
++                    self.target_worker.random_seed, self.device
++                )
+         # The KV pools do not exist yet; alloc_memory_pool checks that the draft
+         # really folds once they do.
+         self._static_epilogue_needs_draft_fold = (
+             static_mode
+             and not dsv41_static
++            and not self._enable_ring_static_epilogue
+             and getattr(self.draft_model, "folds_static_verify_commit", False)
+         )
+         static_epilogue_supported = (
+-            dsv41_static or self._static_epilogue_needs_draft_fold
++            dsv41_static
++            or self._static_epilogue_needs_draft_fold
++            or self._enable_ring_static_epilogue
+         )
+         # ROCm (V4.1 target only): inside a HIP graph the accept-site TP broadcasts
+         # need the group's pynccl communicator
+@@ -517,7 +553,10 @@ def __init__(
+                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
+                 post_fold=(
+                     static_epilogue_supported
+-                    and envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
++                    and (
++                        envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
++                        or self._enable_ring_static_epilogue
++                    )
+                 ),
+                 commit_ctx=CommitInjectCtx(
+                     draft_model=self.draft_model,
+@@ -717,6 +756,17 @@ def alloc_memory_pool(
+             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+             sampling_params_pool=sampling_params_pool,
+         )
++        if get_spec().speculative_dflash_draft_kv_ring:
++            self.draft_kv_ring = build_draft_kv_ring(
++                pool=self.draft_model_runner.token_to_kv_pool,
++                draft_hf_config=self.draft_model_runner.model_config.hf_config,
++                req_to_token_rows=(
++                    self.model_runner.req_to_token_pool.req_to_token.shape[0]
++                ),
++                block_size=self.verify_num_draft_tokens,
++                device=self.device,
++            )
++            self._kv_injector.draft_kv_ring = self.draft_kv_ring
+         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(
+             draft_model=self.draft_model, kv_injector=self._kv_injector
+         ):
+@@ -725,6 +775,12 @@ def alloc_memory_pool(
+                 "but its FULL KV slots are not the target's unremapped slots"
+             )
+ 
++    def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
++        # A ring holds no prefix: a cached prefix brings no draft KV back.
++        if self.draft_kv_ring is not None:
++            return HiCacheDraftPlan()
++        return super()._build_hicache_draft_plan()
++
+     def init_attention_backends(self):
+         if not self._hosts_draft:
+             return
+@@ -744,6 +800,8 @@ def init_attention_backends(self):
+                 )
+         with draft_pp_context(), self._draft_context():
+             self._draft_worker.init_attention_backends()
++        if self.draft_kv_ring is not None:
++            self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
+         self._target_hidden_projection_enabled = _configure_target_hidden_projection(
+             target_model=self.target_worker.model_runner.model,
+             draft_model=self.draft_model,
+@@ -817,6 +875,7 @@ def _maybe_build_draft_sampler(self):
+             ),
+             acceptance_estimator=self._acceptance_estimator,
+             base_logits_layout=self._proposer.base_logits_layout,
++            fold_verify_ids=self._enable_ring_static_epilogue,
+             verify_ids_out=self._target_verify_input_ids(),
+         )
+ 
+@@ -1158,6 +1217,7 @@ def _forward_decode(
+             seq_lens_cpu=window_seq_lens_cpu,
+             bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
+             anchor_ids=anchor_ids,
++            draft_kv_ring=self.draft_kv_ring,
+         )
+ 
+         sampling_info = batch.sampling_info
+diff --git a/test/registered/kernels/ops/speculative/test_dspark_mla_qkv_rope_pad.py b/test/registered/kernels/ops/speculative/test_dspark_mla_qkv_rope_pad.py
+new file mode 100644
+index 000000000000..3eb3e605ef17
+--- /dev/null
++++ b/test/registered/kernels/ops/speculative/test_dspark_mla_qkv_rope_pad.py
+@@ -0,0 +1,173 @@
++"""Fused DSpark MLA Q/K RoPE, k_pe broadcast and V zero-pad vs the eager draft path."""
++
++import unittest
++
++import torch
++
++from sglang.kernels.ops.speculative.dspark_mla_qkv_rope_pad import (
++    fused_dspark_mla_context_kv,
++    fused_dspark_mla_qkv_rope_pad,
++)
++from sglang.srt.layers.rotary_embedding.rope_variant import (
++    DeepseekScalingRotaryEmbedding,
++)
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.kernels.utils import assert_max_ulp
++from sglang.test.test_utils import CustomTestCase
++
++register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-large")
++
++DEV = "cuda"
++# Mistral Large 4 draft at TP4: 16 local heads, qk_nope 64, qk_rope 64, v 128.
++HEADS, KV_LORA_RANK = 16, 512
++# (qk_nope, qk_rope, v): ML4's draft, then a V narrower than the K head (zero tail).
++DIMS = ((64, 64, 128), (128, 64, 128))
++# Triton contracts x1 * cos - x2 * sin into an FMA; where the terms cancel the fp32
++# results differ by ~1e-7, many bf16 ULPs of a near-zero output.
++ROPE_ATOL = 1e-6
++
++
++def _yarn_rope(rope_dim: int, is_neox_style: bool) -> DeepseekScalingRotaryEmbedding:
++    # ML4's draft YaRN (original 512 positions), with a smaller factor to keep the table small.
++    return DeepseekScalingRotaryEmbedding(
++        rope_dim,
++        rope_dim,
++        512,
++        1_000_000,
++        is_neox_style,
++        64.0,
++        torch.float32,
++        beta_fast=32,
++        beta_slow=1,
++        device=DEV,
++    )
++
++
++def _rope_ref(x, positions, cos_sin_cache, is_neox_style):
++    """forward_native's rotation in fp32: [T, ..., rope] -> same shape, x.dtype."""
++    cos, sin = cos_sin_cache[positions].float().chunk(2, dim=-1)
++    while cos.dim() < x.dim():
++        cos, sin = cos.unsqueeze(-2), sin.unsqueeze(-2)
++    xf = x.float()
++    if is_neox_style:
++        x1, x2 = xf.chunk(2, dim=-1)
++        out = torch.cat((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
++    else:
++        x1, x2 = xf[..., 0::2], xf[..., 1::2]
++        out = torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), -1).flatten(-2)
++    return out.to(x.dtype)
++
++
++def _inputs(tokens, nope, rope, v, max_pos):
++    head_dim = nope + rope
++    # As in the draft forward: q and latent_pe are column slices of one GEMM output,
++    # kv is the kv_b_proj output viewed per head.
++    q_kv_a = torch.randn(
++        tokens, HEADS * head_dim + KV_LORA_RANK + rope, device=DEV, dtype=torch.bfloat16
++    )
++    q_flat, latent_pe = q_kv_a.split([HEADS * head_dim, KV_LORA_RANK + rope], dim=-1)
++    q = q_flat.view(tokens, HEADS, head_dim)
++    k_pe = latent_pe[:, KV_LORA_RANK:]
++    kv = torch.randn(tokens, HEADS, nope + v, device=DEV, dtype=torch.bfloat16)
++    positions = torch.randint(0, max_pos, (tokens,), device=DEV, dtype=torch.int64)
++    if tokens > 0:
++        positions[0] = max_pos - 1
++    return q, kv, k_pe, positions
++
++
++def _eager_kv(kv, k_pe, positions, rope, nope, v_dim, head_dim):
++    k_nope, v = kv.split([nope, v_dim], dim=-1)
++    v = torch.nn.functional.pad(v, (0, head_dim - v_dim))
++    k_rot = _rope_ref(k_pe, positions, rope.cos_sin_cache, rope.is_neox_style)
++    return k_nope, k_rot, v
++
++
++class TestDSparkMlaQkvRopePad(CustomTestCase):
++    def setUp(self) -> None:
++        if not torch.cuda.is_available():
++            self.skipTest("CUDA required")
++        torch.manual_seed(0)
++
++    def _check_k_v(self, k, v, kv, k_pe, positions, rope, nope, rope_dim, v_dim):
++        head_dim = nope + rope_dim
++        k_nope, k_rot, v_ref = _eager_kv(
++            kv, k_pe, positions, rope, nope, v_dim, head_dim
++        )
++        self.assertTrue(torch.equal(k[..., :nope], k_nope))
++        # One shared k_pe, broadcast to every head.
++        assert_max_ulp(
++            k[..., nope:],
++            k_rot.unsqueeze(1).expand(-1, HEADS, -1),
++            max_ulp=1,
++            atol=ROPE_ATOL,
++        )
++        self.assertTrue(torch.equal(v, v_ref))
++
++    def test_qkv_rope_pad_matches_eager(self):
++        for is_neox_style in (False, True):
++            for nope, rope_dim, v_dim in DIMS:
++                rope = _yarn_rope(rope_dim, is_neox_style)
++                max_pos = rope.cos_sin_cache.shape[0]
++                for tokens in (0, 1, 7, 333):
++                    with self.subTest(
++                        neox=is_neox_style, dims=(nope, rope_dim, v_dim), tokens=tokens
++                    ):
++                        q, kv, k_pe, positions = _inputs(
++                            tokens, nope, rope_dim, v_dim, max_pos
++                        )
++                        q_out, k, v = fused_dspark_mla_qkv_rope_pad(
++                            q,
++                            kv,
++                            k_pe,
++                            positions,
++                            rope.cos_sin_cache,
++                            qk_nope_head_dim=nope,
++                            qk_rope_head_dim=rope_dim,
++                            v_head_dim=v_dim,
++                            is_neox_style=is_neox_style,
++                        )
++                        self.assertTrue(torch.equal(q_out[..., :nope], q[..., :nope]))
++                        assert_max_ulp(
++                            q_out[..., nope:],
++                            _rope_ref(
++                                q[..., nope:],
++                                positions,
++                                rope.cos_sin_cache,
++                                is_neox_style,
++                            ),
++                            max_ulp=1,
++                            atol=ROPE_ATOL,
++                        )
++                        self._check_k_v(
++                            k, v, kv, k_pe, positions, rope, nope, rope_dim, v_dim
++                        )
++
++    def test_context_kv_matches_eager(self):
++        for is_neox_style in (False, True):
++            for nope, rope_dim, v_dim in DIMS:
++                rope = _yarn_rope(rope_dim, is_neox_style)
++                max_pos = rope.cos_sin_cache.shape[0]
++                for tokens in (0, 1, 7, 333):
++                    with self.subTest(
++                        neox=is_neox_style, dims=(nope, rope_dim, v_dim), tokens=tokens
++                    ):
++                        _, kv, k_pe, positions = _inputs(
++                            tokens, nope, rope_dim, v_dim, max_pos
++                        )
++                        k, v = fused_dspark_mla_context_kv(
++                            kv,
++                            k_pe,
++                            positions,
++                            rope.cos_sin_cache,
++                            qk_nope_head_dim=nope,
++                            qk_rope_head_dim=rope_dim,
++                            v_head_dim=v_dim,
++                            is_neox_style=is_neox_style,
++                        )
++                        self._check_k_v(
++                            k, v, kv, k_pe, positions, rope, nope, rope_dim, v_dim
++                        )
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/mem_cache/test_dense_fused_draft_geometry.py b/test/registered/unit/mem_cache/test_dense_fused_draft_geometry.py
+index 2bf746f2c7cb..bcbb9ca2de10 100644
+--- a/test/registered/unit/mem_cache/test_dense_fused_draft_geometry.py
++++ b/test/registered/unit/mem_cache/test_dense_fused_draft_geometry.py
+@@ -768,6 +768,8 @@ def test_dspark_context_injector_uses_both_plan_id_spaces(self):
+             prepare_context_hidden_for_kv=lambda layer, hidden: hidden,
+             _fused_kv_write_bundle=lambda pool: None,
+             _stacked_ctx_kv_params=lambda: None,
++            _stacked_kv_a_weight=None,
++            _stacked_kv_a_width=0,
+         )
+         for layer, (k, v) in zip(model.layers, values):
+             layer.self_attn.context_kv = lambda positions, hidden, k=k, v=v: (k, v)
+diff --git a/test/registered/unit/model_executor/test_pool_configurator.py b/test/registered/unit/model_executor/test_pool_configurator.py
+index c72e9df262f2..f15f4808e638 100644
+--- a/test/registered/unit/model_executor/test_pool_configurator.py
++++ b/test/registered/unit/model_executor/test_pool_configurator.py
+@@ -1176,6 +1176,20 @@ def test_paged_mha_draft_kv_ring_charge_matches_the_ring_pool(self):
+             charged, (rows + page_size) * config.dflash_draft_cell_size_per_token
+         )
+ 
++    def test_draft_kv_ring_is_charged_only_on_the_stage_with_the_draft(self):
++        """Only the last PP stage builds the draft, so only it pays for the ring."""
++        with mock_cpu_env(tp_size=4):
++            config = self._ring_target_configurator(
++                page_size=64, mha=True, max_running_requests=32
++            )
++            with get_spec().override(speculative_dflash_draft_kv_ring=True):
++                charged = config._dflash_draft_kv_ring_bytes()
++                config.pp_size = 2
++                for is_last_rank, expected in ((True, charged), (False, 0)):
++                    config.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
++                    self.assertEqual(config._dflash_draft_kv_ring_bytes(), expected)
++        self.assertGreater(charged, 0)
++
+     def test_hybrid_swa_budget_shrinks_by_draft_pool(self):
+         """The HybridSWA budget must charge the DFLASH draft pool."""
+         available = 10_000_000
+diff --git a/test/registered/unit/models/test_dspark_mla_reload.py b/test/registered/unit/models/test_dspark_mla_reload.py
+index fad7e0dd275d..ea730e94df51 100644
+--- a/test/registered/unit/models/test_dspark_mla_reload.py
++++ b/test/registered/unit/models/test_dspark_mla_reload.py
+@@ -13,20 +13,14 @@
+ 
+ 
+ class _Draft(nn.Module):
+-    """A plain module that carries the draft's own ``load_weights``.
+-
+-    ``load_weights`` reads ``named_parameters`` and ``named_modules`` and nothing
+-    else of the draft, so the checkpoint rules it enforces can be exercised on a
+-    module the test builds through its own constructor. Borrowing the method
+-    keeps the test on the real code; building a runtime draft would need a model
+-    config, a decoder stack and a parallel group this test has no use for.
+-    """
++    """Exercise the real checkpoint loader without constructing a decoder stack."""
+ 
+     load_weights = MistralDSparkMLADraftModel.load_weights
+ 
+     def __init__(self):
+         super().__init__()
+         self.fc = nn.Linear(4, 4, bias=False)
++        self.layers = nn.ModuleList()
+ 
+ 
+ def _draft():
+diff --git a/test/registered/unit/models/test_mistral_large_4.py b/test/registered/unit/models/test_mistral_large_4.py
+index efbb17392514..a7e571f9237f 100644
+--- a/test/registered/unit/models/test_mistral_large_4.py
++++ b/test/registered/unit/models/test_mistral_large_4.py
+@@ -1,5 +1,5 @@
+-"""CPU unit tests for Mistral Large 4: SSMax sharding, the scoping of ML4-only
+-MoE/MLP paths, and KV-sharing-aware pipeline stages."""
++"""CPU unit tests for Mistral Large 4: SSMax sharding, DSpark,
++the scoping of ML4-only MoE/MLP paths, and KV-sharing-aware pipeline stages."""
+ 
+ import contextlib
+ import os
+@@ -9,12 +9,15 @@
+ 
+ import torch
+ from torch import nn
++from transformers import PretrainedConfig
+ 
+ import sglang.srt.layers.linear as linear_mod
+ import sglang.srt.layers.moe.moe_runner.flashinfer_trtllm as fi_trtllm_mod
+ import sglang.srt.model_executor.forward_batch_info as forward_batch_info_mod
+ import sglang.srt.model_loader.weight_utils as weight_utils_mod
+ import sglang.srt.models.deepseek_v2 as deepseek_v2_mod
++import sglang.srt.models.dspark as dspark_mod
++import sglang.srt.models.dspark_mla as dspark_mla_mod
+ import sglang.srt.models.mistral_large_4 as ml4_mod
+ from sglang.srt.configs.model_config import is_mistral_large_4
+ from sglang.srt.configs.shared_experts import SharedExpertsConfig
+@@ -39,7 +42,7 @@
+ from sglang.srt.models.mistral_large_4 import MistralLarge4AttentionMLA
+ from sglang.srt.runtime_context import get_context, get_model, override_platform
+ from sglang.test.ci.ci_register import register_cpu_ci
+-from sglang.test.test_utils import CustomTestCase
++from sglang.test.test_utils import CustomTestCase, published_topology
+ 
+ register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+ 
+@@ -90,6 +93,207 @@ def test_sharded_head_param_uses_attn_tp_group(self):
+                     self.assertTrue(torch.equal(param.data, expected))
+ 
+ 
++class TestMistralLarge4DSparkRNNHead(CustomTestCase):
++    def test_block_projected_steps_match_the_rnn_head(self):
++        """Projecting the block's hidden states once in init_state keeps every step's
++        bias and state equal to RNNHead's per-step joint projection."""
++        torch.manual_seed(0)
++        bs, steps, rank, hidden, vocab = 3, 4, 8, 16, 32
++        ref_head = dspark_mod.RNNHead(
++            vocab_size=vocab, markov_rank=rank, hidden_size=hidden
++        )
++        head = dspark_mla_mod.MistralLarge4RNNHead(
++            vocab_size=vocab, markov_rank=rank, hidden_size=hidden
++        )
++        head.load_state_dict(ref_head.state_dict())
++        hidden_states = torch.randn(bs, steps, hidden)
++        tokens = torch.randint(0, vocab, (bs, steps))
++        ref_state = ref_head.init_state(hidden_states)
++        state = head.init_state(hidden_states)
++        for step in range(steps):
++            step_hidden = hidden_states[:, step]
++            ref_bias, ref_state = ref_head.step_bias(
++                tokens[:, step], hidden_states=step_hidden, state=ref_state
++            )
++            bias, state = head.step_bias(
++                tokens[:, step], hidden_states=step_hidden, state=state
++            )
++            torch.testing.assert_close(bias, ref_bias)
++            torch.testing.assert_close(state.state, ref_state)
++
++
++def _ml4_dspark_draft():
++    config = PretrainedConfig(
++        hidden_size=8,
++        num_hidden_layers=2,
++        vocab_size=256,
++        intermediate_size=16,
++        num_attention_heads=2,
++        kv_lora_rank=4,
++        qk_nope_head_dim=4,
++        qk_rope_head_dim=2,
++        v_head_dim=4,
++        hidden_act="silu",
++        markov_rank=32,
++        markov_head_type="rnn",
++        dspark_draft_input="position_specific",
++        dspark_block_size=4,
++        softmax_tanh_gating=30.0,
++        dflash_config={"block_size": 4, "target_layer_ids": [0, 1]},
++    )
++    # The YaRN rope imports a GPU rotary kernel; these tests never run attention.
++    with (
++        published_topology(),
++        patch.object(dspark_mla_mod, "_plain_yarn_rope", return_value=None),
++    ):
++        return dspark_mla_mod.MistralLarge4DSparkModel(config)
++
++
++class TestMistralLarge4DSparkWeightReload(CustomTestCase):
++    def test_merged_q_kv_a_weight_rebuilds_in_place(self):
++        attn = _ml4_dspark_draft().layers[0].self_attn.bfloat16()
++        attn.build_merged_q_kv_a_weight()
++        merged = attn._q_kv_a_weight
++        # A loader can rebind the parameter while captured graphs retain the buffer.
++        new_q = torch.randn_like(attn.q_proj.weight)
++        attn.q_proj.weight.data = new_q.clone()
++        attn.build_merged_q_kv_a_weight()
++        self.assertEqual(attn._q_kv_a_weight.data_ptr(), merged.data_ptr())
++        self.assertEqual(attn.q_proj.weight.data_ptr(), merged.data_ptr())
++        torch.testing.assert_close(merged[: attn.q_size], new_q)
++
++    def test_direct_update_on_a_pruned_draft_repacks_the_context_projections(self):
++        from sglang.srt.model_executor.model_runner_components import weight_updater
++
++        model = _ml4_dspark_draft().bfloat16()
++        model.fc = linear_mod.ReplicatedLinear(16, 8, bias=False)
++        attn = model.layers[0].self_attn
++        attn._q_kv_a_fp8 = object()
++        stacked = model._stacked_kv_a_fp8 = object()
++        model.prune_to_ctx_kv_injection()
++        self.assertIsNone(attn._q_kv_a_fp8)
++        self.assertIs(model._stacked_kv_a_fp8, stacked)
++
++        new_w = torch.randn_like(model.fc.weight)
++        with patch.object(
++            dspark_mla_mod._Fp8BlockDraftWeight, "maybe_pack", return_value=None
++        ) as pack:
++            weight_updater._model_load_weights_direct(model, [("fc.weight", new_w)])
++        kv, fc = pack.call_args_list
++        self.assertIs(kv.args[0], model._stacked_kv_a_weight)
++        self.assertIs(fc.args[0], model.fc.weight)
++        torch.testing.assert_close(model.fc.weight, new_w)
++
++    def test_direct_update_requantizes_the_cached_mxfp8_markov_bias_in_place(self):
++        from sglang.srt.model_executor.model_runner_components import weight_updater
++
++        model = _ml4_dspark_draft()
++        head = model.markov_head
++        head._w2_rows = slice(128, 256)
++        latent = torch.randn(3, 32)
++        new_w = torch.randn_like(head.markov_w2.weight)
++        splits = head._get_split_joint_weights()
++        joint = torch.randn_like(head.joint_proj.weight)
++
++        def bias():
++            return dspark_mod._mxfp8_weight_matmul(
++                latent, head._w2_weight(), head.markov_w2
++            )
++
++        # Exercise the cache on CPU with BF16 rounding and a reference matmul.
++        flashinfer = SimpleNamespace(
++            mxfp8_quantize=lambda x, **_: (
++                x.float(),
++                torch.zeros(len(x), 1, dtype=torch.uint8),
++            ),
++            block_scale_interleave=lambda x: x,
++            mm_mxfp8=lambda h, w, *_, **kw: h @ w,
++        )
++        cache = dspark_mod._mxfp8_weight_cache
++        with patch.dict("sys.modules", flashinfer=flashinfer):
++            bias()
++            _, packed, scales = cache[head.markov_w2]
++            weight_updater._model_load_weights_direct(
++                model,
++                [
++                    ("markov_head.markov_w2.weight", new_w),
++                    ("markov_head.joint_proj.weight", joint),
++                ],
++            )
++            actual = bias()
++        self.assertIs(cache[head.markov_w2][1], packed)
++        self.assertIs(cache[head.markov_w2][2], scales)
++        expected = latent.bfloat16().float() @ new_w[128:].bfloat16().float().t()
++        torch.testing.assert_close(actual, expected)
++        for old, current in zip(splits, head._get_split_joint_weights()):
++            self.assertEqual(old.data_ptr(), current.data_ptr())
++        rank = head.markov_rank
++        torch.testing.assert_close(splits[0], joint[:, : 2 * rank])
++        torch.testing.assert_close(splits[1], joint[:, rank : 2 * rank])
++        torch.testing.assert_close(splits[2], joint[:, 2 * rank :])
++
++    def test_target_only_update_refreshes_shared_mxfp8_head_in_place(self):
++        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
++            DSparkWorkerV2,
++        )
++
++        draft = _ml4_dspark_draft()
++        head = draft.lm_head = nn.Linear(32, 128, bias=False)
++        worker = SimpleNamespace(_hosts_draft=True, draft_model=draft)
++        packed = torch.zeros_like(head.weight)
++        scales = torch.zeros(128, 1)
++        cache = dspark_mod._mxfp8_weight_cache
++        cache[head] = (dspark_mod._weight_cache_key(head.weight), packed, scales)
++        updated = torch.ones_like(head.weight)
++        weight_utils_mod.default_weight_loader(head.weight, updated)
++        with patch.object(
++            dspark_mod, "_mxfp8_quantize_weight", lambda w: (w, w.amax(1, keepdim=True))
++        ):
++            DSparkWorkerV2.refresh_weight_copies(SimpleNamespace(_hosts_draft=False))
++            DSparkWorkerV2.refresh_weight_copies(worker)
++        self.assertIs(cache[head][1], packed)
++        self.assertIs(cache[head][2], scales)
++        torch.testing.assert_close(packed, updated)
++        torch.testing.assert_close(scales, torch.ones_like(scales))
++
++    def test_dspark_lm_head_dtype_none_keeps_native_on_sm100_ml4(self):
++        from sglang.srt.arg_groups.model_override_base import resolving_view
++        from sglang.srt.arg_groups.speculative_hook import _resolve_dspark_lm_head_dtype
++        from sglang.srt.server_args import ServerArgs
++
++        config = PretrainedConfig(model_type="mistral_large_4")
++        for dtype, expected in ((None, "mxfp8"), ("none", None)):
++            with self.subTest(dtype=dtype), override_platform(is_sm100=True):
++                args = ServerArgs(
++                    model_path="dummy", speculative_dspark_lm_head_dtype=dtype
++                )
++                args._model_config = SimpleNamespace(hf_config=config)
++                _resolve_dspark_lm_head_dtype(args)
++                self.assertEqual(
++                    resolving_view(args).speculative_dspark_lm_head_dtype, expected
++                )
++
++
++class TestMistralLarge4DSparkRowParallelReduce(CustomTestCase):
++    def test_draft_mlp_reduces_through_tp_group_without_tp_size(self):
++        mlp = _ml4_dspark_draft().layers[0].mlp
++        mlp.act_fn._forward_method = mlp.act_fn.forward_native
++        mlp.down_proj.reduce_results = True
++        for size, expected in (
++            (4, dspark_mla_mod.tensor_model_parallel_all_reduce),
++            (1, None),
++        ):
++            mlp.down_proj.tp_group = SimpleNamespace(rank_in_group=0, world_size=size)
++            with (
++                self.subTest(size=size),
++                patch.object(
++                    dspark_mla_mod, "_fp8_linear", return_value=torch.ones(2, 32)
++                ) as linear,
++            ):
++                mlp(torch.ones(2, 8))
++                self.assertIs(linear.call_args.kwargs["all_reduce"], expected)
++
++
+ class _FakeFp8Weight:
+     ndim = 2
+     dtype = torch.float8_e4m3fn
+diff --git a/test/registered/unit/spec/test_dflash_draft_kv_ring.py b/test/registered/unit/spec/test_dflash_draft_kv_ring.py
+index eadb50e66d3f..f8d7690cc192 100644
+--- a/test/registered/unit/spec/test_dflash_draft_kv_ring.py
++++ b/test/registered/unit/spec/test_dflash_draft_kv_ring.py
+@@ -4,13 +4,19 @@
+ from unittest.mock import patch
+ 
+ import torch
++from transformers import PretrainedConfig
+ 
+ from sglang.srt.arg_groups.overrides import resolution_result
+-from sglang.srt.arg_groups.speculative_hook import _resolve_dflash_draft_kv_ring
++from sglang.srt.arg_groups.speculative_hook import (
++    _resolve_dflash_draft_kv_ring,
++    _resolve_dspark_draft_kv_ring,
++)
+ from sglang.srt.disaggregation.utils import draft_kv_ring_row_pairs
+ from sglang.srt.environ import envs
++from sglang.srt.hf_transformers.mistral_utils import _remap_mistral_dspark_args
+ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+ from sglang.srt.platforms import current_platform
++from sglang.srt.runtime_context import override_platform
+ from sglang.srt.server_args import ServerArgs
+ from sglang.srt.speculative.dflash_draft_ring import (
+     DFlashDraftKVRing,
+@@ -215,6 +221,95 @@ def test_mha_rejected_for_drafts_it_does_not_fit(self):
+                 self._assert_rejected(_mha_args(), draft_cfg=draft_cfg)
+ 
+ 
++# The mtp block of Mistral-Large-4-1T-A52B-NVFP4's params.json.
++ML4_MTP = {
++    "n_layers": 3,
++    "depth": 3,
++    "ragged_attention": "2048,2048,2048",
++    "target_activation_layers": "1,18,36,54,71",
++    "norm_strategy": "eagle",
++    "dspark": {
++        "markov_rank": 512,
++        "head_type": "rnn",
++        "draft_input": "position_specific",
++    },
++}
++
++
++def _ml4_config() -> PretrainedConfig:
++    """The Mistral Large 4 config as far as its bundled DSpark draft reads it."""
++    return PretrainedConfig(
++        **_remap_mistral_dspark_args(
++            {"model_type": "mistral_large_4", "num_hidden_layers": 72, "mtp": ML4_MTP}
++        )
++    )
++
++
++class TestResolveDSparkDraftKVRing(CustomTestCase):
++    def _resolve(self, target, *, sm100=True, load_draft=False, **overrides):
++        args = ServerArgs(
++            model_path="dummy",
++            speculative_algorithm="DSPARK",
++            speculative_draft_model_path="dummy",
++            speculative_num_draft_tokens=4,
++            **overrides,
++        )
++        args._model_config = SimpleNamespace(hf_config=target)
++        with (
++            patch(
++                f"{HOOK_MODULE}._load_draft_hf_config",
++                return_value=target,
++                side_effect=None
++                if load_draft
++                else AssertionError("draft config loaded"),
++            ),
++            override_platform(is_sm100=sm100),
++            patch.object(current_platform, "is_cuda", return_value=True),
++        ):
++            _resolve_dspark_draft_kv_ring(args)
++        return (
++            resolution_result(args, "speculative_dflash_draft_kv_ring"),
++            resolution_result(args, "speculative_draft_attention_backend"),
++        )
++
++    def test_on_by_default_for_the_mistral_large_4_draft(self):
++        ml4 = _ml4_config()
++        for switch, overrides in (
++            (None, {}),
++            (True, {"disaggregation_mode": "decode"}),
++        ):
++            with self.subTest(switch=switch), _switch(switch):
++                self.assertEqual(
++                    self._resolve(ml4, load_draft=True, **overrides),
++                    (True, "trtllm_mha"),
++                )
++
++    def test_off_where_it_does_not_fit_with_the_draft_backend_kept(self):
++        ml4 = _ml4_config()
++        with _switch(False):
++            self.assertEqual(self._resolve(ml4), (False, None))
++        for overrides, error in (
++            ({"dcp_size": 2}, "context-parallel"),
++            ({"page_size": 256}, "splits 256-token pages"),
++            ({"sm100": False}, "SM100"),
++            ({"attn_dp_size": 2}, None),
++            ({"speculative_draft_attention_backend": "flashinfer"}, None),
++            ({"disaggregation_mode": "prefill"}, None),
++        ):
++            with self.subTest(**overrides), _switch(None):
++                backend = overrides.get("speculative_draft_attention_backend")
++                self.assertEqual(self._resolve(ml4, **overrides), (False, backend))
++                if error:
++                    with _switch(True), self.assertRaisesRegex(ValueError, error):
++                        self._resolve(ml4, **overrides)
++
++    def test_other_dspark_drafts_keep_a_full_pool(self):
++        other = PretrainedConfig(architectures=["Qwen3ForCausalLM"])
++        for switch in (None, True):
++            with self.subTest(switch=switch), _switch(switch):
++                self.assertEqual(self._resolve(other), (False, None))
++
++
+ WINDOW_LEFT = 1023
+ BLOCK = 8
+ _NO_MEM_POOL = SimpleNamespace(maybe_get_custom_mem_pool=lambda: None)

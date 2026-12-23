@@ -1,0 +1,203 @@
+diff --git a/python/sglang/kernels/ops/diffusion/__init__.py b/python/sglang/kernels/ops/diffusion/__init__.py
+index 04bb543c3890..edde814ea24c 100644
+--- a/python/sglang/kernels/ops/diffusion/__init__.py
++++ b/python/sglang/kernels/ops/diffusion/__init__.py
+@@ -48,6 +48,7 @@
+     "can_use_fp8_rowwise": "quantization.fp8_rowwise_triton",
+     "fp8_rowwise": "quantization.fp8_rowwise_triton",
+     "fused_gelu_tanh_cat": "activation.gelu_tanh_cat_jit",
++    "try_gelu_erf_lookup": "activation.gelu_erf_lookup_triton",
+     "load_extension_with_recovery": "sglang.srt.utils.cpp_extension_loader",
+     # Normalization: RMSNorm / LayerNorm / GroupNorm and their fused epilogues
+     "can_defer_flux2_gated_residual": "norm.flux2_gated_resnorm_jit",
+@@ -387,6 +388,9 @@ def _register(
+ _register("apply_matrix_rope", KernelBackend.TRITON, spec.CUDA_ONLY, op="matrix_rope")
+ _register("fp8_rowwise", KernelBackend.TRITON, spec.CUDA_SM89_PLUS)
+ _register("fused_gelu_tanh_cat", KernelBackend.JIT, spec.CUDA_ONLY, op="gelu_tanh_cat")
++_register(
++    "try_gelu_erf_lookup", KernelBackend.TRITON, spec.CUDA_ONLY, op="gelu_erf_lookup"
++)
+ for _symbol in (
+     "apply_rms_weight_bf16",
+     "head_rmsnorm_fp32_bitexact",
+diff --git a/python/sglang/kernels/ops/diffusion/activation/gelu_erf_lookup_triton.py b/python/sglang/kernels/ops/diffusion/activation/gelu_erf_lookup_triton.py
+new file mode 100644
+index 000000000000..4468117656a7
+--- /dev/null
++++ b/python/sglang/kernels/ops/diffusion/activation/gelu_erf_lookup_triton.py
+@@ -0,0 +1,62 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Use the live CUDA erf GELU mapping for every BF16 encoding."""
++
++import torch
++import torch.nn.functional as F
++import triton
++import triton.language as tl
++
++from sglang.kernels.arch import current_arch
++from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
++
++_TABLES: dict[torch.device, torch.Tensor] = {}
++_BLOCK = 2048
++_MIN_ELEMENTS = 4096 * 8192  # One 1024² Anima image at the FFN hidden width.
++
++
++def _table(device: torch.device) -> torch.Tensor | None:
++    result = _TABLES.get(device)
++    if result is not None:
++        return result
++    # A graph keeps the allocation's address. Only initialize outside capture
++    # and publish a complete, immutable 128 KiB table for the device lifetime.
++    if torch.cuda.is_current_stream_capturing():
++        return None
++    bits = torch.arange(65536, device=device, dtype=torch.int32).short()
++    result = F.gelu(bits.view(torch.bfloat16))
++    torch.cuda.current_stream(device).synchronize()
++    return _TABLES.setdefault(device, result)
++
++
++@triton.jit
++def _gelu_erf_lookup_kernel(x, table, out, BLOCK: tl.constexpr):
++    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
++    codes = tl.load(x + offsets).to(tl.uint16, bitcast=True).to(tl.int32)
++    tl.store(out + offsets, tl.load(table + codes))
++
++
++@replay_launches
++def _lookup(x: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
++    out = torch.empty_like(x)
++    _gelu_erf_lookup_kernel[(x.numel() // _BLOCK,)](x, table, out, _BLOCK, num_warps=4)
++    return out
++
++
++def try_gelu_erf_lookup(x: torch.Tensor) -> torch.Tensor | None:
++    """Return None for non-SM103, short, non-dense or incomplete-tile inputs."""
++    if (
++        torch.compiler.is_compiling()
++        or x.dtype != torch.bfloat16
++        or not x.is_cuda
++        or not current_arch().is_sm(10, 3)
++        or x.numel() < _MIN_ELEMENTS
++        or x.numel() % _BLOCK
++        or not x.is_contiguous()
++        or x.is_neg()
++    ):
++        return None
++    with torch.cuda.device(x.device):
++        table = _table(x.device)
++        if table is None:
++            return None
++        return _lookup(x, table)
+diff --git a/python/sglang/multimodal_gen/runtime/models/dits/anima.py b/python/sglang/multimodal_gen/runtime/models/dits/anima.py
+index 3b4cb8afc58c..f619b52e6308 100644
+--- a/python/sglang/multimodal_gen/runtime/models/dits/anima.py
++++ b/python/sglang/multimodal_gen/runtime/models/dits/anima.py
+@@ -15,6 +15,7 @@
+     modulate_scale_shift,
+     residual_gate_add,
+     tensors_equal,
++    try_gelu_erf_lookup,
+ )
+ from sglang.kernels.ops.diffusion.norm.flux2_gated_resnorm_jit import (
+     try_anima_gated_resnorm,
+@@ -69,6 +70,7 @@
+     "Anima gated residual LayerNorm", per_signature=True
+ )
+ _ANIMA_ROPE = BitExactFusionGate("Anima FP32 RoPE", per_signature=True)
++_ANIMA_GELU = BitExactFusionGate("Anima BF16 erf GELU", per_signature=True)
+ _ANIMA_NORM_ROPE = BitExactFusionGate("Anima RMSNorm and FP32 RoPE", per_signature=True)
+ 
+ 
+@@ -351,6 +353,28 @@ def forward(self, x, context=None, rope=None, attn_mask_meta=None):
+         return self.to_out[0](out)[0]
+ 
+ 
++def _ffn_gelu(x: torch.Tensor) -> torch.Tensor:
++    if torch.compiler.is_compiling() or torch.is_grad_enabled() or not x.is_cuda:
++        return torch.nn.functional.gelu(x)
++
++    sig = (x.device, x.shape)
++    if not _ANIMA_GELU.can_attempt(sig):
++        return torch.nn.functional.gelu(x)
++    out = try_gelu_erf_lookup(x)
++    if out is None:
++        return torch.nn.functional.gelu(x)
++    if _ANIMA_GELU.is_verified(sig):
++        return out
++    return _ANIMA_GELU.accept_or_fallback(
++        out,
++        torch.nn.functional.gelu(x),
++        sig=sig,
++        logger=logger,
++        # Include signed zero and NaN payloads in the first-use check.
++        equal=lambda a, b: torch.equal(a.view(torch.int16), b.view(torch.int16)),
++    )
++
++
+ class AnimaFeedForward(nn.Module):
+     def __init__(self, config, quant_config, prefix):
+         super().__init__()
+@@ -379,7 +403,7 @@ def __init__(self, config, quant_config, prefix):
+         )
+ 
+     def forward(self, x):
+-        x = torch.nn.functional.gelu(self.net[0].proj(x)[0])
++        x = _ffn_gelu(self.net[0].proj(x)[0])
+         return self.net[2](x)[0]
+ 
+ 
+diff --git a/test/registered/kernels/ops/diffusion/test_model_fast_paths_sm103.py b/test/registered/kernels/ops/diffusion/test_model_fast_paths_sm103.py
+index f57c3ecdd7dd..be9aac9b875d 100644
+--- a/test/registered/kernels/ops/diffusion/test_model_fast_paths_sm103.py
++++ b/test/registered/kernels/ops/diffusion/test_model_fast_paths_sm103.py
+@@ -126,6 +126,50 @@ def zero_norm(_module, _args, out):
+         assert torch.equal(actual, expected)
+ 
+ 
++@torch.inference_mode()
++def test_anima_erf_gelu_cold_capture_falls_back(monkeypatch):
++    from sglang.kernels.ops.diffusion.activation import gelu_erf_lookup_triton as gelu
++    from sglang.multimodal_gen.runtime.models.dits import anima
++
++    gate = anima.BitExactFusionGate("cold GELU", per_signature=True)
++    monkeypatch.setattr(anima, "_ANIMA_GELU", gate)
++    monkeypatch.setattr(gelu, "_TABLES", {})
++    x = torch.randn((1, 4096, 8192), device="cuda", dtype=torch.bfloat16)
++    F.gelu(x)
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        out = anima._ffn_gelu(x)
++    x.normal_()
++    graph.replay()
++    assert not gate.verified and not gelu._TABLES
++    assert torch.equal(out.view(torch.int16), F.gelu(x).view(torch.int16))
++
++
++@torch.inference_mode()
++def test_anima_erf_gelu_uses_all_bf16_encodings(monkeypatch):
++    from sglang.multimodal_gen.runtime.models.dits import anima
++
++    gate = anima.BitExactFusionGate("test GELU", per_signature=True)
++    monkeypatch.setattr(anima, "_ANIMA_GELU", gate)
++    bits = torch.arange(65536, device="cuda", dtype=torch.int32).short()
++    x = bits.view(torch.bfloat16).repeat(512).view(1, 4096, 8192)
++    expected = F.gelu(x)
++    actual = anima._ffn_gelu(x)
++    assert gate.is_verified((x.device, x.shape))
++    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
++    for other in (x[:, :1], x.transpose(1, 2), x._neg_view(), x.half()):
++        assert anima.try_gelu_erf_lookup(other) is None
++    tail = x.new_empty(x.numel() + 1)
++    assert anima.try_gelu_erf_lookup(tail) is None
++
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        out = anima._ffn_gelu(x)
++    x.normal_()
++    graph.replay()
++    assert torch.equal(out.view(torch.int16), F.gelu(x).view(torch.int16))
++
++
+ def test_flux2_token_cat_nvfp4_matches_flashinfer():
+     import flashinfer
+ 

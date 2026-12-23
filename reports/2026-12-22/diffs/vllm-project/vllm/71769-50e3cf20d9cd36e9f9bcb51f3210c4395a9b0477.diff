@@ -1,0 +1,183 @@
+diff --git a/csrc/cpu/dynamic_4bit_int_moe_cpu.cpp b/csrc/cpu/dynamic_4bit_int_moe_cpu.cpp
+index 8374162b23a0..ddc26d528d96 100644
+--- a/csrc/cpu/dynamic_4bit_int_moe_cpu.cpp
++++ b/csrc/cpu/dynamic_4bit_int_moe_cpu.cpp
+@@ -2,6 +2,8 @@
+ #include <ATen/Parallel.h>
+ #include <torch/all.h>
+ 
++#include <vector>
++
+ // _dyn_quant_matmul_4bit is only available on AArch64.
+ #if defined(__aarch64__)
+   #include <ATen/ops/_dyn_quant_matmul_4bit.h>
+@@ -79,6 +81,10 @@ torch::Tensor dynamic_4bit_int_moe_cpu(
+   // expert_tokens = [tokens indices for expert 0, ...]
+   // expert_gates = [router weights for tokens assigned to expert 0, ...]
+   auto expert_tokens = at::empty({offsets[E]}, ids_c.options());
++  // pos[t * K + k] = row of Y_all holding token t's k-th expert output.
++  // Y_all is grouped by expert, so this mapping is only known here; keeping
++  // it lets the combine gather each token's rows directly.
++  std::vector<int64_t> pos(N);
+   auto expert_gates = at::empty({offsets[E]}, gates_c.options());
+   {
+     c10::SmallVector<int64_t, 64> cursor(E, 0);
+@@ -98,6 +104,7 @@ torch::Tensor dynamic_4bit_int_moe_cpu(
+               const int64_t p = offsets[e] + (cursor[e]++);
+               tok_ptr[p] = t;
+               gate_ptr[p] = gts_ptr[idx];
++              pos[idx] = p;
+             }
+           }
+         });
+@@ -160,16 +167,52 @@ torch::Tensor dynamic_4bit_int_moe_cpu(
+     }
+   });
+ 
+-  if (!apply_router_weight_on_input) {
+-    Y_all = Y_all.mul(expert_gates.unsqueeze(1));
+-  }
+-  if (Y_all.scalar_type() != output_dtype) {
+-    Y_all = Y_all.to(output_dtype);
+-  }
+-
+-  auto out = at::zeros({T, hidden_size}, x.options());
+-  out =
+-      at::index_add(out, /*dim=*/0, /*index=*/expert_tokens, /*source=*/Y_all);
++  // out[t] = sum_k gate[t,k] * Y_all[pos[t,k]]. Summing straight into out
++  // avoids a gated copy of Y_all, a zero-filled output and index_add's
++  // generic scatter. The sum is kept in fp32 and rounded to the output dtype
++  // once, instead of after the gate multiply and after every partial sum.
++  auto out = at::empty({T, hidden_size}, x.options());
++  // Hidden is split into blocks so the fp32 accumulator fits on the stack and
++  // small batches still yield several work items.
++  constexpr int64_t kBlk = 512;
++  const int64_t nblk = (hidden_size + kBlk - 1) / kBlk;
++  const bool apply_gate = !apply_router_weight_on_input;
++  AT_DISPATCH_FLOATING_TYPES_AND2(
++      at::ScalarType::BFloat16, at::ScalarType::Half, Y_all.scalar_type(),
++      "moe_combine_src", [&] {
++        using src_t = scalar_t;
++        const auto* y_ptr = Y_all.data_ptr<src_t>();
++        const auto* g_ptr = gates_c.data_ptr<src_t>();
++        AT_DISPATCH_FLOATING_TYPES_AND2(
++            at::ScalarType::BFloat16, at::ScalarType::Half, output_dtype,
++            "moe_combine_dst", [&] {
++              auto* o_ptr = out.data_ptr<scalar_t>();
++              // Each item writes a disjoint slice of out and only reads shared
++              // inputs; the fixed k order makes results independent of the
++              // thread count. An item is only K * kBlk FMAs, so a grain of 4
++              // runs tiny batches inline and gives each thread several items.
++              at::parallel_for(0, T * nblk, 4, [&](int64_t b0, int64_t b1) {
++                float acc[kBlk];
++                for (int64_t b = b0; b < b1; ++b) {
++                  const int64_t t = b / nblk;
++                  const int64_t h0 = (b % nblk) * kBlk;
++                  const int64_t hn = std::min(kBlk, hidden_size - h0);
++                  for (int64_t h = 0; h < hn; ++h) acc[h] = 0.f;
++                  for (int64_t k = 0; k < K; ++k) {
++                    const int64_t idx = t * K + k;
++                    const float g =
++                        apply_gate ? static_cast<float>(g_ptr[idx]) : 1.f;
++                    const src_t* yr = y_ptr + pos[idx] * hidden_size + h0;
++                    for (int64_t h = 0; h < hn; ++h)
++                      acc[h] += g * static_cast<float>(yr[h]);
++                  }
++                  scalar_t* orow = o_ptr + t * hidden_size + h0;
++                  for (int64_t h = 0; h < hn; ++h)
++                    orow[h] = static_cast<scalar_t>(acc[h]);
++                }
++              });
++            });
++      });
+ 
+   return out;
+-}
++}
+\ No newline at end of file
+diff --git a/tests/kernels/moe/test_cpu_int4_moe.py b/tests/kernels/moe/test_cpu_int4_moe.py
+index 2d5534ba086e..ff83b18e56f5 100644
+--- a/tests/kernels/moe/test_cpu_int4_moe.py
++++ b/tests/kernels/moe/test_cpu_int4_moe.py
+@@ -223,5 +223,64 @@ def test_cpu_int4_moe_kernel(M, N, K, E, topk, group_size, seed, activation_dtyp
+     )
+ 
+ 
++@pytest.mark.parametrize("M", NUM_TOKENS)
++@pytest.mark.parametrize("activation_dtype", ACTIVATION_DTYPES)
++@pytest.mark.parametrize(
++    "K,topk,apply_router_weight_on_input",
++    [
++        (640, 2, False),  # hidden size not a multiple of the combine block
++        (2048, 8, False),
++        (512, 1, True),
++    ],
++)
++def test_cpu_int4_moe_combine(
++    M, activation_dtype, K, topk, apply_router_weight_on_input
++):
++    """Check how expert outputs are combined into each token's output.
++
++    The outputs are small, so the tolerance is relative to their magnitude;
++    the fixed INT4_W4A8_ATOL would also accept a wrong or all-zero result.
++    """
++    set_random_seed(0)
++    N, E, group_size = 256, 16, 128
++    a = torch.randn(M, K, dtype=activation_dtype) / (K**0.5)
++    w13_packed, w2_packed, w13_ref, w2_ref, _, _ = _make_int4_moe_weights(
++        E, N, K, group_size
++    )
++    score = torch.softmax(torch.randn(M, E), dim=-1)
++    topk_weight, topk_ids = torch.topk(score, topk)
++    topk_ids = topk_ids.to(torch.long)
++
++    if apply_router_weight_on_input:
++        ref_out = ref_int4_moe(
++            a * topk_weight.to(activation_dtype),
++            w13_ref,
++            w2_ref,
++            torch.ones_like(topk_weight),
++            topk_ids,
++        )
++    else:
++        ref_out = ref_int4_moe(a, w13_ref, w2_ref, topk_weight, topk_ids)
++
++    out = torch.ops._C.dynamic_4bit_int_moe(
++        a,
++        topk_ids,
++        topk_weight,
++        w13_packed,
++        w2_packed,
++        K,
++        N,
++        group_size,
++        apply_router_weight_on_input,
++        CPUExpertsInt4._activation_kind(MoEActivation.SILU),
++    )
++
++    assert out.dtype == activation_dtype
++    ref_out = ref_out.float()
++    torch.testing.assert_close(
++        out.float(), ref_out, atol=0.05 * ref_out.abs().max().item(), rtol=0
++    )
++
++
+ if __name__ == "__main__":
+     sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/vllm/platforms/cpu.py b/vllm/platforms/cpu.py
+index f5cb452cb0ec..8335c909778a 100644
+--- a/vllm/platforms/cpu.py
++++ b/vllm/platforms/cpu.py
+@@ -412,9 +412,11 @@ def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
+                     "size_asserts": False,
+                     "nan_asserts": False,
+                     "epilogue_fusion": True,
+-                    "cpp.dynamic_threads": True,
+                 }
+             )
++            compilation_config.inductor_compile_config.setdefault(
++                "cpp.dynamic_threads", True
++            )
+             compilation_config.ir_enable_torch_wrap = False
+ 
+         if vllm_config.lora_config is not None:

@@ -1,0 +1,3076 @@
+diff --git a/benchmark/kernels/bench_mscclpp_ll_ep.py b/benchmark/kernels/bench_mscclpp_ll_ep.py
+new file mode 100755
+index 000000000000..6e6c035d6588
+--- /dev/null
++++ b/benchmark/kernels/bench_mscclpp_ll_ep.py
+@@ -0,0 +1,1316 @@
++#!/usr/bin/env python3
++"""Benchmark MSCCL++ LL expert parallelism against SGLang baselines.
++
++Rank-major compares production FusedMoE layers configured as:
++  * MSCCL++ LL rank-major + FlashInfer CUTLASS
++  * FlashInfer rank-major + FlashInfer CUTLASS
++
++Both rank-major paths are captured and timed through CUDA Graphs.
++
++Expert-major compares:
++  * MSCCL++ LL expert-major + Triton
++  * A PyTorch variable-split all-to-all dispatcher + Triton FusedMoE
++
++The expert-major baseline is primarily a correctness reference. Its PyTorch
++collective orchestration is not equivalent to MSCCL++'s fused all-to-all, so
++its latency is reported separately and is not an apples-to-apples comparison.
++
++Pass ``--balanced-routing`` to distribute aggregate top-k routes exactly evenly
++across every global expert. This is useful for separating communication and
++synchronization costs from router-induced expert load imbalance.
++
++Timing: ``total`` is the median over ``--total-repeats`` CUDA Graph timing
++windows of the per-iteration window average, maximized across ranks. Phase
++times come from ``--phase-repeats`` passes in which every rank profiles its
++CUDA kernels. Each rank's kernel timeline is split into pipeline iterations,
++and each kernel counts only the time not overlapped by an earlier-starting
++kernel. Per iteration, dispatch and combine take the minimum across ranks (the
++rank that waits least for its peers), compute takes the maximum (the slowest
++rank) and unclassified takes the median; reported values are medians over
++iterations, then over passes.
++
++Teardown closes MSCCL++ dispatchers after releasing captured graphs, then clears
++shared communicators before destroying process groups.
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import statistics
++from collections.abc import Callable
++from contextlib import ExitStack, contextmanager
++
++import msgspec
++import torch
++import torch.distributed as dist
++from torch.profiler import ProfilerActivity, profile
++
++from sglang.srt.distributed.device_communicators.pynccl_allocator import (
++    use_symmetric_memory,
++)
++from sglang.srt.distributed.parallel_state import (
++    destroy_model_parallel,
++    init_distributed_environment,
++    initialize_model_parallel,
++)
++from sglang.srt.layers.dp_attention import is_allocation_symmetric
++from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
++from sglang.srt.layers.moe.token_dispatcher.mscclpp import MSCCLPPDispatcher
++from sglang.srt.layers.moe.topk import StandardTopKOutput
++from sglang.srt.layers.moe.utils import (
++    MoeA2ABackend,
++    MoeRunnerBackend,
++    MSCCLPPEPLayout,
++    MSCCLPPMode,
++)
++from sglang.srt.runtime_context import get_flags, get_parallel
++from sglang.test.test_utils import publish_build_topology
++
++DTYPE = torch.bfloat16
++
++
++class BenchmarkConfig(msgspec.Struct, frozen=True):
++    layout: str
++    hidden_size: int
++    intermediate_size: int
++    tokens_per_rank: int
++    num_experts: int
++    top_k: int
++    balanced_routing: bool
++    warmup_iters: int
++    benchmark_iters: int
++    total_repeats: int
++    phase_repeats: int
++    seed: int
++    atol: float
++    rtol: float
++    world_size: int
++    local_world_size: int
++
++
++class Inputs(msgspec.Struct, frozen=True):
++    hidden_states: torch.Tensor
++    topk_output: StandardTopKOutput
++
++
++def parse_args() -> argparse.Namespace:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument(
++        "--layout",
++        choices=("rank-major", "expert-major"),
++        required=True,
++    )
++    parser.add_argument("--hidden-size", type=int, default=7168)
++    parser.add_argument("--intermediate-size", type=int, default=2048)
++    parser.add_argument("--tokens-per-rank", type=int, default=128)
++    parser.add_argument("--num-experts", type=int, default=256)
++    parser.add_argument("--top-k", type=int, default=8)
++    parser.add_argument(
++        "--balanced-routing",
++        action="store_true",
++        help=(
++            "Generate deterministic top-k assignments with exactly equal aggregate "
++            "route counts per global expert. Requires world_size * tokens_per_rank "
++            "* top_k to be divisible by num_experts."
++        ),
++    )
++    parser.add_argument("--warmup-iters", type=int, default=20)
++    parser.add_argument("--benchmark-iters", type=int, default=100)
++    parser.add_argument(
++        "--total-repeats",
++        type=int,
++        default=5,
++        help="Graph timing windows for total latency; the median is reported.",
++    )
++    parser.add_argument(
++        "--phase-repeats",
++        type=int,
++        default=3,
++        help="All-rank profiled passes for phase latencies; the median is reported.",
++    )
++    parser.add_argument("--seed", type=int, default=1234)
++    parser.add_argument(
++        "--atol",
++        type=float,
++        default=2e-2,
++        help="Absolute tolerance for all correctness checks.",
++    )
++    parser.add_argument(
++        "--rtol",
++        type=float,
++        default=2e-2,
++        help="Relative tolerance for all correctness checks.",
++    )
++    return parser.parse_args()
++
++
++def initialize_distributed(tokens_per_rank: int) -> tuple[int, int, int]:
++    if not torch.cuda.is_available():
++        raise RuntimeError("MSCCL++ LL benchmark requires CUDA GPUs")
++
++    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
++    torch.cuda.set_device(local_rank)
++    if not dist.is_initialized():
++        init_distributed_environment(
++            world_size=int(os.environ.get("WORLD_SIZE", "1")),
++            rank=int(os.environ.get("RANK", "0")),
++            local_rank=local_rank,
++            backend="nccl",
++        )
++
++    rank = dist.get_rank()
++    world_size = dist.get_world_size()
++    if world_size < 2:
++        raise RuntimeError(
++            "Expert-parallel benchmarking requires at least two ranks; launch "
++            "with torchrun --nproc-per-node=<gpu-count>."
++        )
++
++    publish_build_topology(
++        world_rank=rank,
++        tp_size=world_size,
++        ep_size=world_size,
++        moe_a2a_backend="none",
++        moe_runner_backend="triton",
++        # Inputs below are already per-rank after attention-TP scatter.
++        chunked_prefill_size=tokens_per_rank * world_size,
++    )
++    initialize_model_parallel(backend="nccl")
++    return rank, world_size, int(os.environ.get("LOCAL_WORLD_SIZE", world_size))
++
++
++def validate_args(args: argparse.Namespace, world_size: int) -> None:
++    if args.num_experts <= 0 or args.num_experts % world_size:
++        raise ValueError("--num-experts must be positive and divisible by world size")
++    if not 0 < args.top_k <= args.num_experts:
++        raise ValueError("--top-k must be in [1, num-experts]")
++    if args.tokens_per_rank <= 0 or args.intermediate_size <= 0:
++        raise ValueError("token and intermediate sizes must be positive")
++    if args.warmup_iters < 1 or args.benchmark_iters < 1:
++        raise ValueError("warmup and benchmark iteration counts must be positive")
++    if args.total_repeats < 1 or args.phase_repeats < 1:
++        raise ValueError("--total-repeats and --phase-repeats must be positive")
++    if args.layout == "rank-major":
++        from flashinfer.comm.mnnvl import is_mnnvl_fabric_supported
++
++        supported = torch.tensor(
++            int(is_mnnvl_fabric_supported(torch.cuda.current_device())),
++            dtype=torch.int32,
++            device="cuda",
++        )
++        dist.all_reduce(supported, op=dist.ReduceOp.MIN)
++        if not supported.item():
++            raise RuntimeError(
++                "Rank-major comparison requires NVIDIA Fabric/MNNVL support "
++                "on every participating GPU for the FlashInfer baseline."
++            )
++
++
++def make_inputs(config: BenchmarkConfig, rank: int, device: torch.device) -> Inputs:
++    generator = torch.Generator(device=device)
++    generator.manual_seed(config.seed + rank * 1_000_003)
++    hidden_states = torch.randn(
++        config.tokens_per_rank,
++        config.hidden_size,
++        dtype=DTYPE,
++        device=device,
++        generator=generator,
++    )
++    if config.balanced_routing:
++        num_local_routes = config.tokens_per_rank * config.top_k
++        num_global_routes = config.world_size * num_local_routes
++        if num_global_routes % config.num_experts:
++            raise ValueError(
++                "--balanced-routing requires world_size * tokens_per_rank * top_k "
++                "to be divisible by num_experts; "
++                f"got {config.world_size} * {config.tokens_per_rank} * "
++                f"{config.top_k} routes for {config.num_experts} experts"
++            )
++
++        permutation_generator = torch.Generator(device=device)
++        permutation_generator.manual_seed(
++            config.seed + 20_000_033 + config.tokens_per_rank
++        )
++        expert_permutation = torch.randperm(
++            config.num_experts,
++            dtype=torch.int64,
++            device=device,
++            generator=permutation_generator,
++        )
++        global_route_offset = rank * num_local_routes
++        route_slots = (
++            torch.arange(num_local_routes, dtype=torch.int64, device=device)
++            + global_route_offset
++        ) % config.num_experts
++        topk_ids = expert_permutation[route_slots].view(
++            config.tokens_per_rank, config.top_k
++        )
++        selected_logits = torch.randn(
++            config.tokens_per_rank,
++            config.top_k,
++            dtype=torch.float32,
++            device=device,
++            generator=generator,
++        )
++        router_logits = torch.full(
++            (config.tokens_per_rank, config.num_experts),
++            -torch.inf,
++            dtype=torch.float32,
++            device=device,
++        )
++        router_logits.scatter_(1, topk_ids, selected_logits)
++    else:
++        router_logits = torch.randn(
++            config.tokens_per_rank,
++            config.num_experts,
++            dtype=torch.float32,
++            device=device,
++            generator=generator,
++        )
++        selected_logits, topk_ids = torch.topk(
++            router_logits, config.top_k, dim=-1, sorted=True
++        )
++    topk_weights = torch.softmax(selected_logits, dim=-1, dtype=torch.float32)
++    return Inputs(
++        hidden_states=hidden_states,
++        topk_output=StandardTopKOutput(
++            topk_weights.contiguous(),
++            topk_ids.to(torch.int32).contiguous(),
++            router_logits,
++        ),
++    )
++
++
++def verify_balanced_routing(
++    inputs: Inputs,
++    config: BenchmarkConfig,
++    device: torch.device,
++) -> int:
++    topk_ids = inputs.topk_output.topk_ids.to(torch.int64)
++    counts = torch.bincount(topk_ids.flatten(), minlength=config.num_experts)
++    dist.all_reduce(counts, op=dist.ReduceOp.SUM)
++    expected = topk_ids.numel() * config.world_size // config.num_experts
++    if not bool(torch.all(counts == expected)):
++        raise AssertionError(
++            "Balanced routing produced unequal global expert loads: "
++            f"min={counts.min().item()}, max={counts.max().item()}, "
++            f"expected={expected}"
++        )
++
++    sorted_ids = topk_ids.sort(dim=-1).values
++    has_duplicate = torch.tensor(
++        int(bool(torch.any(sorted_ids[:, 1:] == sorted_ids[:, :-1]))),
++        dtype=torch.int32,
++        device=device,
++    )
++    dist.all_reduce(has_duplicate, op=dist.ReduceOp.MAX)
++    if has_duplicate.item():
++        raise AssertionError("Balanced routing assigned a duplicate expert to a token")
++    return expected
++
++
++class FusedMoEPipeline:
++    def __init__(
++        self,
++        config: BenchmarkConfig,
++        rank: int,
++        a2a_backend: MoeA2ABackend,
++        runner_backend: MoeRunnerBackend,
++        device: torch.device,
++    ) -> None:
++        self._stack = ExitStack()
++        self._stack.enter_context(
++            get_flags().moe.override(
++                a2a_backend=a2a_backend,
++                runner_backend=runner_backend,
++            )
++        )
++        self.layer = FusedMoE(
++            num_experts=config.num_experts,
++            top_k=config.top_k,
++            hidden_size=config.hidden_size,
++            intermediate_size=config.intermediate_size,
++            layer_id=0,
++            params_dtype=DTYPE,
++            reduce_results=False,
++            inplace=False,
++        ).to(device)
++
++        generator = torch.Generator(device=device)
++        generator.manual_seed(config.seed + 100_003 * rank)
++        self.layer.w13_weight.data.normal_(0.0, 0.02, generator=generator)
++        self.layer.w2_weight.data.normal_(0.0, 0.02, generator=generator)
++        self.layer.quant_method.process_weights_after_loading(self.layer)
++        self.layer.eval()
++
++    def __call__(self, inputs: Inputs) -> torch.Tensor:
++        return self.layer(inputs.hidden_states, inputs.topk_output)
++
++    def close(self) -> None:
++        if isinstance(self.layer.dispatcher, MSCCLPPDispatcher):
++            self.layer.dispatcher.close()
++        del self.layer
++        self._stack.close()
++
++
++@contextmanager
++def flashinfer_cutlass_autotune():
++    """Tune CUTLASS tactics consistently across the expert-parallel group."""
++    from flashinfer.autotuner import (
++        autotune,
++        get_autotune_process_group,
++        set_autotune_process_group,
++    )
++
++    tp_group = get_parallel().tp_group
++    process_group = tp_group.cpu_group if tp_group.world_size > 1 else None
++    previous_group = get_autotune_process_group()
++    set_autotune_process_group(process_group)
++    try:
++        with autotune(True):
++            yield
++    finally:
++        set_autotune_process_group(previous_group)
++
++
++def clear_flashinfer_cutlass_autotune() -> None:
++    """Force the next CUTLASS backend to tune independently."""
++    from flashinfer.autotuner import AutoTuner
++
++    tuner = AutoTuner.get()
++    tuner.clear_cache()
++    tuner.reset_statistics()
++
++
++def synchronize() -> None:
++    torch.cuda.synchronize()
++    dist.barrier()
++
++
++PHASES = ("dispatch", "compute", "combine", "unclassified")
++
++
++class PhaseLatencies(msgspec.Struct, frozen=True):
++    """Graph latency and per-iteration critical-path CUDA kernel time per phase.
++
++    Ranges are (min, max) across timing windows for ``total`` and across
++    profiled passes for the phases. ``median_rank_us`` and ``rank0_us`` hold
++    (dispatch, compute, combine) for the median rank and rank 0; their gap to
++    the headline dispatch/combine is time spent waiting for slower ranks.
++    ``legacy_rank0_us`` is the previous metric (rank-0 median kernel duration
++    times invocations per iteration, overlap counted twice) from the same
++    profiled passes. ``iteration_split`` is False when some rank's kernel
++    timeline could not be split into pipeline iterations and per-rank mean
++    times were used instead.
++    """
++
++    total_us: float
++    dispatch_us: float
++    compute_us: float
++    combine_us: float
++    unclassified_us: float
++    total_range_us: tuple[float, float]
++    dispatch_range_us: tuple[float, float]
++    compute_range_us: tuple[float, float]
++    combine_range_us: tuple[float, float]
++    median_rank_us: tuple[float, float, float]
++    rank0_us: tuple[float, float, float]
++    profiled_window_us: float
++    legacy_rank0_us: tuple[float, float, float, float]
++    iteration_split: bool
++
++    def __str__(self) -> str:
++        def span(values: tuple[float, float]) -> str:
++            return f"{values[0]:.2f}-{values[1]:.2f} us"
++
++        def phases(values: tuple[float, ...]) -> str:
++            return ", ".join(
++                f"{phase}={value:.2f} us" for phase, value in zip(PHASES, values)
++            )
++
++        phase_sum = (
++            self.dispatch_us + self.compute_us + self.combine_us + self.unclassified_us
++        )
++        split = "per iteration" if self.iteration_split else "per-rank means"
++        return (
++            f"total={self.total_us:.2f} us "
++            f"(critical-path CUDA kernels: dispatch={self.dispatch_us:.2f} us, "
++            f"compute={self.compute_us:.2f} us, "
++            f"combine={self.combine_us:.2f} us, "
++            f"unclassified={self.unclassified_us:.2f} us)\n"
++            f"  ranges: total {span(self.total_range_us)} across windows; "
++            f"dispatch {span(self.dispatch_range_us)}, "
++            f"compute {span(self.compute_range_us)}, "
++            f"combine {span(self.combine_range_us)} across profiled passes\n"
++            f"  median rank: {phases(self.median_rank_us)}; "
++            f"rank 0: {phases(self.rank0_us)}\n"
++            f"  profiled window={self.profiled_window_us:.2f} us, "
++            f"phase sum={phase_sum:.2f} us ({split}); "
++            f"legacy rank-0 median kernels: {phases(self.legacy_rank0_us)}"
++        )
++
++
++def _profiled_kernel_names(prof: profile) -> set[str]:
++    return {
++        evt.key
++        for evt in prof.key_averages()
++        if evt.device_type == torch.autograd.DeviceType.CUDA
++        and evt.self_device_time_total > 0
++    }
++
++
++def calibrate_phase_kernel_names(
++    layer: FusedMoE,
++    inputs: Inputs,
++    allow_ambiguous: bool = False,
++) -> tuple[set[str], set[str], set[str]]:
++    """Learn phase kernel names without using eager timings as results."""
++    with profile(activities=[ProfilerActivity.CUDA]) as prof:
++        dispatch_output = layer.dispatcher.dispatch(
++            hidden_states=inputs.hidden_states, topk_output=inputs.topk_output
++        )
++        torch.cuda.synchronize()
++    dispatch_names = _profiled_kernel_names(prof)
++
++    with profile(activities=[ProfilerActivity.CUDA]) as prof:
++        combine_input = layer.run_moe_core(dispatch_output=dispatch_output)
++        torch.cuda.synchronize()
++    compute_names = _profiled_kernel_names(prof)
++
++    with profile(activities=[ProfilerActivity.CUDA]) as prof:
++        with use_symmetric_memory(
++            get_parallel().tp_group, disabled=not is_allocation_symmetric()
++        ):
++            final_hidden_states = layer.dispatcher.combine(combine_input=combine_input)
++            final_hidden_states[..., : inputs.hidden_states.shape[-1]].contiguous()
++        torch.cuda.synchronize()
++    combine_names = _profiled_kernel_names(prof)
++
++    overlaps = {
++        "dispatch/compute": dispatch_names & compute_names,
++        "dispatch/combine": dispatch_names & combine_names,
++        "compute/combine": compute_names & combine_names,
++    }
++    ambiguous = {pair: names for pair, names in overlaps.items() if names}
++    if ambiguous:
++        if not allow_ambiguous:
++            raise RuntimeError(
++                "Cannot classify kernels unambiguously because phase kernel "
++                f"names overlap: {ambiguous}"
++            )
++        ambiguous_names = set().union(*ambiguous.values())
++        dispatch_names -= ambiguous_names
++        compute_names -= ambiguous_names
++        combine_names -= ambiguous_names
++    synchronize()
++    return dispatch_names, compute_names, combine_names
++
++
++def _profiled_kernel_intervals(prof: profile) -> list[tuple[float, float, str]]:
++    return [
++        (evt.time_range.start, evt.time_range.end, evt.key)
++        for evt in prof.events()
++        if evt.device_type == torch.autograd.DeviceType.CUDA
++        and evt.self_device_time_total > 0
++    ]
++
++
++def split_phase_timeline_us(
++    kernels: list[tuple[float, float, str]],
++    phase_kernel_names: tuple[set[str], set[str], set[str]],
++) -> list[list[float]]:
++    """Return one rank's non-overlapping kernel time per pipeline iteration.
++
++    ``kernels`` holds ``(start_us, end_us, name)`` intervals. Kernels are
++    ordered by start time and each counts only its time after the end of every
++    earlier-starting kernel, so overlap (e.g. a programmatic dependent launch
++    starting before its predecessor ends) is counted once, for the earlier
++    kernel. An iteration starts at a dispatch kernel whose preceding classified
++    kernel is not a dispatch kernel; kernels before the first dispatch kernel
++    (e.g. the barrier that aligns ranks) are ignored. Each iteration is
++    ``[dispatch, compute, combine, unclassified]`` in microseconds.
++    """
++    dispatch_names, compute_names, combine_names = phase_kernel_names
++    iterations: list[list[float]] = []
++    previous_phase = None
++    max_end = float("-inf")
++    for start, end, name in sorted(kernels):
++        if name in dispatch_names:
++            phase = 0
++        elif name in compute_names:
++            phase = 1
++        elif name in combine_names:
++            phase = 2
++        else:
++            phase = 3
++        exclusive = max(0.0, end - max(start, max_end))
++        max_end = max(max_end, end)
++        if phase == 0 and previous_phase != 0:
++            iterations.append([0.0] * len(PHASES))
++        if phase != 3:
++            previous_phase = phase
++        if iterations:
++            iterations[-1][phase] += exclusive
++    return iterations
++
++
++def reduce_phase_times_us(per_iteration: torch.Tensor) -> list[float]:
++    """Reduce ``[ranks, iterations, phases]`` kernel times to medians over
++    iterations of: dispatch and combine minimized, compute maximized and
++    unclassified median across ranks; then (dispatch, compute, combine) of the
++    median rank and of rank 0."""
++    per_iteration = per_iteration.double()
++    rank_min = per_iteration.amin(dim=0)
++    rank_max = per_iteration.amax(dim=0)
++    rank_median = per_iteration.quantile(0.5, dim=0)
++    critical = (rank_min[:, 0], rank_max[:, 1], rank_min[:, 2], rank_median[:, 3])
++    return (
++        [values.quantile(0.5).item() for values in critical]
++        + [rank_median[:, phase].quantile(0.5).item() for phase in range(3)]
++        + [per_iteration[0, :, phase].quantile(0.5).item() for phase in range(3)]
++    )
++
++
++def profile_graph_phase_latencies_us(
++    graph: torch.cuda.CUDAGraph,
++    phase_kernel_names: tuple[set[str], set[str], set[str]],
++    total_us: tuple[float, float, float],
++    warmup_iters: int,
++    benchmark_iters: int,
++    graph_iters: int,
++    repeats: int,
++) -> PhaseLatencies:
++    """Profile CUDA kernels launched by actual graph replays on every rank.
++
++    Each of ``repeats`` passes replays a graph containing ``graph_iters`` full
++    pipeline iterations ``benchmark_iters`` times while every rank records its
++    CUDA kernels, so profiler overhead is the same on all ranks. Each rank's
++    kernel timeline is split into iterations by ``split_phase_timeline_us``
++    and the ranks are combined per iteration by ``reduce_phase_times_us``:
++    dispatch and combine exclude time spent waiting for slower ranks, and
++    compute is the slowest rank's. Values are medians over iterations, then
++    over passes. If a rank's timeline cannot be split into exactly
++    ``benchmark_iters * graph_iters`` iterations, per-rank mean times are
++    reduced the same way instead. These are graph kernel measurements under
++    CUPTI, not rescaled eager estimates; their sum approximates the profiled
++    window per iteration. ``total_us`` is (median, min, max) from
++    ``median_graph_latency_us``.
++    """
++    rank = dist.get_rank()
++    world_size = dist.get_world_size()
++    iterations = benchmark_iters * graph_iters
++    debug = os.environ.get("SGLANG_BENCH_PHASE_DEBUG") == "1"
++    passes = []
++    iteration_split = True
++    for pass_index in range(repeats):
++        for _ in range(warmup_iters):
++            graph.replay()
++        synchronize()
++
++        start = torch.cuda.Event(enable_timing=True)
++        end = torch.cuda.Event(enable_timing=True)
++        with profile(activities=[ProfilerActivity.CUDA]) as prof:
++            dist.barrier()
++            start.record()
++            for _ in range(benchmark_iters):
++                graph.replay()
++            end.record()
++            torch.cuda.synchronize()
++        window_us = start.elapsed_time(end) * 1000.0 / iterations
++
++        timeline = split_phase_timeline_us(
++            _profiled_kernel_intervals(prof), phase_kernel_names
++        )
++        phase_sums = [sum(phases) for phases in zip(*timeline)] or [0.0] * 4
++        if len(timeline) == iterations:
++            local_iterations = torch.tensor(timeline, dtype=torch.float64)
++        else:
++            local_iterations = torch.full((iterations, len(PHASES)), float("nan"))
++        legacy = _aggregate_profiled_phase_latencies(
++            prof if rank == 0 else None, phase_kernel_names, iterations
++        )
++        local_summary = torch.tensor(
++            [window_us, len(timeline)]
++            + [phase_sum / iterations for phase_sum in phase_sums]
++            + [legacy[phase] for phase in PHASES],
++            dtype=torch.float64,
++            device="cuda",
++        )
++        summary = local_summary.new_empty((world_size, local_summary.numel()))
++        dist.all_gather_into_tensor(summary, local_summary)
++        local_iterations = local_iterations.to(device="cuda", dtype=torch.float64)
++        per_iteration = local_iterations.new_empty(
++            (world_size, *local_iterations.shape)
++        )
++        dist.all_gather_into_tensor(per_iteration, local_iterations)
++        summary = summary.cpu()
++
++        split_counts = summary[:, 1]
++        if bool((split_counts == iterations).all()):
++            values = reduce_phase_times_us(per_iteration.cpu())
++        else:
++            iteration_split = False
++            values = reduce_phase_times_us(summary[:, 2:6].unsqueeze(1))
++            if rank == 0:
++                bad = [
++                    f"rank {r}: {int(count)}"
++                    for r, count in enumerate(split_counts.tolist())
++                    if count != iterations
++                ]
++                print(
++                    f"WARNING: expected {iterations} pipeline iterations in "
++                    f"each kernel timeline, found {', '.join(bad)}; phase "
++                    "times use per-rank means",
++                    flush=True,
++                )
++        passes.append(values + [summary[:, 0].max().item()] + summary[0, 6:].tolist())
++
++        if debug and rank == 0:
++            for r, row in enumerate(summary.tolist()):
++                print(
++                    f"PHASE_DEBUG pass={pass_index} rank={r} window={row[0]:.2f} "
++                    f"iterations={int(row[1])} "
++                    + " ".join(
++                        f"{phase}={value:.2f}" for phase, value in zip(PHASES, row[2:6])
++                    ),
++                    flush=True,
++                )
++
++    def median(index: int) -> float:
++        return statistics.median(values[index] for values in passes)
++
++    def value_range(index: int) -> tuple[float, float]:
++        return (
++            min(values[index] for values in passes),
++            max(values[index] for values in passes),
++        )
++
++    return PhaseLatencies(
++        total_us=total_us[0],
++        dispatch_us=median(0),
++        compute_us=median(1),
++        combine_us=median(2),
++        unclassified_us=median(3),
++        total_range_us=(total_us[1], total_us[2]),
++        dispatch_range_us=value_range(0),
++        compute_range_us=value_range(1),
++        combine_range_us=value_range(2),
++        median_rank_us=(median(4), median(5), median(6)),
++        rank0_us=(median(7), median(8), median(9)),
++        profiled_window_us=median(10),
++        legacy_rank0_us=(median(11), median(12), median(13), median(14)),
++        iteration_split=iteration_split,
++    )
++
++
++def _aggregate_profiled_phase_latencies(
++    prof: profile | None,
++    phase_kernel_names: tuple[set[str], set[str], set[str]],
++    denominator: int,
++) -> dict[str, float]:
++    dispatch_names, compute_names, combine_names = phase_kernel_names
++    phase_totals = {
++        "dispatch": 0.0,
++        "compute": 0.0,
++        "combine": 0.0,
++        "unclassified": 0.0,
++    }
++    debug_events = []
++    if prof is not None:
++        durations_by_kernel: dict[str, list[float]] = {}
++        for evt in prof.events():
++            if (
++                evt.device_type != torch.autograd.DeviceType.CUDA
++                or evt.self_device_time_total <= 0
++            ):
++                continue
++            durations_by_kernel.setdefault(evt.key, []).append(
++                evt.self_device_time_total
++            )
++
++        for name, durations in durations_by_kernel.items():
++            if name in dispatch_names:
++                phase = "dispatch"
++            elif name in compute_names:
++                phase = "compute"
++            elif name in combine_names:
++                phase = "combine"
++            else:
++                phase = "unclassified"
++            median_duration_us = statistics.median(durations)
++            contribution_us = median_duration_us * len(durations) / denominator
++            phase_totals[phase] += contribution_us
++            debug_events.append(
++                (phase, name, len(durations), median_duration_us, contribution_us)
++            )
++
++    if os.environ.get("SGLANG_BENCH_PHASE_DEBUG") == "1" and prof is not None:
++        for phase, name, count, median_duration_us, contribution_us in sorted(
++            debug_events
++        ):
++            print(
++                f"PHASE_DEBUG phase={phase} count={count} "
++                f"median_invocation_us={median_duration_us:.4f} "
++                f"per_iteration_us={contribution_us:.4f} kernel={name}",
++                flush=True,
++            )
++
++    return phase_totals
++
++
++def profile_eager_phase_latencies_us(
++    pipeline: FusedMoEPipeline,
++    inputs: Inputs,
++    phase_kernel_names: tuple[set[str], set[str], set[str]],
++    warmup_iters: int,
++    benchmark_iters: int,
++) -> tuple[float, float, float, float]:
++    """Profile rank-0 CUDA kernels from complete eager pipeline iterations."""
++    for _ in range(warmup_iters):
++        pipeline(inputs)
++    synchronize()
++
++    prof = None
++    if dist.get_rank() == 0:
++        with profile(activities=[ProfilerActivity.CUDA]) as rank_zero_prof:
++            dist.barrier()
++            for _ in range(benchmark_iters):
++                pipeline(inputs)
++            torch.cuda.synchronize()
++        prof = rank_zero_prof
++    else:
++        dist.barrier()
++        for _ in range(benchmark_iters):
++            pipeline(inputs)
++        torch.cuda.synchronize()
++    dist.barrier()
++
++    phase_totals = _aggregate_profiled_phase_latencies(
++        prof,
++        phase_kernel_names,
++        benchmark_iters,
++    )
++    phase_times = torch.tensor(
++        [
++            phase_totals["dispatch"],
++            phase_totals["compute"],
++            phase_totals["combine"],
++            phase_totals["unclassified"],
++        ],
++        dtype=torch.float64,
++        device="cuda",
++    )
++    dist.broadcast(phase_times, src=0)
++    dispatch_us, compute_us, combine_us, unclassified_us = phase_times.tolist()
++    return dispatch_us, compute_us, combine_us, unclassified_us
++
++
++def assert_close(
++    reference: torch.Tensor,
++    candidate: torch.Tensor,
++    config: BenchmarkConfig,
++    label: str,
++) -> tuple[float, float]:
++    diff = (reference.float() - candidate.float()).abs()
++    max_abs = diff.max()
++    max_rel = (diff / reference.float().abs().clamp_min(1e-6)).max()
++    metrics = torch.stack((max_abs, max_rel))
++    dist.all_reduce(metrics, op=dist.ReduceOp.MAX)
++
++    close = torch.tensor(
++        int(
++            torch.allclose(
++                reference,
++                candidate,
++                atol=config.atol,
++                rtol=config.rtol,
++            )
++        ),
++        dtype=torch.int32,
++        device=reference.device,
++    )
++    dist.all_reduce(close, op=dist.ReduceOp.MIN)
++    max_abs_value, max_rel_value = metrics.tolist()
++    if not close.item():
++        raise AssertionError(
++            f"{label} mismatch: max_abs={max_abs_value:.6g}, "
++            f"max_rel={max_rel_value:.6g}, atol={config.atol}, "
++            f"rtol={config.rtol}"
++        )
++    return max_abs_value, max_rel_value
++
++
++def capture_graph(
++    pipeline: FusedMoEPipeline,
++    inputs: Inputs,
++    warmup_iters: int,
++    graph_iters: int = 10,
++) -> tuple[torch.cuda.CUDAGraph, torch.Tensor, int]:
++    """Capture ``graph_iters`` back-to-back pipeline calls inside a single
++    CUDA Graph. A single ``graph.replay()`` then runs ``graph_iters``
++    iterations, amortizing per-replay CPU/event-timing overhead over more
++    GPU work, giving a more accurate/efficient per-iteration measurement
++    than capturing (and replaying) just one iteration at a time."""
++    for _ in range(warmup_iters):
++        output = pipeline(inputs)
++    synchronize()
++
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
++        for _ in range(graph_iters):
++            output = pipeline(inputs)
++    synchronize()
++    return graph, output, graph_iters
++
++
++def median_graph_latency_us(
++    graph: torch.cuda.CUDAGraph,
++    warmup_iters: int,
++    benchmark_iters: int,
++    graph_iters: int = 1,
++    repeats: int = 1,
++) -> tuple[float, float, float]:
++    """Time ``benchmark_iters`` graph replays as a single elapsed-time
++    window (start/end events outside the loop, per ``bench_time`` in
++    mscclpp's ``python/test/executor_test.py``), rather than timing each
++    replay individually -- this avoids per-replay CPU/event-recording
++    overhead from skewing small-workload measurements. Each window gives the
++    per-iteration average latency (elapsed time divided by
++    ``benchmark_iters * graph_iters``, since each graph replay itself runs
++    ``graph_iters`` captured iterations), maximized across ranks. The window
++    is repeated ``repeats`` times, each after a barrier; returns the median,
++    min and max over windows."""
++    for _ in range(warmup_iters):
++        graph.replay()
++
++    windows_us = []
++    for _ in range(repeats):
++        synchronize()
++        start = torch.cuda.Event(enable_timing=True)
++        end = torch.cuda.Event(enable_timing=True)
++        start.record()
++        for _ in range(benchmark_iters):
++            graph.replay()
++        end.record()
++        end.synchronize()
++        windows_us.append(
++            start.elapsed_time(end) * 1000.0 / benchmark_iters / graph_iters
++        )
++
++    latency = torch.tensor(windows_us, dtype=torch.float64, device="cuda")
++    dist.all_reduce(latency, op=dist.ReduceOp.MAX)
++    windows_us = latency.tolist()
++    return statistics.median(windows_us), min(windows_us), max(windows_us)
++
++
++def median_eager_latency_us(
++    fn: Callable[[], torch.Tensor], warmup_iters: int, benchmark_iters: int
++) -> float:
++    for _ in range(warmup_iters):
++        fn()
++    synchronize()
++
++    samples = []
++    for _ in range(benchmark_iters):
++        start = torch.cuda.Event(enable_timing=True)
++        end = torch.cuda.Event(enable_timing=True)
++        start.record()
++        fn()
++        end.record()
++        end.synchronize()
++        samples.append(start.elapsed_time(end) * 1000.0)
++    latency = torch.tensor(
++        statistics.median(samples), dtype=torch.float64, device="cuda"
++    )
++    dist.all_reduce(latency, op=dist.ReduceOp.MAX)
++    return latency.item()
++
++
++def run_rank_major(
++    config: BenchmarkConfig, rank: int, inputs: Inputs, device: torch.device
++) -> None:
++    results = {}
++    outputs = {}
++    paths = (
++        (
++            "mscclpp-ll-rank-major-cutlass",
++            MoeA2ABackend.MSCCLPP,
++            MoeRunnerBackend.FLASHINFER_CUTLASS,
++        ),
++        (
++            "flashinfer-rank-major-cutlass",
++            MoeA2ABackend.FLASHINFER,
++            MoeRunnerBackend.FLASHINFER_CUTLASS,
++        ),
++    )
++    for name, a2a_backend, runner_backend in paths:
++        if rank == 0:
++            print(f"Preparing {name}...", flush=True)
++        benchmark_stream = torch.cuda.Stream()
++        graph = None
++        eager = None
++        graph_output = None
++        phase_kernel_names = None
++        with torch.cuda.stream(benchmark_stream):
++            pipeline = FusedMoEPipeline(
++                config, rank, a2a_backend, runner_backend, device
++            )
++            try:
++                if rank == 0:
++                    print(f"Autotuning {name} CUTLASS tactics...", flush=True)
++                with flashinfer_cutlass_autotune():
++                    pipeline(inputs)
++                synchronize()
++                if rank == 0:
++                    print(f"Running {name} eager warmup...", flush=True)
++                eager = pipeline(inputs).clone()
++                if rank == 0:
++                    print(f"Calibrating {name} phase kernel names...", flush=True)
++                phase_kernel_names = calibrate_phase_kernel_names(
++                    pipeline.layer, inputs
++                )
++                if rank == 0:
++                    print(f"Capturing {name} CUDA Graph...", flush=True)
++                graph, graph_output, graph_iters = capture_graph(
++                    pipeline, inputs, config.warmup_iters
++                )
++                graph.replay()
++                synchronize()
++                assert_close(eager, graph_output, config, f"{name} eager vs graph")
++                outputs[name] = graph_output.detach().cpu()
++                total_us = median_graph_latency_us(
++                    graph,
++                    config.warmup_iters,
++                    config.benchmark_iters,
++                    graph_iters,
++                    config.total_repeats,
++                )
++                if rank == 0:
++                    print(f"Profiling {name} CUDA Graph kernels...", flush=True)
++                results[name] = profile_graph_phase_latencies_us(
++                    graph,
++                    phase_kernel_names,
++                    total_us,
++                    config.warmup_iters,
++                    config.benchmark_iters,
++                    graph_iters,
++                    config.phase_repeats,
++                )
++                if rank == 0:
++                    print(f"Finished {name}.", flush=True)
++            finally:
++                # Sync all ranks and drop graphs and outputs before releasing
++                # the shared MSCCL++ resources.
++                synchronize()
++                if graph is not None:
++                    graph.reset()
++                del graph, graph_output, eager, phase_kernel_names
++                pipeline.close()
++                del pipeline
++                if a2a_backend == MoeA2ABackend.MSCCLPP:
++                    MSCCLPPDispatcher.clear_shared_resources()
++                torch.cuda.empty_cache()
++                clear_flashinfer_cutlass_autotune()
++                synchronize()
++        del benchmark_stream
++
++    flashinfer_output = outputs["flashinfer-rank-major-cutlass"].to(device)
++    mscclpp_output = outputs["mscclpp-ll-rank-major-cutlass"].to(device)
++    max_abs, max_rel = assert_close(
++        flashinfer_output,
++        mscclpp_output,
++        config,
++        "MSCCL++ vs FlashInfer rank-major",
++    )
++    del flashinfer_output, mscclpp_output
++    if rank == 0:
++        print(f"Correctness: PASS max_abs={max_abs:.6g} max_rel={max_rel:.6g}")
++        for name, latencies in results.items():
++            print(f"{name}: {latencies}")
++
++
++def _reference_dispatch(
++    inputs: Inputs, config: BenchmarkConfig
++) -> tuple[Inputs, list[torch.Tensor], list[int], list[int]]:
++    """Pack tokens per-destination and all-to-all them to their target rank.
++
++    Returns the local (post all-to-all) ``Inputs`` for the compute step,
++    plus the bookkeeping (``send_token_indices``, ``send_counts``,
++    ``recv_counts``) needed by ``_reference_combine`` to route results back.
++    """
++    world_size = config.world_size
++    device = inputs.hidden_states.device
++    num_local_experts = config.num_experts // world_size
++    topk_ids = inputs.topk_output.topk_ids
++    destinations = torch.div(topk_ids, num_local_experts, rounding_mode="floor")
++
++    send_hidden = []
++    send_ids = []
++    send_weights = []
++    send_token_indices = []
++    send_counts = []
++    for destination in range(world_size):
++        route_mask = destinations == destination
++        token_mask = route_mask.any(dim=1)
++        token_indices = token_mask.nonzero(as_tuple=False).flatten()
++        ids = topk_ids[token_indices].clone()
++        weights = inputs.topk_output.topk_weights[token_indices].clone()
++        local_route_mask = route_mask[token_indices]
++        ids.masked_fill_(~local_route_mask, -1)
++        weights.masked_fill_(~local_route_mask, 0)
++        send_hidden.append(inputs.hidden_states[token_indices])
++        send_ids.append(ids)
++        send_weights.append(weights)
++        send_token_indices.append(token_indices.to(torch.int64))
++        send_counts.append(token_indices.numel())
++
++    send_counts_tensor = torch.tensor(
++        send_counts, dtype=torch.int64, device=inputs.hidden_states.device
++    )
++    recv_counts_tensor = torch.empty_like(send_counts_tensor)
++    dist.all_to_all_single(recv_counts_tensor, send_counts_tensor)
++    recv_counts = recv_counts_tensor.tolist()
++
++    def exchange(chunks, trailing_shape, dtype):
++        send = (
++            torch.cat(chunks, dim=0)
++            if sum(send_counts)
++            else torch.empty((0, *trailing_shape), dtype=dtype, device=device)
++        )
++        recv = torch.empty(
++            (sum(recv_counts), *trailing_shape), dtype=dtype, device=device
++        )
++        dist.all_to_all_single(
++            recv,
++            send,
++            output_split_sizes=recv_counts,
++            input_split_sizes=send_counts,
++        )
++        return recv
++
++    recv_hidden = exchange(send_hidden, (config.hidden_size,), DTYPE)
++    recv_ids = exchange(send_ids, (config.top_k,), torch.int32)
++    recv_weights = exchange(send_weights, (config.top_k,), torch.float32)
++    exchange(send_token_indices, (), torch.int64)
++    recv_topk = StandardTopKOutput(
++        recv_weights,
++        recv_ids,
++        torch.empty(0, dtype=torch.float32, device=device),
++    )
++    return (
++        Inputs(recv_hidden, recv_topk),
++        send_token_indices,
++        send_counts,
++        recv_counts,
++    )
++
++
++def _reference_combine(
++    recv_output: torch.Tensor,
++    inputs: Inputs,
++    config: BenchmarkConfig,
++    send_token_indices: list[torch.Tensor],
++    send_counts: list[int],
++    recv_counts: list[int],
++) -> torch.Tensor:
++    """All-to-all expert outputs back to their originating rank and scatter."""
++    device = inputs.hidden_states.device
++    returned = torch.empty(
++        (sum(send_counts), config.hidden_size), dtype=DTYPE, device=device
++    )
++    dist.all_to_all_single(
++        returned,
++        recv_output,
++        output_split_sizes=send_counts,
++        input_split_sizes=recv_counts,
++    )
++    returned_indices = torch.cat(send_token_indices)
++    output = torch.zeros_like(inputs.hidden_states)
++    output.index_add_(0, returned_indices, returned)
++    return output
++
++
++def triton_all_to_all_reference(
++    layer: FusedMoEPipeline,
++    inputs: Inputs,
++    config: BenchmarkConfig,
++    rank: int,
++) -> torch.Tensor:
++    """Variable-split token all-to-all around a rank-local Triton FusedMoE."""
++    local_inputs, send_token_indices, send_counts, recv_counts = _reference_dispatch(
++        inputs, config
++    )
++    recv_output = layer(local_inputs)
++    return _reference_combine(
++        recv_output, inputs, config, send_token_indices, send_counts, recv_counts
++    )
++
++
++def run_expert_major(
++    config: BenchmarkConfig, rank: int, inputs: Inputs, device: torch.device
++) -> None:
++    benchmark_stream = torch.cuda.Stream()
++    graph = None
++    eager = None
++    graph_output = None
++    phase_kernel_names = None
++    with torch.cuda.stream(benchmark_stream):
++        mscclpp = FusedMoEPipeline(
++            config,
++            rank,
++            MoeA2ABackend.MSCCLPP,
++            MoeRunnerBackend.TRITON,
++            device,
++        )
++        try:
++            if rank == 0:
++                print("Running mscclpp-ll-expert-major-triton eager...", flush=True)
++            eager = mscclpp(inputs).clone()
++            phase_kernel_names = calibrate_phase_kernel_names(
++                mscclpp.layer,
++                inputs,
++                allow_ambiguous=True,
++            )
++            if rank == 0:
++                print(
++                    "Capturing mscclpp-ll-expert-major-triton CUDA Graph...",
++                    flush=True,
++                )
++            graph, graph_output, graph_iters = capture_graph(
++                mscclpp,
++                inputs,
++                config.warmup_iters,
++            )
++            graph.replay()
++            synchronize()
++            assert_close(
++                eager,
++                graph_output,
++                config,
++                "MSCCL++ expert-major eager vs graph",
++            )
++            mscclpp_output = graph_output.detach().cpu()
++            total_us = median_graph_latency_us(
++                graph,
++                config.warmup_iters,
++                config.benchmark_iters,
++                graph_iters,
++                config.total_repeats,
++            )
++            mscclpp_latencies = profile_graph_phase_latencies_us(
++                graph,
++                phase_kernel_names,
++                total_us,
++                config.warmup_iters,
++                config.benchmark_iters,
++                graph_iters,
++                config.phase_repeats,
++            )
++        finally:
++            # Sync all ranks and drop graphs and outputs before releasing
++            # the shared MSCCL++ resources.
++            synchronize()
++            if graph is not None:
++                graph.reset()
++            del graph, graph_output, eager, phase_kernel_names
++            mscclpp.close()
++            del mscclpp
++            MSCCLPPDispatcher.clear_shared_resources()
++            torch.cuda.empty_cache()
++            synchronize()
++    del benchmark_stream
++    synchronize()
++
++    reference = FusedMoEPipeline(
++        config,
++        rank,
++        MoeA2ABackend.NONE,
++        MoeRunnerBackend.TRITON,
++        device,
++    )
++    try:
++        if rank == 0:
++            print("Running triton-all-to-all-reference...", flush=True)
++        reference_output = triton_all_to_all_reference(
++            reference, inputs, config, rank
++        ).clone()
++    finally:
++        reference.close()
++
++    mscclpp_output = mscclpp_output.to(device)
++    max_abs, max_rel = assert_close(
++        reference_output,
++        mscclpp_output,
++        config,
++        "MSCCL++ expert-major vs Triton all-to-all reference",
++    )
++    if rank == 0:
++        print(f"Correctness: PASS max_abs={max_abs:.6g} max_rel={max_rel:.6g}")
++        print(f"mscclpp-ll-expert-major-triton: {mscclpp_latencies}")
++        print(
++            "The Triton all-to-all reference is used for correctness only; its "
++            "explicit variable-split collectives are not graph benchmarked."
++        )
++
++
++@torch.inference_mode()
++def main() -> None:
++    args = parse_args()
++    rank, world_size, local_world_size = initialize_distributed(args.tokens_per_rank)
++    validate_args(args, world_size)
++    flags = get_flags().moe
++    flags.mscclpp_mode = MSCCLPPMode.LATENCY
++    flags.mscclpp_ep_layout = (
++        MSCCLPPEPLayout.RANK_MAJOR
++        if args.layout == "rank-major"
++        else MSCCLPPEPLayout.EXPERT_MAJOR
++    )
++    config = BenchmarkConfig(
++        **vars(args),
++        world_size=world_size,
++        local_world_size=local_world_size,
++    )
++    device = torch.device("cuda", torch.cuda.current_device())
++    inputs = make_inputs(config, rank, device)
++    if config.balanced_routing:
++        routes_per_expert = verify_balanced_routing(inputs, config, device)
++        if rank == 0:
++            print(
++                "Balanced routing verified: "
++                f"{routes_per_expert} routes/global expert, "
++                "no duplicate top-k experts per token.",
++                flush=True,
++            )
++
++    if rank == 0:
++        print("Benchmark configuration:")
++        print(json.dumps(msgspec.to_builtins(config), indent=2, sort_keys=True))
++        print(f"nodes={world_size // local_world_size}, dtype={DTYPE}")
++        print(
++            "Timing unit: microseconds per pipeline iteration; total is the "
++            "median over --total-repeats graph timing windows of the window "
++            "average maximized across ranks; phases come from --phase-repeats "
++            "passes profiling CUDA kernels on every rank: non-overlapping "
++            "kernel time per phase and iteration, with dispatch and combine "
++            "minimized, compute maximized and unclassified the median across "
++            "ranks, then medians over iterations and passes"
++        )
++
++    try:
++        if config.layout == "rank-major":
++            run_rank_major(config, rank, inputs, device)
++        else:
++            run_expert_major(config, rank, inputs, device)
++    finally:
++        # Destroy cached C++ communication runtimes before the process group.
++        MSCCLPPDispatcher.clear_shared_resources()
++        torch.cuda.synchronize()
++        destroy_model_parallel()
++        if dist.is_initialized():
++            dist.destroy_process_group()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/docker/Dockerfile b/docker/Dockerfile
+index ce5278b2a367..ca3ee0fc2abe 100644
+--- a/docker/Dockerfile
++++ b/docker/Dockerfile
+@@ -30,7 +30,7 @@ ARG GITHUB_ARTIFACTORY=github.com
+ ARG INSTALL_FLASHINFER_JIT_CACHE=0
+ ARG FLASHINFER_VERSION=0.7.8
+ ARG MOONCAKE_VERSION=0.3.14
+-ARG MSCCLPP_VERSION=sglang-v0.10.1
++ARG MSCCLPP_VERSION=sglang-v0.10.4
+ 
+ ENV DEBIAN_FRONTEND=noninteractive \
+     CUDA_HOME=/usr/local/cuda \
+diff --git a/docs/docs/advanced_features/server_arguments.mdx b/docs/docs/advanced_features/server_arguments.mdx
+index 169f102fcbe2..ed563f015208 100644
+--- a/docs/docs/advanced_features/server_arguments.mdx
++++ b/docs/docs/advanced_features/server_arguments.mdx
+@@ -2023,7 +2023,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
+       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--moe-a2a-backend`</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Select the backend for all-to-all communication for expert parallelism. <code>flashinfer_nvlink_one_sided</code> is FlashInfer's NVLink one-sided all-to-all.</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`none`</td>
+-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>none</code>, <code>deepep</code>, <code>mooncake</code>, <code>nixl</code>, <code>mori</code>, <code>ascend_fuseep</code>, <code>flashinfer_nvlink_one_sided</code>, <code>megamoe</code>, <code>deepep_v2</code>, <code>pplx</code>, <code>ascend_ops</code>, <code>flashinfer_megamoe</code></td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>none</code>, <code>deepep</code>, <code>mooncake</code>, <code>nixl</code>, <code>mori</code>, <code>ascend_fuseep</code>, <code>flashinfer_nvlink_one_sided</code>, <code>megamoe</code>, <code>deepep_v2</code>, <code>pplx</code>, <code>ascend_ops</code>, <code>flashinfer_megamoe</code>, <code>mscclpp</code></td>
+     </tr>
+         <tr>
+       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--moe-runner-backend`</td>
+@@ -2048,6 +2048,18 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Select the mode when enable DeepEP MoE, could be <code>normal</code>, <code>low_latency</code> or <code>auto</code>. Default is <code>auto</code>, which means <code>low_latency</code> for decode batch and <code>normal</code> for prefill batch.</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>normal</code>, <code>low_latency</code>, <code>auto</code></td>
++    </tr>
++        <tr>
++      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mscclpp-mode`</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Select the transport mode for the <code>mscclpp</code> MoE A2A backend. The current SGLang integration requires <code>--ep-size</code> to equal <code>--tp-size</code>. <code>throughput</code> is reserved for future support.</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`latency`</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>latency</code>, <code>throughput</code></td>
++    </tr>
++        <tr>
++      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mscclpp-ep-layout`</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Select the MSCCL++ EP dispatch layout. <code>token_major</code> is reserved for future throughput support.</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`expert_major`</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>rank_major</code>, <code>expert_major</code>, <code>token_major</code></td>
+     </tr>
+         <tr>
+       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--deepep-dispatcher-output-dtype`</td>
+diff --git a/python/sglang/srt/arg_groups/field_order.py b/python/sglang/srt/arg_groups/field_order.py
+index a9350a4fd418..54954318b089 100644
+--- a/python/sglang/srt/arg_groups/field_order.py
++++ b/python/sglang/srt/arg_groups/field_order.py
+@@ -622,5 +622,7 @@
+     "speculative_token_map_size",
+     "speculative_token_map_record",
+     "speculative_token_map_record_path",
++    "mscclpp_mode",
++    "mscclpp_ep_layout",
+ )
+ # fmt: on
+diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
+index 409c42aef7c1..9f2bd82acaa0 100644
+--- a/python/sglang/srt/arg_groups/fields/exec_.py
++++ b/python/sglang/srt/arg_groups/fields/exec_.py
+@@ -1014,6 +1014,7 @@ class ExecMoe(msgspec.Struct):
+             "ascend_ops",
+             "pplx",
+             "flashinfer_megamoe",
++            "mscclpp",
+         ]
+         | None,
+         Arg(
+@@ -1033,6 +1034,7 @@ class ExecMoe(msgspec.Struct):
+                 "pplx",
+                 "ascend_ops",
+                 "flashinfer_megamoe",
++                "mscclpp",
+             ],
+             resolvable=True,
+             fallback="none",
+@@ -1077,6 +1079,18 @@ class ExecMoe(msgspec.Struct):
+         Literal["auto", "normal", "low_latency"],
+         "Select the mode when enable DeepEP or MoriEP MoE, could be `normal`, `low_latency` or `auto`. Default is `auto`, which means `low_latency` for decode batch and `normal` for prefill batch.",
+     ] = "auto"
++    mscclpp_mode: A[
++        Literal["latency", "throughput"],
++        "Select the transport mode for the `mscclpp` MoE A2A backend. "
++        "The current SGLang integration requires `--ep-size` to equal "
++        "`--tp-size`. "
++        "`throughput` is reserved for future support.",
++    ] = "latency"
++    mscclpp_ep_layout: A[
++        Literal["rank_major", "expert_major", "token_major"],
++        "Select the MSCCL++ EP dispatch layout. "
++        "`token_major` is reserved for future throughput support.",
++    ] = "expert_major"
+     fuseep_mode: A[
+         Literal[1, 2],
+         "Select the mode when enable Ascend FuseEP MoE, 1 -> dispatch_gmm_combine_decode is executed；2 -> dispatch_ffn_combine is executed (support hybrid deployment when 2).",
+diff --git a/python/sglang/srt/arg_groups/fields/spec.py b/python/sglang/srt/arg_groups/fields/spec.py
+index ac9a1ad5a10e..63e6066c7aaf 100644
+--- a/python/sglang/srt/arg_groups/fields/spec.py
++++ b/python/sglang/srt/arg_groups/fields/spec.py
+@@ -252,6 +252,7 @@ class Spec(msgspec.Struct):
+                 "megamoe",
+                 "deepep_v2",
+                 "pplx",
++                "mscclpp",
+                 "ascend_ops",
+             ],
+             resolvable=True,
+diff --git a/python/sglang/srt/arg_groups/moe_hook.py b/python/sglang/srt/arg_groups/moe_hook.py
+index 5b3b9c4f666c..c4506d1c1d6c 100644
+--- a/python/sglang/srt/arg_groups/moe_hook.py
++++ b/python/sglang/srt/arg_groups/moe_hook.py
+@@ -440,6 +440,25 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
+         )
+ 
+ 
++def validate_mscclpp_model(server_args: Any) -> None:
++    architectures = model_config_of(server_args).hf_config.architectures or []
++    # Models whose MSCCL++ path, including replicated shared experts, is validated.
++    validated_architectures = (
++        "Qwen3MoeForCausalLM",
++        "Qwen2MoeForCausalLM",
++        "DeepseekV2ForCausalLM",
++        "DeepseekV3ForCausalLM",
++    )
++    if not any(
++        architecture in validated_architectures for architecture in architectures
++    ):
++        raise ValueError(
++            "MSCCL++ MoE A2A is not validated for model architectures "
++            f"{architectures}. Supported architectures: "
++            f"{sorted(validated_architectures)}."
++        )
++
++
+ def validate_ascend_ops_config(view: Any) -> dict:
+     """Validate and report the configuration for the Ascend Ops backend."""
+     a2a_backend = view.moe_a2a_backend
+@@ -665,6 +684,48 @@ def handle_a2a_moe(server_args: Any):
+                 ),
+             )
+ 
++    if a2a_backend == "mscclpp" and (
++        cfg.enable_two_batch_overlap or cfg.enable_single_batch_overlap
++    ):
++        raise ValueError(
++            "MSCCL++ MoE does not support TBO/SBO overlap. Disable "
++            "--enable-two-batch-overlap and --enable-single-batch-overlap "
++            "when using --moe-a2a-backend mscclpp."
++        )
++    if a2a_backend == "mscclpp" and cfg.enforce_shared_experts_fusion:
++        raise ValueError(
++            "MSCCL++ MoE does not support fused shared experts. Remove "
++            "--enforce-shared-experts-fusion when using --moe-a2a-backend mscclpp."
++        )
++    # Skipped DP gathers leave stale per-rank counts, so buffers diverge (#30242).
++    if (
++        a2a_backend == "mscclpp"
++        and attn_dp_enabled_of(cfg)
++        and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
++    ):
++        raise ValueError(
++            "MSCCL++ MoE with DP attention requires the scheduler DP all-gather. "
++            "Unset SGLANG_SCHEDULER_SKIP_ALL_GATHER when using "
++            "--moe-a2a-backend mscclpp."
++        )
++    if a2a_backend == "mscclpp":
++        validate_mscclpp_model(server_args)
++        # Pair auto with the layout's runner; initialize_moe_config still
++        # rejects unsupported combinations.
++        view = resolved_view(server_args)
++        layout_runner = {
++            "expert_major": "triton",
++            "rank_major": "flashinfer_cutlass",
++        }.get(view.mscclpp_ep_layout)
++        if view.moe_runner_backend == "auto" and layout_runner is not None:
++            declare_resolution(
++                server_args, "_handle_a2a_moe", moe_runner_backend=layout_runner
++            )
++            logger.info(
++                f"MSCCL++ MoE: resolved --moe-runner-backend auto -> {layout_runner} "
++                f"for --mscclpp-ep-layout {view.mscclpp_ep_layout}."
++            )
++
+     if a2a_backend == "deepep_v2":
+         validate_deepep_v2_model_architecture(server_args)
+         # ElasticBuffer requires CUMEM, but not NVLS or its preallocation.
+diff --git a/python/sglang/srt/arg_groups/overrides.py b/python/sglang/srt/arg_groups/overrides.py
+index 447211a93965..96ccf45e0b5f 100644
+--- a/python/sglang/srt/arg_groups/overrides.py
++++ b/python/sglang/srt/arg_groups/overrides.py
+@@ -2286,6 +2286,10 @@ def _a2a_fusion_adjustments(view: Any) -> dict:
+     if view.moe_a2a_backend == "deepep_v2":
+         # Fused shared experts are not validated with DeepEP v2.
+         return {"disable_shared_experts_fusion": True}
++    if view.moe_a2a_backend == "mscclpp":
++        # The combine output is complete, so shared experts stay unfused and
++        # replicated; every rank adds the full shared output after combine.
++        return {"disable_shared_experts_fusion": True}
+     return {}
+ 
+ 
+@@ -2301,6 +2305,7 @@ def _a2a_fusion_adjustments(view: Any) -> dict:
+         "flashinfer_nvlink_one_sided",
+         "flashinfer_megamoe",
+         "mori",
++        "mscclpp",
+         "pplx",
+         "ascend_ops",
+         "deepep_v2",
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index aed463ddd349..9e4b1772539a 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1909,6 +1909,13 @@ class Envs:
+     SGLANG_DEEPEP_LL_COMBINE_SEND_NUM_SMS = EnvInt(32)
+     SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO = EnvBool(False)
+     SGLANG_ENABLE_QWEN_DEEPEP_SHARED_OVERLAP = EnvBool(True)
++
++    # MSCCL++ EP
++    # Use direct-send combine instead of the default rank-local reduction.
++    SGLANG_MSCCLPP_ENABLE_DIRECT_SEND = EnvBool(False)
++    # Retain SM capacity for shared-expert work by reducing the rank-major
++    # combine grid while keeping the full dispatch grid.
++    SGLANG_MSCCLPP_ENABLE_SHARED_EXPERTS_OVERLAP = EnvBool(False)
+     # Force dynamic Waterfill with runtime EP all-reduce instead of the default
+     # static local-batch path.
+     SGLANG_DISABLE_STATIC_WATERFILL = EnvBool(False)
+diff --git a/python/sglang/srt/layers/dp_attention.py b/python/sglang/srt/layers/dp_attention.py
+index 2f733fe9c7dc..07e187180e4b 100644
+--- a/python/sglang/srt/layers/dp_attention.py
++++ b/python/sglang/srt/layers/dp_attention.py
+@@ -1618,15 +1618,16 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
+             return True
+ 
+         # These paths use DP token counts for a uniform decode graph bucket,
+-        # even when expert inputs stay local (#30242, #30432). FlashInfer and
+-        # MORI EPv2 require fixed buffer geometry, MegaMoE shares capacity
+-        # profiles, and bounded MORI sizes its receive buffer for peer fan-in.
+-        # The LM head's captured row exchange also needs matching buckets. Aiter
+-        # MegaMoEv2 ranks pick their route from the widest rank's rows, so each
+-        # needs every DP count; MegaMoEGfx1250 plans no route.
++        # even when expert inputs stay local (#30242, #30432). FlashInfer,
++        # MORI EPv2 and MSCCL++ require fixed buffer geometry, MegaMoE shares
++        # capacity profiles, and bounded MORI sizes its receive buffer for peer
++        # fan-in. The LM head's captured row exchange also needs matching buckets.
++        # Aiter MegaMoEv2 ranks pick their route from the widest rank's rows, so
++        # each needs every DP count; MegaMoEGfx1250 plans no route.
+         if (
+             moe_a2a_backend.is_flashinfer()
+             or moe_a2a_backend.is_mori_epv2()
++            or moe_a2a_backend.is_mscclpp()
+             or moe_a2a_backend.is_flashinfer_megamoe()
+             or (moe_a2a_backend.is_mori() and envs.SGLANG_MORI_RECV_BOUND.get())
+             or aiter_megamoe_routes_by_dp_rows(moe_a2a_backend)
+diff --git a/python/sglang/srt/layers/moe/__init__.py b/python/sglang/srt/layers/moe/__init__.py
+index d2e78fdd44eb..81adf8df837c 100644
+--- a/python/sglang/srt/layers/moe/__init__.py
++++ b/python/sglang/srt/layers/moe/__init__.py
+@@ -4,6 +4,8 @@
+     DeepEPMode,
+     MoeA2ABackend,
+     MoeRunnerBackend,
++    MSCCLPPEPLayout,
++    MSCCLPPMode,
+     can_merge_post_experts_all_reduce,
+     deferred_post_experts_all_reduce,
+     get_deepep_config,
+@@ -11,6 +13,9 @@
+     get_moe_a2a_backend,
+     get_moe_ascend_ops_config,
+     get_moe_runner_backend,
++    get_mscclpp_ep_layout,
++    get_mscclpp_format_name,
++    get_mscclpp_mode,
+     get_tbo_token_distribution_threshold,
+     initialize_moe_config,
+     is_moe_input_scattered_across_dp_ranks,
+@@ -33,9 +38,14 @@
+     "MoeRunner",
+     "MoeRunnerConfig",
+     "MoeRunnerBackend",
++    "MSCCLPPEPLayout",
++    "MSCCLPPMode",
+     "initialize_moe_config",
+     "get_moe_a2a_backend",
+     "get_moe_runner_backend",
++    "get_mscclpp_ep_layout",
++    "get_mscclpp_format_name",
++    "get_mscclpp_mode",
+     "get_deepep_mode",
+     "should_skip_mlp_all_reduce",
+     "can_merge_post_experts_all_reduce",
+diff --git a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+index 1e79bac028fc..8b550cfda2c2 100644
+--- a/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
++++ b/python/sglang/srt/layers/moe/fused_moe_triton/layer.py
+@@ -14,9 +14,7 @@
+ from sglang.srt.batch_overlap.single_batch_overlap import DownGemmOverlapArgs
+ from sglang.srt.batch_overlap.two_batch_overlap import MaybeTboDeepEPDispatcher
+ from sglang.srt.configs.moe_model_registry import model_requires_fp32_silu_mul
+-from sglang.srt.distributed import (
+-    tensor_model_parallel_all_reduce,
+-)
++from sglang.srt.distributed import tensor_model_parallel_all_reduce
+ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+     use_symmetric_memory,
+ )
+@@ -39,6 +37,9 @@
+ from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
+ from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2Dispatcher
+ from sglang.srt.layers.moe.token_dispatcher.flashinfer import FlashinferDispatcher
++from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
++    MSCCLPPDispatcher,
++)
+ from sglang.srt.layers.moe.token_dispatcher.standard import (
+     GatheredMxfp8Scale,
+     StandardDispatcher,
+@@ -54,6 +55,8 @@
+     DispatcherOutputDtype,
+     RoutingMethodType,
+     get_deepep_v2_dispatcher_output_dtype,
++    get_mscclpp_ep_layout,
++    get_mscclpp_mode,
+     has_per_rank_fused_shared_slots,
+     is_draft_moe_model,
+     is_w4a4_mxfp4_megamoe_enabled,
+@@ -316,6 +319,17 @@ def create_moe_dispatcher(
+             hidden_size=moe_runner_config.hidden_size,
+             moe_runner_config=moe_runner_config,
+         )
++    elif a2a_backend.is_mscclpp():
++        return MSCCLPPDispatcher(
++            group=get_parallel().tp_group.cpu_group,
++            router_topk=moe_runner_config.top_k,
++            num_experts=moe_runner_config.num_experts,
++            num_local_experts=moe_runner_config.num_local_experts,
++            hidden_size=moe_runner_config.hidden_size,
++            params_dtype=moe_runner_config.params_dtype,
++            mode=get_mscclpp_mode(),
++            output_layout=get_mscclpp_ep_layout(),
++        )
+     else:
+         raise NotImplementedError(f"Unsupported a2a backend: {a2a_backend}")
+ 
+diff --git a/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py b/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
+index 57e625095d1d..ee4d3bda1500 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
++++ b/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
+@@ -9,8 +9,9 @@
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+-from typing import TYPE_CHECKING, Optional
++from typing import TYPE_CHECKING, Any, Optional
+ 
++import msgspec
+ import torch
+ 
+ from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+@@ -25,8 +26,12 @@
+ from sglang.srt.layers.moe.moe_runner.base import (
+     MoeQuantInfo,
+     MoeRunnerConfig,
++    MoeRunnerCore,
+     register_fused_func,
++    register_post_permute,
++    register_pre_permute,
+ )
++from sglang.srt.layers.moe.utils import MoeRunnerBackend
+ from sglang.srt.runtime_context import (
+     get_disagg,
+     get_parallel,
+@@ -42,10 +47,15 @@
+         FlashinferCombineInput,
+         FlashinferDispatchOutput,
+     )
++    from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
++        MSCCLPPRankMajorLatencyCombineInput,
++        MSCCLPPRankMajorLatencyDispatchOutput,
++    )
+     from sglang.srt.layers.moe.token_dispatcher.standard import (
+         StandardCombineInput,
+         StandardDispatchOutput,
+     )
++    from sglang.srt.layers.moe.topk import TopKOutput
+ 
+ 
+ @dataclass
+@@ -155,6 +165,26 @@ class FlashInferCutlassMxfp4MoeQuantInfo(MoeQuantInfo):
+     padded_hidden: Optional[int] = None
+ 
+ 
++class FlashInferCutlassRunnerInput(msgspec.Struct, frozen=True):
++    hidden_states: torch.Tensor
++    hidden_states_scale: Optional[torch.Tensor]
++    topk_output: TopKOutput
++    output: Optional[torch.Tensor] = None
++    enable_alltoall: bool = False
++
++    @property
++    def runner_backend(self) -> MoeRunnerBackend:
++        return MoeRunnerBackend.FLASHINFER_CUTLASS
++
++
++class FlashInferCutlassRunnerOutput(msgspec.Struct, frozen=True):
++    hidden_states: torch.Tensor
++
++    @property
++    def runner_backend(self) -> MoeRunnerBackend:
++        return MoeRunnerBackend.FLASHINFER_CUTLASS
++
++
+ def _flashinfer_cutlass_fused_moe():
+     if not is_flashinfer_available():
+         raise RuntimeError(
+@@ -397,6 +427,83 @@ def _run_flashinfer_cutlass(
+     return output
+ 
+ 
++class FlashInferCutlassRunnerCore(MoeRunnerCore):
++    def run(
++        self,
++        runner_input: FlashInferCutlassRunnerInput,
++        quant_info: MoeQuantInfo,
++        running_state: dict,
++        hooks: Optional[Any] = None,
++    ) -> FlashInferCutlassRunnerOutput:
++        del running_state
++        if hooks is not None:
++            raise NotImplementedError(
++                "LoRA hooks are not supported by the FlashInfer CUTLASS MoE runner"
++            )
++        assert isinstance(quant_info, FlashInferCutlassMoeQuantInfo), (
++            f"Unexpected quant_info type for flashinfer_cutlass: {type(quant_info)}"
++        )
++        assert not self.config.apply_router_weight_on_input, (
++            "apply_router_weight_on_input is not supported for FlashInfer CUTLASS"
++        )
++
++        output = _run_flashinfer_cutlass(
++            dispatch_output=runner_input,
++            quant_info=quant_info,
++            runner_config=self.config,
++            output=runner_input.output,
++            enable_alltoall=runner_input.enable_alltoall,
++        )
++        return FlashInferCutlassRunnerOutput(hidden_states=output)
++
++    @property
++    def runner_backend(self) -> MoeRunnerBackend:
++        return MoeRunnerBackend.FLASHINFER_CUTLASS
++
++
++@register_pre_permute("mscclpp_latency_rank_major", "flashinfer_cutlass")
++def pre_permute_mscclpp_latency_rank_major_to_flashinfer_cutlass(
++    dispatch_output: MSCCLPPRankMajorLatencyDispatchOutput,
++    quant_info: MoeQuantInfo,
++    runner_config: MoeRunnerConfig,
++    running_state: dict,
++) -> FlashInferCutlassRunnerInput:
++    del quant_info, runner_config, running_state
++    if dispatch_output.hidden_states.dim() != 2:
++        raise ValueError("MSCCL++ rank-major dispatch tokens must be two-dimensional")
++
++    if dispatch_output.enable_direct_send:
++        raise NotImplementedError(
++            "The standard FlashInfer CUTLASS runner produces locally reduced "
++            "2-D output and cannot populate MSCCL++ direct-send route output"
++        )
++
++    return FlashInferCutlassRunnerInput(
++        hidden_states=dispatch_output.hidden_states,
++        hidden_states_scale=dispatch_output.hidden_states_scale,
++        topk_output=dispatch_output.topk_output,
++        output=dispatch_output.expert_output_buffer,
++        enable_alltoall=True,
++    )
++
++
++@register_post_permute("flashinfer_cutlass", "mscclpp_latency_rank_major")
++def post_permute_flashinfer_cutlass_to_mscclpp_latency_rank_major(
++    runner_output: FlashInferCutlassRunnerOutput,
++    quant_info: MoeQuantInfo,
++    runner_config: MoeRunnerConfig,
++    running_state: dict,
++) -> MSCCLPPRankMajorLatencyCombineInput:
++    del quant_info, runner_config, running_state
++    from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
++        MSCCLPPRankMajorLatencyCombineInput,
++    )
++
++    return MSCCLPPRankMajorLatencyCombineInput(
++        hidden_states=runner_output.hidden_states,
++    )
++
++
+ @register_fused_func("none", "flashinfer_cutlass")
+ def fused_experts_none_to_flashinfer_cutlass(
+     dispatch_output: StandardDispatchOutput,
+diff --git a/python/sglang/srt/layers/moe/moe_runner/runner.py b/python/sglang/srt/layers/moe/moe_runner/runner.py
+index 14d376d4d202..a3d8c73f26fc 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/runner.py
++++ b/python/sglang/srt/layers/moe/moe_runner/runner.py
+@@ -178,9 +178,14 @@ def __init__(
+             runner_backend.is_flashinfer_trtllm()
+             or runner_backend.is_flashinfer_trtllm_routed()
+             or runner_backend.is_flashinfer_cutedsl()
+-            or runner_backend.is_flashinfer_cutlass()
+         ):
+             self.runner_core = None  # Fused path only.
++        elif runner_backend.is_flashinfer_cutlass():
++            from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
++                FlashInferCutlassRunnerCore,
++            )
++
++            self.runner_core = FlashInferCutlassRunnerCore(config)
+         elif runner_backend.is_flashinfer_batch_invariant():
+             if lora_enabled:
+                 raise NotImplementedError(
+diff --git a/python/sglang/srt/layers/moe/moe_runner/triton.py b/python/sglang/srt/layers/moe/moe_runner/triton.py
+index 7d78fcd4e780..0413d3b63077 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/triton.py
++++ b/python/sglang/srt/layers/moe/moe_runner/triton.py
+@@ -19,6 +19,10 @@
+ from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
+ 
+ if TYPE_CHECKING:
++    from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
++        MSCCLPPExpertMajorLatencyCombineInput,
++        MSCCLPPExpertMajorLatencyDispatchOutput,
++    )
+     from sglang.srt.layers.moe.token_dispatcher.standard import (
+         StandardCombineInput,
+         StandardDispatchOutput,
+@@ -417,3 +421,113 @@ def post_permute_triton_to_standard(
+     return StandardCombineInput(
+         hidden_states=runner_output.hidden_states,
+     )
++
++
++@register_pre_permute("mscclpp_latency_expert_major", "triton")
++def pre_permute_mscclpp_latency_expert_major_to_triton(
++    dispatch_output: MSCCLPPExpertMajorLatencyDispatchOutput,
++    quant_info: TritonMoeQuantInfo,
++    runner_config: MoeRunnerConfig,
++    running_state: dict,
++) -> TritonRunnerInput:
++    """Use unit routing weights in GEMM; MSCCL++ combine applies the real weights."""
++    from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
++        _prepare_fused_moe_run,
++    )
++
++    hidden_states = dispatch_output.hidden_states
++    hidden_states_scale = dispatch_output.hidden_states_scale
++    masked_m = dispatch_output.masked_m
++
++    if hidden_states_scale is not None:
++        raise NotImplementedError(
++            "MSCCL++ latency fp8 dispatch (pre-quantized activations) is not yet "
++            "supported by the Triton runner; use BF16 latency dispatch."
++        )
++
++    num_local_experts, slots_per_expert, hidden_dim = hidden_states.shape
++    device = hidden_states.device
++
++    hidden_flat = hidden_states.reshape(
++        num_local_experts * slots_per_expert, hidden_dim
++    )
++
++    # Each dispatched slot already belongs to one expert.
++    # Alignment and activation kernels require int32 expert IDs.
++    slot_arange = torch.arange(slots_per_expert, device=device).unsqueeze(0)
++    valid = slot_arange < masked_m.to(torch.long).unsqueeze(1)
++    expert_col = torch.arange(
++        num_local_experts, device=device, dtype=torch.int32
++    ).unsqueeze(1)
++    # Build padding IDs on-device to avoid host copies during CUDA graph capture.
++    pad_id = expert_col.new_full((), -1)
++    triton_topk_ids = torch.where(valid, expert_col, pad_id).reshape(-1, 1)
++    triton_topk_weights = torch.ones(
++        (num_local_experts * slots_per_expert, 1),
++        dtype=torch.float32,
++        device=device,
++    )
++
++    (
++        config,
++        down_config,
++        down_moe_use_tma,
++        up_moe_use_tma,
++        sorted_token_ids,
++        expert_ids,
++        num_tokens_post_padded,
++    ) = _prepare_fused_moe_run(
++        hidden_flat,
++        quant_info.w13_weight,
++        quant_info.w2_weight,
++        triton_topk_ids,
++        use_fp8_w8a8=quant_info.use_fp8_w8a8,
++        use_int8_w8a8=quant_info.use_int8_w8a8,
++        use_int8_w8a16=quant_info.use_int8_w8a16,
++        use_int4_w4a16=quant_info.use_int4_w4a16,
++        per_channel_quant=quant_info.per_channel_quant,
++        block_shape=quant_info.block_shape,
++    )
++
++    running_state["config"] = config
++    running_state["down_config"] = down_config
++    running_state["down_moe_use_tma"] = down_moe_use_tma
++    running_state["up_moe_use_tma"] = up_moe_use_tma
++    running_state["mscclpp_latency_shape"] = (
++        num_local_experts,
++        slots_per_expert,
++        hidden_dim,
++    )
++
++    return TritonRunnerInput(
++        hidden_states=hidden_flat,
++        topk_weights=triton_topk_weights,
++        topk_ids=triton_topk_ids,
++        sorted_token_ids=sorted_token_ids,
++        expert_ids=expert_ids,
++        num_tokens_post_padded=num_tokens_post_padded,
++    )
++
++
++@register_post_permute("triton", "mscclpp_latency_expert_major")
++def post_permute_triton_to_mscclpp_latency_expert_major(
++    runner_output: TritonRunnerOutput,
++    quant_info: TritonMoeQuantInfo,
++    runner_config: MoeRunnerConfig,
++    running_state: dict,
++) -> MSCCLPPExpertMajorLatencyCombineInput:
++    """Leave routing weights to MSCCL++ combine; routed scaling is already applied."""
++    from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
++        MSCCLPPExpertMajorLatencyCombineInput,
++    )
++
++    num_local_experts, slots_per_expert, hidden_dim = running_state[
++        "mscclpp_latency_shape"
++    ]
++    masked_output = runner_output.hidden_states.reshape(
++        num_local_experts, slots_per_expert, hidden_dim
++    )
++
++    return MSCCLPPExpertMajorLatencyCombineInput(
++        hidden_states=masked_output,
++    )
+diff --git a/python/sglang/srt/layers/moe/token_dispatcher/__init__.py b/python/sglang/srt/layers/moe/token_dispatcher/__init__.py
+index 65b9088d3712..cba6f49f3d93 100644
+--- a/python/sglang/srt/layers/moe/token_dispatcher/__init__.py
++++ b/python/sglang/srt/layers/moe/token_dispatcher/__init__.py
+@@ -44,6 +44,17 @@
+     MoriEPNormalCombineInput,
+     MoriEPNormalDispatchOutput,
+ )
++from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
++    MSCCLPPCombineInputBase,
++    MSCCLPPDispatcher,
++    MSCCLPPDispatchOutputBase,
++    MSCCLPPExpertMajorLatencyCombineInput,
++    MSCCLPPExpertMajorLatencyDispatchOutput,
++    MSCCLPPLatencyCombineInput,
++    MSCCLPPLatencyDispatchOutput,
++    MSCCLPPRankMajorLatencyCombineInput,
++    MSCCLPPRankMajorLatencyDispatchOutput,
++)
+ from sglang.srt.layers.moe.token_dispatcher.nixl import (
+     NixlEPCombineInput,
+     NixlEPDispatcher,
+@@ -76,6 +87,15 @@
+     "MooncakeCombineInput",
+     "MooncakeDispatchOutput",
+     "MooncakeEPDispatcher",
++    "MSCCLPPCombineInputBase",
++    "MSCCLPPDispatchOutputBase",
++    "MSCCLPPDispatcher",
++    "MSCCLPPExpertMajorLatencyCombineInput",
++    "MSCCLPPExpertMajorLatencyDispatchOutput",
++    "MSCCLPPLatencyCombineInput",
++    "MSCCLPPLatencyDispatchOutput",
++    "MSCCLPPRankMajorLatencyCombineInput",
++    "MSCCLPPRankMajorLatencyDispatchOutput",
+     "MoriEPNormalDispatchOutput",
+     "MoriEPNormalCombineInput",
+     "MoriEPLLDispatchOutput",
+diff --git a/python/sglang/srt/layers/moe/token_dispatcher/base.py b/python/sglang/srt/layers/moe/token_dispatcher/base.py
+index 11ace370475c..ba9665f00f74 100644
+--- a/python/sglang/srt/layers/moe/token_dispatcher/base.py
++++ b/python/sglang/srt/layers/moe/token_dispatcher/base.py
+@@ -33,6 +33,12 @@
+         DeepEPv2DispatchOutput,
+         FlashinferCombineInput,
+         FlashinferDispatchOutput,
++        MSCCLPPExpertMajorLatencyCombineInput,
++        MSCCLPPExpertMajorLatencyDispatchOutput,
++        MSCCLPPLatencyCombineInput,
++        MSCCLPPLatencyDispatchOutput,
++        MSCCLPPRankMajorLatencyCombineInput,
++        MSCCLPPRankMajorLatencyDispatchOutput,
+         StandardCombineInput,
+         StandardDispatchOutput,
+     )
+@@ -162,6 +168,24 @@ def format_is_deepep_v2(
+     ) -> TypeGuard[DeepEPv2DispatchOutput]:
+         return dispatch_output.format.is_deepep_v2()
+ 
++    @staticmethod
++    def format_is_mscclpp_latency(
++        dispatch_output: DispatchOutput,
++    ) -> TypeGuard[MSCCLPPLatencyDispatchOutput]:
++        return dispatch_output.format.is_mscclpp_latency()
++
++    @staticmethod
++    def format_is_mscclpp_latency_expert_major(
++        dispatch_output: DispatchOutput,
++    ) -> TypeGuard[MSCCLPPExpertMajorLatencyDispatchOutput]:
++        return dispatch_output.format.is_mscclpp_latency_expert_major()
++
++    @staticmethod
++    def format_is_mscclpp_latency_rank_major(
++        dispatch_output: DispatchOutput,
++    ) -> TypeGuard[MSCCLPPRankMajorLatencyDispatchOutput]:
++        return dispatch_output.format.is_mscclpp_latency_rank_major()
++
+ 
+ class DispatchOutputFormat(Enum):
+     STANDARD = "standard"
+@@ -170,6 +194,8 @@ class DispatchOutputFormat(Enum):
+     FLASHINFER = "flashinfer"
+     DEEPEP_V2 = "deepep_v2"
+     ASCEND_OPS = "ascend_ops"
++    MSCCLPP_LATENCY_EXPERT_MAJOR = "mscclpp_latency_expert_major"
++    MSCCLPP_LATENCY_RANK_MAJOR = "mscclpp_latency_rank_major"
+ 
+     def is_standard(self) -> bool:
+         return self == DispatchOutputFormat.STANDARD
+@@ -195,6 +221,18 @@ def is_flashinfer(self) -> bool:
+     def is_deepep_v2(self) -> bool:
+         return self == DispatchOutputFormat.DEEPEP_V2
+ 
++    def is_mscclpp_latency(self) -> bool:
++        return self in [
++            DispatchOutputFormat.MSCCLPP_LATENCY_EXPERT_MAJOR,
++            DispatchOutputFormat.MSCCLPP_LATENCY_RANK_MAJOR,
++        ]
++
++    def is_mscclpp_latency_expert_major(self) -> bool:
++        return self == DispatchOutputFormat.MSCCLPP_LATENCY_EXPERT_MAJOR
++
++    def is_mscclpp_latency_rank_major(self) -> bool:
++        return self == DispatchOutputFormat.MSCCLPP_LATENCY_RANK_MAJOR
++
+ 
+ @runtime_checkable
+ class DispatchOutput(Protocol):
+@@ -265,6 +303,27 @@ def format_is_deepep_v2(
+     ) -> TypeGuard[DeepEPv2CombineInput]:
+         return combine_input.format == CombineInputFormat.DEEPEP_V2
+ 
++    @staticmethod
++    def format_is_mscclpp_latency(
++        combine_input: CombineInput,
++    ) -> TypeGuard[MSCCLPPLatencyCombineInput]:
++        return combine_input.format in [
++            CombineInputFormat.MSCCLPP_LATENCY_EXPERT_MAJOR,
++            CombineInputFormat.MSCCLPP_LATENCY_RANK_MAJOR,
++        ]
++
++    @staticmethod
++    def format_is_mscclpp_latency_expert_major(
++        combine_input: CombineInput,
++    ) -> TypeGuard[MSCCLPPExpertMajorLatencyCombineInput]:
++        return combine_input.format == CombineInputFormat.MSCCLPP_LATENCY_EXPERT_MAJOR
++
++    @staticmethod
++    def format_is_mscclpp_latency_rank_major(
++        combine_input: CombineInput,
++    ) -> TypeGuard[MSCCLPPRankMajorLatencyCombineInput]:
++        return combine_input.format == CombineInputFormat.MSCCLPP_LATENCY_RANK_MAJOR
++
+ 
+ class CombineInputFormat(Enum):
+     STANDARD = "standard"
+@@ -273,6 +332,8 @@ class CombineInputFormat(Enum):
+     FLASHINFER = "flashinfer"
+     DEEPEP_V2 = "deepep_v2"
+     ASCEND_OPS = "ascend_ops"
++    MSCCLPP_LATENCY_EXPERT_MAJOR = "mscclpp_latency_expert_major"
++    MSCCLPP_LATENCY_RANK_MAJOR = "mscclpp_latency_rank_major"
+ 
+ 
+ class RoutewiseLayout(Enum):
+diff --git a/python/sglang/srt/layers/moe/token_dispatcher/mscclpp/__init__.py b/python/sglang/srt/layers/moe/token_dispatcher/mscclpp/__init__.py
+new file mode 100644
+index 000000000000..b4b050d59c36
+--- /dev/null
++++ b/python/sglang/srt/layers/moe/token_dispatcher/mscclpp/__init__.py
+@@ -0,0 +1,28 @@
++"""Public MSCCL++ dispatcher API."""
++
++from sglang.srt.layers.moe.utils import MSCCLPPEPLayout
++
++from .dispatcher import MSCCLPPDispatcher
++from .utils import (
++    MSCCLPPCombineInputBase,
++    MSCCLPPDispatchOutputBase,
++    MSCCLPPExpertMajorLatencyCombineInput,
++    MSCCLPPExpertMajorLatencyDispatchOutput,
++    MSCCLPPLatencyCombineInput,
++    MSCCLPPLatencyDispatchOutput,
++    MSCCLPPRankMajorLatencyCombineInput,
++    MSCCLPPRankMajorLatencyDispatchOutput,
++)
++
++__all__ = [
++    "MSCCLPPCombineInputBase",
++    "MSCCLPPDispatcher",
++    "MSCCLPPDispatchOutputBase",
++    "MSCCLPPEPLayout",
++    "MSCCLPPExpertMajorLatencyCombineInput",
++    "MSCCLPPExpertMajorLatencyDispatchOutput",
++    "MSCCLPPLatencyCombineInput",
++    "MSCCLPPLatencyDispatchOutput",
++    "MSCCLPPRankMajorLatencyCombineInput",
++    "MSCCLPPRankMajorLatencyDispatchOutput",
++]
+diff --git a/python/sglang/srt/layers/moe/token_dispatcher/mscclpp/dispatcher.py b/python/sglang/srt/layers/moe/token_dispatcher/mscclpp/dispatcher.py
+new file mode 100644
+index 000000000000..feec4fee311e
+--- /dev/null
++++ b/python/sglang/srt/layers/moe/token_dispatcher/mscclpp/dispatcher.py
+@@ -0,0 +1,509 @@
++"""MSCCL++ expert-parallel dispatcher implementations."""
++
++from __future__ import annotations
++
++from abc import ABC, abstractmethod
++from typing import ClassVar
++
++import torch
++
++from sglang.srt.environ import envs
++from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
++from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutput
++from sglang.srt.layers.moe.utils import MSCCLPPEPLayout, MSCCLPPMode
++from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
++
++from .utils import (
++    MSCCLPPCombineInputBase,
++    MSCCLPPDispatchOutputBase,
++    MSCCLPPExpertMajorLatencyDispatchOutput,
++    MSCCLPPRankMajorLatencyDispatchOutput,
++)
++
++# max_running_requests is unresolved at model construction; resolve_max_num_reqs
++# caps the default per-DP-worker value at 4096.
++_DEFAULT_MAX_RUNNING_REQUESTS_PER_WORKER = 4096
++
++# MSCCL++ latency dispatch maximum: 128 worker blocks plus 2 control blocks.
++_SHARED_EXPERTS_OVERLAP_DISPATCH_BLOCKS = 130
++# Conservative cut from the default 128 combine blocks, leaving SMs in case
++# shared experts still run during combine; small batches showed little slowdown.
++_SHARED_EXPERTS_OVERLAP_COMBINE_BLOCKS = 32
++
++
++class _MSCCLPPDispatcherImplBase(ABC):
++    @abstractmethod
++    def dispatch(
++        self,
++        hidden_states: torch.Tensor,
++        topk_output: TopKOutput,
++    ) -> MSCCLPPDispatchOutputBase:
++        pass
++
++    @abstractmethod
++    def combine(self, combine_input: MSCCLPPCombineInputBase) -> torch.Tensor:
++        pass
++
++    @abstractmethod
++    def close(self) -> None:
++        pass
++
++
++class _MSCCLPPDispatcherImplLowLatency(_MSCCLPPDispatcherImplBase):
++    """Share MSCCL++ latency resources across layers to bound memory use."""
++
++    # Stable buffer addresses are required for CUDA graph replay.
++    _shared_resources: ClassVar[
++        dict[
++            tuple[
++                object,
++                int,
++                int,
++                int,
++                int,
++                int,
++                MSCCLPPEPLayout,
++                bool,
++                tuple[int, int] | None,
++            ],
++            tuple[object, object, torch.Tensor | None, int],
++        ]
++    ] = {}
++
++    @staticmethod
++    def _resolve_capacity_per_attention_tp(
++        num_tokens: int,
++        attn_tp_size: int,
++    ) -> int:
++        if num_tokens < 0 or attn_tp_size <= 0:
++            raise ValueError(
++                "num_tokens must be non-negative and attn_tp_size positive"
++            )
++        return (num_tokens + attn_tp_size - 1) // attn_tp_size
++
++    @classmethod
++    def _resolve_prefill_capacity(
++        cls,
++        prefill_buffer_tokens: int,
++        attn_tp_size: int,
++    ) -> int:
++        """Resolve the per-rank prefill capacity from the buffer ceiling."""
++        return cls._resolve_capacity_per_attention_tp(
++            num_tokens=prefill_buffer_tokens,
++            attn_tp_size=attn_tp_size,
++        )
++
++    @staticmethod
++    def _resolve_decode_tokens_per_request() -> int:
++        from sglang.srt.runtime_context import (
++            get_spec,
++            max_speculative_num_draft_tokens,
++        )
++
++        if not SpeculativeAlgorithm.from_string(
++            get_spec().speculative_algorithm
++        ).is_speculative():
++            return 1
++
++        num_tokens_per_request = max_speculative_num_draft_tokens()
++        if num_tokens_per_request is None:
++            raise ValueError(
++                "MSCCL++ requires speculative_num_draft_tokens to be resolved "
++                "before allocating the communicator"
++            )
++        return num_tokens_per_request
++
++    @classmethod
++    def _resolve_runtime_decode_capacity(cls, attn_tp_size: int) -> int:
++        from sglang.srt.runtime_context import get_exec
++
++        cuda_graph_config = get_exec().graph.cuda_graph_config
++        if cuda_graph_config is None:
++            return 0
++
++        return cls._resolve_capacity_per_attention_tp(
++            num_tokens=cls._resolve_decode_tokens_per_request()
++            * cuda_graph_config.decode.max_bs,
++            attn_tp_size=attn_tp_size,
++        )
++
++    @classmethod
++    def _resolve_running_requests_capacity(
++        cls,
++        attn_tp_size: int,
++        attn_dp_size: int,
++    ) -> int:
++        """Resolve the per-rank capacity of an eager decode over all running requests."""
++        from sglang.srt.runtime_context import get_schedule
++
++        # Split the global limit across DP workers like resolve_max_num_reqs.
++        max_running_requests = get_schedule().max_running_requests
++        if max_running_requests is None:
++            num_requests_per_worker = _DEFAULT_MAX_RUNNING_REQUESTS_PER_WORKER
++        else:
++            num_requests_per_worker = max(1, max_running_requests // attn_dp_size)
++
++        return cls._resolve_capacity_per_attention_tp(
++            num_tokens=num_requests_per_worker
++            * cls._resolve_decode_tokens_per_request(),
++            attn_tp_size=attn_tp_size,
++        )
++
++    @classmethod
++    def _get_or_create_shared_resources(
++        cls,
++        group: torch.distributed.ProcessGroup,
++        num_experts: int,
++        num_local_experts: int,
++        hidden_size: int,
++        router_topk: int,
++        allocation_capacity: int,
++        output_layout: MSCCLPPEPLayout,
++        enable_direct_send: bool,
++        num_blocks: tuple[int, int] | None,
++    ) -> tuple[object, object, torch.Tensor | None, int]:
++        key = (
++            group,
++            num_experts,
++            num_local_experts,
++            hidden_size,
++            router_topk,
++            allocation_capacity,
++            output_layout,
++            enable_direct_send,
++            num_blocks,
++        )
++        cached = cls._shared_resources.get(key)
++        if cached is not None:
++            return cached
++
++        try:
++            from mscclpp import CommGroup
++            from mscclpp.ep import (
++                CombineMode,
++                DispatchLayout,
++                MoECommunicator,
++                MoECommunicatorConfig,
++                MoEMode,
++            )
++        except ImportError as exc:  # pragma: no cover
++            raise ImportError(
++                "MSCCL++ EP is not available. Install an MSCCL++ build that "
++                "provides `mscclpp.ep`, then select the `mscclpp` MoE a2a backend."
++            ) from exc
++
++        ep_group = CommGroup(torch_group=group)
++        num_ranks = ep_group.nranks
++
++        if not hasattr(DispatchLayout, output_layout.name):
++            raise RuntimeError(
++                f"MSCCL++ {output_layout.value} dispatch is unavailable; install "
++                "the new mscclpp.ep API build."
++            )
++        native_output_layout = getattr(DispatchLayout, output_layout.name)
++        communicator_config = {
++            "comm": ep_group,
++            "device": torch.device("cuda", torch.cuda.current_device()),
++            "num_experts": num_experts,
++            "hidden_size": hidden_size,
++            "topk": router_topk,
++            "max_tokens_per_rank": allocation_capacity,
++            "mode": MoEMode.LATENCY,
++            "output_layout": native_output_layout,
++            "invalid_token_expert_id": num_experts,
++            "num_blocks": num_blocks,
++        }
++        if enable_direct_send:
++            communicator_config["combine_mode"] = CombineMode.DIRECT_SEND
++        moe_comm = MoECommunicator(MoECommunicatorConfig(**communicator_config))
++        if not moe_comm.is_available():
++            raise RuntimeError("MSCCL++ EP low-latency runtime is unavailable")
++        moe_comm.initialize()
++
++        dispatch_output_buffer = moe_comm.get_dispatch_output_buffer()
++        resources = (ep_group, moe_comm, dispatch_output_buffer, num_ranks)
++        cls._shared_resources[key] = resources
++        return resources
++
++    @staticmethod
++    def _resolve_enable_direct_send(
++        output_layout: MSCCLPPEPLayout,
++    ) -> bool:
++        enable_direct_send = envs.SGLANG_MSCCLPP_ENABLE_DIRECT_SEND.get()
++        if enable_direct_send and output_layout != MSCCLPPEPLayout.RANK_MAJOR:
++            raise ValueError("MSCCL++ direct send requires rank-major output")
++        return enable_direct_send
++
++    def __init__(
++        self,
++        group: torch.distributed.ProcessGroup,
++        router_topk: int,
++        num_experts: int,
++        num_local_experts: int,
++        hidden_size: int,
++        params_dtype: torch.dtype,
++        output_layout: MSCCLPPEPLayout = MSCCLPPEPLayout.EXPERT_MAJOR,
++    ):
++        if not isinstance(output_layout, MSCCLPPEPLayout):
++            raise TypeError("output_layout must be an MSCCLPPEPLayout")
++        from sglang.srt.runtime_context import get_parallel, max_prefill_buffer_tokens
++
++        parallel = get_parallel()
++        self._attn_tp_size = int(parallel.attn_tp_size)
++        self._prefill_capacity = self._resolve_prefill_capacity(
++            prefill_buffer_tokens=max_prefill_buffer_tokens(),
++            attn_tp_size=self._attn_tp_size,
++        )
++        self._decode_capacity = self._resolve_runtime_decode_capacity(
++            self._attn_tp_size
++        )
++        # Decode batches above the CUDA graph max_bs run eagerly.
++        self._running_requests_capacity = self._resolve_running_requests_capacity(
++            attn_tp_size=self._attn_tp_size,
++            attn_dp_size=int(parallel.attn_dp_size),
++        )
++        self._allocation_capacity = max(
++            0,
++            self._prefill_capacity,
++            self._decode_capacity,
++            self._running_requests_capacity,
++        )
++
++        if self._allocation_capacity == 0:
++            raise ValueError("MSCCLPP Allocation capacity must be greater than 0")
++
++        self.router_topk = router_topk
++        self.num_experts = num_experts
++        self.num_local_experts = num_local_experts
++        self.hidden_size = hidden_size
++        self.params_dtype = params_dtype
++        self.output_layout = output_layout
++        self.enable_direct_send = self._resolve_enable_direct_send(output_layout)
++        self.overlap_enabled = (
++            output_layout == MSCCLPPEPLayout.RANK_MAJOR
++            and envs.SGLANG_MSCCLPP_ENABLE_SHARED_EXPERTS_OVERLAP.get()
++        )
++        num_blocks = (
++            (
++                _SHARED_EXPERTS_OVERLAP_DISPATCH_BLOCKS,
++                _SHARED_EXPERTS_OVERLAP_COMBINE_BLOCKS,
++            )
++            if self.overlap_enabled
++            else None
++        )
++
++        (
++            self._ep_group,
++            self._moe_comm,
++            self._dispatch_output_buffer,
++            self.num_ranks,
++        ) = self._get_or_create_shared_resources(
++            group,
++            num_experts,
++            num_local_experts,
++            hidden_size,
++            router_topk,
++            self._allocation_capacity,
++            output_layout,
++            self.enable_direct_send,
++            num_blocks,
++        )
++
++        # Keep handles per layer so combine uses the matching dispatch metadata.
++        self._combine_handle = None
++        self._active_capacity = None
++
++    def _select_active_capacity(self, num_tokens: int) -> int:
++        from sglang.srt.layers.dp_attention import (
++            get_dp_global_num_tokens,
++            is_dp_attention_enabled,
++        )
++
++        if is_dp_attention_enabled():
++            # DP ranks run different batches; size every rank from the gathered max.
++            global_num_tokens = get_dp_global_num_tokens()
++            assert global_num_tokens, (
++                "MSCCL++ EP with DP attention requires per-rank DP token counts"
++            )
++            active_capacity = self._resolve_capacity_per_attention_tp(
++                max(int(value) for value in global_num_tokens), self._attn_tp_size
++            )
++        else:
++            # Without DP attention every rank holds the same row count.
++            active_capacity = num_tokens
++
++        if active_capacity > self._allocation_capacity:
++            raise RuntimeError(
++                "MSCCL++ active capacity exceeds the shared allocation: "
++                f"active={active_capacity}, allocated={self._allocation_capacity}"
++            )
++        # MSCCL++ accepts zero actual tokens but requires positive buffer geometry.
++        return max(active_capacity, 1)
++
++    def dispatch(
++        self,
++        hidden_states: torch.Tensor,
++        topk_output: TopKOutput,
++    ) -> MSCCLPPDispatchOutputBase:
++        topk_ids = topk_output.topk_ids.to(torch.int64).contiguous()
++        topk_weights = topk_output.topk_weights.to(torch.float32).contiguous()
++
++        active_capacity = self._select_active_capacity(hidden_states.shape[0])
++        dispatch_out, handle = self._moe_comm.dispatch(
++            hidden_states,
++            topk_ids,
++            topk_weights,
++            runtime_max_tokens_per_rank=active_capacity,
++        )
++        self._combine_handle = handle
++        self._active_capacity = active_capacity
++
++        hidden_states_scale = (
++            None if dispatch_out.quant is None else dispatch_out.quant.block_scales
++        )
++
++        if self.output_layout == MSCCLPPEPLayout.RANK_MAJOR:
++            assert dispatch_out.topk_ids is not None
++            assert dispatch_out.weights is not None
++            assert dispatch_out.layout.num_tokens_per_rank is not None
++            assert dispatch_out.combine_input_buffer is not None
++            active_rows = self.num_ranks * active_capacity
++            return MSCCLPPRankMajorLatencyDispatchOutput(
++                hidden_states=dispatch_out.tokens.view(active_rows, self.hidden_size),
++                hidden_states_scale=hidden_states_scale,
++                topk_output=StandardTopKOutput(
++                    dispatch_out.weights.view(active_rows, self.router_topk),
++                    dispatch_out.topk_ids.view(active_rows, self.router_topk),
++                    topk_output.router_logits,
++                ),
++                expert_output_buffer=dispatch_out.combine_input_buffer.view(
++                    active_rows, self.hidden_size
++                ),
++                enable_direct_send=self.enable_direct_send,
++            )
++
++        masked_m = dispatch_out.layout.num_tokens_per_expert
++        assert isinstance(masked_m, torch.Tensor)
++
++        return MSCCLPPExpertMajorLatencyDispatchOutput(
++            hidden_states=dispatch_out.tokens,
++            hidden_states_scale=hidden_states_scale,
++            masked_m=masked_m,
++        )
++
++    def combine(self, combine_input: MSCCLPPCombineInputBase) -> torch.Tensor:
++        assert self._combine_handle is not None, (
++            "MSCCL++ low-latency combine called before dispatch"
++        )
++        assert self._active_capacity is not None
++
++        hidden_states = combine_input.hidden_states
++        if self.output_layout == MSCCLPPEPLayout.RANK_MAJOR:
++            hidden_states = hidden_states.view(
++                self.num_ranks,
++                self._active_capacity,
++                self.hidden_size,
++            )
++
++        combined_x = self._moe_comm.combine(
++            hidden_states,
++            self._combine_handle,
++            apply_router_weights=combine_input.apply_router_weights,
++        )
++
++        self._combine_handle = None
++        self._active_capacity = None
++        return combined_x
++
++    def close(self) -> None:
++        if self._combine_handle is not None:
++            raise RuntimeError("MSCCLPPDispatcher.close called before combine")
++
++        self._active_capacity = None
++        self._dispatch_output_buffer = None
++        self._moe_comm = None
++        self._ep_group = None
++
++
++class MSCCLPPDispatcher(BaseDispatcher):
++    """MSCCL++ expert-parallel dispatcher."""
++
++    def __init__(
++        self,
++        group: torch.distributed.ProcessGroup,
++        router_topk: int,
++        num_experts: int,
++        num_local_experts: int,
++        hidden_size: int,
++        params_dtype: torch.dtype,
++        mode: MSCCLPPMode = MSCCLPPMode.LATENCY,
++        output_layout: MSCCLPPEPLayout = MSCCLPPEPLayout.EXPERT_MAJOR,
++    ):
++        super().__init__()
++
++        if not isinstance(mode, MSCCLPPMode):
++            raise TypeError("mode must be an MSCCLPPMode")
++        if not mode.is_latency():
++            raise NotImplementedError("MSCCL++ throughput mode is not implemented")
++        if not isinstance(output_layout, MSCCLPPEPLayout):
++            raise TypeError("output_layout must be an MSCCLPPEPLayout")
++        if output_layout is MSCCLPPEPLayout.TOKEN_MAJOR:
++            raise ValueError("MSCCL++ does not support token-major layout yet")
++
++        self.mode = mode
++        self.output_layout = output_layout
++        self._dispatcher: _MSCCLPPDispatcherImplBase | None = (
++            _MSCCLPPDispatcherImplLowLatency(
++                group=group,
++                router_topk=router_topk,
++                num_experts=num_experts,
++                num_local_experts=num_local_experts,
++                hidden_size=hidden_size,
++                params_dtype=params_dtype,
++                output_layout=output_layout,
++            )
++        )
++
++        self._active_dispatcher: _MSCCLPPDispatcherImplBase | None = None
++
++    def _resolve_dispatcher(self) -> _MSCCLPPDispatcherImplBase:
++        if self._dispatcher is None:
++            raise RuntimeError("MSCCLPPDispatcher is closed")
++        return self._dispatcher
++
++    def close(self) -> None:
++        """Drop this layer's ownership of the shared MSCCL++ communicator."""
++        if self._active_dispatcher is not None:
++            raise RuntimeError("MSCCLPPDispatcher.close called before combine")
++        if self._dispatcher is not None:
++            self._dispatcher.close()
++            self._dispatcher = None
++
++    @staticmethod
++    def clear_shared_resources() -> None:
++        """Release cached communicators after all dispatchers are closed."""
++        _MSCCLPPDispatcherImplLowLatency._shared_resources.clear()
++
++    def dispatch(
++        self,
++        hidden_states: torch.Tensor,
++        topk_output: TopKOutput,
++    ) -> MSCCLPPDispatchOutputBase:
++        if self._active_dispatcher is not None:
++            raise RuntimeError("MSCCLPPDispatcher.dispatch called before combine")
++
++        dispatcher = self._resolve_dispatcher()
++        dispatch_output = dispatcher.dispatch(hidden_states, topk_output)
++        self._active_dispatcher = dispatcher
++        return dispatch_output
++
++    def combine(self, combine_input: MSCCLPPCombineInputBase) -> torch.Tensor:
++        if self._dispatcher is None:
++            raise RuntimeError("MSCCLPPDispatcher is closed")
++        dispatcher = self._active_dispatcher
++        if dispatcher is None:
++            raise RuntimeError("MSCCLPPDispatcher.combine called before dispatch")
++
++        combined_x = dispatcher.combine(combine_input)
++        self._active_dispatcher = None
++        return combined_x
+diff --git a/python/sglang/srt/layers/moe/token_dispatcher/mscclpp/utils.py b/python/sglang/srt/layers/moe/token_dispatcher/mscclpp/utils.py
+new file mode 100644
+index 000000000000..8c2fae110d9d
+--- /dev/null
++++ b/python/sglang/srt/layers/moe/token_dispatcher/mscclpp/utils.py
+@@ -0,0 +1,92 @@
++"""MSCCL++ dispatch and combine data contracts."""
++
++from __future__ import annotations
++
++from typing import Optional
++
++import msgspec
++import torch
++
++from sglang.srt.layers.moe.token_dispatcher.base import (
++    CombineInputFormat,
++    DispatchOutputFormat,
++)
++from sglang.srt.layers.moe.topk import StandardTopKOutput
++
++
++class MSCCLPPDispatchOutputBase(msgspec.Struct, frozen=True):
++    """Fields shared by all MSCCL++ dispatch layouts."""
++
++    hidden_states: torch.Tensor
++    hidden_states_scale: Optional[torch.Tensor]
++
++    @property
++    def format(self) -> DispatchOutputFormat:
++        raise NotImplementedError
++
++
++class MSCCLPPCombineInputBase(msgspec.Struct, frozen=True):
++    """Fields shared by all MSCCL++ combine layouts."""
++
++    hidden_states: torch.Tensor
++    apply_router_weights: bool
++
++    @property
++    def format(self) -> CombineInputFormat:
++        raise NotImplementedError
++
++
++class MSCCLPPLatencyDispatchOutput(MSCCLPPDispatchOutputBase, frozen=True):
++    """Base for MSCCL++ low-latency physical layouts."""
++
++
++class MSCCLPPExpertMajorLatencyDispatchOutput(
++    MSCCLPPLatencyDispatchOutput, frozen=True
++):
++    """Padded expert-major output consumed by the Triton runner.
++
++    * ``hidden_states``      -> ``[num_local_experts, slots_per_expert, hidden]``
++    * ``masked_m``           -> valid counts per local expert
++    """
++
++    masked_m: torch.Tensor
++
++    @property
++    def format(self) -> DispatchOutputFormat:
++        return DispatchOutputFormat.MSCCLPP_LATENCY_EXPERT_MAJOR
++
++
++class MSCCLPPRankMajorLatencyDispatchOutput(MSCCLPPLatencyDispatchOutput, frozen=True):
++    """Fixed-capacity rank-major output consumed by a compatible MoE runner."""
++
++    topk_output: StandardTopKOutput
++    expert_output_buffer: torch.Tensor
++    enable_direct_send: bool
++
++    @property
++    def format(self) -> DispatchOutputFormat:
++        return DispatchOutputFormat.MSCCLPP_LATENCY_RANK_MAJOR
++
++
++class MSCCLPPLatencyCombineInput(MSCCLPPCombineInputBase, frozen=True):
++    """Base for MSCCL++ low-latency combine layouts."""
++
++
++class MSCCLPPExpertMajorLatencyCombineInput(MSCCLPPLatencyCombineInput, frozen=True):
++    """Expert-major output consumed by handle-driven combine."""
++
++    apply_router_weights: bool = True
++
++    @property
++    def format(self) -> CombineInputFormat:
++        return CombineInputFormat.MSCCLPP_LATENCY_EXPERT_MAJOR
++
++
++class MSCCLPPRankMajorLatencyCombineInput(MSCCLPPLatencyCombineInput, frozen=True):
++    """Rank-major registered output consumed by handle-driven combine."""
++
++    apply_router_weights: bool = False
++
++    @property
++    def format(self) -> CombineInputFormat:
++        return CombineInputFormat.MSCCLPP_LATENCY_RANK_MAJOR
+diff --git a/python/sglang/srt/layers/moe/utils.py b/python/sglang/srt/layers/moe/utils.py
+index d568ce4ad4f4..08fa2aad1779 100644
+--- a/python/sglang/srt/layers/moe/utils.py
++++ b/python/sglang/srt/layers/moe/utils.py
+@@ -59,6 +59,7 @@ class MoeA2ABackend(Enum):
+     PPLX = "pplx"
+     FLASHINFER_MEGAMOE = "flashinfer_megamoe"
+     CUSTOMIZED = "customized"
++    MSCCLPP = "mscclpp"
+ 
+     @classmethod
+     def _missing_(cls, value):
+@@ -116,6 +117,9 @@ def runs_persistent_kernel(self) -> bool:
+     def is_customized(self):
+         return self == MoeA2ABackend.CUSTOMIZED
+ 
++    def is_mscclpp(self):
++        return self == MoeA2ABackend.MSCCLPP
++
+     def is_deepep_class(self) -> bool:
+         """Whether A2A combine occurs inside a DeepEP-family dispatcher."""
+         return (
+@@ -417,6 +421,27 @@ def is_auto(self) -> bool:
+         return self == DeepEPMode.AUTO
+ 
+ 
++class MSCCLPPMode(Enum):
++    """MSCCL++ EP transport mode."""
++
++    LATENCY = "latency"
++    THROUGHPUT = "throughput"
++
++    def is_latency(self) -> bool:
++        return self == MSCCLPPMode.LATENCY
++
++    def is_throughput(self) -> bool:
++        return self == MSCCLPPMode.THROUGHPUT
++
++
++class MSCCLPPEPLayout(str, Enum):
++    """MSCCL++ EP dispatch layout."""
++
++    RANK_MAJOR = "rank_major"
++    EXPERT_MAJOR = "expert_major"
++    TOKEN_MAJOR = "token_major"
++
++
+ class DispatcherOutputDtype(Enum):
+     """
+     Describes the dispatch output data type for DeepEP.
+@@ -584,6 +609,20 @@ def _default_speculative_moe_runner_backend(
+     return target_runner_backend
+ 
+ 
++def _validate_mscclpp_ep_spanning(a2a_backend: MoeA2ABackend) -> None:
++    if not a2a_backend.is_mscclpp():
++        return
++
++    parallel = get_parallel()
++    if parallel.moe_ep_size != parallel.tp_size:
++        raise ValueError(
++            "MSCCL++ currently requires --ep-size to equal --tp-size because "
++            "the SGLang dispatcher uses the tensor-parallel process group for "
++            f"A2A communication. Got --ep-size {parallel.moe_ep_size} and "
++            f"--tp-size {parallel.tp_size}."
++        )
++
++
+ def initialize_moe_config():
+     """Seed the MoE runtime flags from the published configuration.
+ 
+@@ -599,6 +638,41 @@ def initialize_moe_config():
+     moe.runner_backend = resolve_moe_runner_backend(exec_moe.moe_runner_backend)
+     moe.runner_backend_explicit = bool(exec_moe._moe_runner_backend_explicitly_set)
+     moe.deepep_mode = DeepEPMode(exec_moe.deepep_mode)
++    moe.mscclpp_mode = MSCCLPPMode(exec_moe.mscclpp_mode)
++    moe.mscclpp_ep_layout = MSCCLPPEPLayout(exec_moe.mscclpp_ep_layout)
++    _validate_mscclpp_ep_spanning(moe.a2a_backend)
++    if moe.a2a_backend.is_mscclpp():
++        if overlap.enable_two_batch_overlap or overlap.enable_single_batch_overlap:
++            raise ValueError(
++                "MSCCL++ MoE does not support TBO/SBO overlap. Disable "
++                "--enable-two-batch-overlap and --enable-single-batch-overlap "
++                "when using --moe-a2a-backend mscclpp."
++            )
++        mscclpp_supported_configs = (
++            (
++                MSCCLPPMode.LATENCY,
++                MSCCLPPEPLayout.RANK_MAJOR,
++                MoeRunnerBackend.FLASHINFER_CUTLASS,
++            ),
++            (
++                MSCCLPPMode.LATENCY,
++                MSCCLPPEPLayout.EXPERT_MAJOR,
++                MoeRunnerBackend.TRITON,
++            ),
++        )
++        if (
++            moe.mscclpp_mode,
++            moe.mscclpp_ep_layout,
++            moe.runner_backend,
++        ) not in mscclpp_supported_configs:
++            raise ValueError(
++                "MSCCL++ requires --mscclpp-mode latency with either "
++                f"--mscclpp-ep-layout rank_major --moe-runner-backend flashinfer_cutlass "
++                f"or --mscclpp-ep-layout expert_major --moe-runner-backend triton. "
++                f"Got --mscclpp-mode {moe.mscclpp_mode.value}, "
++                f"--mscclpp-ep-layout {moe.mscclpp_ep_layout.value}, "
++                f"--moe-runner-backend {moe.runner_backend.value}."
++            )
+     moe.deepep_config = exec_moe.deepep_config or ""
+     moe.moe_ascend_ops_config = AscendOpsConfig.from_json_str(
+         exec_moe.moe_ascend_ops_config
+@@ -887,6 +961,29 @@ def get_deepep_mode() -> DeepEPMode:
+     return moe.deepep_mode
+ 
+ 
++def get_mscclpp_mode() -> MSCCLPPMode:
++    moe = get_flags().moe
++    if moe.mscclpp_mode is None:
++        logger.warning("MSCCLPP_MODE is not initialized, using latency mode")
++        moe.mscclpp_mode = MSCCLPPMode.LATENCY
++    return moe.mscclpp_mode
++
++
++def get_mscclpp_ep_layout() -> MSCCLPPEPLayout:
++    moe = get_flags().moe
++    if moe.mscclpp_ep_layout is None:
++        logger.warning(
++            "MSCCLPP_EP_LAYOUT is not initialized, using expert-major layout"
++        )
++        moe.mscclpp_ep_layout = MSCCLPPEPLayout.EXPERT_MAJOR
++    return moe.mscclpp_ep_layout
++
++
++def get_mscclpp_format_name() -> str:
++    """Return the registered permutation format for the active mode and layout."""
++    return f"mscclpp_{get_mscclpp_mode().value}_{get_mscclpp_ep_layout().value}"
++
++
+ def get_deepep_config() -> str:
+     moe = get_flags().moe
+     if moe.deepep_config is None:
+@@ -1053,9 +1150,14 @@ def post_experts_output_is_complete(*, is_tp_path: bool) -> bool:
+         # hang the collective.
+         return True
+     a2a = get_moe_a2a_backend()
+-    # The flashinfer and pplx combines, and the megamoe kernel's internal
+-    # combine, sum each token's expert outputs back to its source rank.
+-    return a2a.is_flashinfer() or a2a.is_pplx() or a2a.is_flashinfer_megamoe()
++    # The flashinfer, pplx and MSCCL++ combines, and the megamoe kernel's
++    # internal combine, sum each token's expert outputs back to its source rank.
++    return (
++        a2a.is_flashinfer()
++        or a2a.is_pplx()
++        or a2a.is_flashinfer_megamoe()
++        or a2a.is_mscclpp()
++    )
+ 
+ 
+ def should_skip_post_experts_all_reduce(*, is_tp_path: bool) -> bool:
+diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
+index a73671512cba..75887e11b62c 100644
+--- a/python/sglang/srt/models/deepseek_v2.py
++++ b/python/sglang/srt/models/deepseek_v2.py
+@@ -1022,6 +1022,7 @@ def __init__(
+                 or get_moe_a2a_backend().is_flashinfer_megamoe()
+                 or get_moe_a2a_backend().is_deepep_v2()
+                 or get_moe_a2a_backend().is_ascend_ops()
++                or get_moe_a2a_backend().is_mscclpp()
+                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
+                 or envs.SGLANG_SHARED_EXPERT_TP1.get()
+             )
+diff --git a/python/sglang/srt/models/glm4_moe.py b/python/sglang/srt/models/glm4_moe.py
+index 7bf77621b5f2..14de1c65eca1 100644
+--- a/python/sglang/srt/models/glm4_moe.py
++++ b/python/sglang/srt/models/glm4_moe.py
+@@ -488,6 +488,7 @@ def __init__(
+                 or get_moe_a2a_backend().is_ascend_fuseep()
+                 or get_moe_a2a_backend().is_flashinfer()
+                 or get_moe_a2a_backend().is_flashinfer_megamoe()
++                or get_moe_a2a_backend().is_mscclpp()
+                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
+                 else "tp",
+             )
+diff --git a/python/sglang/srt/models/glm4_moe_lite.py b/python/sglang/srt/models/glm4_moe_lite.py
+index f60dfc82a603..accea2bb2105 100644
+--- a/python/sglang/srt/models/glm4_moe_lite.py
++++ b/python/sglang/srt/models/glm4_moe_lite.py
+@@ -259,6 +259,7 @@ def __init__(
+                 if get_moe_a2a_backend().is_deepep()
+                 or get_moe_a2a_backend().is_ascend_ops()
+                 or get_moe_a2a_backend().is_mooncake()
++                or get_moe_a2a_backend().is_mscclpp()
+                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
+                 else "tp",
+             )
+diff --git a/python/sglang/srt/models/nemotron_h.py b/python/sglang/srt/models/nemotron_h.py
+index 69c607248431..ab3692233e12 100644
+--- a/python/sglang/srt/models/nemotron_h.py
++++ b/python/sglang/srt/models/nemotron_h.py
+@@ -330,6 +330,7 @@ def __init__(
+                     or get_moe_a2a_backend().is_ascend_ops()
+                     or get_moe_a2a_backend().is_flashinfer()
+                     or get_moe_a2a_backend().is_flashinfer_megamoe()
++                    or get_moe_a2a_backend().is_mscclpp()
+                     else {}
+                 ),
+                 prefix=f"{prefix}.shared_experts",
+diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
+index 64abe357ccde..ca2086b09c29 100644
+--- a/python/sglang/srt/models/qwen2_moe.py
++++ b/python/sglang/srt/models/qwen2_moe.py
+@@ -479,6 +479,7 @@ def __init__(
+                         or get_moe_a2a_backend().is_flashinfer_megamoe()
+                         or get_moe_a2a_backend().is_megamoe()
+                         or get_moe_a2a_backend().is_ascend_fuseep()
++                        or get_moe_a2a_backend().is_mscclpp()
+                     )
+                     else {}
+                 ),
+diff --git a/python/sglang/srt/models/step3p5.py b/python/sglang/srt/models/step3p5.py
+index de8a2155121d..e99b6d3fbc3e 100644
+--- a/python/sglang/srt/models/step3p5.py
++++ b/python/sglang/srt/models/step3p5.py
+@@ -493,6 +493,7 @@ def __init__(
+                     or get_moe_a2a_backend().is_ascend_fuseep()
+                     or get_moe_a2a_backend().is_flashinfer()
+                     or get_moe_a2a_backend().is_flashinfer_megamoe()
++                    or get_moe_a2a_backend().is_mscclpp()
+                     or should_use_flashinfer_cutlass_moe_fp4_allgather()
+                     else {}
+                 ),
+diff --git a/python/sglang/srt/models/xllm.py b/python/sglang/srt/models/xllm.py
+index d856fd059d2e..847718d6ae33 100644
+--- a/python/sglang/srt/models/xllm.py
++++ b/python/sglang/srt/models/xllm.py
+@@ -965,6 +965,7 @@ def __init__(
+                     or get_moe_a2a_backend().is_ascend_ops()
+                     or get_moe_a2a_backend().is_mori()
+                     or get_moe_a2a_backend().is_flashinfer()
++                    or get_moe_a2a_backend().is_mscclpp()
+                 )
+                 else "tp",
+             )
+diff --git a/python/sglang/srt/runtime_context.py b/python/sglang/srt/runtime_context.py
+index 7a0cf4841463..ace12a43e93d 100644
+--- a/python/sglang/srt/runtime_context.py
++++ b/python/sglang/srt/runtime_context.py
+@@ -637,6 +637,8 @@ class MoeFlags(_FlagGroupBase):
+     # Whether the user passed runner_backend.
+     runner_backend_explicit: bool = False
+     deepep_mode: Any = None
++    mscclpp_mode: Any = None
++    mscclpp_ep_layout: Any = None
+     deepep_config: str | None = None
+     moe_ascend_ops_config: Any = None
+     tbo_enabled: bool | None = None
+diff --git a/python/sglang/test/boundary_fixtures.py b/python/sglang/test/boundary_fixtures.py
+index b0b62571453c..e7b13769d82d 100644
+--- a/python/sglang/test/boundary_fixtures.py
++++ b/python/sglang/test/boundary_fixtures.py
+@@ -287,6 +287,7 @@ def moe_cp_gathers():
+                 is_flashinfer=lambda: False,
+                 is_pplx=lambda: False,
+                 is_flashinfer_megamoe=lambda: False,
++                is_mscclpp=lambda: False,
+             ),
+         ),
+         patch.object(moe_utils, "get_lora", lambda: SimpleNamespace(enable_lora=False)),
+diff --git a/test/registered/unit/layer_boundary/test_moe_output_reduction.py b/test/registered/unit/layer_boundary/test_moe_output_reduction.py
+index 481c5a88bf2b..77cf4c34e987 100644
+--- a/test/registered/unit/layer_boundary/test_moe_output_reduction.py
++++ b/test/registered/unit/layer_boundary/test_moe_output_reduction.py
+@@ -9,6 +9,7 @@
+ 
+ from sglang.srt.layers.moe import utils as moe_utils
+ from sglang.srt.layers.moe.utils import (
++    adds_replicated_output_to_partial,
+     post_experts_output_is_complete,
+     reduce_moe_output,
+     should_add_replicated_moe_output,
+@@ -21,7 +22,7 @@
+ 
+ 
+ def a2a(name=None):
+-    names = ("flashinfer", "pplx", "flashinfer_megamoe")
++    names = ("flashinfer", "pplx", "flashinfer_megamoe", "mscclpp")
+     return types.SimpleNamespace(
+         **{f"is_{n}": (lambda n=n: n == name) for n in names},
+         is_none=lambda: name is None,
+@@ -128,6 +129,7 @@ def test_every_rank_adds_it_to_a_reduced_or_complete_output(self):
+         for config in (
+             {},
+             {"backend": "flashinfer"},
++            {"backend": "mscclpp"},
+             {"fp4_allgather": True},
+             {"reduce_scatterv": True},
+         ):
+@@ -135,6 +137,13 @@ def test_every_rank_adds_it_to_a_reduced_or_complete_output(self):
+                 outputs = self.summed_over_two_ranks(**config)
+                 torch.testing.assert_close(outputs[1], torch.full((2, 3), 12.0))
+ 
++    def test_a_boundary_sum_skips_it_only_while_a_sum_is_owed(self):
++        for backend in ("flashinfer", "mscclpp"):
++            with self.subTest(backend=backend), moe_config(tp_rank=1, backend=backend):
++                self.assertTrue(adds_replicated_output_to_partial())
++        with moe_config(tp_rank=1):
++            self.assertFalse(adds_replicated_output_to_partial())
++
+ 
+ class TestModelsWithExplicitDpCompletion(CustomTestCase):
+     def test_direct_dp_exits_publish_their_selected_sum(self):
