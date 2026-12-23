@@ -71,6 +71,8 @@ class Offline(unittest.TestCase):
         self.reports = root / "reports"
         self.data = root / "tracking"
         self.closed = self.data / "closed-results.json"
+        self.records = self.data / "adaptation-records.json"
+        self.notes = dict(schema_version=1, generated_at=T0, items={}, revoked_keys=[])
         self.sent = self.data / "submitted.json"
         self.env = {"ADAPTATION_TRACKING_TOKEN": "mock-actions", "ADAPTATION_TRACKING_READ_TOKEN": "mock-read"}
         stack.enter_context(patch.object(creds.os, "environ", self.env))
@@ -100,9 +102,14 @@ class Offline(unittest.TestCase):
         self.assertEqual(req.get_header("X-github-api-version"), "2026-03-10")
         self.assertTrue(req.has_header("User-agent"))
         path = url[len(api.API):]
-        if path == api.SNAPSHOT:
+        if path in (api.SNAPSHOT, api.RECORDS):
+            self.assertEqual(req.get_method(), "GET")
             self.assertEqual(req.get_header("Authorization"), "Bearer mock-read")
             self.assertEqual(req.get_header("Accept"), "application/vnd.github.raw+json")
+            if path == api.RECORDS:
+                if self.notes is None:
+                    raise HTTPError(url, 404, "", {}, None)
+                return response(self.notes)
             return response(self.incoming)
         self.assertEqual(req.get_header("Authorization"), "Bearer mock-actions")
         if path == api.DISPATCH:
@@ -530,6 +537,89 @@ class Offline(unittest.TestCase):
         with self.assertRaises(p.Problem):
             p.merge_snapshot(old, incoming)
 
+    def test_actual_records_independent_of_closure_and_submission(self):
+        overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
+        overlay.parent.mkdir()
+        report = self.reports / "new" / "analysis.json"
+        jobs.save(report, {"prs": [dict(repo="vllm-project/vllm", number=56471,
+                                       adaptation_record=["初始计划"], status="待评估")]})
+        note = dict(markdown="**验收清单**\n- [ ] 实测\n[PR](https://github.com/vllm-project/vllm-ascend/pull/1)",
+                    updated_at=T0)
+        self.notes["items"] = {V: note, SAME[0]: note}
+
+        def read_overlay():
+            return json.loads(overlay.read_text("utf8").split(" = ", 1)[1].rstrip(";\n"))
+
+        self.assertIn("适配记录同步：新增 2", self.cli("sync"))
+        self.assertEqual(self.calls, [api.API + api.SNAPSHOT, api.API + api.RECORDS])
+        self.assertEqual(read_overlay()[V], dict(closed=True, actualRecord=note))
+        self.assertEqual(read_overlay()[SAME[0]], dict(actualRecord=note))
+        self.assertNotIn(SAME[1], read_overlay())
+        self.assertFalse(self.sent.exists())
+        row = jobs.read(report)["prs"][0]
+        self.assertEqual(row["project_status_synced"], "否")
+        self.assertEqual(row["adaptation_record"], ["初始计划"])
+        with patch.object(jobs, "save", side_effect=AssertionError):
+            self.cli("sync")
+        self.incoming = dict(schema_version=1, generated_at=T1, items={}, revoked_keys=[V])
+        self.notes.update(generated_at=T1, items={V: dict(markdown="验证通过", updated_at=T1)})
+        self.assertIn("适配记录同步：新增 0，更新 1", self.cli("sync"))
+        self.assertEqual(read_overlay()[V], {"actualRecord": self.notes["items"][V]})
+        self.assertIn(SAME[0], read_overlay())
+        self.notes.update(generated_at=T2, items={}, revoked_keys=[V])
+        self.incoming.update(generated_at=T2, items={V: dict(status="已闭环", closed_at=T2, updated_at=T2)},
+                             revoked_keys=[])
+        self.cli("sync")
+        self.assertEqual(read_overlay()[V], {"closed": True})
+        self.notes.update(generated_at=T3, items={V: note}, revoked_keys=[])
+        self.cli("sync", code=1)
+        self.assertEqual(read_overlay()[V], {"closed": True})
+        self.notes["items"][V] = dict(note, updated_at=T3)
+        self.cli("sync")
+        self.assertEqual(read_overlay()[V]["actualRecord"]["markdown"], note["markdown"])
+
+    def test_invalid_records_do_not_replace_public_data(self):
+        overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
+        overlay.parent.mkdir()
+        self.notes = None
+        self.assertIn("本次仅同步闭环", self.cli("sync"))
+        self.assertFalse(self.records.exists())
+        good = dict(markdown="复用已有实现", updated_at=T1)
+        self.notes = dict(schema_version=1, generated_at=T1, items={V: good}, revoked_keys=[])
+        self.cli("sync")
+        previous = self.records.read_bytes(), overlay.read_bytes()
+        for bad in (dict(markdown="内部方案"), dict(markdown="负责人 Alice"), dict(markdown=""),
+                    dict(markdown="[链接](https://example.org/path)"), dict(markdown="<img src=x>"),
+                    dict(markdown="待补充"), dict(markdown="@user"), dict(owner="private"),
+                    dict(updated_at=T3)):
+            self.notes.update(generated_at=T2, items={V: dict(good, updated_at=T2) | bad})
+            self.cli("sync", code=1)
+            self.assertEqual(previous, (self.records.read_bytes(), overlay.read_bytes()))
+        for change in [dict(generated_at=T0, items={}), dict(items={V: dict(good, markdown="冲突")}),
+                       dict(revoked_keys=[V]), dict(items={"other/repo#1": good}), dict(schema_version=2)]:
+            self.notes = dict(schema_version=1, generated_at=T2, items={V: good}, revoked_keys=[]) | change
+            self.cli("sync", code=1)
+            self.assertEqual(previous, (self.records.read_bytes(), overlay.read_bytes()))
+        self.notes = None
+        self.cli("sync", code=1)
+        self.assertEqual(previous, (self.records.read_bytes(), overlay.read_bytes()))
+
+    def test_record_withdrawal_survives_invalid_closure_and_vice_versa(self):
+        overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
+        overlay.parent.mkdir()
+        self.notes["items"][V] = dict(markdown="记录仍可独立撤回", updated_at=T0)
+        self.cli("sync")
+        self.incoming = {"schema_version": 99}
+        self.notes.update(items={}, revoked_keys=[V], generated_at=T1)
+        self.assertIn("闭环同步失败", self.cli("sync", code=1))
+        self.assertNotIn("actualRecord", overlay.read_text("utf8"))
+        self.assertIn(V, jobs.read(self.closed)["items"])
+        self.incoming = dict(schema_version=1, items={}, generated_at=T2, revoked_keys=[V])
+        self.notes = {"schema_version": 99}
+        self.assertIn("适配记录同步失败", self.cli("sync", code=1))
+        self.assertNotIn(V, overlay.read_text("utf8"))
+        self.assertEqual(jobs.read(self.records)["revoked_keys"], [V])
+
     def test_sync_failures_preserve_prior_bytes(self):
         self.cli("sync")
         prior = self.closed.read_bytes()
@@ -537,12 +627,13 @@ class Offline(unittest.TestCase):
         with patch.object(jobs.os, "replace", side_effect=OSError()):
             self.cli("sync", code=1)
         self.assertEqual(prior, self.closed.read_bytes())
-        self.opener.open.side_effect = [io.BytesIO(b'{"schema_version":1,"schema_version":1}')]
+        self.opener.open.side_effect = [io.BytesIO(b'{"schema_version":1,"schema_version":1}'), response(self.notes)]
         self.cli("sync", code=1)
         self.opener.open.side_effect = TimeoutError("signature=private")
         self.cli("sync", code=1)
         self.assertEqual(prior, self.closed.read_bytes())
-        self.assertEqual(sorted(x.name for x in self.data.iterdir()), [".local", "closed-results.json"])
+        self.assertEqual(sorted(x.name for x in self.data.iterdir()),
+                         [".local", "adaptation-records.json", "closed-results.json"])
 
 
 if __name__ == "__main__":

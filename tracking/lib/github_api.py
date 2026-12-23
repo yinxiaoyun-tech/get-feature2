@@ -16,6 +16,7 @@ API = f"https://api.github.com/repos/{REPO}"
 DISPATCH = "/actions/workflows/receive-pr.yml/dispatches"
 BATCH_WORKFLOW = "/actions/workflows/receive-batch.yml"
 SNAPSHOT = "/contents/data/closed-results.json?ref=main"
+RECORDS = "/contents/data/adaptation-records.json?ref=main"
 ZIP_LIMIT = 1024 * 1024
 RECEIPT_LIMIT = 16 * 1024
 
@@ -31,6 +32,10 @@ class DispatchRejected(Problem):
 
 class MissingReceipt(Problem):
     pass
+
+
+class MissingRecords(Problem):
+    """An older tracker may not yet have deployed the technical snapshot."""
 
 
 def read_limited(response, limit):
@@ -83,7 +88,7 @@ class GitHub:
     def _once(self, path, body, artifact):
         headers = {"User-Agent": "get-feature2-adaptation-tracking",
                    "X-GitHub-Api-Version": "2026-03-10",
-                   "Accept": "application/vnd.github.raw+json" if path == SNAPSHOT
+                   "Accept": "application/vnd.github.raw+json" if path in (SNAPSHOT, RECORDS)
                    else "application/vnd.github+json"}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -114,6 +119,8 @@ class GitHub:
                 with exc:
                     wait = rate_delay(exc.headers)
                     code = exc.code
+                if code == 404 and path == RECORDS:
+                    raise MissingRecords("未找到适配记录快照，请检查组织部署和读取权限") from None
                 if code == 429 or (code == 403 and wait is not None):
                     wait = wait or 60
                     if wait > 30 or attempt == 2:

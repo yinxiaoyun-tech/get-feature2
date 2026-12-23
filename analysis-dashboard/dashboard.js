@@ -667,6 +667,79 @@ function appendPrAnalysis(container, row) {
   appendSection(container, "PR 分析", paragraphs, evidence);
 }
 
+// Only format a small Markdown subset. Imported text never becomes HTML.
+const publicRecordLink = /^https:\/\/github\.com\/(?:vllm-project\/(?:vllm-ascend|vllm)|sgl-project\/sglang)\/(?:pull\/[1-9]\d*(?:\/commits\/[a-f0-9]{40})?|issues\/[1-9]\d*|commit\/[a-f0-9]{7,40}|(?:blob|tree)\/[A-Za-z0-9_./+-]+)(?:#L[1-9]\d*(?:-L[1-9]\d*)?)?$/;
+
+function appendRecordText(parent, text) {
+  const tokens = /\[([^\[\]]{1,240})\]\((https:\/\/[^()\s]+)\)|(https:\/\/[^\s\x60()\[\]<>，。；、（）《》]+)|\*\*([^*]+)\*\*|\x60([^\x60]+)\x60/g;
+  let start = 0;
+  for (const match of text.matchAll(tokens)) {
+    const [raw, label, link, plain, bold, code] = match;
+    const url = link || plain;
+    let node;
+    if (url && publicRecordLink.test(url) && !/\/\.\.?\//.test(url)) {
+      node = externalLink(label || url, url);
+    } else if (bold) {
+      node = element("strong", bold);
+    } else if (code) {
+      node = element("code", code);
+    }
+    parent.append(text.slice(start, match.index), node || raw);
+    start = match.index + raw.length;
+  }
+  parent.append(text.slice(start));
+}
+
+function appendActualRecord(container, row) {
+  const note = globalThis.analysisDashboardTracking?.[row.repo + "#" + row.number]?.actualRecord;
+  if (typeof note?.markdown !== "string" || !note.markdown.trim()) return;
+  const section = element("section", "", "actual-record");
+  const heading = element("div", "", "actual-heading");
+  heading.append(element("strong", "[实际适配记录]"));
+  const updated = timestamp(note.updated_at);
+  if (updated !== null) {
+    const date = new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai", dateStyle: "medium", timeStyle: "short",
+    }).format(updated);
+    const time = element("time", "更新于 " + date + "（北京时间）");
+    time.dateTime = note.updated_at;
+    heading.append(time);
+  }
+  section.append(heading);
+  let list;
+  for (const line of note.markdown.split(/\r?\n/)) {
+    const text = line.trim();
+    const item = /^(?:([-*+])|\d+[.)])\s+(?:\[([ xX])\]\s+)?(.+)$/.exec(text);
+    if (item) {
+      const tag = item[1] ? "ul" : "ol";
+      if (list?.localName !== tag) {
+        list = element(tag);
+        section.append(list);
+      }
+      const entry = element("li");
+      if (item[2]) {
+        const box = element("input");
+        box.type = "checkbox";
+        box.checked = item[2] !== " ";
+        box.disabled = true;
+        box.setAttribute("aria-label", box.checked ? "已勾选" : "未勾选");
+        entry.className = "record-check";
+        entry.append(box);
+      }
+      appendRecordText(entry, item[3]);
+      list.append(entry);
+    } else {
+      list = null;
+      if (!text) continue;
+      const title = /^(?:\*\*([^*]+)\*\*|#{4,6}\s+(.+))$/.exec(text);
+      const block = element(title ? "h4" : "p");
+      appendRecordText(block, title ? title[1] || title[2] : text);
+      section.append(block);
+    }
+  }
+  container.append(section);
+}
+
 function showDetail(record) {
   const row = record.analysis;
   $("detail-meta").textContent = `${record.repo} #${row.number} · ${record.archive}`;
@@ -694,6 +767,7 @@ function showDetail(record) {
     list.append(...steps.map((step) => element("li", step)));
     adaptationRecord.append(element("p", "[计划]"), list);
   }
+  appendActualRecord(adaptationRecord, row);
   for (const entry of entries) {
     if (!entry.startsWith("[状态刷新] ")) continue;
     adaptationRecord.append(element("p", entry));

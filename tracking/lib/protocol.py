@@ -4,6 +4,8 @@ import re
 from datetime import date, datetime, timezone
 from uuid import UUID, uuid4
 
+from record_text import public_markdown
+
 SOURCES = ("vllm-project/vllm", "sgl-project/sglang")
 ASCEND = "vllm-project/vllm-ascend"
 PUBLIC = f"https://github.com/{ASCEND}"
@@ -223,8 +225,10 @@ def check_item(item, generated):
     require(sorted(evidence) == sorted(expected), "公开证据与提交不一致")
 
 
-def validate_snapshot(data):
+def validate_snapshot(data, *, records=False):
     fields(data, "schema_version generated_at items", "revoked_keys")
+    if records:
+        require("revoked_keys" in data, "适配记录缺少撤回列表")
     generated = timestamp(data["generated_at"])
     require(generated <= datetime.now(timezone.utc), "快照时间在未来")
     items, revoked = data["items"], data.get("revoked_keys", [])
@@ -232,16 +236,21 @@ def validate_snapshot(data):
     for key in revoked:
         key_parts(key)
     require(len(revoked) == len(set(revoked)) and items.keys().isdisjoint(revoked),
-            "重复撤销或闭环与撤销冲突")
+            "重复撤销或快照条目与撤销冲突")
     for key, item in items.items():
         key_parts(key)
-        check_item(item, generated)
+        if records:
+            fields(item, "markdown updated_at")
+            require(timestamp(item["updated_at"]) <= generated, "适配记录晚于快照")
+            require(public_markdown(item["markdown"]), "适配记录不符合公开要求")
+        else:
+            check_item(item, generated)
     return generated
 
 
-def merge_snapshot(previous, incoming):
-    generated = validate_snapshot(incoming)
-    old_time = validate_snapshot(previous) if previous is not None else None
+def merge_snapshot(previous, incoming, *, records=False):
+    generated = validate_snapshot(incoming, records=records)
+    old_time = validate_snapshot(previous, records=records) if previous is not None else None
     require(old_time is None or generated >= old_time, "拒绝旧快照")
     items = dict(previous["items"]) if previous else {}
     revoked = set(previous.get("revoked_keys", [])) if previous else set()
@@ -253,7 +262,7 @@ def merge_snapshot(previous, incoming):
             if changed < last:
                 continue
             if changed == last:
-                require(item == items[key], "同一更新时间的闭环内容冲突")
+                require(item == items[key], "同一更新时间的快照条目冲突")
                 continue
             updated += 1
         else:

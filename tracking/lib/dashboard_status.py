@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from project_status import load_closed_snapshot
-from protocol import SUCCESS, fields, key_parts, loads, require, timestamp
+from protocol import SUCCESS, fields, key_parts, loads, require, timestamp, validate_snapshot
 
 
 def load_submitted(data_dir):
@@ -39,6 +39,17 @@ def write_dashboard_status(data_dir):
         # A withdrawal gives no information about the reopened task's phase.
         for key in snapshot.get("revoked_keys", []):
             statuses.pop(key, None)
+
+    # Closure withdrawal clears only the initial phase and closure badge.
+    # Technical notes have independent publication and withdrawal lifetimes.
+    try:
+        records = loads((data_dir / "adaptation-records.json").read_bytes())
+    except FileNotFoundError:
+        pass
+    else:
+        validate_snapshot(records, records=True)
+        for key, item in records["items"].items():
+            statuses.setdefault(key, {})["actualRecord"] = item
 
     payload = json.dumps(statuses, ensure_ascii=False, sort_keys=True, indent=2)
     content = "globalThis.analysisDashboardTracking = " + payload + ";\n"

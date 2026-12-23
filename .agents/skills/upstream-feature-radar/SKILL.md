@@ -32,6 +32,6 @@ description: Summarize merged GitHub PRs from vLLM, SGLang, and configurable inf
 4. **适用范围**。固定显示「适用的平台」「适用的模型」「特性分类」，分别取 `applicable_platforms`、`applicable_models` 和 `feature_types`。投机推理按组合显示原模型和草稿模型，已核实的组合写入 `speculative_model_pairs`，每项含 `target` 和 `draft`。内置草稿注明所属模型和策略。通用路径保留「通用」范围，测试配对标为示例，草稿随策略配置变化时直接注明。
 5. **性能评估**。保留收益等级、具体提升数据、评估结论和证据链接。具体提升数据和证据链接为必需项，证据集中在本区块。只列原 PR 有依据的指标和场景，例如只报告 TTFT 或端到端时延时，只展示这些指标。无可比提升数据时，简短注明并保留评估。结论分别概括原 PR 的提升和 Ascend 侧预估，交代预估适用条件。启用简洁展示的归档设置 `compact_performance: true`，用 `performance.compact` 的 `data`、`conclusion`、`ascend` 提供精简内容，合并成两段正文，无小标题，证据取 `performance.evidence`。
 6. **PR 分析**。有特性分析或证据时展示。每项特性用一段简短文字呈现名称和核心结论，缺少结论时用特性价值补充。集中显示 `features[].evidence` 和 PR 级 `evidence`。
-7. **适配记录**。固定放在弹窗末尾，默认折叠。按[输出契约](references/output-schema.md#适配记录)展示原计划，另列状态刷新记录和复核证据。没有计划也保留变更记录。
+7. **适配记录**。固定放在弹窗末尾，默认折叠。按[输出契约](references/output-schema.md#适配记录)展示原计划，随后展示组织已发布的实际适配记录，再列状态刷新记录和复核证据。没有计划也保留实际记录及变更记录。
 
 更新看板内置归档时，在仓库根目录运行 `python analysis-dashboard/build_archive.py`。
