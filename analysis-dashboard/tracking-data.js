@@ -89,6 +89,11 @@ globalThis.analysisDashboardTracking = {
     "closed": true,
     "status": "评估中"
   },
+  "sgl-project/sglang#51059": {
+    "at": "2026-12-24T20:07:30+08:00",
+    "status": "评估中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#51229": {
     "at": "2026-12-14T17:23:47+08:00",
     "status": "评估中",
@@ -118,6 +123,11 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-21T20:18:00+08:00",
+    "status": "评估中",
+    "trackingStatus": "评估中"
+  },
+  "sgl-project/sglang#52849": {
+    "at": "2026-12-24T20:07:33+08:00",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
