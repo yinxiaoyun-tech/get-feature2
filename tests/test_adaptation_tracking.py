@@ -544,7 +544,7 @@ class Offline(unittest.TestCase):
         jobs.save(report, {"prs": [dict(repo="vllm-project/vllm", number=56471,
                                        adaptation_record=["初始计划"], status="待评估")]})
         note = dict(markdown="**验收清单**\n- [ ] 实测\n[PR](https://github.com/vllm-project/vllm-ascend/pull/1)",
-                    updated_at=T0)
+                    status="适配中", updated_at=T0)
         self.notes["items"] = {V: note, SAME[0]: note}
 
         def read_overlay():
@@ -562,7 +562,8 @@ class Offline(unittest.TestCase):
         with patch.object(jobs, "save", side_effect=AssertionError):
             self.cli("sync")
         self.incoming = dict(schema_version=1, generated_at=T1, items={}, revoked_keys=[V])
-        self.notes.update(generated_at=T1, items={V: dict(markdown="验证通过", updated_at=T1)})
+        self.notes.update(generated_at=T1, items={
+            V: dict(markdown="验证通过", status="适配中", updated_at=T1)})
         self.assertIn("适配记录同步：新增 0，更新 1", self.cli("sync"))
         self.assertEqual(read_overlay()[V], {"actualRecord": self.notes["items"][V]})
         self.assertIn(SAME[0], read_overlay())
@@ -578,20 +579,61 @@ class Offline(unittest.TestCase):
         self.cli("sync")
         self.assertEqual(read_overlay()[V]["actualRecord"]["markdown"], note["markdown"])
 
+    def test_tracking_status_syncs_with_actual_record(self):
+        overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
+        overlay.parent.mkdir()
+
+        def read_overlay():
+            return json.loads(overlay.read_text("utf8").split(" = ", 1)[1].rstrip(";\n"))
+
+        note = dict(markdown="**实际适配方案**\n复用已有实现。", status="待适配", updated_at=T0)
+        self.notes["items"] = {V: note}
+        self.assertIn("适配记录同步：新增 1", self.cli("sync"))
+        self.assertEqual(read_overlay()[V]["actualRecord"], note)
+        self.assertEqual(jobs.read(self.records)["items"][V], note)
+        changed = dict(note, status="适配中", updated_at=T1)
+        self.notes.update(generated_at=T1, items={V: changed})
+        self.assertIn("适配记录同步：新增 0，更新 1，撤销 0，未变化 0", self.cli("sync"))
+        self.assertEqual(read_overlay()[V]["actualRecord"], changed)
+        for status in ("", " 适配中", "适配中\n其它", "状" * 101, 1):
+            with self.subTest(status=status):
+                self.notes = dict(schema_version=1, generated_at=T2, revoked_keys=[],
+                                  items={V: dict(note, status=status, updated_at=T2)})
+                self.cli("sync", code=1)
+                self.assertEqual(jobs.read(self.records)["items"][V], changed)
+        legacy = dict(markdown="旧版记录", updated_at=T2)
+        self.notes = dict(schema_version=1, generated_at=T2, items={V: legacy}, revoked_keys=[])
+        self.assertIn("适配记录同步：新增 0，更新 1，撤销 0，未变化 0", self.cli("sync"))
+        self.assertEqual(read_overlay()[V]["actualRecord"], legacy)
+
+    def test_unrestricted_markdown_is_synced_as_text(self):
+        overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
+        overlay.parent.mkdir()
+        for offset, text in enumerate((
+                "内部方案", "负责人 Alice", "[链接](https://example.org/path)",
+                "<img src=x>", "@user", "![图](https://example.org/x.png)")):
+            moment = f"2025-12-09T{8 + offset:02d}:00:00+08:00"
+            note = dict(markdown=text, status="适配中", updated_at=moment)
+            self.notes = dict(schema_version=1, generated_at=moment, items={V: note}, revoked_keys=[])
+            self.cli("sync")
+            self.assertEqual(jobs.read(self.records)["items"][V], note)
+            overlay_text = overlay.read_text("utf8")
+            self.assertIn(json.dumps(text, ensure_ascii=False), overlay_text)
+
     def test_invalid_records_do_not_replace_public_data(self):
         overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
         overlay.parent.mkdir()
         self.notes = None
         self.assertIn("本次仅同步闭环", self.cli("sync"))
         self.assertFalse(self.records.exists())
-        good = dict(markdown="复用已有实现", updated_at=T1)
+        good = dict(markdown="复用已有实现", status="适配中", updated_at=T1)
         self.notes = dict(schema_version=1, generated_at=T1, items={V: good}, revoked_keys=[])
         self.cli("sync")
         previous = self.records.read_bytes(), overlay.read_bytes()
-        for bad in (dict(markdown="内部方案"), dict(markdown="负责人 Alice"), dict(markdown=""),
-                    dict(markdown="[链接](https://example.org/path)"), dict(markdown="<img src=x>"),
-                    dict(markdown="待补充"), dict(markdown="@user"), dict(owner="private"),
-                    dict(updated_at=T3)):
+        for bad in (dict(markdown=""), dict(markdown=" 前后 "), dict(markdown="文" * 16001),
+                    dict(markdown="正文\x00附加"), dict(status=""), dict(status=" 适配中"),
+                    dict(status="适配中\n其它"), dict(status="状" * 101), dict(status=1),
+                    dict(owner="private"), dict(updated_at=T3)):
             self.notes.update(generated_at=T2, items={V: dict(good, updated_at=T2) | bad})
             self.cli("sync", code=1)
             self.assertEqual(previous, (self.records.read_bytes(), overlay.read_bytes()))
@@ -607,7 +649,7 @@ class Offline(unittest.TestCase):
     def test_record_withdrawal_survives_invalid_closure_and_vice_versa(self):
         overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
         overlay.parent.mkdir()
-        self.notes["items"][V] = dict(markdown="记录仍可独立撤回", updated_at=T0)
+        self.notes["items"][V] = dict(markdown="记录仍可独立撤回", status="适配中", updated_at=T0)
         self.cli("sync")
         self.incoming = {"schema_version": 99}
         self.notes.update(items={}, revoked_keys=[V], generated_at=T1)

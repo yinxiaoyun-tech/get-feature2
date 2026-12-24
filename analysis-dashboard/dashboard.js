@@ -112,7 +112,12 @@ function trackingState(analysis) {
   const reportTime = timestamp(analysis.status_updated_at);
   const useInitial = update?.status === "评估中" && original === "待评估"
     && eventTime !== null && (reportTime === null || eventTime >= reportTime);
-  return { status: useInitial ? update.status : original, closure: closed ? "已闭环" : "未闭环" };
+  // Actual records carry the organization project's Status alongside the Markdown.
+  const actual = recorded(update?.actualRecord?.status);
+  return {
+    status: actual !== UNRECORDED ? actual : useInitial ? update.status : original,
+    closure: closed ? "已闭环" : "未闭环",
+  };
 }
 
 function normalize(report, record) {

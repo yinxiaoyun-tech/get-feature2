@@ -4,7 +4,7 @@ import re
 from datetime import date, datetime, timezone
 from uuid import UUID, uuid4
 
-from record_text import public_markdown
+from record_text import valid_markdown
 
 SOURCES = ("vllm-project/vllm", "sgl-project/sglang")
 ASCEND = "vllm-project/vllm-ascend"
@@ -240,9 +240,14 @@ def validate_snapshot(data, *, records=False):
     for key, item in items.items():
         key_parts(key)
         if records:
-            fields(item, "markdown updated_at")
+            fields(item, "markdown updated_at", "status")
             require(timestamp(item["updated_at"]) <= generated, "适配记录晚于快照")
-            require(public_markdown(item["markdown"]), "适配记录不符合公开要求")
+            require(valid_markdown(item["markdown"]), "适配记录正文格式无效")
+            if "status" in item:
+                status = item["status"]
+                require(isinstance(status, str) and 0 < len(status) <= 100
+                        and status.strip() == status and not re.search(r"[\r\n]", status),
+                        "追踪状态无效")
         else:
             check_item(item, generated)
     return generated
