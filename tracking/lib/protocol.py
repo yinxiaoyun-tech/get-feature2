@@ -7,8 +7,6 @@ from uuid import UUID, uuid4
 from record_text import valid_markdown
 
 SOURCES = ("vllm-project/vllm", "sgl-project/sglang")
-ASCEND = "vllm-project/vllm-ascend"
-PUBLIC = f"https://github.com/{ASCEND}"
 SUCCESS = ("created", "existing", "closed")
 
 
@@ -179,50 +177,11 @@ def check_batch_receipt(obj, doc, commit):
     return obj
 
 
-# 旧版快照可能包含详细证据，继续限制可接收的公开数据。
-SAFE_REASON = re.compile(r"[\u4e00-\u9fffA-Za-z0-9 ，。；、：（）《》“”＋%-]{8,300}")
-PRIVATE = re.compile(r"内部|私有|负责人|排期|阻塞|工号|电话|邮箱|讨论|https?|www|token|secret|github|密码|密钥|[0-9]{7}", re.I)
-
-
 def check_item(item, generated):
-    if isinstance(item, dict) and item.get("status") == "已闭环":
-        fields(item, "status closed_at updated_at")
-        require(timestamp(item["closed_at"]) <= timestamp(item["updated_at"]) <= generated,
-                "闭环时间与更新时间或快照时间冲突")
-        return
-    extra = {"已合入": "full_scope_accepted", "已覆盖": "target_baseline_sha", "不适配": ""}
-    require(isinstance(item, dict) and isinstance(item.get("status"), str)
-            and item["status"] in extra, "非法闭环状态")
-    status = item["status"]
-    fields(item, "status reason adaptation_prs evidence closed_at updated_at " + extra[status])
-    reason = item["reason"]
-    require(isinstance(reason, str) and SAFE_REASON.fullmatch(reason) and not PRIVATE.search(reason)
-            and len(reason.strip()) >= 8, "闭环原因不符合公开要求")
+    fields(item, "status closed_at updated_at")
+    require(item["status"] == "已闭环", "非法闭环状态")
     require(timestamp(item["closed_at"]) <= timestamp(item["updated_at"]) <= generated,
             "闭环时间与更新时间或快照时间冲突")
-    prs, evidence = item["adaptation_prs"], item["evidence"]
-    require(isinstance(prs, list) and len(prs) <= 100 and isinstance(evidence, list)
-            and len(evidence) <= 100 and all(isinstance(url, str) for url in evidence))
-    expected = set()
-    if status == "已合入":
-        require(item["full_scope_accepted"] is True and prs, "缺少全范围验收或适配 PR")
-        seen = set()
-        for pr in prs:
-            fields(pr, "repo number url state merge_commit")
-            n = pr["number"]
-            require(positive(n) and n <= 2147483647 and n not in seen and pr["repo"] == ASCEND
-                    and pr["state"] == "merged" and pr["url"] == f"{PUBLIC}/pull/{n}",
-                    "适配 PR 重复、来源错误或未合入")
-            seen.add(n)
-            expected.add(f"{PUBLIC}/commit/{sha(pr['merge_commit'])}")
-    else:
-        require(not prs, "该终态不应包含适配 PR")
-        if status == "已覆盖":
-            expected.add(f"{PUBLIC}/commit/{sha(item['target_baseline_sha'])}")
-        else:
-            require(reason.startswith(("技术原因：", "产品决策：")) and len(reason[5:].strip()) >= 6,
-                    "不适配缺少明确依据")
-    require(sorted(evidence) == sorted(expected), "公开证据与提交不一致")
 
 
 def validate_snapshot(data, *, records=False):

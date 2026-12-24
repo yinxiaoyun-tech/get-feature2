@@ -106,14 +106,14 @@ function textValues(values) {
 function trackingState(analysis) {
   const original = recorded(analysis.status);
   const update = globalThis.analysisDashboardTracking?.[`${analysis.repo}#${analysis.number}`];
-  // Older tracking files used the overlay's status to represent closure.
-  const closed = update?.closed === true || ["已闭环", "已合入", "已覆盖", "不适配"].includes(update?.status);
+  const closed = update?.closed === true;
   const eventTime = timestamp(update?.at);
   const reportTime = timestamp(analysis.status_updated_at);
   const useInitial = update?.status === "评估中" && original === "待评估"
     && eventTime !== null && (reportTime === null || eventTime >= reportTime);
-  // Actual records carry the organization project's Status alongside the Markdown.
-  const actual = recorded(update?.actualRecord?.status);
+  // Actual records carry the organization project's Status alongside the
+  // Markdown, but only a closed PR may apply that Status as tracking state.
+  const actual = closed ? recorded(update?.actualRecord?.status) : UNRECORDED;
   return {
     status: actual !== UNRECORDED ? actual : useInitial ? update.status : original,
     closure: closed ? "已闭环" : "未闭环",

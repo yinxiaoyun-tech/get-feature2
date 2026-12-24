@@ -93,5 +93,5 @@ Skill 由 `SKILL.md` 中的执行步骤、`references/` 中的判断规则和 `s
 
 - [Skill 入口](.agents/skills/upstream-feature-radar/SKILL.md)包含执行步骤，并指向 PR 分类、Ascend 评估及报告格式规则。
 - [适配请求发送](.agents/skills/adaptation-send/SKILL.md)与[适配结果接受](.agents/skills/adaptation-accept/SKILL.md)分别负责推送选定 PR 和接收回执、闭环状态。
-- [追踪数据](tracking/)保存立项记录、闭环和实际适配记录两份快照，以及两个 Skill 共用的协议与批次状态机 `tracking/lib`。运行 `python .agents/skills/adaptation-accept/scripts/accept.py sync` 后刷新[本地看板](analysis-dashboard/README.md)，同时同步已发布的技术处理过程和其中的组织 Project `Status`。
+- [追踪数据](tracking/)保存立项记录、闭环和实际适配记录两份快照，以及两个 Skill 共用的协议与批次状态机 `tracking/lib`。运行 `python .agents/skills/adaptation-accept/scripts/accept.py sync` 后刷新[本地看板](analysis-dashboard/README.md)，同时同步已发布的技术处理过程，并仅对已闭环 PR 同步组织 Project `Status`。
 - [日报归档](reports/)按日期保存日报、分析、采集清单和代码差异。

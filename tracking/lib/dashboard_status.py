@@ -33,6 +33,7 @@ def write_dashboard_status(data_dir):
         if record.get("result") == "created"
     }
     snapshot = load_closed_snapshot(data_dir)
+    closed_keys = set(snapshot["items"]) if snapshot is not None else set()
     if snapshot is not None:
         for key in snapshot["items"]:
             statuses.setdefault(key, {})["closed"] = True
@@ -49,7 +50,13 @@ def write_dashboard_status(data_dir):
     else:
         validate_snapshot(records, records=True)
         for key, item in records["items"].items():
-            statuses.setdefault(key, {})["actualRecord"] = item
+            # A technical record updates the tracking status only after the PR is
+            # closed in the closed-results snapshot. Before that (and after a
+            # closure withdrawal) keep the Markdown, but ignore its status.
+            actual = item
+            if key not in closed_keys and "status" in item:
+                actual = {name: value for name, value in item.items() if name != "status"}
+            statuses.setdefault(key, {})["actualRecord"] = actual
 
     payload = json.dumps(statuses, ensure_ascii=False, sort_keys=True, indent=2)
     content = "globalThis.analysisDashboardTracking = " + payload + ";\n"

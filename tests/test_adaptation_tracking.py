@@ -46,17 +46,8 @@ def response(data):
 
 
 def snapshot():
-    def record(status, **extra):
-        return dict(status=status, reason="已通过全部目标场景的验证。", closed_at=T0, updated_at=T0,
-                    evidence=[], adaptation_prs=[]) | extra
-
-    prs = [dict(repo=p.ASCEND, number=n, state="merged", url=f"{p.PUBLIC}/pull/{n}",
-                merge_commit=char * 40) for n, char in [(91, "a"), (92, "b")]]
     return dict(schema_version=1, generated_at=T0, revoked_keys=[], items={
-        V: record("已合入", full_scope_accepted=True, adaptation_prs=prs,
-                  evidence=[f"{p.PUBLIC}/commit/{pr['merge_commit']}" for pr in prs]),
-        V2: record("已覆盖", target_baseline_sha="c" * 40, evidence=[f"{p.PUBLIC}/commit/" + "c" * 40]),
-        S: record("不适配", reason="技术原因：目标硬件缺少必要指令。")})
+        key: dict(status="已闭环", closed_at=T0, updated_at=T0) for key in (V, V2, S)})
 
 
 class Offline(unittest.TestCase):
@@ -486,7 +477,7 @@ class Offline(unittest.TestCase):
         with patch.object(jobs, "save", side_effect=AssertionError):
             self.assertIn("未变化 3", self.cli("sync"))
         self.incoming["generated_at"] = T1
-        self.incoming["items"][V].update(updated_at=T1, reason="已完成全部场景的回归验证。")
+        self.incoming["items"][V]["updated_at"] = T1
         self.assertIn("更新 1", self.cli("sync"))
         self.incoming = dict(schema_version=1, generated_at=T2, items={}, revoked_keys=[V])
         self.assertIn("撤销 1", self.cli("sync"))
@@ -511,17 +502,10 @@ class Offline(unittest.TestCase):
             self.incoming = snapshot() | change
             self.cli("sync", code=1)
             self.assertEqual(prior, self.closed.read_bytes())
-        for change in [dict(status="开发中"), dict(closed_at="bad"), dict(updated_at=T3),
-                       dict(evidence=["https://private.invalid/"]), dict(full_scope_accepted=1),
-                       dict(reason="内部讨论不应对外公开。"), dict(assignee="private")]:
+        for change in [dict(status="开发中"), dict(status=None), dict(closed_at="bad"),
+                       dict(updated_at=T3), dict(reason="旧字段"), dict(assignee="private")]:
             self.incoming = snapshot()
             self.incoming["items"][V].update(change)
-            self.cli("sync", code=1)
-            self.assertEqual(prior, self.closed.read_bytes())
-        for change in [dict(repo="x/y"), dict(number=True), dict(state="open"),
-                       dict(merge_commit="A" * 40), dict(url=f"{p.PUBLIC}/pull/92")]:
-            self.incoming = snapshot()
-            self.incoming["items"][V]["adaptation_prs"][0].update(change)
             self.cli("sync", code=1)
             self.assertEqual(prior, self.closed.read_bytes())
 
@@ -533,7 +517,7 @@ class Offline(unittest.TestCase):
         merged, stats = p.merge_snapshot(old, incoming)
         self.assertEqual(merged["items"][V]["updated_at"], T1)
         self.assertEqual(stats, (0, 0, 0, 3))
-        incoming["items"][S]["reason"] = "产品决策：目标版本无需此项能力。"
+        incoming["items"][S]["closed_at"] = "2025-12-08T08:00:00+08:00"
         with self.assertRaises(p.Problem):
             p.merge_snapshot(old, incoming)
 
@@ -553,7 +537,8 @@ class Offline(unittest.TestCase):
         self.assertIn("适配记录同步：新增 2", self.cli("sync"))
         self.assertEqual(self.calls, [api.API + api.SNAPSHOT, api.API + api.RECORDS])
         self.assertEqual(read_overlay()[V], dict(closed=True, actualRecord=note))
-        self.assertEqual(read_overlay()[SAME[0]], dict(actualRecord=note))
+        self.assertEqual(read_overlay()[SAME[0]], dict(
+            actualRecord={name: value for name, value in note.items() if name != "status"}))
         self.assertNotIn(SAME[1], read_overlay())
         self.assertFalse(self.sent.exists())
         row = jobs.read(report)["prs"][0]
@@ -565,7 +550,8 @@ class Offline(unittest.TestCase):
         self.notes.update(generated_at=T1, items={
             V: dict(markdown="验证通过", status="适配中", updated_at=T1)})
         self.assertIn("适配记录同步：新增 0，更新 1", self.cli("sync"))
-        self.assertEqual(read_overlay()[V], {"actualRecord": self.notes["items"][V]})
+        self.assertEqual(read_overlay()[V], {"actualRecord": {
+            name: value for name, value in self.notes["items"][V].items() if name != "status"}})
         self.assertIn(SAME[0], read_overlay())
         self.notes.update(generated_at=T2, items={}, revoked_keys=[V])
         self.incoming.update(generated_at=T2, items={V: dict(status="已闭环", closed_at=T2, updated_at=T2)},
@@ -577,7 +563,7 @@ class Offline(unittest.TestCase):
         self.assertEqual(read_overlay()[V], {"closed": True})
         self.notes["items"][V] = dict(note, updated_at=T3)
         self.cli("sync")
-        self.assertEqual(read_overlay()[V]["actualRecord"]["markdown"], note["markdown"])
+        self.assertEqual(read_overlay()[V], {"closed": True, "actualRecord": self.notes["items"][V]})
 
     def test_tracking_status_syncs_with_actual_record(self):
         overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
@@ -605,6 +591,46 @@ class Offline(unittest.TestCase):
         self.notes = dict(schema_version=1, generated_at=T2, items={V: legacy}, revoked_keys=[])
         self.assertIn("适配记录同步：新增 0，更新 1，撤销 0，未变化 0", self.cli("sync"))
         self.assertEqual(read_overlay()[V]["actualRecord"], legacy)
+
+    def test_actual_record_status_requires_closed_result(self):
+        overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
+        overlay.parent.mkdir()
+
+        def read_overlay():
+            return json.loads(overlay.read_text("utf8").split(" = ", 1)[1].rstrip(";\n"))
+
+        def without_status(item):
+            return {name: value for name, value in item.items() if name != "status"}
+
+        note = dict(markdown="**实际适配方案**\n复用已有实现。", status="适配中", updated_at=T0)
+        self.incoming = dict(schema_version=1, generated_at=T0, items={}, revoked_keys=[])
+        self.notes = dict(schema_version=1, generated_at=T0, items={V: note}, revoked_keys=[])
+        self.cli("sync")
+        self.assertEqual(read_overlay()[V], {"actualRecord": without_status(note)})
+        # The snapshot keeps the published status; only its dashboard application is gated.
+        self.assertEqual(jobs.read(self.records)["items"][V], note)
+
+        # Cached status starts applying when the closure snapshot closes the PR.
+        self.incoming = dict(schema_version=1, generated_at=T1, revoked_keys=[],
+                             items={V: dict(status="已闭环", closed_at=T0, updated_at=T0)})
+        self.cli("sync")
+        self.assertEqual(read_overlay()[V], {"closed": True, "actualRecord": note})
+
+        # Revoking closure stops the status overlay but keeps the technical body.
+        self.incoming = dict(schema_version=1, generated_at=T2, items={}, revoked_keys=[V])
+        self.cli("sync")
+        self.assertEqual(read_overlay()[V], {"actualRecord": without_status(note)})
+
+        # Re-closing without a record update applies its cached status again.
+        self.incoming = dict(schema_version=1, generated_at=T3, revoked_keys=[],
+                             items={V: dict(status="已闭环", closed_at=T3, updated_at=T3)})
+        self.cli("sync")
+        self.assertEqual(read_overlay()[V], {"closed": True, "actualRecord": note})
+
+        changed = dict(markdown="更新后的实际方案", status="待验证", updated_at=T1)
+        self.notes.update(generated_at=T1, items={V: changed})
+        self.cli("sync")
+        self.assertEqual(read_overlay()[V], {"closed": True, "actualRecord": changed})
 
     def test_unrestricted_markdown_is_synced_as_text(self):
         overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
