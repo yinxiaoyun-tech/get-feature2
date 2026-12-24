@@ -111,11 +111,15 @@ function trackingState(analysis) {
   const reportTime = timestamp(analysis.status_updated_at);
   const useInitial = update?.status === "评估中" && original === "待评估"
     && eventTime !== null && (reportTime === null || eventTime >= reportTime);
+  // The sync normalizes active organization stages into the radar's 评估中 state.
+  const normalized = recorded(update?.trackingStatus);
   // Actual records carry the organization project's Status alongside the
   // Markdown, but only a closed PR may apply that Status as tracking state.
   const actual = closed ? recorded(update?.actualRecord?.status) : UNRECORDED;
   return {
-    status: actual !== UNRECORDED ? actual : useInitial ? update.status : original,
+    status: normalized !== UNRECORDED ? normalized
+      : actual !== UNRECORDED ? actual
+        : useInitial ? update.status : original,
     closure: closed ? "已闭环" : "未闭环",
   };
 }

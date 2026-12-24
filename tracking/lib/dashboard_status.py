@@ -6,6 +6,8 @@ from tempfile import NamedTemporaryFile
 from project_status import load_closed_snapshot
 from protocol import SUCCESS, fields, key_parts, loads, require, timestamp, validate_snapshot
 
+EVALUATING_STATUSES = frozenset({"评估中", "验证中", "待合入", "暂缓追踪"})
+
 
 def load_submitted(data_dir):
     path = data_dir / "submitted.json"
@@ -27,9 +29,10 @@ def write_dashboard_status(data_dir):
     if not directory.is_dir():
         return False
     output = directory / "tracking-data.js"
+    submitted = load_submitted(data_dir)["items"]
     statuses = {
         key: {"status": "评估中", "at": record["submitted_at"]}
-        for key, record in load_submitted(data_dir)["items"].items()
+        for key, record in submitted.items()
         if record.get("result") == "created"
     }
     snapshot = load_closed_snapshot(data_dir)
@@ -41,22 +44,33 @@ def write_dashboard_status(data_dir):
         for key in snapshot.get("revoked_keys", []):
             statuses.pop(key, None)
 
-    # Closure withdrawal clears only the initial phase and closure badge.
-    # Technical notes have independent publication and withdrawal lifetimes.
+    record_keys = set()
     try:
         records = loads((data_dir / "adaptation-records.json").read_bytes())
     except FileNotFoundError:
         pass
     else:
         validate_snapshot(records, records=True)
+        record_keys = set(records["items"])
         for key, item in records["items"].items():
-            # A technical record updates the tracking status only after the PR is
-            # closed in the closed-results snapshot. Before that (and after a
-            # closure withdrawal) keep the Markdown, but ignore its status.
+            # The radar folds active organization stages into its one initial
+            # evaluation state. This also applies after a closure withdrawal.
+            if item.get("status") in EVALUATING_STATUSES:
+                statuses.setdefault(key, {})["trackingStatus"] = "评估中"
+            # Keep the raw record status on the overlay only for closed PRs.
+            # Other PRs keep the Markdown; active statuses were normalized above.
             actual = item
             if key not in closed_keys and "status" in item:
                 actual = {name: value for name, value in item.items() if name != "status"}
             statuses.setdefault(key, {})["actualRecord"] = actual
+
+    # A created receipt is the local evidence for an active organization task
+    # that has no published technical record yet. Closed tasks are governed by
+    # the closure and record snapshots instead.
+    for key, record in submitted.items():
+        if (record.get("result") == "created" and key not in closed_keys
+                and key not in record_keys):
+            statuses.setdefault(key, {})["trackingStatus"] = "评估中"
 
     payload = json.dumps(statuses, ensure_ascii=False, sort_keys=True, indent=2)
     content = "globalThis.analysisDashboardTracking = " + payload + ";\n"

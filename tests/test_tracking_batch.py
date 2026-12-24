@@ -139,6 +139,8 @@ class Batch(unittest.TestCase):
         self.assertEqual(set(jobs.submitted()["items"]), {V, S})
         data = json.loads(self.overlay.read_text(encoding="utf-8").split(" = ", 1)[1].strip().removesuffix(";"))
         self.assertEqual({k: v["status"] for k, v in data.items()}, {V: "评估中", S: "评估中"})
+        self.assertEqual({k: v["trackingStatus"] for k, v in data.items()},
+                         {V: "评估中", S: "评估中"})
         self.publish.assert_called_once()
 
     def test_wait_timeout_resumes_same_run(self):
@@ -196,7 +198,7 @@ class Batch(unittest.TestCase):
         self.publish.assert_called_once()
         self.assertEqual(self.overlay.read_bytes(), before)
         data = json.loads(before.decode().split(" = ", 1)[1].strip().removesuffix(";"))
-        self.assertEqual(data, {V: {"status": "评估中", "at": at}})
+        self.assertEqual(data, {V: {"status": "评估中", "at": at, "trackingStatus": "评估中"}})
         self.assertEqual(jobs.submitted()["items"][S], old[S])
 
     def test_failed_submission_save_keeps_overlap_protection(self):

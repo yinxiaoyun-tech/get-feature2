@@ -23,11 +23,13 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-21T20:18:41+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#44702": {
     "at": "2026-12-14T17:24:17+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#46906": {
     "actualRecord": {
@@ -89,7 +91,8 @@ globalThis.analysisDashboardTracking = {
   },
   "sgl-project/sglang#51229": {
     "at": "2026-12-14T17:23:47+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#51526": {
     "actualRecord": {
@@ -115,7 +118,8 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-21T20:18:00+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#52946": {
     "actualRecord": {
@@ -131,11 +135,13 @@ globalThis.analysisDashboardTracking = {
     "actualRecord": {
       "markdown": "**实际适配方案**\n\n原方案限定 Intel XPU，目标 A3 缺少 FP8 权重乘法，无法直接移植。普通 BF16 checkpoint 的在线入口受 [NPU 平台白名单](https://github.com/vllm-project/vllm-ascend/blob/72a3fb8bd96d59768ef6d24b00a2b0deeb5d088c/vllm_ascend/platform.py#L252) 限制，现有 [AscendFp8Config](https://github.com/vllm-project/vllm-ascend/blob/72a3fb8bd96d59768ef6d24b00a2b0deeb5d088c/vllm_ascend/quantization/configs/fp8_config.py#L171) 要求 block 元数据和动态激活。INT8 W8A8 与 A5 MXFP8 的加载方案分别跟踪已有工作，避免重复提交。\n\n**关联的 Ascend 适配 PR**\n\n跟踪 [RFC #22067](https://github.com/vllm-project/vllm-ascend/issues/22067)、[INT8 草稿 #22970](https://github.com/vllm-project/vllm-ascend/pull/22970)、[MXFP8 #17644](https://github.com/vllm-project/vllm-ascend/pull/17644) 和 [#21987](https://github.com/vllm-project/vllm-ascend/pull/21987)。\n\n**阻塞及依赖**\n\n待社区在线量化接口和目标精度确定。在上述 PR 合入或 2026-12-24 复查。A3 优先核对 INT8 路径，MXFP8 需相应硬件与匹配的未量化 MoE 权重。",
       "updated_at": "2026-12-24T16:15:25+08:00"
-    }
+    },
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#53423": {
     "at": "2026-12-14T17:23:22+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#53459": {
     "actualRecord": {
@@ -151,7 +157,8 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-22T20:59:22+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#53736": {
     "actualRecord": {
@@ -177,7 +184,8 @@ globalThis.analysisDashboardTracking = {
     "actualRecord": {
       "markdown": "**结论：暂缓追踪。目标插件确实有 Prefill PP 的 P/D 支持（MooncakeConnectorV1，Decode PP1），但其 KV 拉取/PP 阶段实现与 SGLang `scheduler_pp_mixin` 的 early-send gate 不同；尚不能确认存在相同的“阶段末提前发送”缺口。**\n\n上游 #53821 删除 `_pp_pd_early_send_enabled` 中的 `not kv_mgr.is_mla_backend`，让 MLA 模型也在每个 PP prefill stage 的 forward 结束时发送该阶段最后 KV 块，依赖 `decode_pulls_last_pp_stage` 和 Mooncake MLA 分片规则。Ascend 文档说明 [P/D disaggregation](https://github.com/vllm-project/vllm-ascend/blob/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1/docs/source/user_guide/feature_guide/pipeline_parallel.md#L344) 仅 Prefill 节点支持 PP、Decode 必须 PP1；[MooncakeConnectorV1](https://github.com/vllm-project/vllm-ascend/blob/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py#L444-567) 通过 `_prefill_pp_size` / `pp_layer_indices` / `prefill_pp_rank` 组合各阶段 KV，但仓库中没有 `_pp_pd_early_send_enabled`、`decode_pulls_last_pp_stage` 或 `scheduler_pp_mixin`。`layerwise/pool_worker.py` 的 `_enable_early_tail_save` 是 KV pool layerwise tail save，不是该 PP P/D 路径。\n\n- [x] 静态核对上游 2 个文件、目标 PP/P/D 文档和 MooncakeConnectorV1；未发现同名 gate。\n- [ ] 尚未在 Ascend PP2/PP4 + MLA P/D 上测量 KV hold time/TTFT，也未确认 vLLM-Ascend 是否已有等效的阶段末发送。\n- 继续条件：若 PP prefill 的 KV hold/TTFT 实测显示各阶段等待后续阶段，先在该 connector/scheduler 上做独立设计；否则保持现状。查重未发现同实现。\n\n[上游 SGLang #53821](https://github.com/sgl-project/sglang/pull/53821) · [vLLM-Ascend `bfb72e0`](https://github.com/vllm-project/vllm-ascend/commit/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1) · [配套 vLLM `f990bbe`](https://github.com/vllm-project/vllm/commit/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1)",
       "updated_at": "2026-12-24T16:15:25+08:00"
-    }
+    },
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#53920": {
     "actualRecord": {
@@ -205,7 +213,8 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-22T20:59:54+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#54029": {
     "actualRecord": {
@@ -213,11 +222,13 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-14T17:24:14+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#54294": {
     "at": "2026-12-14T17:23:59+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#54357": {
     "actualRecord": {
@@ -233,11 +244,13 @@ globalThis.analysisDashboardTracking = {
     "actualRecord": {
       "markdown": "**结论：已适配，PR #28067 已转可评审；验证中。**\n\nSGLang #54412 的主机 Engram 表加载优化对应到 Ascend 的 [`AscendParallelEngramEmbedding._load_into_storage`](https://github.com/vllm-project/vllm-ascend/blob/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1/vllm_ascend/models/deepseek_v41/engram/embedding.py#L709-779)：原路径按块从 safetensors mmap `.copy_` 到 CPU/CANN 注册主机内存，网络文件系统上会逐页缺页。候选在 `host_pread.py` 中校验 `/proc/self/maps` 的文件映射与 `/proc/self/pagemap` 未写页，检查 inode/设备/覆盖范围后用并行 `preadv` 直接读入目标主机表；BF16、原生 MXFP8/E8M0 和 INT8/FP32 路径使用它，保留 LocalSharedVmm 的 `publish` 语义；非文件映射、已写页、路径替换、布局不符或可恢复短读回退到原 `copy_`，截断文件抛出加载错误。未新增配置/环境变量。\n\n- [x] CPU 容器回归：`tests/ut/models/test_engram*.py` 和 `tests/ut/model_loader/rfork/test_engram_local_loading.py` 共 **617 项通过**（候选 `5ff6328f`；Ascend `bfb72e0` + 配套 vLLM `f990bbe`）。\n- [x] A3 单卡（物理 0，启动 HBM 3673/65536 MB）用 `HostUvaBuffer(512,256,BF16)` 经 `_store_rows` → `read_mapped_range` 加载；主机字节及设备 gather ids `[3,129,511,0]` 精确一致，探针退出 0、容器回收。\n- [x] `bash format.sh ci` 通过；Gemini 指出的 pagemap 探测异常 fd 泄漏已在 `e1ca2c2b` 修复并加入 UT，已在讨论串回复；首次社区 CI 的 mypy 类型问题已在 `5ff6328f` 修复，本地 mypy 1.11.1（3.10–3.12）通过，已重新请求 `/ci run`。\n- [x] 社区 CI `51381241341`（HEAD `5ff6328f`）：`pre-commit`、`select-tests` 成功；`vllm@v0.35.0` 的 unit-test 矩阵成功；`vllm@f990bbe` 的 unit-test 为 29,178 passed / 508 failed / 31 skipped（921 个选测文件，含 `test_engram.py`），失败列表不含 Engram 或新增测试，集中在未改动调度器/补丁测试；CodeQL 的新告警指向不在本次 diff 的 `tests/SIT/cases/features/kv_pool/test_deepseek_v41_flash_kv_pool_ab_a2.py:850`，需维护者确认/豁免。\n- [ ] 未做真实整模加载、网络文件系统 A/B 或多 rank 共享内存；PR 已转可评审，等待维护者确认外部 CI 告警/失败与评审。\n\n[Ascend PR #28067](https://github.com/vllm-project/vllm-ascend/pull/28067) · [上游 SGLang #54412](https://github.com/sgl-project/sglang/pull/54412) · [vLLM-Ascend `bfb72e0`](https://github.com/vllm-project/vllm-ascend/commit/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1) · [配套 vLLM `f990bbe`](https://github.com/vllm-project/vllm/commit/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1)",
       "updated_at": "2026-12-24T16:15:25+08:00"
-    }
+    },
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#54555": {
     "at": "2026-12-14T17:23:16+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#54560": {
     "actualRecord": {
@@ -261,7 +274,8 @@ globalThis.analysisDashboardTracking = {
     "actualRecord": {
       "markdown": "**实际适配方案**\n\n[NPU 平台](https://github.com/vllm-project/vllm-ascend/blob/72a3fb8bd96d59768ef6d24b00a2b0deeb5d088c/vllm_ascend/platform.py#L241) 沿用 vLLM 的[准入与并发实现](https://github.com/vllm-project/vllm/blob/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51/vllm/v1/executor/multiproc_executor.py#L344)。普通多秩 spawn 在未启用 NUMA 绑定时可并行启动 worker。[CoreEngineProcManager](https://github.com/vllm-project/vllm/blob/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51/vllm/v1/engine/utils.py#L320) 逐秩修改共享设备映射，直接并行启动 DP 核心会引入配置竞争。\n\nCPU 隔离测试用四个真实 spawn 子进程，各携带 140 KiB 参数，退出码均为 0。另在启动函数中注入 rank 2 故障，成功句柄仍按 0、1、3 保留。fork、单秩、CPU 与 NUMA 绑定保护分支通过。\n\n**关联的 Ascend 适配 PR**\n\n无独立 Ascend PR。相关 [vLLM #39414](https://github.com/vllm-project/vllm/pull/39414) 已关闭未合入，[vLLM #67851](https://github.com/vllm-project/vllm/issues/67851) 记录 NUMA 启动竞争。\n\n**阻塞及依赖**\n\n未执行多卡端到端和启动时延对照。若继续优化 DP 启动，需先隔离各秩配置，再核对物理卡映射、NUMA 绑定和失败回收。",
       "updated_at": "2026-12-24T16:15:25+08:00"
-    }
+    },
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#55589": {
     "actualRecord": {
@@ -285,7 +299,8 @@ globalThis.analysisDashboardTracking = {
     "actualRecord": {
       "markdown": "**实际适配方案**\n\n[Ascend 的 Qwen4 兼容入口](https://github.com/vllm-project/vllm-ascend/blob/72a3fb8bd96d59768ef6d24b00a2b0deeb5d088c/vllm_ascend/patch/platform/patch_qwen4_renderer.py#L229) 复用共享 [AsyncMultiModalItemTracker.resolve_items](https://github.com/vllm-project/vllm/blob/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51/vllm/renderers/chat_utils/item_tracker.py#L575)。它把各模态合并为一次 `gather`，等待所有子项退出后再报错。SGLang 的一次跨线程唤醒和失败提前返回涉及共享前端语义，暂不在插件内替换。\n\nCPU 隔离测试中，三图一音频的标记输入并发完成，内容和 UUID 顺序正确。四个挂起的线程任务触发 4 次完成回调。失败后慢任务正常退出，取消请求时两项等待协程都执行了清理。\n\n**关联的 Ascend 适配 PR**\n\n无独立 Ascend PR。共享前端已有 [vLLM #54537](https://github.com/vllm-project/vllm/pull/54537)、[vLLM #70166](https://github.com/vllm-project/vllm/pull/70166)。\n\n**阻塞及依赖**\n\n未执行真实多模态端到端和性能测试。若共享前端合并回调，需复测缓存争用、下载预算、取消与多图 TTFT。",
       "updated_at": "2026-12-24T16:15:25+08:00"
-    }
+    },
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#55671": {
     "actualRecord": {
@@ -293,7 +308,8 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-22T20:59:18+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#55855": {
     "actualRecord": {
@@ -301,11 +317,13 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-22T21:00:14+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#55888": {
     "at": "2026-12-14T17:23:40+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#56011": {
     "actualRecord": {
@@ -331,7 +349,8 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-21T20:18:45+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#56653": {
     "actualRecord": {
@@ -339,19 +358,23 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-22T21:00:27+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#56851": {
     "at": "2026-12-14T17:22:57+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#57246": {
     "at": "2026-12-14T17:24:11+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#57254": {
     "at": "2026-12-14T17:24:05+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#57369": {
     "actualRecord": {
@@ -423,7 +446,8 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-22T20:59:15+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#58976": {
     "actualRecord": {
@@ -479,7 +503,8 @@ globalThis.analysisDashboardTracking = {
   },
   "vllm-project/vllm#58625": {
     "at": "2026-12-14T17:23:10+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#60779": {
     "actualRecord": {
@@ -497,7 +522,8 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-21T20:18:49+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#64621": {
     "actualRecord": {
@@ -505,11 +531,13 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-21T20:18:16+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#67300": {
     "at": "2026-12-14T17:23:04+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#67584": {
     "actualRecord": {
@@ -527,7 +555,8 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-14T17:23:43+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#69678": {
     "actualRecord": {
@@ -571,7 +600,8 @@ globalThis.analysisDashboardTracking = {
   },
   "vllm-project/vllm#71321": {
     "at": "2026-12-14T17:23:53+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#71322": {
     "actualRecord": {
@@ -605,7 +635,8 @@ globalThis.analysisDashboardTracking = {
   },
   "vllm-project/vllm#71660": {
     "at": "2026-12-14T17:23:28+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#72602": {
     "actualRecord": {
@@ -619,11 +650,13 @@ globalThis.analysisDashboardTracking = {
   },
   "vllm-project/vllm#72925": {
     "at": "2026-12-14T17:23:34+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#73096": {
     "at": "2026-12-14T17:22:51+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#73112": {
     "actualRecord": {
@@ -641,7 +674,8 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-21T20:18:33+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#74259": {
     "actualRecord": {
@@ -659,7 +693,8 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-22T21:00:18+08:00",
-    "status": "评估中"
+    "status": "评估中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#74600": {
     "actualRecord": {
@@ -695,6 +730,7 @@ globalThis.analysisDashboardTracking = {
     "actualRecord": {
       "markdown": "**结论：暂缓追踪（共享 vLLM 已合入，当前配套 pin 尚未包含）。无需 Ascend 插件改动。**\n\nvLLM #75382 在合并提交 `586d380f9bef229b3f4dd753dcba6507c077547b` 中移除了 `TerminalDef` 的无用正则并停止在 `_compute_drop_info` 为 drop terminals 调用 `regex.compile`。当前 Ascend main `bfb72e00ac98fc665cffaf53376b9aca4f40d3c1` 的配套 pin 是 vLLM `f990bbe307ffeeecf9cdcde976cbbed038ed6cf1`，GitHub compare 显示该 pin 相对合并提交落后 67 个提交（`ahead_by=0`, `behind_by=67`），且 pin 中的 [incremental_lexer.py](https://github.com/vllm-project/vllm/blob/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1/vllm/parser/engine/incremental_lexer.py#L17-21) 仍保留 `pattern` / `is_literal` 及排序，[streaming_parser_engine.py](https://github.com/vllm-project/vllm/blob/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1/vllm/parser/engine/streaming_parser_engine.py#L87-95) 仍为每个 drop text 编译正则。目标插件没有覆盖 parser engine 的补丁。\n\n- [x] 静态核对上游合并提交、GitHub compare、pin 源码与目标插件；确认不是已覆盖的当前版本。\n- [ ] 待配套 pin 升级后运行 `tests/parser/engine`，比较 `regex.compile` 调用和构建延迟；当前无需 NPU。\n- 继续条件：下一次 vLLM pin 包含 `586d380f9bef229b3f4dd753dcba6507c077547b` 或其后继提交后复查；在此之前不把该优化计为已覆盖，也不在 Ascend 插件重复实现。\n\n[上游 vLLM #75382](https://github.com/vllm-project/vllm/pull/75382) · [合并提交](https://github.com/vllm-project/vllm/commit/586d380f9bef229b3f4dd753dcba6507c077547b) · [vLLM-Ascend `bfb72e0`](https://github.com/vllm-project/vllm-ascend/commit/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1) · [配套 vLLM `f990bbe`](https://github.com/vllm-project/vllm/commit/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1)",
       "updated_at": "2026-12-24T16:15:25+08:00"
-    }
+    },
+    "trackingStatus": "评估中"
   }
 };
