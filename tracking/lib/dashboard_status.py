@@ -6,7 +6,10 @@ from tempfile import NamedTemporaryFile
 from project_status import load_closed_snapshot
 from protocol import SUCCESS, fields, key_parts, loads, require, timestamp, validate_snapshot
 
-EVALUATING_STATUSES = frozenset({"评估中", "验证中", "待合入", "暂缓追踪"})
+# Keep the legacy value for snapshots published before the organization split.
+EVALUATING_STATUSES = frozenset({
+    "评估中", "验证中", "待合入", "待前置", "不在本项目修改", "待分析", "暂缓追踪",
+})
 
 
 def load_submitted(data_dir):

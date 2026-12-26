@@ -575,14 +575,18 @@ class Offline(unittest.TestCase):
             return json.loads(overlay.read_text("utf8").split(" = ", 1)[1].rstrip(";\n"))
 
         self.incoming = dict(schema_version=1, generated_at=T0, items={}, revoked_keys=[])
-        active = dict(zip((V, V2, S, SAME[0]), ("评估中", "验证中", "待合入", "暂缓追踪")))
+        active = dict(zip(
+            (V, V2, S, SAME[0], "vllm-project/vllm#100001",
+             "vllm-project/vllm#100002", "sgl-project/sglang#100001"),
+            ("评估中", "验证中", "待合入", "暂缓追踪", "待前置", "不在本项目修改", "待分析"),
+        ))
         notes = {
             key: dict(markdown="实际处理记录", status=status, updated_at=T0)
             for key, status in active.items()
         }
         notes[SAME[1]] = dict(markdown="其他阶段的正文", status="适配中", updated_at=T0)
         self.notes = dict(schema_version=1, generated_at=T0, items=notes, revoked_keys=[])
-        self.assertIn("适配记录同步：新增 5", self.cli("sync"))
+        self.assertIn("适配记录同步：新增 8", self.cli("sync"))
         for key, status in active.items():
             with self.subTest(status=status):
                 self.assertEqual(read_overlay()[key]["trackingStatus"], "评估中")
@@ -591,6 +595,24 @@ class Offline(unittest.TestCase):
                 self.assertEqual(jobs.read(self.records)["items"][key]["status"], status)
         self.assertEqual(read_overlay()[SAME[1]], {
             "actualRecord": {"markdown": "其他阶段的正文", "updated_at": T0}})
+
+        self.incoming = dict(schema_version=1, generated_at=T1, revoked_keys=[], items={
+            key: dict(status="已闭环", closed_at=T1, updated_at=T1) for key in active})
+        self.cli("sync")
+        for key, status in active.items():
+            with self.subTest(status=status, closed=True):
+                self.assertTrue(read_overlay()[key]["closed"])
+                self.assertEqual(read_overlay()[key]["trackingStatus"], "评估中")
+                self.assertEqual(read_overlay()[key]["actualRecord"]["status"], status)
+
+        self.incoming = dict(schema_version=1, generated_at=T2, items={}, revoked_keys=list(active))
+        self.cli("sync")
+        for key, status in active.items():
+            with self.subTest(status=status, revoked=True):
+                self.assertNotIn("closed", read_overlay()[key])
+                self.assertEqual(read_overlay()[key]["trackingStatus"], "评估中")
+                self.assertNotIn("status", read_overlay()[key]["actualRecord"])
+                self.assertEqual(jobs.read(self.records)["items"][key]["status"], status)
 
     def test_created_receipt_without_record_shows_as_evaluating(self):
         overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
