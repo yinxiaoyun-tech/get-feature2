@@ -4,7 +4,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from project_status import load_closed_snapshot
-from protocol import SUCCESS, fields, key_parts, loads, require, timestamp, validate_snapshot
+from protocol import (ADAPTING_STATE, CLOSED_STATE, SUCCESS, fields, key_parts, loads, require,
+                      timestamp, validate_snapshot)
 
 # Keep the legacy value for snapshots published before the organization split.
 EVALUATING_STATUSES = frozenset({
@@ -39,13 +40,17 @@ def write_dashboard_status(data_dir):
         if record.get("result") == "created"
     }
     snapshot = load_closed_snapshot(data_dir)
-    closed_keys = set(snapshot["items"]) if snapshot is not None else set()
+    closures = {}
     if snapshot is not None:
-        for key in snapshot["items"]:
-            statuses.setdefault(key, {})["closed"] = True
+        closures = {key: item["status"] for key, item in snapshot["items"].items()}
+        closed_keys = {key for key, closure in closures.items() if closure == CLOSED_STATE}
+        for key, closure in closures.items():
+            statuses.setdefault(key, {})["closure"] = closure
         # A withdrawal gives no information about the reopened task's phase.
         for key in snapshot.get("revoked_keys", []):
             statuses.pop(key, None)
+    else:
+        closed_keys = set()
 
     record_keys = set()
     try:
@@ -60,12 +65,7 @@ def write_dashboard_status(data_dir):
             # evaluation state. This also applies after a closure withdrawal.
             if item.get("status") in EVALUATING_STATUSES:
                 statuses.setdefault(key, {})["trackingStatus"] = "评估中"
-            # Keep the raw record status on the overlay only for closed PRs.
-            # Other PRs keep the Markdown; active statuses were normalized above.
-            actual = item
-            if key not in closed_keys and "status" in item:
-                actual = {name: value for name, value in item.items() if name != "status"}
-            statuses.setdefault(key, {})["actualRecord"] = actual
+            statuses.setdefault(key, {})["actualRecord"] = item
 
     # A created receipt is the local evidence for an active organization task
     # that has no published technical record yet. Closed tasks are governed by
@@ -74,6 +74,9 @@ def write_dashboard_status(data_dir):
         if (record.get("result") == "created" and key not in closed_keys
                 and key not in record_keys):
             statuses.setdefault(key, {})["trackingStatus"] = "评估中"
+
+    for entry in statuses.values():
+        entry.setdefault("closure", ADAPTING_STATE)
 
     payload = json.dumps(statuses, ensure_ascii=False, sort_keys=True, indent=2)
     content = "globalThis.analysisDashboardTracking = " + payload + ";\n"

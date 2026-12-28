@@ -7,6 +7,9 @@ from uuid import UUID, uuid4
 from record_text import valid_markdown
 
 SOURCES = ("vllm-project/vllm", "sgl-project/sglang")
+CLOSED_STATE = "已闭环"
+ADAPTING_STATE = "适配中"
+CLOSURE_STATES = (CLOSED_STATE, ADAPTING_STATE)
 SUCCESS = ("created", "existing", "closed")
 
 
@@ -178,10 +181,15 @@ def check_batch_receipt(obj, doc, commit):
 
 
 def check_item(item, generated):
-    fields(item, "status closed_at updated_at")
-    require(item["status"] == "已闭环", "非法闭环状态")
-    require(timestamp(item["closed_at"]) <= timestamp(item["updated_at"]) <= generated,
-            "闭环时间与更新时间或快照时间冲突")
+    require(isinstance(item, dict) and item.get("status") in CLOSURE_STATES, "非法闭环状态")
+    fields(item, "status updated_at", "closed_at")
+    updated = timestamp(item["updated_at"])
+    require(updated <= generated, "闭环状态更新时间晚于快照")
+    if item["status"] == CLOSED_STATE:
+        require("closed_at" in item, "已闭环缺少闭环时间")
+        require(timestamp(item["closed_at"]) <= updated, "闭环时间与更新时间或快照时间冲突")
+    else:
+        require("closed_at" not in item, "适配中不应包含闭环时间")
 
 
 def validate_snapshot(data, *, records=False):
