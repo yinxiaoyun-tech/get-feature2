@@ -24,13 +24,13 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
     "at": "2026-12-21T20:18:41+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
   "sgl-project/sglang#44702": {
     "at": "2026-12-14T17:24:17+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -94,13 +94,13 @@ globalThis.analysisDashboardTracking = {
   },
   "sgl-project/sglang#51059": {
     "at": "2026-12-24T20:07:30+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
   "sgl-project/sglang#51229": {
     "at": "2026-12-14T17:23:47+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -129,13 +129,13 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
     "at": "2026-12-21T20:18:00+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
   "sgl-project/sglang#52849": {
     "at": "2026-12-24T20:07:33+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -160,7 +160,7 @@ globalThis.analysisDashboardTracking = {
   },
   "sgl-project/sglang#53423": {
     "at": "2026-12-14T17:23:22+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -179,7 +179,7 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-22T20:59:22+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -209,7 +209,7 @@ globalThis.analysisDashboardTracking = {
       "status": "待分析",
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "评估中"
   },
   "sgl-project/sglang#53920": {
@@ -239,7 +239,7 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
     "at": "2026-12-22T20:59:54+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -250,13 +250,13 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-14T17:24:14+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
   "sgl-project/sglang#54294": {
     "at": "2026-12-14T17:23:59+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -276,12 +276,12 @@ globalThis.analysisDashboardTracking = {
       "status": "验证中",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "评估中"
   },
   "sgl-project/sglang#54555": {
     "at": "2026-12-14T17:23:16+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -346,7 +346,7 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
     "at": "2026-12-22T20:59:18+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -357,13 +357,13 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
     "at": "2026-12-22T21:00:14+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
   "sgl-project/sglang#55888": {
     "at": "2026-12-14T17:23:40+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -392,7 +392,7 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
     "at": "2026-12-21T20:18:45+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -403,25 +403,25 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
     "at": "2026-12-22T21:00:27+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
   "sgl-project/sglang#56851": {
     "at": "2026-12-14T17:22:57+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
   "sgl-project/sglang#57246": {
     "at": "2026-12-14T17:24:11+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
   "sgl-project/sglang#57254": {
     "at": "2026-12-14T17:24:05+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -496,7 +496,7 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-22T20:59:15+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -554,7 +554,7 @@ globalThis.analysisDashboardTracking = {
   },
   "vllm-project/vllm#58625": {
     "at": "2026-12-14T17:23:10+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -575,7 +575,7 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
     "at": "2026-12-21T20:18:49+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -586,13 +586,13 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
     "at": "2026-12-21T20:18:16+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
   "vllm-project/vllm#67300": {
     "at": "2026-12-14T17:23:04+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -613,7 +613,7 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-14T17:23:43+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -659,7 +659,7 @@ globalThis.analysisDashboardTracking = {
   },
   "vllm-project/vllm#71321": {
     "at": "2026-12-14T17:23:53+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -695,7 +695,7 @@ globalThis.analysisDashboardTracking = {
   },
   "vllm-project/vllm#71660": {
     "at": "2026-12-14T17:23:28+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -711,13 +711,13 @@ globalThis.analysisDashboardTracking = {
   },
   "vllm-project/vllm#72925": {
     "at": "2026-12-14T17:23:34+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
   "vllm-project/vllm#73096": {
     "at": "2026-12-14T17:22:51+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -738,7 +738,7 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-21T20:18:33+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -759,7 +759,7 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
     "at": "2026-12-22T21:00:18+08:00",
-    "closure": "未闭环",
+    "closure": "适配中",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -799,7 +799,7 @@ globalThis.analysisDashboardTracking = {
       "status": "待前置",
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "评估中"
   }
 };
