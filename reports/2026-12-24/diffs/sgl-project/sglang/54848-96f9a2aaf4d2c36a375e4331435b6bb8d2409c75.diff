@@ -1,0 +1,258 @@
+diff --git a/python/sglang/srt/layers/attention/graph_variants.py b/python/sglang/srt/layers/attention/graph_variants.py
+index de0ae3cc0546..08f2704dd7d7 100644
+--- a/python/sglang/srt/layers/attention/graph_variants.py
++++ b/python/sglang/srt/layers/attention/graph_variants.py
+@@ -6,8 +6,11 @@
+ 
+ import msgspec
+ 
++from sglang.srt.model_executor.cuda_graph_config import Backend
++
+ if TYPE_CHECKING:
+     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
++    from sglang.srt.model_executor.forward_mode import ForwardMode
+ 
+ 
+ logger = logging.getLogger(__name__)
+@@ -32,17 +35,17 @@ class DsaGraphVariants:
+     capture_labels: ClassVar[tuple[str, ...]] = (DSA_DENSE, DSA_SPARSE)
+ 
+     def select(self, forward_batch: ForwardBatch) -> str:
++        # Only read the host mirror: a device max would stall the host every step.
+         seq_lens_cpu = forward_batch.seq_lens_cpu
+-        if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0:
+-            # Plain decode maintains this host mirror without a D2H sync.
++        if (
++            seq_lens_cpu is not None
++            and seq_lens_cpu.device.type == "cpu"
++            and seq_lens_cpu.numel() > 0
++        ):
+             batch_max_kv_len = int(seq_lens_cpu.max().item())
+-        elif forward_batch.seq_lens is not None and forward_batch.seq_lens.numel() > 0:
+-            # Fallback: a single scalar reduction d2h (cheap, per-step).
+-            batch_max_kv_len = int(forward_batch.seq_lens.max().item())
+-        else:
+-            # No length info: be safe and use the correct-for-all sparse graph.
+-            return DSA_SPARSE
+-        return DSA_DENSE if batch_max_kv_len <= self.index_topk else DSA_SPARSE
++            return DSA_DENSE if batch_max_kv_len <= self.index_topk else DSA_SPARSE
++        # No host length mirror: stay on the correct-for-all sparse graph without syncing.
++        return DSA_SPARSE
+ 
+ 
+ class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
+@@ -68,7 +71,12 @@ def select(self, forward_batch: ForwardBatch) -> str:
+         return self.fallback_label
+ 
+ 
+-def create_attention_graph_variants(hf_config) -> Optional[AttentionGraphVariants]:
++def create_attention_graph_variants(
++    hf_config,
++    *,
++    capture_forward_mode: ForwardMode,
++    decode_graph_backend: str = Backend.FULL,
++) -> Optional[AttentionGraphVariants]:
+     from sglang.srt.configs.model_config import (
+         get_dsa_index_kpool,
+         get_dsa_index_topk,
+@@ -77,9 +85,15 @@ def create_attention_graph_variants(hf_config) -> Optional[AttentionGraphVariant
+     from sglang.srt.utils import is_hip
+ 
+     if is_hip() and is_deepseek_dsa(hf_config):
+-        # KPool has no dense-skip path: both variants run the full indexer.
+-        # Capture it once, keeping the regular DSA dense/sparse split intact.
+-        if get_dsa_index_kpool(hf_config) > 1:
++        from sglang.srt.layers.dcp.layout import dsa_shards_index_k
++
++        # Skip dual capture whenever dense-skip is inactive; both graphs would match.
++        if (
++            not capture_forward_mode.is_decode_or_idle()
++            or decode_graph_backend == Backend.BREAKABLE
++            or dsa_shards_index_k()
++            or get_dsa_index_kpool(hf_config) > 1
++        ):
+             return None
+ 
+         index_topk = get_dsa_index_topk(hf_config)
+diff --git a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+index 91b733c902d4..4bfb24bc9280 100644
+--- a/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/runner/decode_cuda_graph_runner.py
+@@ -81,6 +81,7 @@
+     build_decode_registry,
+     same_tensor_view,
+ )
++from sglang.srt.model_executor.cuda_graph_config import Backend
+ from sglang.srt.model_executor.forward_batch_info import (
+     ForwardBatch,
+     PPProxyTensors,
+@@ -401,10 +402,20 @@ def __init__(
+             self.capture_forward_mode = ForwardMode.DLLM_EXTEND
+ 
+         self.dllm_attention = self.attn_backend.dllm_attention
++        cuda_graph_config = get_exec().graph.cuda_graph_config
++        decode_graph_backend = (
++            cuda_graph_config.decode.backend
++            if cuda_graph_config is not None
++            else Backend.FULL
++        )
+         self.attention_graph_variants: Optional[AttentionGraphVariants] = (
+             self.dllm_attention.graph_variants(self.captured_req_width)
+             if self.dllm_attention is not None and self.is_dllm
+-            else create_attention_graph_variants(model_runner.model_config.hf_config)
++            else create_attention_graph_variants(
++                model_runner.model_config.hf_config,
++                capture_forward_mode=self.capture_forward_mode,
++                decode_graph_backend=decode_graph_backend,
++            )
+             or create_dsv41_candidate_graph_variants(
+                 model_runner, self.capture_forward_mode, self.captured_req_width
+             )
+diff --git a/test/registered/unit/layers/attention/test_dsa_graph_variants.py b/test/registered/unit/layers/attention/test_dsa_graph_variants.py
+new file mode 100644
+index 000000000000..2b3cfdc567ef
+--- /dev/null
++++ b/test/registered/unit/layers/attention/test_dsa_graph_variants.py
+@@ -0,0 +1,142 @@
++import unittest
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import torch
++
++import sglang.srt.configs.model_config  # noqa: F401 - bind real is_hip before patching
++from sglang.srt.layers.attention import graph_variants
++
++# Import before any is_hip patch so dcp.comm captures the real platform flag.
++from sglang.srt.layers.dcp import layout as dcp_layout
++from sglang.srt.model_executor.cuda_graph_config import Backend
++from sglang.srt.model_executor.forward_mode import ForwardMode
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cpu_ci(est_time=4, suite="base-a-test-cpu")
++
++
++class _ForbiddenDeviceSeqLens:
++    def numel(self) -> int:
++        return 1
++
++    def max(self):
++        raise AssertionError("DsaGraphVariants.select must not sync on device seq_lens")
++
++
++_DSA_GRAPH_VARIANT_CASES = (
++    (True, "DeepseekV32ForCausalLM", False, 1, ForwardMode.DECODE, Backend.FULL, True),
++    (True, "DeepseekV32ForCausalLM", False, 1, ForwardMode.IDLE, Backend.FULL, True),
++    (
++        True,
++        "DeepseekV32ForCausalLM",
++        False,
++        1,
++        ForwardMode.DECODE,
++        Backend.BREAKABLE,
++        False,
++    ),
++    (
++        True,
++        "DeepseekV32ForCausalLM",
++        False,
++        1,
++        ForwardMode.TARGET_VERIFY,
++        Backend.FULL,
++        False,
++    ),
++    (True, "DeepseekV32ForCausalLM", False, 1, ForwardMode.EXTEND, Backend.FULL, False),
++    (True, "DeepseekV32ForCausalLM", True, 1, ForwardMode.DECODE, Backend.FULL, False),
++    (True, "DeepseekV32ForCausalLM", False, 2, ForwardMode.DECODE, Backend.FULL, False),
++    (
++        False,
++        "DeepseekV32ForCausalLM",
++        False,
++        1,
++        ForwardMode.DECODE,
++        Backend.FULL,
++        False,
++    ),
++    (True, "LlamaForCausalLM", False, 1, ForwardMode.DECODE, Backend.FULL, False),
++)
++
++
++class TestDsaGraphVariants(CustomTestCase):
++    def test_select_uses_host_mirror_and_never_syncs_device_seq_lens(self):
++        """Dispatch selects dense only from a CPU seq_lens mirror, never syncing device seq_lens."""
++        variants = graph_variants.DsaGraphVariants(index_topk=2048)
++
++        dense_fb = SimpleNamespace(
++            seq_lens_cpu=torch.tensor([128, 2048], dtype=torch.int64),
++            seq_lens=_ForbiddenDeviceSeqLens(),
++        )
++        self.assertEqual(variants.select(dense_fb), graph_variants.DSA_DENSE)
++
++        sparse_fb = SimpleNamespace(
++            seq_lens_cpu=torch.tensor([128, 2049], dtype=torch.int64),
++            seq_lens=_ForbiddenDeviceSeqLens(),
++        )
++        self.assertEqual(variants.select(sparse_fb), graph_variants.DSA_SPARSE)
++
++        missing_host_fb = SimpleNamespace(
++            seq_lens_cpu=None,
++            seq_lens=_ForbiddenDeviceSeqLens(),
++        )
++        self.assertEqual(variants.select(missing_host_fb), graph_variants.DSA_SPARSE)
++
++        empty_host_fb = SimpleNamespace(
++            seq_lens_cpu=torch.empty(0, dtype=torch.int64),
++            seq_lens=_ForbiddenDeviceSeqLens(),
++        )
++        self.assertEqual(variants.select(empty_host_fb), graph_variants.DSA_SPARSE)
++
++        non_cpu_host_fb = SimpleNamespace(
++            seq_lens_cpu=torch.empty(2, dtype=torch.int64, device="meta"),
++            seq_lens=_ForbiddenDeviceSeqLens(),
++        )
++        self.assertEqual(variants.select(non_cpu_host_fb), graph_variants.DSA_SPARSE)
++
++    def test_create_attention_graph_variants_gates_mode_sharding_and_kpool(self):
++        """Dual DSA graphs require ROCm decode/idle, full-graph capture, unsharded index_k, and kpool=1."""
++        for (
++            hip,
++            arch,
++            sharded,
++            kpool,
++            mode,
++            backend,
++            expected,
++        ) in _DSA_GRAPH_VARIANT_CASES:
++            hf_config = SimpleNamespace(
++                architectures=[arch],
++                index_topk=2048,
++                index_kpool=kpool,
++            )
++            with (
++                self.subTest(
++                    hip=hip,
++                    arch=arch,
++                    sharded=sharded,
++                    kpool=kpool,
++                    mode=mode,
++                    backend=backend,
++                ),
++                patch("sglang.srt.utils.is_hip", return_value=hip),
++                patch.object(dcp_layout, "dsa_shards_index_k", return_value=sharded),
++            ):
++                result = graph_variants.create_attention_graph_variants(
++                    hf_config,
++                    capture_forward_mode=mode,
++                    decode_graph_backend=backend,
++                )
++                if expected:
++                    self.assertEqual(
++                        result, graph_variants.DsaGraphVariants(index_topk=2048)
++                    )
++                else:
++                    self.assertIsNone(result)
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,893 @@
+diff --git a/python/sglang/multimodal_gen/runtime/managers/gpu_worker.py b/python/sglang/multimodal_gen/runtime/managers/gpu_worker.py
+index 7da74ca37359..fc09987d5a14 100644
+--- a/python/sglang/multimodal_gen/runtime/managers/gpu_worker.py
++++ b/python/sglang/multimodal_gen/runtime/managers/gpu_worker.py
+@@ -363,6 +363,13 @@ def __init__(
+         # settle the import/model-loading GC debt before serving requests, rather
+         # than letting the first denoise step trigger a full-heap collection
+         gc.collect()
++        if (
++            current_platform.is_cuda()
++            and _device_initialized()
++            and torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
++            >= 2 * 1024**3
++        ):
++            torch.cuda.empty_cache()
+ 
+     def release_realtime_session(self, session_id: str) -> OutputBatch:
+         """release the session of a realtime connection"""
+diff --git a/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/strategies.py b/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/strategies.py
+index cdb9520da70b..b23a3403c6d2 100644
+--- a/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/strategies.py
++++ b/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/strategies.py
+@@ -526,6 +526,16 @@ def finish_use(
+         if restore_weight_snapshot(module):
+             module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
+             self._ready_events.pop(use.component_name, None)
++            # Reclaim fragmented weight-sized caching-allocator blocks released
++            # by restoring the CPU snapshot (which already synced the device) so
++            # subsequent stages can allocate large contiguous activation buffers.
++            if (
++                current_platform.is_cuda()
++                and torch.cuda.is_available()
++                and torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
++                >= 1024**3
++            ):
++                _empty_device_cache()
+             return
+         # a failed H2D may leave children on device while the first parameter is on CPU
+         if any(
+diff --git a/python/sglang/multimodal_gen/runtime/models/vaes/wanvae.py b/python/sglang/multimodal_gen/runtime/models/vaes/wanvae.py
+index 11dcc9e12a90..3669b01d6a13 100644
+--- a/python/sglang/multimodal_gen/runtime/models/vaes/wanvae.py
++++ b/python/sglang/multimodal_gen/runtime/models/vaes/wanvae.py
+@@ -2069,9 +2069,144 @@ def spatial_tiled_encode(self, x: torch.Tensor) -> torch.Tensor:
+         enc = torch.cat([first_frame, enc], dim=2)
+         return enc
+ 
++    def _decode_causal_spatial_tiled(
++        self, z: torch.Tensor, on_frames=None
++    ) -> torch.Tensor:
++        """Spatial-tiled causal decode bounding per-tile feature cache memory."""
++        (
++            tile_latent_min_h,
++            tile_latent_min_w,
++            tile_latent_stride_h,
++            tile_latent_stride_w,
++        ) = self._spatial_tile_geometry()
++        blend_h = self.tile_sample_min_height - self.tile_sample_stride_height
++        blend_w = self.tile_sample_min_width - self.tile_sample_stride_width
++        _, _, iter_, height, width = z.shape
++
++        x = self.post_quant_conv(z)
++        rows = []
++        with disable_spatial_parallel_decode():
++            for row_start in range(0, height, tile_latent_stride_h):
++                row = []
++                for col_start in range(0, width, tile_latent_stride_w):
++                    tile_x = x[
++                        :,
++                        :,
++                        :,
++                        row_start : row_start + tile_latent_min_h,
++                        col_start : col_start + tile_latent_min_w,
++                    ]
++                    with self._fresh_feature_cache():
++                        with forward_context(
++                            feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
++                        ):
++                            tile_chunks = []
++                            for i in range(iter_):
++                                feat_idx.set(0)
++                                first_chunk.set(i == 0)
++                                tile_chunks.append(
++                                    self.decoder(tile_x[:, :, i : i + 1, :, :])
++                                )
++                            tile_out = (
++                                torch.cat(tile_chunks, 2)
++                                if len(tile_chunks) > 1
++                                else tile_chunks[0]
++                            )
++                    if self.config.patch_size is not None:
++                        tile_out = unpatchify(
++                            tile_out, patch_size=self.config.patch_size
++                        )
++                    row.append(tile_out)
++                rows.append(row)
++
++        out = self._merge_spatial_tiles(
++            rows,
++            blend_h,
++            blend_w,
++            self.tile_sample_stride_height,
++            self.tile_sample_stride_width,
++        )
++        out = out.float()
++        out.clamp_(min=-1.0, max=1.0)
++        if on_frames is not None:
++            t_frames = out.shape[2]
++            step = self.temporal_compression_ratio
++            on_frames(out[:, :, :1])
++            for start in range(1, t_frames, step):
++                on_frames(out[:, :, start : start + step])
++        return out
++
++    def _decode_temporal_tiled_with_callback(
++        self, z: torch.Tensor, on_frames=None
++    ) -> torch.Tensor:
++        """Temporal-tiled decode that emits each finalized chunk to ``on_frames``."""
++        _, _, num_frames, _, _ = z.shape
++        tile_latent_min_h = (
++            self.tile_sample_min_height // self.spatial_compression_ratio
++        )
++        tile_latent_min_w = self.tile_sample_min_width // self.spatial_compression_ratio
++        tile_latent_min_num_frames = (
++            self.tile_sample_min_num_frames // self.temporal_compression_ratio
++        )
++        tile_latent_stride_num_frames = (
++            self.tile_sample_stride_num_frames // self.temporal_compression_ratio
++        )
++        num_sample_frames = (num_frames - 1) * self.temporal_compression_ratio + 1
++        start_frame_idx = self.temporal_compression_ratio - 1
++        blend_num_frames = self.blend_num_frames * 2
++
++        result_slices = []
++        emitted = 0
++        prev_decoded = None
++        for idx, start in enumerate(
++            range(0, num_frames, tile_latent_stride_num_frames)
++        ):
++            tile = z[:, :, start : start + tile_latent_min_num_frames + 1, :, :]
++            if self.use_tiling and (
++                tile.shape[-1] > tile_latent_min_w or tile.shape[-2] > tile_latent_min_h
++            ):
++                decoded = self.spatial_tiled_decode(tile)
++            else:
++                decoded = self._decode(tile)
++            if idx > 0:
++                decoded = decoded[:, :, 1:, :, :]
++                decoded = self.blend_t(prev_decoded, decoded, blend_num_frames)
++                finalized = decoded[:, :, : self.tile_sample_stride_num_frames, :, :]
++            else:
++                finalized = decoded[
++                    :, :, : self.tile_sample_stride_num_frames + 1, :, :
++                ]
++            prev_decoded = decoded
++            if idx == 0:
++                finalized = finalized[:, :, start_frame_idx:, :, :]
++            remaining = num_sample_frames - emitted
++            if remaining <= 0:
++                break
++            if finalized.shape[2] > remaining:
++                finalized = finalized[:, :, :remaining, :, :]
++            result_slices.append(finalized)
++            emitted += finalized.shape[2]
++            if on_frames is not None:
++                on_frames(finalized)
++        return (
++            torch.cat(result_slices, dim=2)
++            if len(result_slices) > 1
++            else result_slices[0]
++        )
++
+     def decode(self, z: torch.Tensor, on_frames=None) -> torch.Tensor:
+         """``on_frames`` receives every returned frame once, in order, as soon as it is final."""
+         if self.use_feature_cache:
++            (
++                tile_latent_min_h,
++                tile_latent_min_w,
++                _,
++                _,
++            ) = self._spatial_tile_geometry()
++            if self.use_tiling and (
++                z.shape[-2] > tile_latent_min_h or z.shape[-1] > tile_latent_min_w
++            ):
++                return self._decode_causal_spatial_tiled(z, on_frames=on_frames)
+             with self._fresh_feature_cache():
+                 iter_ = z.shape[2]
+                 x = self.post_quant_conv(z)
+@@ -2105,8 +2240,24 @@ def decode(self, z: torch.Tensor, on_frames=None) -> torch.Tensor:
+                 out = out.float()
+                 out.clamp_(min=-1.0, max=1.0)
+         else:
++            tile_latent_min_num_frames = (
++                self.tile_sample_min_num_frames // self.temporal_compression_ratio
++            )
++            if (
++                on_frames is not None
++                and self.use_tiling
++                and self.use_temporal_tiling
++                and not (
++                    self.parallel_decode_mode == "tiled"
++                    and self.use_parallel_tiling
++                    and get_sp_world_size() > 1
++                )
++                and not self._should_use_spatial_parallel_decode(z)
++                and z.shape[2] > tile_latent_min_num_frames
++            ):
++                return self._decode_temporal_tiled_with_callback(z, on_frames=on_frames)
+             out = ParallelTiledVAE.decode(self, z)
+-            # tiled and whole-clip decodes only finish frames at the end
++            # whole-clip decodes only finish frames at the end
+             if on_frames is not None:
+                 on_frames(out)
+ 
+@@ -2134,8 +2285,12 @@ def _decode(self, z: torch.Tensor, first_frame=False) -> torch.Tensor:
+         return out
+ 
+     def tiled_decode(self, z: torch.Tensor) -> torch.Tensor:
+-        self.blend_num_frames *= 2
+-        dec = ParallelTiledVAE.tiled_decode(self, z)
++        orig_blend = self.blend_num_frames
++        self.blend_num_frames = orig_blend * 2
++        try:
++            dec = ParallelTiledVAE.tiled_decode(self, z)
++        finally:
++            self.blend_num_frames = orig_blend
+         start_frame_idx = self.temporal_compression_ratio - 1
+         dec = dec[:, :, start_frame_idx:]
+         return dec
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/decoding.py b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/decoding.py
+index 0d131dd59155..0d496bbff167 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/decoding.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/decoding.py
+@@ -283,6 +283,69 @@ def decode(
+             on_frames(image)
+         return image
+ 
++    @staticmethod
++    def _effective_cuda_free_bytes(device: torch.device) -> int | None:
++        try:
++            free_bytes, _ = torch.cuda.mem_get_info(device)
++        except Exception:
++            return None
++        cap_gib = diffusion_envs.SGLANG_DIFFUSION_TEST_CAP_DEVICE_MEMORY_GIB
++        if cap_gib is not None:
++            reserved = torch.cuda.memory_reserved(device)
++            cap_free = max(0, int(cap_gib * (1024**3)) - reserved)
++            return min(free_bytes, cap_free)
++        return free_bytes
++
++    @classmethod
++    def _maybe_reclaim_cuda_cache_before_decode(
++        cls,
++        device: torch.device,
++        *,
++        tight_free_bytes: int = 16 * (1024**3),
++        min_reclaimable_bytes: int = 1024**3,
++    ) -> int | None:
++        """Release cached denoising segments before VAE decode when VRAM is tight."""
++        effective_free = cls._effective_cuda_free_bytes(device)
++        if effective_free is None:
++            return None
++        reclaimable = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
++            device
++        )
++        if effective_free < tight_free_bytes and reclaimable >= min_reclaimable_bytes:
++            torch.cuda.empty_cache()
++            effective_free = cls._effective_cuda_free_bytes(device)
++        return effective_free
++
++    def _should_auto_enable_tiling_for_decode(
++        self,
++        latents: torch.Tensor,
++        vae_dtype: torch.dtype,
++        effective_free_bytes: int,
++    ) -> bool:
++        """Enable temporary VAE tiling only as a tight-VRAM safety valve."""
++        if (
++            latents.ndim != 5
++            or getattr(self.vae, "use_tiling", False)
++            or not hasattr(self.vae, "enable_tiling")
++            or not hasattr(self.vae, "disable_tiling")
++        ):
++            return False
++        spatial_scale = getattr(self.vae, "spatial_compression_ratio", 8)
++        frame_pixels = (
++            int(latents.shape[-2])
++            * spatial_scale
++            * int(latents.shape[-1])
++            * spatial_scale
++        )
++        # Untiled 720p (~921k px) FP32 video VAE decode requires ~9 GiB of
++        # peak activations + causal cache; only auto-tile when free VRAM is
++        # genuinely below the estimated working set so normal runs stay bit-exact.
++        if frame_pixels < 512 * 512:
++            return False
++        dtype_scale = 2.0 if vae_dtype == torch.float32 else 1.0
++        estimated_working_bytes = int(frame_pixels * 5.0 * 1024 * dtype_scale)
++        return effective_free_bytes < estimated_working_bytes
++
+     @torch.no_grad()
+     def decode_raw(
+         self,
+@@ -304,61 +367,85 @@ def decode_raw(
+         latents = server_args.pipeline_config.preprocess_decoding(
+             latents, server_args, vae=self.vae
+         )
++        temp_tiling_prev = None
+         if latents.device.type == "mps":
+             torch.mps.synchronize()
+             torch.mps.empty_cache()
++        elif latents.device.type == "cuda" and latents.ndim == 5:
++            # Only video VAEs (5D latents) allocate multi-GiB decode working
++            # sets; skipping 4D image decodes avoids cudaFree latency spikes on
++            # 24-32 GiB GPUs where free VRAM is routinely below 16 GiB.
++            effective_free_bytes = self._maybe_reclaim_cuda_cache_before_decode(
++                latents.device
++            )
++            if (
++                not server_args.pipeline_config.vae_tiling
++                and effective_free_bytes is not None
++                and self._should_auto_enable_tiling_for_decode(
++                    latents, vae_dtype, effective_free_bytes
++                )
++            ):
++                temp_tiling_prev = getattr(self.vae, "use_tiling", False)
++                self.vae.enable_tiling()
+ 
+         # Decode latents
+-        with autocast_context(vae_dtype, server_args.disable_autocast):
+-            # not every VAE supports toggling tiling at runtime; say so instead
+-            # of dropping the request, since the OOM advice below points here
+-            if server_args.pipeline_config.vae_tiling:
+-                try:
++        try:
++            with autocast_context(vae_dtype, server_args.disable_autocast):
++                # not every VAE supports toggling tiling at runtime; say so instead
++                # of dropping the request, since the OOM advice below points here
++                if server_args.pipeline_config.vae_tiling:
++                    try:
++                        self.vae.enable_tiling()
++                    except AttributeError:
++                        logger.warning(
++                            "--vae-tiling has no effect: %s does not support "
++                            "enabling tiling at runtime. Whether it tiles is fixed "
++                            "by its VAE config.",
++                            type(self.vae).__name__,
++                        )
++                should_cast_vae = not vae_autocast_enabled
++                if not vae_autocast_enabled:
++                    latents = latents.to(vae_dtype)
++                decode_kwargs = {}
++                streams_frames = getattr(self.vae, "supports_decode_on_frames", False)
++                if on_frames is not None and streams_frames:
++                    decode_kwargs["on_frames"] = on_frames
++                with temporary_module_dtype(
++                    self.vae, vae_dtype, enabled=should_cast_vae
++                ) as vae:
++                    try:
++                        decode_output = self._get_vae_decode_fn(vae, server_args)(
++                            latents, **decode_kwargs
++                        )
++                    except Exception as error:
++                        if "out of memory" in str(error).lower():
++                            # decode runs after denoising, so the DiT and encoders
++                            # are idle but may still hold VRAM; freeing them is the
++                            # lever here. --vae-cpu-offload is not: it moves VAE
++                            # weights, not the activations that overflow.
++                            if not server_args.pipeline_config.vae_tiling:
++                                logger.warning(
++                                    "OOM detected during VAE decoding. Enable "
++                                    "--vae-tiling to bound the decode working set, "
++                                    "and free the components that finished earlier "
++                                    "with --cpu-offload-components dit,text_encoder."
++                                )
++                            else:
++                                logger.warning(
++                                    "OOM detected during VAE decoding with tiling enabled. "
++                                    "Free the components that finished earlier with "
++                                    "--cpu-offload-components dit,text_encoder, then "
++                                    "lower the tile size in the model's VAE config, "
++                                    "then reduce resolution or frame count."
++                                )
++                        raise
++                    image = _ensure_tensor_decode_output(decode_output)
++        finally:
++            if temp_tiling_prev is not None:
++                if temp_tiling_prev:
+                     self.vae.enable_tiling()
+-                except AttributeError:
+-                    logger.warning(
+-                        "--vae-tiling has no effect: %s does not support "
+-                        "enabling tiling at runtime. Whether it tiles is fixed "
+-                        "by its VAE config.",
+-                        type(self.vae).__name__,
+-                    )
+-            should_cast_vae = not vae_autocast_enabled
+-            if not vae_autocast_enabled:
+-                latents = latents.to(vae_dtype)
+-            decode_kwargs = {}
+-            streams_frames = getattr(self.vae, "supports_decode_on_frames", False)
+-            if on_frames is not None and streams_frames:
+-                decode_kwargs["on_frames"] = on_frames
+-            with temporary_module_dtype(
+-                self.vae, vae_dtype, enabled=should_cast_vae
+-            ) as vae:
+-                try:
+-                    decode_output = self._get_vae_decode_fn(vae, server_args)(
+-                        latents, **decode_kwargs
+-                    )
+-                except Exception as error:
+-                    if "out of memory" in str(error).lower():
+-                        # decode runs after denoising, so the DiT and encoders
+-                        # are idle but may still hold VRAM; freeing them is the
+-                        # lever here. --vae-cpu-offload is not: it moves VAE
+-                        # weights, not the activations that overflow.
+-                        if not server_args.pipeline_config.vae_tiling:
+-                            logger.warning(
+-                                "OOM detected during VAE decoding. Enable "
+-                                "--vae-tiling to bound the decode working set, "
+-                                "and free the components that finished earlier "
+-                                "with --cpu-offload-components dit,text_encoder."
+-                            )
+-                        else:
+-                            logger.warning(
+-                                "OOM detected during VAE decoding with tiling enabled. "
+-                                "Free the components that finished earlier with "
+-                                "--cpu-offload-components dit,text_encoder, then "
+-                                "lower the tile size in the model's VAE config, "
+-                                "then reduce resolution or frame count."
+-                            )
+-                    raise
+-                image = _ensure_tensor_decode_output(decode_output)
++                else:
++                    self.vae.disable_tiling()
+ 
+         if (
+             on_frames is not None
+diff --git a/python/sglang/multimodal_gen/runtime/server_args/auto_tune.py b/python/sglang/multimodal_gen/runtime/server_args/auto_tune.py
+index 063dcdd07294..d0b1e6842a87 100644
+--- a/python/sglang/multimodal_gen/runtime/server_args/auto_tune.py
++++ b/python/sglang/multimodal_gen/runtime/server_args/auto_tune.py
+@@ -5,6 +5,7 @@
+ from __future__ import annotations
+ 
+ import os
++import sys
+ from types import SimpleNamespace
+ from typing import TYPE_CHECKING, Iterable
+ 
+@@ -39,6 +40,7 @@
+ )
+ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+     RESIDENT,
++    SNAPSHOT_OFFLOAD,
+ )
+ from sglang.multimodal_gen.runtime.platforms import current_platform
+ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+@@ -57,6 +59,9 @@
+ AUTO_DIT_MAX_DEVICE_FRACTION = 0.8
+ # auto keeps every component resident once the least-free GPU holds all weights this many times
+ AUTO_ALL_RESIDENT_WEIGHT_MULTIPLE = 2
++# Measured 720p dual-expert video runtime working set above resident weights
++# (~11.3 GiB denoise activations + ~9.0 GiB caching allocator + ~3.7 GiB CUDA/NCCL).
++DUAL_EXPERT_SPEED_RUNTIME_HEADROOM_GB = 24.0
+ 
+ 
+ def _device_capacity_gb(device_id: int) -> float | None:
+@@ -66,7 +71,11 @@ def _device_capacity_gb(device_id: int) -> float | None:
+         return None
+     import torch
+ 
+-    return torch.cuda.get_device_properties(device_id).total_memory / BYTES_PER_GB
++    total_gb = torch.cuda.get_device_properties(device_id).total_memory / BYTES_PER_GB
++    cap_gib = envs.SGLANG_DIFFUSION_TEST_CAP_DEVICE_MEMORY_GIB
++    if cap_gib is not None:
++        return min(total_gb, cap_gib)
++    return total_gb
+ 
+ 
+ def _uses_svdquant(nunchaku_config) -> bool:
+@@ -297,6 +306,7 @@ def adjust_based_on_performance_mode(self) -> None:
+                 self._all_resident = False
+             else:
+                 self._set_gpu_resident_defaults(use_fsdp=False)
++                self._apply_tight_vram_dual_expert_speed_placement()
+             return
+ 
+         if args.performance_mode == "memory":
+@@ -1139,6 +1149,158 @@ def _fits_all_components_resident(self) -> bool | None:
+             )
+         return fits
+ 
++    def _apply_tight_vram_dual_expert_speed_placement(self) -> None:
++        """Keep boundary-switched dual-expert models inside tight GPU memory in speed mode.
++
++        Two full-size DiT experts (transformer + transformer_2) never execute in
++        the same denoising step. When all weights fit on the card on paper but
++        leave less than ``DUAL_EXPERT_SPEED_RUNTIME_HEADROOM_GB`` for denoise
++        activations, caching-allocator fragmentation, and CUDA/NCCL overhead
++        (e.g. 80 GiB H100/A100 for 2x14B Wan2.2), keeping every component
++        resident risks OOM:
++
++        - When DiT placement is unset, place both experts in ``snapshot-offload``
++          so only the active expert occupies VRAM and a single zero-D2H pinned
++          swap occurs at the boundary timestep (~0.5 s vs 1,600 layerwise copies).
++        - When the user explicitly pins the DiTs resident (e.g.
++          ``--dit-cpu-offload false``), honor that placement and place an unset
++          idle ``text_encoder`` in ``snapshot-offload`` so its 5-11 GiB of
++          weights are released before denoising and VAE decoding.
++        """
++        args = self.server_args
++        if (
++            args.performance_mode != "speed"
++            or not current_platform.is_cuda()
++            or current_platform.device_shares_host_memory()
++            or getattr(args.pipeline_config, "boundary_ratio", None) is None
++            or args.batching_max_size > 1
++            or args.quantization is not None
++            or args.transformer_weights_path is not None
++            or _uses_svdquant(args.nunchaku_config)
++            or args.component_paths
++            or args.component_weights_paths
++            or args.component_quantizations
++            or resolve_model_overlay(args.model_path) is not None
++            or (args.pp_size or 1) > 1
++            or args.use_fsdp_inference
++            or args.stage_role is not None
++            or args.disagg_mode
++            or args.comfyui_mode
++        ):
++            return
++        sizes = checkpoint_component_sizes(
++            args.model_path,
++            subfolder=self._checkpoint_subfolder(),
++            revision=args.revision,
++            select_vae_weight_files=self._select_vae_weight_files,
++        )
++        if not sizes or "transformer" not in sizes or "transformer_2" not in sizes:
++            return
++        available_gb = self._get_min_device_capacity_gb()
++        if available_gb is None:
++            return
++
++        from sglang.multimodal_gen.runtime.models.encoders.base import (
++            group_has_measured_topology,
++        )
++
++        tp_size = args.tp_size or 1
++        replica = max(1, args.num_gpus // max(1, args.dp_size or 1))
++        folds = replica > tp_size and (
++            args.encoder_parallel == "fold"
++            or args.encoder_parallel == "auto"
++            and group_has_measured_topology(SimpleNamespace(world_size=replica))
++        )
++        encoder_ranks = replica if folds else tp_size
++        encoders = [
++            LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
++            LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
++        ]
++        unloaded = set(args.pipeline_config.unloaded_checkpoint_components(args))
++        fallback_dtype = (
++            resolve_precision(args, "dit", precision_attr="dit_precision")
++            if isinstance(args.pipeline_config, DiffusersGenericPipelineConfig)
++            else None
++        )
++
++        per_component_gb: dict[str, float] = {}
++        for name, (num_params, stored_bytes) in sizes.items():
++            if name in unloaded:
++                continue
++            if args.explicit_residency_mode(name) not in (None, RESIDENT):
++                continue
++            dtype = fallback_dtype or resolve_component_precision(args, name)
++            nbytes = num_params * dtype.itemsize if dtype is not None else stored_bytes
++            if is_dit_component_name(name):
++                nbytes /= tp_size
++            elif layerwise_component_matches_any_selection(name, encoders):
++                nbytes /= encoder_ranks
++            per_component_gb[name] = nbytes / BYTES_PER_GB
++
++        if (
++            "transformer" not in per_component_gb
++            or "transformer_2" not in per_component_gb
++        ):
++            return
++
++        total_gb = sum(per_component_gb.values())
++        if available_gb >= total_gb + DUAL_EXPERT_SPEED_RUNTIME_HEADROOM_GB:
++            return
++
++        can_snapshot_dit = (
++            not args.enable_breakable_cuda_graph
++            and not args.enable_torch_compile
++            and args.explicit_residency_mode("transformer") is None
++            and args.explicit_residency_mode("transformer_2") is None
++        )
++        if can_snapshot_dit:
++            dit_1_gb = per_component_gb.get("transformer", 0.0)
++            dit_2_gb = per_component_gb.get("transformer_2", 0.0)
++            other_gb = total_gb - dit_1_gb - dit_2_gb
++            one_expert_total_gb = max(dit_1_gb, dit_2_gb) + other_gb
++            if (
++                available_gb
++                >= one_expert_total_gb + DUAL_EXPERT_SPEED_RUNTIME_HEADROOM_GB
++            ):
++                args.set_default_residency_mode("transformer", SNAPSHOT_OFFLOAD)
++                args.set_default_residency_mode("transformer_2", SNAPSHOT_OFFLOAD)
++                logger.info(
++                    "Speed memory policy for %s: %.1f GiB of weights on %.1f GiB "
++                    "GPUs leaves under %.0f GiB of runtime headroom; using "
++                    "snapshot-offload for dual experts (transformer, transformer_2) "
++                    "so only the active expert occupies VRAM.",
++                    args.pipeline_config.__class__.__name__,
++                    total_gb,
++                    available_gb,
++                    DUAL_EXPERT_SPEED_RUNTIME_HEADROOM_GB,
++                )
++                return
++
++        if (
++            "text_encoder" in per_component_gb
++            and args.explicit_residency_mode("text_encoder") is None
++        ):
++            args.set_default_residency_mode("text_encoder", SNAPSHOT_OFFLOAD)
++            if sys.platform == "linux" and "PYTORCH_CUDA_ALLOC_CONF" not in os.environ:
++                os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
++                logger.info(
++                    "Speed memory policy for %s: enabling "
++                    "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True on tight-VRAM "
++                    "GPUs so denoise activations do not fragment against the allocator cap.",
++                    args.pipeline_config.__class__.__name__,
++                )
++            logger.info(
++                "Speed memory policy for %s: %.1f GiB of resident weights on %.1f GiB "
++                "GPUs leaves under %.0f GiB of runtime headroom; using "
++                "snapshot-offload for idle text_encoder (%.1f GiB) so denoise and "
++                "VAE decode have safe activation headroom.",
++                args.pipeline_config.__class__.__name__,
++                total_gb,
++                available_gb,
++                DUAL_EXPERT_SPEED_RUNTIME_HEADROOM_GB,
++                per_component_gb["text_encoder"],
++            )
++
+     def _dit_overflows_device_in_auto(
+         self, deployment_config: ModelDeploymentConfig
+     ) -> bool:
+diff --git a/python/sglang/multimodal_gen/runtime/server_args/server_args.py b/python/sglang/multimodal_gen/runtime/server_args/server_args.py
+index 4300e9dcd721..16129cf5079f 100644
+--- a/python/sglang/multimodal_gen/runtime/server_args/server_args.py
++++ b/python/sglang/multimodal_gen/runtime/server_args/server_args.py
+@@ -66,6 +66,7 @@
+ )
+ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+     COMPONENT_OFFLOAD,
++    COMPONENT_RESIDENCY_MODES,
+     LAYERWISE_OFFLOAD,
+     RESIDENT,
+     SNAPSHOT_OFFLOAD,
+@@ -472,6 +473,12 @@ class ServerArgs(DisaggServerArgsMixin):
+     _auto_residency_modes: dict[str, str] = field(
+         default_factory=dict, init=False, repr=False
+     )
++    # startup placement chosen by ServerArgsAutoTuner when a component should
++    # use a specific strategy (such as snapshot-offload) without shadowing
++    # explicit user flags or mutating auto_residency_modes.
++    _default_residency_modes: dict[str, str] = field(
++        default_factory=dict, init=False, repr=False
++    )
+     _fsdp_disabled_components: set[str] = field(
+         default_factory=set, init=False, repr=False
+     )
+@@ -2049,6 +2056,12 @@ def configured_residency_mode(self, component_name: str) -> str:
+         if explicit_mode is not None:
+             return explicit_mode
+ 
++        default_mode = self.__dict__.get("_default_residency_modes", {}).get(
++            component_name
++        )
++        if default_mode is not None:
++            return default_mode
++
+         component_names = normalize_layerwise_offload_components(
+             self.layerwise_offload_components
+         )
+@@ -2101,6 +2114,11 @@ def set_auto_residency_mode(self, component_name: str, mode: str) -> None:
+     def clear_auto_residency_mode(self, component_name: str) -> None:
+         self.__dict__.get("_auto_residency_modes", {}).pop(component_name, None)
+ 
++    def set_default_residency_mode(self, component_name: str, mode: str) -> None:
++        if mode not in COMPONENT_RESIDENCY_MODES:
++            raise ValueError(f"invalid default residency mode {mode!r}")
++        self.__dict__.setdefault("_default_residency_modes", {})[component_name] = mode
++
+     def host_pin_budget(self) -> "HostPinBudget":
+         """This worker's HostPin ledger, shared by every pinned-host spender.
+ 
+diff --git a/python/sglang/multimodal_gen/test/unit/test_decoding_stage_cuda_cache.py b/python/sglang/multimodal_gen/test/unit/test_decoding_stage_cuda_cache.py
+new file mode 100644
+index 000000000000..e988cc3c0f20
+--- /dev/null
++++ b/python/sglang/multimodal_gen/test/unit/test_decoding_stage_cuda_cache.py
+@@ -0,0 +1,67 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Unit tests for DecodingStage pre-VAE CUDA cache reclamation and auto-tiling guard."""
++
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import torch
++
++from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import DecodingStage
++
++
++def test_pre_vae_cache_reclaim_skips_when_free_memory_is_ample():
++    device = torch.device("cuda:0")
++    with (
++        patch.object(
++            torch.cuda, "mem_get_info", return_value=(60 * 1024**3, 140 * 1024**3)
++        ),
++        patch.object(torch.cuda, "memory_reserved", return_value=79 * 1024**3),
++        patch.object(torch.cuda, "memory_allocated", return_value=59 * 1024**3),
++        patch.object(torch.cuda, "empty_cache") as mock_empty_cache,
++    ):
++        free = DecodingStage._maybe_reclaim_cuda_cache_before_decode(device)
++
++    assert free == 60 * 1024**3
++    mock_empty_cache.assert_not_called()
++
++
++def test_pre_vae_cache_reclaim_clears_when_tight_and_fragmented():
++    device = torch.device("cuda:0")
++    with (
++        patch.object(
++            torch.cuda,
++            "mem_get_info",
++            side_effect=[
++                (4 * 1024**3, 80 * 1024**3),
++                (20 * 1024**3, 80 * 1024**3),
++            ],
++        ),
++        patch.object(torch.cuda, "memory_reserved", return_value=75 * 1024**3),
++        patch.object(torch.cuda, "memory_allocated", return_value=59 * 1024**3),
++        patch.object(torch.cuda, "empty_cache") as mock_empty_cache,
++    ):
++        free = DecodingStage._maybe_reclaim_cuda_cache_before_decode(device)
++
++    assert free == 20 * 1024**3
++    mock_empty_cache.assert_called_once()
++
++
++def test_auto_tiling_guard_only_triggers_below_working_set():
++    stage = DecodingStage.__new__(DecodingStage)
++    stage.vae = SimpleNamespace(
++        use_tiling=False,
++        spatial_compression_ratio=8,
++        enable_tiling=lambda: None,
++        disable_tiling=lambda: None,
++    )
++    # 1280x720 video latents: 16x21x90x160
++    latents = torch.empty((1, 16, 21, 90, 160), dtype=torch.float32)
++
++    # 20 GiB free -> stays untiled (bit-exact)
++    assert not stage._should_auto_enable_tiling_for_decode(
++        latents, torch.float32, 20 * 1024**3
++    )
++    # 6 GiB free -> triggers tight-VRAM safety valve
++    assert stage._should_auto_enable_tiling_for_decode(
++        latents, torch.float32, 6 * 1024**3
++    )
+diff --git a/python/sglang/multimodal_gen/test/unit/test_server_args.py b/python/sglang/multimodal_gen/test/unit/test_server_args.py
+index 63317f1ee132..dff19e66c806 100644
+--- a/python/sglang/multimodal_gen/test/unit/test_server_args.py
++++ b/python/sglang/multimodal_gen/test/unit/test_server_args.py
+@@ -2951,6 +2951,62 @@ def test_auto_keeps_its_placement_with_the_checkpoint_sized(self):
+         self.assertEqual(wan.residency_mode("transformer_2"), LAYERWISE_OFFLOAD)
+         self.assertEqual(h3.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+ 
++    def test_speed_dual_expert_80gb_uses_snapshot_offload(self):
++        # 80 GiB H100 (79.1 GiB capacity): 2x14B Wan2.2 weights (~59-64 GiB)
++        # leave under 24 GiB of runtime headroom for 720p denoise + FP32 VAE.
++        # Default speed mode swaps the two mutually exclusive experts via
++        # zero-D2H snapshot-offload while keeping the text encoder resident.
++        args = self._wan_args(
++            mode="speed",
++            available_memory_gb=78.5,
++            memory_gb=79.1,
++            num_gpus=2,
++            enable_cfg_parallel=True,
++        )
++        self.assertEqual(args.residency_mode("transformer"), SNAPSHOT_OFFLOAD)
++        self.assertEqual(args.residency_mode("transformer_2"), SNAPSHOT_OFFLOAD)
++        self.assertEqual(args.residency_mode("text_encoder"), RESIDENT)
++        self.assertEqual(args.residency_mode("vae"), RESIDENT)
++        self.assertIsNone(args.layerwise_offload_components)
++
++    def test_speed_dual_expert_80gb_with_explicit_resident_dit_offloads_idle_text_encoder(
++        self,
++    ):
++        # When the caller explicitly pins DiTs resident (--dit-cpu-offload false)
++        # on an 80 GiB card, honor that placement and snapshot-offload the unset
++        # idle text_encoder to reclaim 5-11 GiB for denoise + VAE activations.
++        with patch.dict(os.environ, {}, clear=False):
++            os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
++            args = self._wan_args(
++                mode="speed",
++                available_memory_gb=78.5,
++                memory_gb=79.1,
++                num_gpus=2,
++                enable_cfg_parallel=True,
++                dit_cpu_offload=False,
++            )
++            self.assertEqual(args.residency_mode("transformer"), RESIDENT)
++            self.assertEqual(args.residency_mode("transformer_2"), RESIDENT)
++            self.assertEqual(args.residency_mode("text_encoder"), SNAPSHOT_OFFLOAD)
++            self.assertEqual(args.residency_mode("vae"), RESIDENT)
++            if sys.platform == "linux":
++                self.assertEqual(
++                    os.environ.get("PYTORCH_CUDA_ALLOC_CONF"),
++                    "expandable_segments:True",
++                )
++
++            # Explicit text_encoder placement still wins over the default.
++            pinned = self._wan_args(
++                mode="speed",
++                available_memory_gb=78.5,
++                memory_gb=79.1,
++                num_gpus=2,
++                enable_cfg_parallel=True,
++                dit_cpu_offload=False,
++                text_encoder_cpu_offload=False,
++            )
++            self.assertEqual(pinned.residency_mode("text_encoder"), RESIDENT)
++
+     def test_speed_keeps_the_resident_placement_wherever_the_weights_fit(self):
+         # 63.3 GiB of Wan weights on 94.4 GiB; unsized weights keep it too
+         args = self._wan_args(mode="speed", available_memory_gb=94.4)
+diff --git a/python/sglang/multimodal_gen/test/unit/test_wan_vae_on_frames.py b/python/sglang/multimodal_gen/test/unit/test_wan_vae_on_frames.py
+index 0662dafaae9d..06f8290479c4 100644
+--- a/python/sglang/multimodal_gen/test/unit/test_wan_vae_on_frames.py
++++ b/python/sglang/multimodal_gen/test/unit/test_wan_vae_on_frames.py
+@@ -58,3 +58,50 @@ def test_whole_clip_decode_hands_over_everything_at_the_end():
+ 
+     assert len(parts) == 1
+     assert parts[0] is video
++
++
++@pytest.mark.parametrize("wan22", [False, True])
++def test_causal_spatial_tiled_decode_honors_use_tiling_and_streams_on_frames(wan22):
++    vae = _vae(wan22=wan22)
++    scale = vae.spatial_compression_ratio
++    # Enable spatial tiling smaller than the 4x4 latent grid so tiling executes.
++    vae.enable_tiling(
++        tile_sample_min_height=2 * scale,
++        tile_sample_min_width=2 * scale,
++        tile_sample_stride_height=1 * scale,
++        tile_sample_stride_width=1 * scale,
++    )
++    latents = torch.randn(1, Z_DIM, 3, 4, 4)
++    parts = []
++    with torch.no_grad():
++        video = vae.decode(latents, on_frames=parts.append)
++        reference = vae.decode(latents)
++
++    assert video.shape == (1, 3, 9, 4 * scale, 4 * scale)
++    assert torch.equal(video, reference)
++    assert [part.shape[2] for part in parts] == [1, 4, 4]
++    assert torch.equal(torch.cat(parts, dim=2), video)
++
++
++def test_temporal_tiled_decode_emits_each_chunk_to_on_frames():
++    vae = _vae(wan22=False)
++    vae.use_feature_cache = False
++    vae.enable_tiling(
++        tile_sample_min_height=64,
++        tile_sample_min_width=64,
++        tile_sample_stride_height=64,
++        tile_sample_stride_width=64,
++        tile_sample_min_num_frames=8,
++        tile_sample_stride_num_frames=4,
++        blend_num_frames=4,
++        use_temporal_tiling=True,
++    )
++    latents = torch.randn(1, Z_DIM, 5, 2, 2)
++    parts = []
++    with torch.no_grad():
++        video = vae.decode(latents, on_frames=parts.append)
++        reference = vae.decode(latents)
++
++    assert len(parts) > 1
++    assert torch.equal(video, reference)
++    assert torch.equal(torch.cat(parts, dim=2), video)

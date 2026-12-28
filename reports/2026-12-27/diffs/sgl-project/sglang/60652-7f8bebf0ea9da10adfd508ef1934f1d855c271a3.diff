@@ -1,0 +1,1804 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 0b5b2bf..37dbdae 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -877,6 +877,18 @@ class Envs:
+     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)
+     SGLANG_MAX_KV_CHUNK_CAPACITY = EnvInt(128 * 1024)
+     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)
++    # Hybrid SWA prefix cache: tokens between interior resume points published
++    # inside each checkpointed prompt span (a multiple of the page size); a later
++    # prompt that diverges inside a chunk resumes from the nearest one. 0 = off.
++    SGLANG_SWA_RESUME_POINT_INTERVAL = EnvInt(0)
++    # An unpublished (optimistic) request keeps only the window behind each
++    # interior resume point, freeing the rows between them, instead of every
++    # row from a floor up: every point stays publishable at points x window rows.
++    SGLANG_SWA_RETAIN_WINDOWS_ONLY = EnvBool(False)
++    # An optimistic (unpublished) prefill chunk inserts its interior resume points
++    # into the device tree at once, with their L3 backup deferred to the request's
++    # publishing insert, instead of keeping their window rows request-owned.
++    SGLANG_SWA_UNPUBLISHED_TREE_POINTS = EnvBool(False)
+     # Decode batches between SWA out-of-window evictions.
+     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
+     # The tree-core registry falls back to Python for:
+diff --git a/python/sglang/srt/managers/req.py b/python/sglang/srt/managers/req.py
+index b828d63..7bcc1e6 100644
+--- a/python/sglang/srt/managers/req.py
++++ b/python/sglang/srt/managers/req.py
+@@ -194,6 +194,14 @@ class ReqKvInfo:
+     # sub-pool)) are freed; every window keeps its own cursor, by sub-pool name.
+     window_evict_floor: int = 0  # [0, here) never window-evicted (prefill-aware SWA)
+     window_evicted_seqlens: dict[str, int] = dataclasses.field(default_factory=dict)
++    # Window rows the request still owns below a window's cursor: the window
++    # behind each interior resume point of an unpublished span
++    # (SGLANG_SWA_RETAIN_WINDOWS_ONLY). Per sub-pool, ascending disjoint
++    # half-open [start, end) row positions; they go to the tree with the point
++    # or back to the allocator (`UnifiedRadixCache`), never by the cursor.
++    retained_windows: dict[str, list[tuple[int, int]]] = dataclasses.field(
++        default_factory=dict
++    )
+ 
+     # Host-side KV backup the request holds across a retraction (unified cache).
+     retraction_backup: Optional[RetractionBackup] = None
+@@ -265,9 +273,38 @@ class ReqKvInfo:
+         for sub_pool, cursor in self.window_evicted_seqlens.items():
+             self.window_evicted_seqlens[sub_pool] = min(cursor, length)
+ 
++    def retained_window_ranges(self, sub_pool: str) -> list[tuple[int, int]]:
++        return list(self.retained_windows.get(sub_pool, ()))
++
++    def add_retained_window(self, sub_pool: str, start: int, end: int) -> None:
++        """Hold [start, end); a range abutting a held one joins it."""
++        ranges = self.retained_windows.setdefault(sub_pool, [])
++        assert all(e <= start or end <= s for s, e in ranges), (
++            f"retained window [{start}, {end}) overlaps {ranges}"
++        )
++        for i, (s, e) in enumerate(ranges):
++            if e == start:
++                start = s
++                ranges.pop(i)
++                break
++        for i, (s, e) in enumerate(ranges):
++            if s == end:
++                end = e
++                ranges.pop(i)
++                break
++        ranges.append((start, end))
++        ranges.sort()
++
++    def drop_retained_window(self, sub_pool: str, start: int, end: int) -> None:
++        self.retained_windows[sub_pool].remove((start, end))
++
+     def mark_kv_released(self) -> None:
++        assert not any(self.retained_windows.values()), (
++            f"releasing a row that still owns retained windows {self.retained_windows}"
++        )
+         self.kv_allocated_len = 0
+         self.window_evicted_seqlens.clear()
++        self.retained_windows.clear()
+ 
+     def set_row_len(self, end: int) -> None:
+         """The row holds exactly [0, end), all of it committed."""
+@@ -319,6 +356,9 @@ class ReqKvInfo:
+         """The row keeps at most [0, end): every length past end drops to it."""
+         self.kv_allocated_len = min(self.kv_allocated_len, end)
+         self.kv_committed_len = min(self.kv_committed_len, end)
++        assert all(e <= end for r in self.retained_windows.values() for _, e in r), (
++            f"truncating to {end} below retained windows {self.retained_windows}"
++        )
+         self.clamp_evicted_seqlens(end)
+ 
+     def protect_prefix(self, length: int) -> None:
+diff --git a/python/sglang/srt/mem_cache/kv/advance.py b/python/sglang/srt/mem_cache/kv/advance.py
+index da0d635..6180bca 100644
+--- a/python/sglang/srt/mem_cache/kv/advance.py
++++ b/python/sglang/srt/mem_cache/kv/advance.py
+@@ -3,7 +3,7 @@ past the rows a window no longer reads."""
+ 
+ from __future__ import annotations
+ 
+-from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
++from typing import TYPE_CHECKING, Callable, Optional, Sequence, Tuple, Union
+ 
+ import msgspec
+ 
+@@ -134,6 +134,7 @@ def retire_window_rows(
+     free_segment: Callable[..., None] | None = None,
+     eviction_interval: int = 1,
+     reprefill_tail_tokens: int = 0,
++    retain_ranges: Sequence[tuple[int, int]] | None = None,
+ ) -> None:
+     """Free the rows of a request's ``window_sub_pool`` that fell out of its
+     window since its cursor, keeping what a prefix-sharing cache needs and
+@@ -175,12 +176,38 @@ def retire_window_rows(
+         group_size=window_page_size if cp_sharded else 1,
+     )
+ 
++    if free_segment is None:
++        free_segment = token_to_kv_pool_allocator.free_swa_segment
++    if (
++        new_evicted_seqlen > evicted_seqlen
++        and retain_ranges
++        and supports_prefix_sharing
++    ):
++        # Keep only the given windows of the span the cursor passes; the rows
++        # between them go back now. The request owns the kept ranges until the
++        # tree adopts them or the cache frees them (ReqKvInfo.retained_windows).
++        assert not cp_sharded, "retained windows do not support CP-sharded rows"
++        row = req_to_token_pool.req_to_token[req.kv.req_pool_idx]
++        lo = evicted_seqlen
++        for start, end in sorted(retain_ranges):
++            start, end = max(start, lo), min(end, new_evicted_seqlen)
++            if start >= end:
++                continue
++            assert start % page_size == 0 and end % page_size == 0, (
++                f"retained window [{start}, {end}) must be page-aligned"
++            )
++            if lo < start:
++                free_segment(row[lo:start], start_pos=lo)
++            req.kv.add_retained_window(window_sub_pool, start, end)
++            lo = end
++        if lo < new_evicted_seqlen:
++            free_segment(row[lo:new_evicted_seqlen], start_pos=lo)
++        req.kv.set_evicted_seqlen(window_sub_pool, new_evicted_seqlen)
++        return
+     if new_evicted_seqlen > evicted_seqlen:
+         free_slots = req_to_token_pool.req_to_token[
+             req.kv.req_pool_idx, evicted_seqlen:new_evicted_seqlen
+         ]
+-        if free_segment is None:
+-            free_segment = token_to_kv_pool_allocator.free_swa_segment
+         if cp_sharded:
+             from sglang.srt.layers.cp.utils import (
+                 get_cp_sharded_padded,
+diff --git a/python/sglang/srt/mem_cache/kv/storage.py b/python/sglang/srt/mem_cache/kv/storage.py
+index e32ffc6..387e0d3 100644
+--- a/python/sglang/srt/mem_cache/kv/storage.py
++++ b/python/sglang/srt/mem_cache/kv/storage.py
+@@ -370,6 +370,7 @@ class KVStorage:
+         tracking: Optional[TrackingAdvance] = None,
+         window_sub_pool: Optional[str] = None,
+         reprefill_tail_tokens: int = 0,
++        retain_ranges: Optional[list[tuple[int, int]]] = None,
+     ) -> None:
+         """Apply checkpoint tracking and retire rows outside the read window.
+ 
+@@ -402,8 +403,16 @@ class KVStorage:
+             free_segment=lambda ids, start_pos: self._allocator.free_window_segment(
+                 sub_pool, ids, start_pos=start_pos
+             ),
++            retain_ranges=retain_ranges,
+         )
+ 
++    def free_window_rows(
++        self, sub_pool: str, ids: torch.Tensor, *, start_pos: int
++    ) -> None:
++        """Give back one window's rows of a request's row positions starting at
++        ``start_pos`` (a retained window the tree did not adopt)."""
++        self._allocator.free_window_segment(sub_pool, ids, start_pos=start_pos)
++
+     def release_row(self, holder) -> None:
+         """Give back ``holder``'s row; its ids went back before. An active
+         row's own network transfers end here at the latest (not those of
+diff --git a/python/sglang/srt/mem_cache/static_kv_storage.py b/python/sglang/srt/mem_cache/static_kv_storage.py
+index 353a7ef..e5b45b6 100644
+--- a/python/sglang/srt/mem_cache/static_kv_storage.py
++++ b/python/sglang/srt/mem_cache/static_kv_storage.py
+@@ -435,6 +435,7 @@ class StaticKVStorage:
+         tracking: Optional[TrackingAdvance] = None,
+         window_sub_pool: Optional[str] = None,
+         reprefill_tail_tokens: int = 0,
++        retain_ranges: Optional[list[tuple[int, int]]] = None,
+     ) -> None:
+         if tracking is not None:
+             advance_tracking(self, req, tracking)
+@@ -455,8 +456,15 @@ class StaticKVStorage:
+             eviction_interval=eviction_interval,
+             reprefill_tail_tokens=reprefill_tail_tokens,
+             window_sub_pool=window_sub_pool or _WINDOW,
++            retain_ranges=retain_ranges,
+         )
+ 
++    def free_window_rows(
++        self, sub_pool: str, ids: torch.Tensor, *, start_pos: int
++    ) -> None:
++        """See `KVStorage.free_window_rows`: a static pool has one window."""
++        self._allocator.free_swa_segment(ids, start_pos=start_pos)
++
+     def record_forward(
+         self,
+         forward_done,
+diff --git a/python/sglang/srt/mem_cache/unified_cache/components/base.py b/python/sglang/srt/mem_cache/unified_cache/components/base.py
+index 470cb99..b13a3f4 100644
+--- a/python/sglang/srt/mem_cache/unified_cache/components/base.py
++++ b/python/sglang/srt/mem_cache/unified_cache/components/base.py
+@@ -820,8 +820,17 @@ class TreeComponent(ABC):
+         pass
+ 
+     def free_out_of_window_slots(
+-        self, req: Req, pre_len: int, insert_params: InsertParams
++        self,
++        req: Req,
++        pre_len: int,
++        insert_params: InsertParams,
++        *,
++        retain_from: Optional[int] = None,
++        retain_ranges: Optional[list[tuple[int, int]]] = None,
+     ) -> None:
++        """Free the request's window rows behind ``pre_len``. ``retain_from``
++        keeps every row at or past it, ``retain_ranges`` keeps only those
++        ranges (window components only)."""
+         pass
+ 
+     def free_host_values(self, host_values: list[torch.Tensor]) -> None:
+diff --git a/python/sglang/srt/mem_cache/unified_cache/components/swa.py b/python/sglang/srt/mem_cache/unified_cache/components/swa.py
+index 398fd8f..4ce98ba 100644
+--- a/python/sglang/srt/mem_cache/unified_cache/components/swa.py
++++ b/python/sglang/srt/mem_cache/unified_cache/components/swa.py
+@@ -993,23 +993,40 @@ class SWAComponent(TreeComponent):
+         insert_params.swa_branching_seqlen = branching_seqlen
+         return effective_cache_len
+ 
+-    def _free_out_of_window_slots(self, req: Req, pre_len: int) -> None:
++    def _free_out_of_window_slots(
++        self,
++        req: Req,
++        pre_len: int,
++        *,
++        retain_from: Optional[int] = None,
++        retain_ranges: Optional[list[tuple[int, int]]] = None,
++    ) -> None:
++        floor = self.cache.swa_retain_floor(req, window=self.sliding_window_size)
++        if retain_from is not None:
++            floor = retain_from if floor is None else min(floor, retain_from)
+         self.cache.kv_storage().advance(
+             req,
+             pre_len,
+             window=self.sliding_window_size,
+-            retain_floor=self.cache.swa_retain_floor(
+-                req, window=self.sliding_window_size
+-            ),
++            retain_floor=floor,
+             window_sub_pool=self.window_sub_pool,
+             reprefill_tail_tokens=self.cache.window_reprefill_tail_tokens(req),
+             shares_prefixes=True,
++            retain_ranges=retain_ranges,
+         )
+ 
+     def free_out_of_window_slots(
+-        self, req: Req, pre_len: int, insert_params: InsertParams
++        self,
++        req: Req,
++        pre_len: int,
++        insert_params: InsertParams,
++        *,
++        retain_from: Optional[int] = None,
++        retain_ranges: Optional[list[tuple[int, int]]] = None,
+     ) -> None:
+-        self._free_out_of_window_slots(req, pre_len)
++        self._free_out_of_window_slots(
++            req, pre_len, retain_from=retain_from, retain_ranges=retain_ranges
++        )
+         insert_params.set_evicted_seqlen(
+             self.component_type, req.kv.get_evicted_seqlen(self.window_sub_pool)
+         )
+@@ -1024,7 +1041,9 @@ class SWAComponent(TreeComponent):
+         if insert_result is not None and insert_result.swa_branch_inserted:
+             req.swa_branching_seqlen = None
+ 
+-        # Free unused SWA slots after inserting the branch.
++        # Free unused SWA slots after inserting the branch, but not the window
++        # of an interior resume point above the branch that the same checkpoint
++        # (or the unpublished advance that follows) still inserts or keeps.
+         if (
+             not is_finished
+             and insert_result is not None
+@@ -1032,6 +1051,7 @@ class SWAComponent(TreeComponent):
+             and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
+         ):
+             forward_key_len = len(req.get_fill_ids()) - int(self.tree_core.is_eagle)
++            forward_key_len = self.cache.swa_branch_free_frontier(forward_key_len)
+             self._free_out_of_window_slots(req, forward_key_len - 1)
+ 
+     # ---- HiCache Hooks ----
+diff --git a/python/sglang/srt/mem_cache/unified_radix_cache.py b/python/sglang/srt/mem_cache/unified_radix_cache.py
+index e58ee03..c0e7a21 100644
+--- a/python/sglang/srt/mem_cache/unified_radix_cache.py
++++ b/python/sglang/srt/mem_cache/unified_radix_cache.py
+@@ -346,6 +346,12 @@ class UnifiedRadixCache(BasePrefixCache):
+         self._enable_metrics_flag = params.enable_metrics
+         self.enable_storage_metrics = False
+         self.storage_metrics_collector: Optional[StorageMetricsCollector] = None
++        # While a checkpoint inserts a pending SWA branch below interior resume
++        # points, the lowest such point: the branch cleanup keeps its window.
++        self._swa_branch_frontier: Optional[int] = None
++        # Inside `_deferring_backups`: BackupKV actions are dropped (an unpublished
++        # request's tree insert keeps the L3 backup off its bootstrap path).
++        self._defer_backups = False
+         self.extra_metric_labels = None
+ 
+         assert params.tree_slots is not None
+@@ -1874,6 +1880,9 @@ class UnifiedRadixCache(BasePrefixCache):
+         # A restore's host-to-device copy may still be writing this row's
+         # pages; they must not return to the allocator before it finishes.
+         self._finish_restore(kv)
++        # Retained windows lie below the window cursor, which the row free
++        # treats as already given back.
++        self._free_retained_windows(kv)
+         if len(self.window_slots()) > 1:
+             # Window pools never run under logical-page KV sharding.
+             self.kv_storage().free_row(kv, ranges)
+@@ -1915,7 +1924,233 @@ class UnifiedRadixCache(BasePrefixCache):
+     def checkpoint(self, req: Req, *, up_to: int, **kwargs) -> None:
+         if self.session.try_checkpoint(req, up_to=up_to, **kwargs):
+             return
++        positions = self._interior_resume_points(req, up_to=up_to)
++        above_branch: list[int] = []
++        if positions:
++            branch = req.swa_branching_seqlen
++            if branch is not None:
++                # A pending SWA branch truncates any insert that reaches it: insert
++                # it on its own, so the first point above it keeps its own window,
++                # and keep the branch cleanup off the windows of the points above.
++                branch_end = branch + int(self.tree_core.is_eagle)
++                if req.kv.cache_protected_len < branch_end < up_to:
++                    above_branch = [p for p in positions if p > branch_end]
++                    if above_branch:
++                        positions = sorted(set(positions) | {branch_end})
++        with self._branch_frontier(min(above_branch) if above_branch else None):
++            for position in positions:
++                # Release retained rows below this point's window before
++                # `_checkpoint_into_tree` runs: duplicate-prefix inserts free
++                # owner Full KV rows (requiring window rows already released)
++                # and rebind `req_to_token` to canonical tree rows.
++                for slot in self.window_slots():
++                    comp = self.components[slot]
++                    ws = max(
++                        self._window_start(position, comp.sliding_window_size),
++                        req.kv.cache_protected_len,
++                    )
++                    self._free_retained_windows(
++                        req.kv, below=ws, sub_pool=comp.window_sub_pool
++                    )
++                covers = self._retained_covers(req, position)
++                prev_protected = req.kv.cache_protected_len
++                self._checkpoint_into_tree(
++                    req,
++                    up_to=position,
++                    interior=True,
++                    window_starts={ct: ws for ct, (_, _, ws) in covers.items()},
++                )
++                if req.kv.cache_protected_len > prev_protected:
++                    self._consume_retained_covers(
++                        req, covers, req.kv.cache_protected_len
++                    )
++        if positions and self.metrics_collector is not None:
++            self.metrics_collector.increment_swa_interior_resume_points(len(positions))
++        effective_up_to = (
++            min(up_to, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else up_to
++        )
++        aligned_end = (
++            max(0, effective_up_to - int(self.tree_core.is_eagle))
++            // self.page_size
++            * self.page_size
++        )
++        self._free_retained_windows(req.kv, below=aligned_end)
+         self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
++        self._free_retained_windows(req.kv, below=req.kv.cache_protected_len)
++
++    @contextmanager
++    def _deferring_backups(self):
++        """Within this block tree inserts queue no L3 backup."""
++        saved = self._defer_backups
++        self._defer_backups = True
++        try:
++            yield
++        finally:
++            self._defer_backups = saved
++
++    @contextmanager
++    def _branch_frontier(self, point: Optional[int]):
++        """Within this block the SWA branch cleanup does not retire the window
++        behind ``point`` (`swa_branch_free_frontier`); nests by minimum."""
++        saved = self._swa_branch_frontier
++        if point is not None:
++            self._swa_branch_frontier = point if saved is None else min(saved, point)
++        try:
++            yield
++        finally:
++            self._swa_branch_frontier = saved
++
++    def swa_branch_free_frontier(self, forward_key_len: int) -> int:
++        """How far the SWA branch cleanup may retire a request's window rows:
++        its forward, or up to the lowest interior point still to be inserted
++        or kept above the branch."""
++        if self._swa_branch_frontier is None:
++            return forward_key_len
++        return min(forward_key_len, self._swa_branch_frontier)
++
++    # ---- Retained windows (SGLANG_SWA_RETAIN_WINDOWS_ONLY) ----
++
++    def _window_start(self, position: int, window: int) -> int:
++        return max(0, position - window) // self.page_size * self.page_size
++
++    def _retained_covers(
++        self, req: Req, position: int
++    ) -> dict[ComponentType, tuple[str, tuple[int, int], int]]:
++        """Per window component, the retained range holding the window behind
++        ``position`` and that window's start, when the window is below the
++        request's cursor (held as a retained range, not as live tail rows)."""
++        covers = {}
++        for slot in self.window_slots():
++            comp = self.components[slot]
++            # Rows below the tree-owned prefix are the tree's already (a lower
++            # point's window); the rest of the window is retained up to the
++            # cursor and live past it.
++            ws = max(
++                self._window_start(position, comp.sliding_window_size),
++                req.kv.cache_protected_len,
++            )
++            need_end = min(position, req.kv.get_evicted_seqlen(comp.window_sub_pool))
++            if ws >= need_end:
++                continue
++            for start, end in req.kv.retained_window_ranges(comp.window_sub_pool):
++                if start <= ws and need_end <= end:
++                    covers[comp.component_type] = (
++                        comp.window_sub_pool,
++                        (start, end),
++                        ws,
++                    )
++                    break
++        return covers
++
++    def _window_retained(self, req: Req, position: int) -> bool:
++        """Every window behind ``position`` is still the request's: retained
++        below its cursor (and live above it)."""
++        if not envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.get():
++            return False
++        return len(self._retained_covers(req, position)) == len(self.window_slots())
++
++    def _consume_retained_covers(
++        self,
++        req: Req,
++        covers: dict[ComponentType, tuple[str, tuple[int, int], int]],
++        position: int,
++    ) -> None:
++        """The tree took ``[window start, position)`` of each cover (adopted, or
++        freed as a duplicate of a node it had): the request gives the rest of
++        the range below ``position`` back and keeps what lies above it."""
++        row = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
++        for sub_pool, (start, end), ws in covers.values():
++            if position <= start:
++                continue
++            req.kv.drop_retained_window(sub_pool, start, end)
++            if start < ws:
++                cut = min(ws, position)
++                self.kv_storage().free_window_rows(
++                    sub_pool, row[start:cut], start_pos=start
++                )
++            if position < end:
++                req.kv.add_retained_window(sub_pool, position, end)
++
++    def _free_retained_windows(
++        self,
++        kv: ReqKvInfo,
++        *,
++        below: Optional[int] = None,
++        sub_pool: Optional[str] = None,
++    ) -> None:
++        """Give back retained window rows: those below ``below`` (the tree owns
++        that prefix now, so nothing else frees them), or all of them."""
++        if not any(kv.retained_windows.values()):
++            return
++        row = self.req_to_token_pool.req_to_token[kv.req_pool_idx]
++        pools = [sub_pool] if sub_pool is not None else list(kv.retained_windows)
++        for pool in pools:
++            for start, end in kv.retained_window_ranges(pool):
++                cut = end if below is None else min(end, below)
++                if cut <= start:
++                    continue
++                kv.drop_retained_window(pool, start, end)
++                self.kv_storage().free_window_rows(
++                    pool, row[start:cut], start_pos=start
++                )
++                if cut < end:
++                    kv.add_retained_window(pool, cut, end)
++
++    def _interior_resume_points(self, req: Req, *, up_to: int) -> list[int]:
++        """Positions in ``(cache_protected_len, up_to)`` where a checkpoint keeps
++        one sliding window of SWA KV, so a later prompt that diverges inside
++        this span resumes from the nearest one instead of the previous chunk
++        boundary.
++
++        An unfinished checkpoint frees the SWA rows behind its end's window, so
++        without these points a whole chunk leaves only the window at its end.
++        A finished request's final insert keeps all its live SWA rows; there
++        the points only split the span into grid-sized nodes, so SWA eviction
++        tombstones one segment at a time and the other points stay usable.
++
++        A position qualifies when it is on the ``SGLANG_SWA_RESUME_POINT_INTERVAL``
++        grid, inside the prompt, and the request still holds live SWA rows for
++        the whole window behind it in every window sub-pool. The rows are
++        checked against the request's eviction cursor, so a finished request
++        whose decode already retired its prompt windows yields none, while a PD
++        prefill worker's final chunk (no decode ran) yields them all.
++        """
++        interval = envs.SGLANG_SWA_RESUME_POINT_INTERVAL.get()
++        if (
++            interval <= 0
++            or self.disable
++            or not self.supports_swa()
++            or self.is_mamba_enabled
++            or not self.supports_prefix_sharing()
++            or req.skip_radix_cache_insert
++        ):
++            return []
++        assert interval % self.page_size == 0, (
++            f"SGLANG_SWA_RESUME_POINT_INTERVAL={interval} must be a multiple of "
++            f"page_size={self.page_size}"
++        )
++        # Interior checkpoints are unfinished inserts; past the prompt a finished
++        # request's re-checkpoint of a cut-off SWA branch would run as a final one.
++        end = min(up_to, len(req.origin_input_ids))
++        start = req.kv.cache_protected_len
++        floor = start
++        for slot in self.window_slots():
++            comp = self.components[slot]
++            assert isinstance(comp, SWAComponent)
++            evicted = req.kv.get_evicted_seqlen(comp.window_sub_pool)
++            floor = max(floor, evicted + comp.sliding_window_size)
++        first = (floor + interval - 1) // interval * interval
++        live = [p for p in range(max(first, interval), end, interval) if p > start]
++        if not envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.get():
++            return live
++        held = [
++            p
++            for p in range(
++                (start // interval + 1) * interval, min(first, end), interval
++            )
++            if self._window_retained(req, p)
++        ]
++        return held + live
+ 
+     def lease_checkpoint_state_slots(self, reqs: Sequence[Req]):
+         mamba = self.components.get(ComponentType.MAMBA)
+@@ -1945,10 +2180,20 @@ class UnifiedRadixCache(BasePrefixCache):
+                     self.session_refs.register_session_ref(req=req, leaf=req.last_node)
+             self._release_request_mamba(req)
+ 
+-    def _checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
++    def _checkpoint_into_tree(
++        self,
++        req: Req,
++        *,
++        up_to: int,
++        interior: bool = False,
++        window_starts: Optional[dict[ComponentType, int]] = None,
++        **kwargs,
++    ) -> None:
+         # A finished request hands its component state (mamba) to the tree
+         # instead of forking it, and the tree frees what the request still held.
+-        is_finished = req.finished()
++        # An interior resume point is an unfinished insert even for a finished
++        # request: its final insert follows it.
++        is_finished = req.finished() and not interior
+         if req.bidir_prefix_len >= 0:
+             up_to = min(up_to, req.bidir_prefix_len)
+         token_ids = req.full_untruncated_fill_ids[:up_to]
+@@ -2003,6 +2248,9 @@ class UnifiedRadixCache(BasePrefixCache):
+ 
+         if (
+             not is_finished
++            # A finished request's final insert keeps every live SWA row; its
++            # interior points only split the span so eviction can drop it piecewise.
++            and not (interior and req.finished())
+             and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
+         ):
+             # The frontier lands a page below page_floor(pre_len + 1), which has to
+@@ -2026,6 +2274,11 @@ class UnifiedRadixCache(BasePrefixCache):
+             return
+ 
+         kv_indices = kv_indices_orig[:effective_cache_len]
++        if window_starts:
++            # An interior point whose window is a retained range below the
++            # cursor: the insert takes only that window's rows as live SWA.
++            for ct, ws in window_starts.items():
++                insert_params.set_evicted_seqlen(ct, ws)
+ 
+         radix_key = radix_key.page_aligned(self.page_size)
+         page_aligned_len = len(radix_key)
+@@ -2071,6 +2324,19 @@ class UnifiedRadixCache(BasePrefixCache):
+             return
+         req.kv.record_insert(page_aligned_len, result.prefix_len)
+         last_node = result.last_device_node
++        if (
++            result.swa_branch_inserted
++            and insert_params.swa_branching_seqlen is not None
++            and self.metrics_collector is not None
++        ):
++            # Full KV reached the branch point, but prefill resumed from the
++            # matched SWA window below it and recomputed the gap.
++            self.metrics_collector.increment_swa_dependency_miss_tokens(
++                max(
++                    0,
++                    insert_params.swa_branching_seqlen - req.num_matched_prefix_tokens,
++                )
++            )
+ 
+         if is_finished and page_aligned_len < req.bidir_prefix_len <= len(token_ids):
+             # A bidir request reuses a state block only when all of it matched,
+@@ -2248,7 +2514,33 @@ class UnifiedRadixCache(BasePrefixCache):
+             if req.skip_radix_cache_insert:
+                 req.swa_branching_seqlen = None
+             elif branch_end <= len(token_ids):
+-                self.checkpoint(req, up_to=branch_end)
++                # The points of this chunk above the branch stay for the
++                # retirement below; the branch cleanup must not free them.
++                above = [
++                    p
++                    for p in self._interior_resume_points(req, up_to=len(token_ids))
++                    if p > branch_end
++                ]
++                with self._branch_frontier(min(above) if above else None):
++                    self.checkpoint(req, up_to=branch_end)
++        if (
++            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.get()
++            and not req.skip_radix_cache_insert
++        ):
++            # The chunk's interior points go into the device tree now, up to the
++            # highest one: the tree owns their windows (evictable, shared with
++            # concurrent requests) instead of the request holding them until it
++            # publishes. Their L3 backup is deferred to keep it off the decode
++            # bootstrap path; the publishing insert's backup chain covers them.
++            publish_end = len(req.origin_input_ids) // self.page_size * self.page_size
++            points = [
++                p
++                for p in self._interior_resume_points(req, up_to=len(token_ids))
++                if p < publish_end
++            ]
++            if points:
++                with self._deferring_backups():
++                    self.checkpoint(req, up_to=points[-1])
+         insert_params = InsertParams(
+             prev_prefix_len=req.kv.cache_protected_len,
+             priority=req.priority or 0,
+@@ -2271,14 +2563,72 @@ class UnifiedRadixCache(BasePrefixCache):
+             is_bigram=self.tree_core.is_eagle,
+         )
+         if envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
+-            for comp in self._components_tuple:
+-                comp.free_out_of_window_slots(req, len(radix_key) - 1, insert_params)
++            # Unpublished chunks keep the SWA rows from the highest interior
++            # resume point on, so the checkpoint that publishes them (after
++            # bootstrap, or at release) still finds its window live.
++            if envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.get():
++                # Keep only the window behind each interior point: points x
++                # window rows, however long the unpublished span.
++                ranges = self._unpublished_retain_ranges(req, len(radix_key))
++                for comp in self._components_tuple:
++                    comp.free_out_of_window_slots(
++                        req, len(radix_key) - 1, insert_params, retain_ranges=ranges
++                    )
++            else:
++                retain_from = self._unpublished_resume_floor(req, len(radix_key))
++                for comp in self._components_tuple:
++                    comp.free_out_of_window_slots(
++                        req, len(radix_key) - 1, insert_params, retain_from=retain_from
++                    )
+ 
+         for comp in self._components_tuple:
+             comp.cleanup_after_caching_req(
+                 req, is_finished=False, insert_params=insert_params
+             )
+ 
++    def _unpublished_retain_ranges(self, req: Req, up_to: int) -> list[tuple[int, int]]:
++        """The windows behind the interior points of ``(cache_protected_len,
++        up_to)``, merged where they overlap, for an unpublished request to keep
++        (SGLANG_SWA_RETAIN_WINDOWS_ONLY)."""
++        window_slots = self.window_slots()
++        if not window_slots:
++            return []
++        points = self._interior_resume_points(req, up_to=up_to)
++        if not points:
++            return []
++        window = max(self.components[slot].sliding_window_size for slot in window_slots)
++        merged: list[tuple[int, int]] = []
++        for p in points:
++            ws = self._window_start(p, window)
++            if merged and ws <= merged[-1][1]:
++                merged[-1] = (merged[-1][0], max(merged[-1][1], p))
++            else:
++                merged.append((ws, p))
++        return merged
++
++    def _unpublished_resume_floor(self, req: Req, up_to: int) -> Optional[int]:
++        """The lowest row an unpublished request keeps so its highest interior
++        resume point in ``(cache_protected_len, up_to)`` stays publishable: the
++        start of the window behind it. ``None`` without points.
++
++        An optimistic prefill does not checkpoint while its decode bootstrap is
++        pending (`advance_unpublished_req`), so the write-through L3 backup stays
++        off the bootstrap path. Its chunks therefore leave no resume point
++        unless their windows survive until the request publishes. Window rows
++        retire as one watermark, so keeping a point keeps every row above it:
++        only the highest point is kept, which bounds the extra rows to one
++        interval plus one window. Keeping the lowest point held the whole
++        unpublished span and could fill the window pool with a request that
++        cannot run.
++        """
++        points = self._interior_resume_points(req, up_to=up_to)
++        if not points:
++            return None
++        window = max(
++            self.components[slot].sliding_window_size for slot in self.window_slots()
++        )
++        return points[-1] - window
++
+     # ---- Internal Helpers ----
+ 
+     def _apply_cache_actions(
+@@ -2338,6 +2688,10 @@ class UnifiedRadixCache(BasePrefixCache):
+             for indices in action.indices:
+                 storage.free_owner_rows(indices)
+         elif isinstance(action, BackupKV):
++            if self._defer_backups:
++                # Unpublished insert: the publishing insert's backup chain runs
++                # to the root over these never-backed-up nodes.
++                return
+             if self.linker is not None:
+                 self.linker.offload_nodes(action.node_ids)
+             elif self.buffer_pipeline is None and not self.is_write_back:
+diff --git a/python/sglang/srt/observability/metrics_collector.py b/python/sglang/srt/observability/metrics_collector.py
+index c9a3550..e42bdc0 100644
+--- a/python/sglang/srt/observability/metrics_collector.py
++++ b/python/sglang/srt/observability/metrics_collector.py
+@@ -2687,6 +2687,25 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
+             labelnames=list(labels.keys()) + ["pool"],
+         )
+ 
++        self.swa_dependency_miss_tokens = Counter(
++            name="sglang:swa_dependency_miss_tokens_total",
++            documentation="Prompt tokens a hybrid SWA model recomputed although "
++            "Full KV for them was cached: the match had Full KV up to the "
++            "branch point but no complete sliding window there, so prefill "
++            "resumed from the last position with one. Counted once per request "
++            "when its branch point enters the tree. Every TP rank reports the "
++            "same logical count; read one rank.",
++            labelnames=labels.keys(),
++        )
++
++        self.swa_interior_resume_points = Counter(
++            name="sglang:swa_interior_resume_points_total",
++            documentation="Interior SWA resume points published inside a "
++            "checkpointed span (SGLANG_SWA_RESUME_POINT_INTERVAL). Every TP "
++            "rank reports the same logical count; read one rank.",
++            labelnames=labels.keys(),
++        )
++
+         self.backup_duration_seconds = Histogram(
+             name="sglang:hicache_backup_duration_seconds",
+             documentation="Time taken to back up KV cache from GPU to local "
+@@ -2745,6 +2764,12 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
+     def increment_eviction_num_tokens(self, num_tokens: int) -> None:
+         self.eviction_num_tokens.labels(**self.labels).inc(num_tokens)
+ 
++    def increment_swa_dependency_miss_tokens(self, num_tokens: int) -> None:
++        self.swa_dependency_miss_tokens.labels(**self.labels).inc(num_tokens)
++
++    def increment_swa_interior_resume_points(self, num_points: int) -> None:
++        self.swa_interior_resume_points.labels(**self.labels).inc(num_points)
++
+     def increment_load_back_num_tokens(self, num_tokens: int, pool: str) -> None:
+         self.load_back_num_tokens.labels(**self.labels, pool=pool).inc(num_tokens)
+ 
+diff --git a/test/registered/unit/managers/test_priority_scheduling_disaggregation.py b/test/registered/unit/managers/test_priority_scheduling_disaggregation.py
+index a6a71f0..8698326 100644
+--- a/test/registered/unit/managers/test_priority_scheduling_disaggregation.py
++++ b/test/registered/unit/managers/test_priority_scheduling_disaggregation.py
+@@ -163,7 +163,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
+         ]
+         self.assertEqual(prepare_params.prev_prefix_len, 2)
+         component.free_out_of_window_slots.assert_called_once_with(
+-            req, 3, prepare_params
++            req, 3, prepare_params, retain_from=None
+         )
+         component.cleanup_after_caching_req.assert_called_once_with(
+             req, is_finished=False, insert_params=prepare_params
+diff --git a/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_core.py b/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_core.py
+index 7a44a83..c7f14eb 100644
+--- a/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_core.py
++++ b/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_core.py
+@@ -7,7 +7,7 @@ from unittest import mock
+ import torch
+ 
+ from sglang.srt.environ import envs
+-from sglang.srt.managers.req_types import FINISH_LENGTH
++from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+ from sglang.srt.mem_cache.allocation import retire_window
+ from sglang.srt.mem_cache.base_prefix_cache import (
+     EvictParams,
+@@ -1416,6 +1416,366 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
+         cache.unlock(req.lock)
+         cache.sanity_check()
+ 
++    def test_unpublished_advance_keeps_only_the_highest_interior_window(self):
++        """An optimistic prefill keeps window rows from its highest interior
++        resume point on, not from its lowest: holding the whole unpublished span
++        filled the window pool with a request that could not run."""
++        if ComponentType.SWA not in self.cfg.components or len(self.cfg.components) > 2:
++            self.skipTest("requires Full + SWA only")
++        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
++        ps = self.cfg.page_size
++        window = self.cfg.sliding_window_size
++        window_pages = -(-window // ps)
++        prompt = self._make_seq(1, 8 * window_pages)
++        req, _ = self._make_inflight_req(
++            cache, allocator, req_to_token_pool, prompt, [], allocated=True
++        )
++        req.output_ids = array("q")
++        req.full_untruncated_fill_ids = array("q", prompt)
++        req.extend_end = len(prompt)
++        req.kv.kv_committed_len = len(prompt)
++        interval = 2 * window_pages * ps
++        with envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval):
++            cache.advance_unpublished_req(req)
++        self.assertEqual(req.kv.cache_protected_len, 0)
++        # Interior points at 2, 4 and 6 intervals' windows; the 8-window end is
++        # the span end. Rows below the 6-window point's window are retired.
++        highest = 6 * window_pages * ps
++        evicted = req.kv.get_evicted_seqlen(cache.window_sub_pools()[0][0])
++        self.assertGreaterEqual(evicted, highest - window_pages * ps)
++        self.assertLessEqual(evicted, highest - window)
++
++    def _advance_chunks_retaining_windows(self, cache, allocator, req_to_token_pool):
++        """An unpublished request over three chunks with interior points every
++        two windows, keeping only each point's window."""
++        ps = self.cfg.page_size
++        window = self.cfg.sliding_window_size
++        window_pages = -(-window // ps)
++        prompt = self._make_seq(1, 8 * window_pages)
++        req, _ = self._make_inflight_req(
++            cache, allocator, req_to_token_pool, prompt, [], allocated=True
++        )
++        req.output_ids = array("q")
++        req.full_untruncated_fill_ids = array("q", prompt)
++        req.kv.kv_committed_len = len(prompt)
++        interval = 2 * window_pages * ps
++        for end in (
++            3 * window_pages * ps,
++            5 * window_pages * ps,
++            7 * window_pages * ps,
++        ):
++            req.extend_end = end
++            cache.advance_unpublished_req(req)
++        return req, prompt, interval, window_pages * ps
++
++    def test_swa_retain_windows_only_keeps_each_point_window(self):
++        """SGLANG_SWA_RETAIN_WINDOWS_ONLY: the cursor moves with the frontier,
++        each passed interior point keeps one window, and the publishing
++        checkpoint turns every one into a resume point."""
++        if ComponentType.SWA not in self.cfg.components or len(self.cfg.components) > 2:
++            self.skipTest("requires Full + SWA only")
++        for backend in ("python", "rust"):
++            with self.subTest(backend=backend):
++                with mock.patch(
++                    "sglang.test.kits.unified_radix_cache.fixtures.TREE_CORE_TEST_BACKEND",
++                    backend,
++                ):
++                    cache, allocator, req_to_token_pool = build_fixture(self.cfg)
++                with (
++                    envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
++                    envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(
++                        2
++                        * (-(-self.cfg.sliding_window_size // self.cfg.page_size))
++                        * self.cfg.page_size
++                    ),
++                ):
++                    req, prompt, interval, wp = self._advance_chunks_retaining_windows(
++                        cache, allocator, req_to_token_pool
++                    )
++                    sub_pool = cache.window_sub_pools()[0][0]
++                    self.assertEqual(req.kv.cache_protected_len, 0)
++                    # The cursor followed the frontier (7 windows), not a floor.
++                    self.assertGreaterEqual(req.kv.get_evicted_seqlen(sub_pool), 5 * wp)
++                    evicted = req.kv.get_evicted_seqlen(sub_pool)
++                    held = req.kv.retained_window_ranges(sub_pool)
++                    # Exactly the window of each point, up to the cursor (a
++                    # window straddling it is live above).
++                    self.assertEqual(
++                        held,
++                        [
++                            (p - wp, min(p, evicted))
++                            for p in range(interval, evicted + wp, interval)
++                        ],
++                    )
++                    req.extend_end = len(prompt)
++                    cache.checkpoint(req, up_to=len(prompt))
++                    self.assertEqual(req.kv.retained_window_ranges(sub_pool), [])
++                for point in range(interval, len(prompt), interval):
++                    forked = prompt[: point + wp // 2] + self._make_seq(50000, 1)
++                    hit = match_prefix(cache, forked).device_prefix_len
++                    self.assertGreaterEqual(hit, point, f"fork past {point}")
++                req.finished_reason = FINISH_LENGTH(length=1)
++                release_kv_cache(req, cache, checkpoint=True)
++                cache.sanity_check()
++
++    def test_swa_retain_windows_only_random_chunks(self):
++        """Random chunk boundaries, grid intervals, published or
++        aborted: the allocator gets every row back, the tree stays sane, and a
++        published request resumes at every one of its points."""
++        if ComponentType.SWA not in self.cfg.components or len(self.cfg.components) > 2:
++            self.skipTest("requires Full + SWA only")
++        import random
++
++        rng = random.Random(1234)
++        ps = self.cfg.page_size
++        wp = -(-self.cfg.sliding_window_size // ps) * ps
++        for trial in range(12):
++            cache, allocator, req_to_token_pool = build_fixture(self.cfg)
++            free_before = allocator.available_size()
++            n_windows = rng.randint(4, 8)
++            prompt = self._make_seq(1 + 1000 * trial, n_windows * wp // ps)
++            interval = rng.choice([1, 2, 3]) * wp
++            cuts = sorted(
++                {rng.randint(1, n_windows - 1) * wp for _ in range(rng.randint(1, 4))}
++            )
++            publish = rng.random() < 0.7
++            with (
++                envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
++                envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
++            ):
++                req, _ = self._make_inflight_req(
++                    cache, allocator, req_to_token_pool, prompt, [], allocated=True
++                )
++                req.output_ids = array("q")
++                req.full_untruncated_fill_ids = array("q", prompt)
++                req.kv.kv_committed_len = len(prompt)
++                for cut in cuts:
++                    req.extend_end = cut
++                    cache.advance_unpublished_req(req)
++                points = []
++                if publish:
++                    req.extend_end = len(prompt)
++                    points = cache._interior_resume_points(req, up_to=len(prompt))
++                    cache.checkpoint(req, up_to=len(prompt))
++                    self.assertFalse(any(req.kv.retained_windows.values()))
++                    req.finished_reason = FINISH_LENGTH(length=1)
++                else:
++                    req.finished_reason = FINISH_ABORT()
++                release_kv_cache(req, cache, checkpoint=publish)
++            cache.sanity_check()
++            for point in points:
++                forked = prompt[: point + wp // 2] + self._make_seq(90000, 1)
++                hit = match_prefix(cache, forked).device_prefix_len
++                self.assertGreaterEqual(hit, point, f"trial {trial} point {point}")
++            if not publish:
++                self.assertEqual(
++                    allocator.available_size(), free_before, f"trial {trial}"
++                )
++
++    def test_swa_retain_windows_only_random_cuts_with_cached_prefix(self):
++        """Production-like: a cached prefix from an earlier request, then a
++        request whose unpublished chunks end at arbitrary pages. Every grid point
++        of the computed span more than a window above the prefix resumes."""
++        if ComponentType.SWA not in self.cfg.components or len(self.cfg.components) > 2:
++            self.skipTest("requires Full + SWA only")
++        import random
++
++        rng = random.Random(4321)
++        ps = self.cfg.page_size
++        wp = -(-self.cfg.sliding_window_size // ps) * ps
++        if 5 * wp > self.cfg.kv_size // 2:
++            self.skipTest("the pool holds too few windows for this test")
++        for trial in range(16):
++            cache, allocator, req_to_token_pool = build_fixture(self.cfg)
++            interval = rng.choice([2, 3]) * wp
++            n = rng.randint(5 * wp, min(7 * wp, self.cfg.kv_size // 2)) // ps * ps
++            prompt = self._make_seq(1 + 1000 * trial, n // ps)
++            with (
++                envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
++                envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
++            ):
++                cached = rng.randint(1, n // 2) // ps * ps
++                self._insert(cache, allocator, req_to_token_pool, prompt[:cached])
++                req, _ = self._make_inflight_req(
++                    cache,
++                    allocator,
++                    req_to_token_pool,
++                    prompt,
++                    [],
++                    allocated=True,
++                )
++                start = req.kv.cache_protected_len
++                req.output_ids = array("q")
++                req.full_untruncated_fill_ids = array("q", prompt)
++                req.kv.kv_committed_len = len(prompt)
++                cuts = sorted(
++                    {
++                        rng.randint(start // ps + 1, n // ps - 1) * ps
++                        for _ in range(rng.randint(1, 4))
++                    }
++                )
++                for cut in cuts:
++                    req.extend_end = cut
++                    cache.advance_unpublished_req(req)
++                req.extend_end = n
++                cache.checkpoint(req, up_to=n)
++                self.assertFalse(any(req.kv.retained_windows.values()))
++                req.finished_reason = FINISH_LENGTH(length=1)
++                release_kv_cache(req, cache, checkpoint=True)
++            cache.sanity_check()
++            for point in range(interval, n, interval):
++                if point < start + wp:
++                    continue
++                forked = prompt[: point + wp // 2] + self._make_seq(90000, 1)
++                hit = match_prefix(cache, forked).device_prefix_len
++                self.assertGreaterEqual(
++                    hit,
++                    point,
++                    f"trial {trial}: start {start} cuts {cuts} n {n} point {point}",
++                )
++
++    def _check_branch_then_grid_points(self, *, windows_only, unpublished):
++        """A request with a pending SWA branch (dependency miss) and interior
++        grid points above it: the branch insert must not retire the windows
++        of the points above it, published at once or after an unpublished
++        advance."""
++        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
++        ps = self.cfg.page_size
++        wp = -(-self.cfg.sliding_window_size // ps) * ps
++        window_pages = wp // ps
++        if 9 * wp > self.cfg.kv_size or 7 * wp > self.cfg.max_context_len:
++            self.skipTest("the pool holds too few windows for this test")
++        shared = self._make_seq(1, window_pages + 1)
++        branching_seqlen = len(shared)
++        earlier = shared + self._make_seq(1000, window_pages + 1)
++        earlier_kv = self._alloc(allocator, len(earlier))
++        allocator.free_swa_segment(earlier_kv[:branching_seqlen], start_pos=0)
++        cache.insert(
++            InsertParams(
++                key=RadixKey(array("q", earlier)),
++                value=earlier_kv,
++                component_evicted_seqlens={ComponentType.SWA: branching_seqlen},
++            )
++        )
++        prompt = shared + self._make_seq(2000, 5 * window_pages)
++        match = match_prefix(cache, prompt)
++        self.assertEqual(match.swa_branching_seqlen, branching_seqlen)
++        interval = 2 * wp
++        with (
++            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
++            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(windows_only),
++        ):
++            req, _ = self._make_inflight_req(
++                cache, allocator, req_to_token_pool, prompt, [], allocated=True
++            )
++            req.output_ids = array("q")
++            req.full_untruncated_fill_ids = array("q", prompt)
++            req.swa_branching_seqlen = match.swa_branching_seqlen
++            req.num_matched_prefix_tokens = match.device_prefix_len
++            req.kv.kv_committed_len = len(prompt)
++            req.extend_end = len(prompt)
++            if unpublished:
++                cache.advance_unpublished_req(req)
++            cache.checkpoint(req, up_to=len(prompt))
++            req.finished_reason = FINISH_LENGTH(length=1)
++            release_kv_cache(req, cache, checkpoint=True)
++        cache.sanity_check()
++        for point in range(interval, len(prompt), interval):
++            if point < branching_seqlen + wp:
++                continue
++            forked = prompt[: point + wp // 2] + self._make_seq(90000, 1)
++            hit = match_prefix(cache, forked).device_prefix_len
++            self.assertGreaterEqual(hit, point, f"point {point}")
++
++    @requires_swa_only
++    def test_swa_branch_keeps_grid_points_above_it(self):
++        for windows_only in (False, True):
++            for unpublished in (False, True):
++                if unpublished and not windows_only:
++                    continue
++                with self.subTest(windows_only=windows_only, unpublished=unpublished):
++                    self._check_branch_then_grid_points(
++                        windows_only=windows_only, unpublished=unpublished
++                    )
++
++    @requires_swa_only
++    def test_swa_unpublished_tree_points_are_tree_owned(self):
++        """SGLANG_SWA_UNPUBLISHED_TREE_POINTS: an unpublished chunk inserts its
++        interior points into the tree at once, so a concurrent fork resumes at
++        them before the request publishes and SWA eviction can take them while
++        the request still runs; the request keeps no retained windows."""
++        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
++        ps = self.cfg.page_size
++        wp = -(-self.cfg.sliding_window_size // ps) * ps
++        window_pages = wp // ps
++        if 9 * wp > self.cfg.kv_size or 8 * wp > self.cfg.max_context_len:
++            self.skipTest("the pool holds too few windows for this test")
++        interval = 2 * wp
++        prompt = self._make_seq(1, 7 * window_pages)
++        with (
++            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(True),
++            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
++            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
++        ):
++            req, _ = self._make_inflight_req(
++                cache, allocator, req_to_token_pool, prompt, [], allocated=True
++            )
++            req.output_ids = array("q")
++            req.full_untruncated_fill_ids = array("q", prompt)
++            req.kv.kv_committed_len = len(prompt)
++            req.extend_end = 5 * wp
++            cache.advance_unpublished_req(req)
++            # Points at 2 and 4 windows: the tree owns up to the highest.
++            self.assertEqual(req.kv.cache_protected_len, 2 * interval)
++            for slot in cache.window_slots():
++                name = cache.components[slot].window_sub_pool
++                self.assertEqual(req.kv.retained_window_ranges(name), [])
++            for point in (interval, 2 * interval):
++                forked = prompt[: point + wp // 2] + self._make_seq(90000, 1)
++                self.assertGreaterEqual(
++                    match_prefix(cache, forked).device_prefix_len, point
++                )
++            # The lower point's window is evictable while the request runs.
++            cache.evict(
++                EvictParams(
++                    window_num_tokens={
++                        cache.window_sub_pool_of_slot(ComponentType.SWA): 10**6
++                    }
++                )
++            )
++            forked = prompt[: interval + wp // 2] + self._make_seq(91000, 1)
++            self.assertLess(match_prefix(cache, forked).device_prefix_len, interval)
++            req.extend_end = len(prompt)
++            cache.checkpoint(req, up_to=len(prompt))
++            req.finished_reason = FINISH_LENGTH(length=1)
++            release_kv_cache(req, cache, checkpoint=True)
++        cache.sanity_check()
++        self.assertEqual(match_prefix(cache, prompt).device_prefix_len, len(prompt))
++
++    def test_swa_retained_windows_freed_on_abort(self):
++        """A request released without a checkpoint gives its retained windows
++        back with the rest of its row."""
++        if ComponentType.SWA not in self.cfg.components or len(self.cfg.components) > 2:
++            self.skipTest("requires Full + SWA only")
++        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
++        free_before = allocator.available_size()
++        with (
++            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
++            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(
++                2
++                * (-(-self.cfg.sliding_window_size // self.cfg.page_size))
++                * self.cfg.page_size
++            ),
++        ):
++            req, prompt, interval, wp = self._advance_chunks_retaining_windows(
++                cache, allocator, req_to_token_pool
++            )
++            self.assertTrue(any(req.kv.retained_windows.values()))
++            req.finished_reason = FINISH_ABORT()
++            release_kv_cache(req, cache, checkpoint=False)
++        self.assertEqual(allocator.available_size(), free_before)
++        cache.sanity_check()
++
+     def test_aux_evict_full_locked_leaf_tombstones_aux_only(self):
+         aux_types = [
+             ct
+@@ -1730,6 +2090,8 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
+         req.output_ids = array("q")
+         req.full_untruncated_fill_ids = array("q", prompt)
+         req.swa_branching_seqlen = match.swa_branching_seqlen
++        req.num_matched_prefix_tokens = match.device_prefix_len
++        cache.metrics_collector = mock.Mock()
+         chunk_ends = [len(prompt)]
+         if chunked:
+             chunk_ends.insert(0, branching_seqlen + (window_pages + 1) * ps)
+@@ -1742,6 +2104,11 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
+             self.assertEqual(req.kv.cache_protected_len, protected)
+             cache.sanity_check()
+ 
++        # The branch point recomputed the tokens between the SWA match and it.
++        cache.metrics_collector.increment_swa_dependency_miss_tokens.assert_called_once_with(
++            branching_seqlen - match.device_prefix_len
++        )
++
+         # Decode moves past the window, then the request finishes.
+         owned = len(prompt) + len(output)
+         req.output_ids = array("q", output)
+@@ -1782,6 +2149,186 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
+             tail_len=max(1, self.cfg.page_size // 2), chunked=True
+         )
+ 
++    def _check_interior_resume_points(self, *, interval_windows, mode):
++        """A prompt span checkpointed as one chunk keeps an SWA window at each
++        interval point, so a later prompt that forks between two of them resumes
++        from the lower one instead of the previous chunk boundary.
++
++        ``mode``: "chunk" checkpoints the span as an unfinished chunk; "decode"
++        then decodes past its windows and finishes; "prefill" releases it
++        finished with no decode, as a PD prefill worker does; "optimistic"
++        advances its first chunk unpublished (a pending decode bootstrap) and
++        checkpoints the second.
++        """
++        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
++        ps = self.cfg.page_size
++        window_pages = -(-self.cfg.sliding_window_size // ps)
++        full_total = allocator.full_available_size()
++        swa_total = allocator.swa_available_size()
++
++        prompt = self._make_seq(1, 6 * window_pages)
++        # Decode KV is allocated up front only when decode runs.
++        output = self._make_seq(9000, window_pages + 1) if mode == "decode" else []
++        req, _ = self._make_inflight_req(
++            cache, allocator, req_to_token_pool, prompt, output, allocated=True
++        )
++        req.output_ids = array("q")
++        req.full_untruncated_fill_ids = array("q", prompt)
++        req.extend_end = len(prompt)
++        req.kv.kv_committed_len = len(prompt)
++        interval = 2 * window_pages * ps
++        cache.metrics_collector = mock.Mock()
++        with envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(
++            interval if interval_windows else 0
++        ):
++            if mode == "optimistic":
++                req.extend_end = 4 * window_pages * ps
++                cache.advance_unpublished_req(req)
++                self.assertEqual(req.kv.cache_protected_len, 0)
++                req.extend_end = len(prompt)
++            if mode != "prefill":
++                cache.checkpoint(req, up_to=len(prompt))
++            if mode == "decode":
++                owned = len(prompt) + len(output)
++                req.output_ids = array("q", output)
++                req.kv.kv_committed_len = owned
++                retire_window(req, owned - 1, cache)
++            if mode in ("decode", "prefill"):
++                req.finished_reason = FINISH_LENGTH(length=max(1, len(output)))
++                release_kv_cache(req, cache, checkpoint=True)
++
++        # Between the 2- and 4-window points, below the span end's kept window.
++        fork = 3 * window_pages * ps
++        forked = prompt[:fork] + self._make_seq(50000, 1)
++        points = cache.metrics_collector.increment_swa_interior_resume_points
++        if interval_windows:
++            # The 2- and 4-window points; the 6-window one is the span end.
++            points.assert_called_once_with(2)
++        else:
++            points.assert_not_called()
++        hit = match_prefix(cache, forked).device_prefix_len
++        if mode == "prefill":
++            # The final insert keeps every live SWA row either way.
++            self.assertEqual(hit, fork)
++        elif interval_windows:
++            # At least the point below the fork; a paged retention may keep a
++            # page more of window behind each point, which can reach the fork.
++            self.assertGreaterEqual(hit, fork // interval * interval)
++            self.assertLessEqual(hit, fork)
++        else:
++            self.assertEqual(hit, 0)
++        self.assertEqual(
++            match_prefix(cache, prompt + self._make_seq(60000, 1)).device_prefix_len,
++            len(prompt),
++        )
++        if mode in ("chunk", "optimistic"):
++            # The chunk stays locked by the running request; finish it.
++            req.finished_reason = FINISH_LENGTH(length=1)
++            release_kv_cache(req, cache, checkpoint=True)
++        self.assertEqual(
++            allocator.full_available_size() + cache.full_evictable_size(), full_total
++        )
++        self.assertEqual(
++            allocator.swa_available_size() + window_evictable(cache), swa_total
++        )
++        cache.sanity_check()
++
++    def _check_prefill_first_truncated_prefix(self, *, interval_chunks):
++        """PD prefill-first on one pipeline stage: every
++        intermediate chunk of a write-through request advances unpublished and
++        the whole prompt is published once at the end. A later prompt that
++        keeps a prefix ending inside the last chunk resumes from the chunk
++        boundary below its end only with interior points; without them it
++        falls back to the start."""
++        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
++        ps = self.cfg.page_size
++        window_pages = -(-self.cfg.sliding_window_size // ps)
++        chunk = 2 * window_pages * ps
++        prompt = self._make_seq(1, 6 * window_pages) + self._make_seq(7000, 1)
++        req, _ = self._make_inflight_req(
++            cache, allocator, req_to_token_pool, prompt, [], allocated=True
++        )
++        req.output_ids = array("q")
++        req.full_untruncated_fill_ids = array("q", prompt)
++        req.kv.kv_committed_len = len(prompt)
++        with (
++            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval_chunks * chunk),
++            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(interval_chunks > 0),
++        ):
++            for chunk_end in (chunk, 2 * chunk):
++                req.extend_end = chunk_end
++                cache.advance_unpublished_req(req)
++                self.assertEqual(req.kv.cache_protected_len, 0)
++            req.extend_end = len(prompt)
++            cache.checkpoint(req, up_to=len(prompt))
++        truncated = prompt[: 2 * chunk + chunk // 3] + self._make_seq(50000, 1)
++        hit = match_prefix(cache, truncated).device_prefix_len
++        self.assertEqual(hit, 2 * chunk if interval_chunks else 0)
++        replay = prompt + self._make_seq(60000, 1)
++        self.assertEqual(
++            match_prefix(cache, replay).device_prefix_len,
++            len(prompt) // ps * ps,
++        )
++        req.finished_reason = FINISH_LENGTH(length=1)
++        release_kv_cache(req, cache, checkpoint=True)
++        cache.sanity_check()
++
++    @requires_swa_only
++    def test_swa_prefill_first_truncated_prefix_falls_back_without_points(self):
++        self._check_prefill_first_truncated_prefix(interval_chunks=0)
++
++    @requires_swa_only
++    def test_swa_prefill_first_truncated_prefix_resumes_at_chunk_point(self):
++        self._check_prefill_first_truncated_prefix(interval_chunks=1)
++
++    @requires_swa_only
++    def test_swa_chunk_without_interior_resume_points_misses_mid_chunk_fork(self):
++        self._check_interior_resume_points(interval_windows=0, mode="chunk")
++
++    @requires_swa_only
++    def test_swa_interior_resume_points_in_chunk(self):
++        self._check_interior_resume_points(interval_windows=2, mode="chunk")
++
++    @requires_swa_only
++    def test_swa_interior_resume_points_survive_decode(self):
++        self._check_interior_resume_points(interval_windows=2, mode="decode")
++
++    @requires_swa_only
++    def test_swa_decode_without_interior_resume_points_misses_mid_chunk_fork(self):
++        self._check_interior_resume_points(interval_windows=0, mode="decode")
++
++    @requires_swa_only
++    def test_swa_optimistic_prefill_without_interior_points_misses_fork(self):
++        self._check_interior_resume_points(interval_windows=0, mode="optimistic")
++
++    @requires_swa_only
++    def test_swa_interior_resume_points_survive_optimistic_prefill(self):
++        self._check_interior_resume_points(interval_windows=2, mode="optimistic")
++
++    @requires_swa_only
++    def test_swa_interior_resume_points_keep_finished_prefill_rows(self):
++        self._check_interior_resume_points(interval_windows=2, mode="prefill")
++
++    @requires_swa_only
++    def test_swa_interior_resume_points_skip_retired_windows(self):
++        """A finished request whose decode retired its prompt windows publishes
++        no interior points at release."""
++        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
++        ps = self.cfg.page_size
++        window_pages = -(-self.cfg.sliding_window_size // ps)
++        prompt = self._make_seq(1, 6 * window_pages)
++        output = self._make_seq(9000, 2 * window_pages)
++        req, _ = self._make_inflight_req(
++            cache, allocator, req_to_token_pool, prompt, output, allocated=True
++        )
++        owned = len(prompt) + len(output)
++        retire_window(req, owned - 1, cache)
++        req.finished_reason = FINISH_LENGTH(length=len(output))
++        with envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(2 * window_pages * ps):
++            self.assertEqual(cache._interior_resume_points(req, up_to=owned), [])
++            release_kv_cache(req, cache, checkpoint=True)
++        cache.sanity_check()
++
+ 
+ define_config_test_classes(UnifiedRadixCacheCoreSuite, globals())
+ 
+@@ -2435,5 +2982,165 @@ class TestUnifiedRadixCacheDecoderSwaBoundedReplayHoldBack(
+                 self.assertEqual(self._matched_len(cache, prompt), matched)
+ 
+ 
++class TestSwaRetainWindowsOnlyEdgeCases(CustomTestCase):
++    def test_advance_unpublished_without_window_slots_under_retain_windows_only(self):
++        """SGLANG_SWA_RETAIN_WINDOWS_ONLY must be a no-op on a Full-only cache."""
++        from sglang.srt.managers.req import Req
++
++        cfg = CacheConfig(
++            components=(ComponentType.FULL,),
++            page_size=4,
++            sliding_window_size=None,
++            kv_size=64,
++        )
++        cache, allocator, pool = build_fixture(cfg)
++        prompt = list(range(1, 21))
++        req = Req(
++            rid="full-only-unpub",
++            origin_input_text="",
++            origin_input_ids=list(prompt),
++            sampling_params=None,
++        )
++        pool.alloc([req])
++        req.fill_ids = array("q", prompt)
++        req.full_untruncated_fill_ids = array("q", prompt)
++        req.output_ids = array("q")
++        req.kv.kv_committed_len = len(prompt)
++        req.kv.kv_allocated_len = len(prompt)
++        req.extend_end = len(prompt)
++        ids = allocator.alloc(len(prompt))
++        pool.write((req.kv.req_pool_idx, slice(0, len(prompt))), ids)
++        with (
++            envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True),
++            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
++            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(8),
++        ):
++            self.assertEqual(cache._unpublished_retain_ranges(req, len(prompt)), [])
++            cache.advance_unpublished_req(req)
++        req.finished_reason = FINISH_ABORT()
++        release_kv_cache(req, cache, checkpoint=False)
++        cache.sanity_check()
++
++    def test_two_window_sizes_concurrent_publisher_does_not_free_tree_rows(self):
++        """With two window lengths (16 and 8), retaining behind the larger
++        window leaves a surplus prefix on the smaller pool; when a concurrent
++        publisher already inserted the prefix, _consume_retained_covers must
++        free the request's own surplus rows rather than the tree-rebound row."""
++        from sglang.srt.managers.req import Req
++        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
++        from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
++        from sglang.srt.mem_cache.kv.decl import (
++            MHAGeometry,
++            WindowLayers,
++            kv_layer_decls,
++        )
++        from sglang.srt.mem_cache.kv.plan import plan_kv_storage
++        from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
++        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
++        from sglang.test.unified_allocator_fixtures import setup_allocator_context
++
++        prompt = list(range(100, 180))
++        dense = MHAGeometry(
++            head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
++        )
++        decls = kv_layer_decls(
++            full_layer_ids=(0,),
++            full_geometry=dense,
++            windows=(
++                WindowLayers(layer_ids=(1,), geometry=dense, window=16),
++                WindowLayers(layer_ids=(2,), geometry=dense, window=8),
++            ),
++        )
++        for backend in ("python", "rust"):
++            with self.subTest(backend=backend):
++                setup_allocator_context()
++                plan = plan_kv_storage(decls, page_size=4)
++                sized = size_plan(
++                    plan,
++                    KVSizingInputs(
++                        full_tokens=256,
++                        window_tokens=256,
++                        state_slots=0,
++                        max_running_requests=4,
++                        context_len=128,
++                        req_to_token_row_width=128,
++                        alignment=1,
++                    ),
++                )
++                ctx = UnifiedBuildContext(
++                    device="cpu",
++                    start_layer=0,
++                    end_layer=3,
++                    max_num_reqs=4,
++                    lazy_compaction=True,
++                    enable_memory_saver=False,
++                    need_sort=False,
++                )
++                storage = build_kv_storage(plan, sized, ctx)
++                cache = UnifiedRadixCache(
++                    CacheInitParams(
++                        disable=False,
++                        req_to_token_pool=storage.requests,
++                        token_to_kv_pool_allocator=storage.allocator,
++                        page_size=4,
++                        sliding_window_size=16,
++                        tree_slots=storage.tree_slots(),
++                        tree_core_backend=backend,
++                    )
++                )
++
++                def make_alloc_req(rid: str) -> Req:
++                    r = Req(
++                        rid=rid,
++                        origin_input_text="",
++                        origin_input_ids=list(prompt),
++                        sampling_params=None,
++                    )
++                    storage.requests.alloc([r])
++                    r.fill_ids = array("q", prompt)
++                    r.full_untruncated_fill_ids = array("q", prompt)
++                    r.output_ids = array("q")
++                    r.kv.kv_committed_len = len(prompt)
++                    r.kv.kv_allocated_len = len(prompt)
++                    ids = storage.allocator.alloc(len(prompt))
++                    storage.requests.write(
++                        (r.kv.req_pool_idx, slice(0, len(prompt))), ids
++                    )
++                    return r
++
++                with (
++                    envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(
++                        True
++                    ),
++                    envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
++                    envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(32),
++                ):
++                    r_pub = make_alloc_req("pub")
++                    r_unpub = make_alloc_req("unpub")
++                    r_unpub.extend_end = 64
++                    cache.advance_unpublished_req(r_unpub)
++                    self.assertEqual(
++                        r_unpub.kv.retained_window_ranges("window_8"), [(16, 32)]
++                    )
++                    # Concurrent publisher inserts the prefix first.
++                    r_pub.extend_end = len(prompt)
++                    cache.checkpoint(r_pub, up_to=len(prompt))
++                    # Now the unpublished request checkpoints over the same prefix.
++                    r_unpub.extend_end = len(prompt)
++                    cache.checkpoint(r_unpub, up_to=len(prompt))
++                    self.assertEqual(r_unpub.kv.retained_window_ranges("window_8"), [])
++                    self.assertEqual(r_unpub.kv.retained_window_ranges("window_16"), [])
++                    self.assertEqual(storage.accounting_violations(), [])
++                    r_pub.finished_reason = FINISH_LENGTH(length=1)
++                    r_unpub.finished_reason = FINISH_LENGTH(length=1)
++                    release_kv_cache(r_pub, cache, checkpoint=True)
++                    release_kv_cache(r_unpub, cache, checkpoint=True)
++                self.assertEqual(storage.accounting_violations(), [])
++                cache.sanity_check()
++                self.assertEqual(
++                    match_prefix(cache, prompt).device_prefix_len, len(prompt)
++                )
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_core_eagle.py b/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_core_eagle.py
+index 511d516..a683bba 100644
+--- a/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_core_eagle.py
++++ b/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_core_eagle.py
+@@ -233,5 +233,120 @@ class TestSWAWindowUnderBigramKey(SWAWindowUnderBigramKeyFixtures, CustomTestCas
+         cache.sanity_check()
+ 
+ 
++class TestEagleSwaRetainWindowsOnly(CustomTestCase):
++    def test_eagle_retained_windows_consume_up_to_actual_protected_len(self):
++        """On a bigram (EAGLE) tree, an interior insert at ``position`` lands
++        one key short and page-aligns below ``position``; consuming covers up
++        to the reached ``cache_protected_len`` keeps adopted tree pages bound
++        and frees only the unadopted tail."""
++        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
++        from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
++        from sglang.srt.mem_cache.kv.decl import (
++            MHAGeometry,
++            WindowLayers,
++            kv_layer_decls,
++        )
++        from sglang.srt.mem_cache.kv.plan import plan_kv_storage
++        from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
++        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
++        from sglang.test.unified_allocator_fixtures import setup_allocator_context
++
++        prompt = list(range(100, 172))
++        dense = MHAGeometry(
++            head_num=2, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
++        )
++        decls = kv_layer_decls(
++            full_layer_ids=(0,),
++            full_geometry=dense,
++            windows=(WindowLayers(layer_ids=(1,), geometry=dense, window=16),),
++        )
++        for backend in ("python", "rust"):
++            for concurrent_publisher in (False, True):
++                with self.subTest(
++                    backend=backend, concurrent_publisher=concurrent_publisher
++                ):
++                    setup_allocator_context()
++                    plan = plan_kv_storage(decls, page_size=4)
++                    sized = size_plan(
++                        plan,
++                        KVSizingInputs(
++                            full_tokens=256,
++                            window_tokens=256,
++                            state_slots=0,
++                            max_running_requests=4,
++                            context_len=128,
++                            req_to_token_row_width=128,
++                            alignment=1,
++                        ),
++                    )
++                    ctx = UnifiedBuildContext(
++                        device="cpu",
++                        start_layer=0,
++                        end_layer=2,
++                        max_num_reqs=4,
++                        lazy_compaction=True,
++                        enable_memory_saver=False,
++                        need_sort=False,
++                    )
++                    storage = build_kv_storage(plan, sized, ctx)
++                    cache = UnifiedRadixCache(
++                        CacheInitParams(
++                            disable=False,
++                            req_to_token_pool=storage.requests,
++                            token_to_kv_pool_allocator=storage.allocator,
++                            page_size=4,
++                            sliding_window_size=16,
++                            tree_slots=storage.tree_slots(),
++                            is_eagle=True,
++                            tree_core_backend=backend,
++                        )
++                    )
++
++                    def make_alloc_req(rid: str) -> Req:
++                        r = Req(
++                            rid=rid,
++                            origin_input_text="",
++                            origin_input_ids=list(prompt),
++                            sampling_params=None,
++                        )
++                        storage.requests.alloc([r])
++                        r.fill_ids = array("q", prompt)
++                        r.full_untruncated_fill_ids = array("q", prompt)
++                        r.output_ids = array("q")
++                        r.kv.kv_committed_len = len(prompt)
++                        r.kv.kv_allocated_len = len(prompt)
++                        ids = storage.allocator.alloc(len(prompt))
++                        storage.requests.write(
++                            (r.kv.req_pool_idx, slice(0, len(prompt))), ids
++                        )
++                        return r
++
++                    with (
++                        envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(
++                            True
++                        ),
++                        envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
++                        envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(32),
++                    ):
++                        r_pub = make_alloc_req("pub") if concurrent_publisher else None
++                        r = make_alloc_req("eagle")
++                        r.extend_end = len(prompt)
++                        cache.advance_unpublished_req(r)
++                        if r_pub is not None:
++                            r_pub.extend_end = len(prompt)
++                            cache.checkpoint(r_pub, up_to=len(prompt))
++                        cache.checkpoint(r, up_to=len(prompt))
++                        self.assertEqual(r.kv.retained_window_ranges("window_16"), [])
++                        self.assertEqual(storage.accounting_violations(), [])
++                        if r_pub is not None:
++                            r_pub.finished_reason = FINISH_LENGTH(length=1)
++                            release_kv_cache(r_pub, cache, checkpoint=True)
++                        r.finished_reason = FINISH_LENGTH(length=1)
++                        release_kv_cache(r, cache, checkpoint=True)
++                    cache.evict(EvictParams(num_tokens=1000))
++                    self.assertEqual(storage.accounting_violations(), [])
++                    cache.sanity_check()
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_hicache.py b/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_hicache.py
+index ff6e8cb..5f3db5b 100644
+--- a/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_hicache.py
++++ b/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_hicache.py
+@@ -314,7 +314,10 @@ class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
+         for pipeline, write_back in cases:
+             with self.subTest(pipeline=pipeline is not None, write_back=write_back):
+                 cache = mock.MagicMock(
+-                    linker=None, buffer_pipeline=pipeline, is_write_back=write_back
++                    linker=None,
++                    buffer_pipeline=pipeline,
++                    is_write_back=write_back,
++                    _defer_backups=False,
+                 )
+                 UnifiedRadixCache._apply_cache_action(cache, action)
+                 queue = pipeline is None and not write_back
+diff --git a/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_storage.py b/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_storage.py
+index f150309..144cc42 100644
+--- a/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_storage.py
++++ b/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_storage.py
+@@ -693,6 +693,98 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
+                 )
+                 self.assertEqual(hit, len(shared))
+ 
++    @requires_hicache
++    @requires_swa
++    def test_buffer_only_unpublished_tree_points_defer_their_backup(self):
++        """SGLANG_SWA_UNPUBLISHED_TREE_POINTS: the unpublished chunk's tree
++        insert queues no L3 write; the publishing insert's backup chain stores
++        the interior points' windows, so a cold engine restores a fork there."""
++        page = self.cfg.page_size
++        sw_pages = (self.cfg.sliding_window_size + page - 1) // page
++        wp = sw_pages * page
++        prompt_pages = 7 * sw_pages
++        if 2 * prompt_pages * page > self.cfg.kv_size:
++            self.skipTest("prompt does not fit the device pool")
++        interval = 2 * wp
++        storage_dir = self._make_storage_dir()
++        cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
++            storage_dir
++        )
++        cache.tree_core.write_through_threshold = 1
++        prompt = self._make_seq(1, prompt_pages)
++        with (
++            envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
++            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(True),
++            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
++            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
++        ):
++            req, _ = self._make_inflight_req(
++                cache, allocator, req_to_token_pool, prompt, allocated=True
++            )
++            req.extend_end = 5 * wp
++            cache.advance_unpublished_req(req)
++            self.assertEqual(req.kv.cache_protected_len, 2 * interval)
++            self.assertFalse(cache.buffer_pipeline.pending_write_queue)
++            self.assertFalse(cache.buffer_pipeline.inflight_backup_pools)
++            req.extend_end = len(prompt)
++            finish_req(cache, req, len(prompt))
++            self._drain_buffer_writes(cache)
++            cache.sanity_check()
++
++            cold, _, _ = self._build_buffer_hicache_fixture(storage_dir)
++            forked = prompt[: interval + wp // 2] + self._make_seq(90_000, 1)
++            handle = CacheRequestHandle("cold", 0)
++            cold.prefetch_from_storage(
++                handle, cold.root_node_handle(), array("q", forked), None, None
++            )
++            self._run_prefetch_to_completion(cold, handle)
++            cold.sanity_check()
++            self.assertGreaterEqual(
++                match_prefix(cold, forked).device_prefix_len, interval
++            )
++
++    @requires_hicache
++    @requires_swa
++    def test_buffer_only_unpublished_tree_points_unaligned_prompt_reaches_l3(self):
++        page = self.cfg.page_size
++        if page == 1:
++            self.skipTest("needs a partial last page")
++        sw_pages = (self.cfg.sliding_window_size + page - 1) // page
++        wp = sw_pages * page
++        interval = 2 * wp
++        aligned = 2 * interval
++        if 2 * (aligned + page) > self.cfg.kv_size:
++            self.skipTest("prompt does not fit the device pool")
++        storage_dir = self._make_storage_dir()
++        cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
++            storage_dir
++        )
++        cache.tree_core.write_through_threshold = 1
++        prompt = self._make_seq(1, aligned // page) + [90_001]
++        with (
++            envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP.override(True),
++            envs.SGLANG_SWA_UNPUBLISHED_TREE_POINTS.override(True),
++            envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
++            envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(interval),
++        ):
++            req, _ = self._make_inflight_req(
++                cache, allocator, req_to_token_pool, prompt, allocated=True
++            )
++            req.extend_end = len(prompt)
++            cache.advance_unpublished_req(req)
++            finish_req(cache, req, len(prompt))
++            self._drain_buffer_writes(cache)
++            cache.sanity_check()
++
++            cold, _, _ = self._build_buffer_hicache_fixture(storage_dir)
++            handle = CacheRequestHandle("cold", 0)
++            cold.prefetch_from_storage(
++                handle, cold.root_node_handle(), array("q", prompt), None, None
++            )
++            self._run_prefetch_to_completion(cold, handle)
++            cold.sanity_check()
++            self.assertEqual(match_prefix(cold, prompt).device_prefix_len, aligned)
++
+     @requires_hicache
+     def test_buffer_only_write_path_roundtrip(self):
+         """Write path end to end: admission -> D2H staging -> storage write

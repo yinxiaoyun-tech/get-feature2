@@ -1,0 +1,2642 @@
+diff --git a/python/sglang/srt/distributed/device_communicators/gluon_tp_ar_norm_quant.py b/python/sglang/srt/distributed/device_communicators/gluon_tp_ar_norm_quant.py
+new file mode 100644
+index 000000000000..dff5f87cd859
+--- /dev/null
++++ b/python/sglang/srt/distributed/device_communicators/gluon_tp_ar_norm_quant.py
+@@ -0,0 +1,558 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Fused TP all-reduce + residual add + Gemma RMSNorm + per-1x128 FP8 quant.
++
++Single-kernel replacement for the three-kernel decode sequence
++
++    all_reduce(hidden) -> + residual -> Gemma RMSNorm -> per-1x128 FP8 quant
++
++on gfx950 at TP4. The kernel reads peers' staging buffers directly over HIP IPC
++and performs its own arrival/completion handshake, so there is no separate
++collective launch.
++
++Scope, enforced by :func:`is_supported`:
++  * gfx950 (CDNA4) only -- the kernel uses cdna4 ``buffer_load``/``buffer_store``
++    and wave64 GCN assembly.
++  * TP world size exactly 4 -- the reduction is hand-unrolled over 4 peers and
++    the epoch protocol counts in units of 3 remote peers.
++  * hidden size exactly 2048, eps 1e-6, and M in {1,2,4,8,16}.
++  * contiguous activations, residual and weight -- the kernel addresses
++    them as ``row * 2048 + column`` from the data pointer and never reads
++    strides.
++ROCm >= 7.2 is supported: there SGLang preshuffles FP8 weights and the gfx95
++bpreshuffle GEMM reads the activation scale column-major, so the scale this
++kernel writes row-major is relayed out through upstream's
++``materialize_bpreshuffle_fp8_scale`` before it is returned. The weights
++themselves are never touched by this path.
++
++Anything outside that envelope returns False and the caller keeps the stock
++path. The existing ``SGLANG_DISABLE_FUSED_AR_QUANT`` opts out of the whole
++fused AR+quant path, this backend included; no separate flag is introduced.
++
++The kernel body lives in ``gluon_tp_ar_norm_quant_kernel.py``. It is tuned per
++token count M; see ``SUPPORTED_M``.
++"""
++
++from __future__ import annotations
++
++import heapq
++import logging
++from typing import Dict, List, Optional, Tuple
++
++import torch
++import torch.distributed as dist
++from torch.distributed import ProcessGroup
++
++from sglang.srt.distributed.device_communicators.hip_ipc import (
++    SharedSetupError,
++    agree,
++    close_shared_tensor,
++    create_shared_tensor,
++    register_peer_pointers,
++)
++from sglang.srt.utils import is_hip
++
++logger = logging.getLogger(__name__)
++
++_is_hip = is_hip()
++
++TP_SIZE = 4
++HIDDEN_SIZE = 2048
++EPS = 1.0e-6
++# Tuned decode shapes. Above M=16 aiter's allreduce_fusion_kernel_1stage_per_group
++# is faster than this kernel (measured -0.1% at M=32, -2.0% at M=64), so those
++# shapes are declined and the caller keeps the existing path.
++SUPPORTED_M = (1, 2, 4, 8, 16)
++GROUP_SIZE = 128
++# Words 0/1 count arrivals / completed reads; word 2 is local CTA progress;
++# word 3 is unused. They must start at zero and persist across calls.
++SYNC_WORDS = 4
++# One lock row per CUDA-graph call site, reserved before capture so the pointer
++# table baked into the captured launch stays valid. Rows are returned when their
++# graphs are retired; a captured call that finds none free copies through the
++# staging buffer instead.
++CAPTURE_SITE_CAPACITY = 2048
++
++
++def _gluon_available() -> bool:
++    """Probe for Gluon + the CDNA4 intrinsics the kernel needs.
++
++    Mirrors the probe idiom in ``aiter_mla_gluon.py``: SGLang does not pin a
++    Triton version that guarantees Gluon (the published ROCm wheel declares
++    triton 3.5.1), so this must be a runtime capability check, never an import
++    dependency.
++    """
++    try:
++        import triton.experimental.gluon  # noqa: F401
++        from triton.experimental.gluon.language.amd.cdna4 import (  # noqa: F401
++            buffer_load,
++            buffer_store,
++        )
++    except Exception as exc:  # pragma: no cover - depends on installed triton
++        logger.debug("Gluon TP AR+norm+quant unavailable: %s", exc)
++        return False
++    return True
++
++
++def _arch_is_gfx950(device: torch.device) -> bool:
++    try:
++        name = torch.cuda.get_device_properties(device).gcnArchName
++    except Exception:  # pragma: no cover
++        return False
++    return name.split(":", 1)[0] == "gfx950"
++
++
++def is_available(world_size: int, device: torch.device) -> bool:
++    """Shape-independent half of :func:`is_supported`.
++
++    Lets the CUDA-graph capture path decide whether to build the rendezvous
++    state *before* capture starts. The state must exist by then: it is created
++    lazily on first use, and a state created mid-capture would not have its
++    capture bookkeeping armed, silently falling back to the staging copy.
++    """
++    if not _is_hip or world_size != TP_SIZE:
++        return False
++    return _arch_is_gfx950(device) and _gluon_available()
++
++
++def is_supported(
++    hidden_states: torch.Tensor,
++    residual: Optional[torch.Tensor],
++    weight: torch.Tensor,
++    eps: float,
++    world_size: int,
++    group_size: int = GROUP_SIZE,
++) -> bool:
++    """Support predicate. False means "caller should use the stock path"."""
++    if not _is_hip or residual is None:
++        return False
++    if world_size != TP_SIZE:
++        return False
++    if hidden_states.dim() != 2 or hidden_states.shape[-1] != HIDDEN_SIZE:
++        return False
++    if hidden_states.shape[0] not in SUPPORTED_M:
++        return False
++    if group_size != GROUP_SIZE:
++        return False
++    if hidden_states.dtype is not torch.bfloat16:
++        return False
++    if residual.shape != hidden_states.shape or residual.dtype is not torch.bfloat16:
++        return False
++    if weight.numel() != HIDDEN_SIZE:
++        return False
++    # The kernel indexes all three from their data pointers as dense row-major
++    # storage. A sliced or strided view passes every check above and would be
++    # read at the wrong offsets, so decline it rather than produce wrong output.
++    if not (
++        hidden_states.is_contiguous()
++        and residual.is_contiguous()
++        and weight.is_contiguous()
++    ):
++        return False
++    # The kernel bakes eps into the launch; only the Qwen3-Next value is tuned.
++    if abs(eps - EPS) > 1e-12:
++        return False
++    if not _arch_is_gfx950(hidden_states.device):
++        return False
++    return _gluon_available()
++
++
++class _SiteAllocator:
++    """Hands out capture-site rows and takes them back.
++
++    Pure bookkeeping, and deterministic: every rank performs the same sequence
++    of captures, aborts and releases, so every rank hands out the same row for
++    the same call site. That matters because row ``n`` of one rank's lock table
++    is what its peers signal for call site ``n``.
++    """
++
++    def __init__(self, capacity: int):
++        self.capacity = capacity
++        self._next = 0
++        self._returned: List[int] = []
++
++    def take(self) -> Optional[int]:
++        """The lowest free row, or None when every row is in use."""
++        if self._returned:
++            return heapq.heappop(self._returned)
++        if self._next < self.capacity:
++            site = self._next
++            self._next += 1
++            return site
++        return None
++
++    def give_back(self, sites) -> None:
++        for site in sites:
++            heapq.heappush(self._returned, site)
++
++    @property
++    def in_use(self) -> int:
++        return self._next - len(self._returned)
++
++
++class _Capture:
++    """What one finished capture session registered: its rows, the peer
++    mappings opened for it, and the activation buffers it keeps alive."""
++
++    __slots__ = ("sites", "opened_bases", "inputs")
++
++    def __init__(self, sites: List[int], opened_bases: List[int], inputs: list):
++        self.sites = sites
++        self.opened_bases = opened_bases
++        self.inputs = inputs
++
++
++class GluonTpArNormQuantState:
++    """Rendezvous + peer pointer tables for the fused collective.
++
++    Allocates, once per TP group:
++      * a staging buffer that peers read this rank's pre-reduction activations from
++      * one 4-word synchronization row for eager calls
++      * ``capture_sites`` further rows, one per CUDA-graph call site
++
++    and publishes the peer pointer tables the kernel indexes.
++
++    Two table orderings, both load-bearing:
++      * ``input_ptrs`` is in **global rank order** -- entry i is rank i's staging
++        buffer, and the kernel sums entries 0..3 in that order to preserve the
++        production reduction tree.
++      * ``lock_ptrs`` is rotated **local-rank-first** -- entry 0 is always this
++        rank's own lock row, entries 1..3 the three remote peers. The kernel
++        relies on this: it notifies lanes 1..3 (the peers that are not self) and
++        polls entry 0 for its own arrival counter.
++
++    Construction is collective. Use :meth:`create`, which makes it a group
++    decision: every rank gets a state, or every rank gets ``None``. Calling the
++    constructor directly is safe only where a failure may abort the whole job.
++    """
++
++    def __init__(
++        self,
++        group: ProcessGroup,
++        device: torch.device,
++        max_rows: int,
++        capture_sites: int = CAPTURE_SITE_CAPACITY,
++    ):
++        self.group = group
++        self.device = device
++        self.rank = dist.get_rank(group=group)
++        self.world_size = dist.get_world_size(group=group)
++        if self.world_size != TP_SIZE:
++            raise ValueError(f"expected TP{TP_SIZE}, got {self.world_size}")
++        self.max_rows = max_rows
++        self._closed = False
++        self._opened_bases: List[int] = []
++        self._sites = _SiteAllocator(capture_sites)
++        self._capturing = False
++        self._capture_owner = None
++        self._pending: list = []
++        # Finished captures by owner; see release_captures().
++        self._captures: Dict[Optional[int], List[_Capture]] = {}
++        self._warned_full = False
++        lock_bytes = SYNC_WORDS * torch.int32.itemsize
++
++        try:
++            self.staging, staging_peers, opened = create_shared_tensor(
++                (max_rows, HIDDEN_SIZE), torch.bfloat16, device, group=group
++            )
++            self._opened_bases.extend(opened)
++            self._lock, lock_peers, opened = create_shared_tensor(
++                (SYNC_WORDS,), torch.int32, device, group=group
++            )
++            self._opened_bases.extend(opened)
++            self._capture_locks, capture_peers, opened = create_shared_tensor(
++                (capture_sites, SYNC_WORDS), torch.int32, device, group=group
++            )
++            self._opened_bases.extend(opened)
++
++            self.input_ptr_table = torch.tensor(
++                staging_peers, dtype=torch.uint64, device=device
++            )
++            self.lock_ptr_table = torch.tensor(
++                self._rotate(lock_peers), dtype=torch.uint64, device=device
++            )
++            # Row `site` of every peer's capture-lock allocation, rotated the
++            # same way.
++            self.capture_lock_tables = torch.tensor(
++                [
++                    self._rotate([base + site * lock_bytes for base in capture_peers])
++                    for site in range(capture_sites)
++                ],
++                dtype=torch.uint64,
++                device=device,
++            )
++            # Per-call-site peer pointer rows for captured activations. Contents
++            # are written after capture; the captured launch only bakes in the
++            # address.
++            self.capture_input_tables = torch.zeros(
++                (capture_sites, TP_SIZE), dtype=torch.uint64, device=device
++            )
++            self._null_row = torch.zeros(TP_SIZE, dtype=torch.uint64, device=device)
++            torch.cuda.synchronize(device)
++        except BaseException:
++            # Leave nothing mapped behind a failed construction.
++            self.close()
++            raise
++
++    @classmethod
++    def create(
++        cls,
++        group: ProcessGroup,
++        device: torch.device,
++        max_rows: int,
++        capture_sites: int = CAPTURE_SITE_CAPACITY,
++    ) -> Optional[GluonTpArNormQuantState]:
++        """Build the state on every rank of ``group``, or on none of them.
++
++        Collective: every rank of the group must call it at the same point.
++        Returns ``None`` on every rank if any rank cannot serve the kernel or
++        fails to set up, with nothing left mapped. A rank that kept a state
++        while a peer fell back would launch the kernel and wait forever on
++        counters that peer never signals, so the verdict has to be shared.
++        """
++        world_size = dist.get_world_size(group=group)
++        unavailable = (
++            None
++            if is_available(world_size, device)
++            else "Gluon TP AR+norm+quant is unavailable on this rank"
++        )
++        try:
++            agree(group, unavailable, "Gluon TP AR+norm+quant readiness")
++        except SharedSetupError as exc:
++            logger.info("Gluon TP AR+norm+quant not used by this group: %s", exc)
++            return None
++
++        state, error = None, None
++        try:
++            state = cls(group, device, max_rows, capture_sites)
++        except Exception as exc:  # noqa: BLE001 - reported to the group below
++            error = exc
++        try:
++            agree(group, error, "Gluon TP AR+norm+quant setup")
++        except SharedSetupError as exc:
++            if state is not None:
++                state.close()
++            # A failed exchange already raised the same error on every rank;
++            # report that rather than four copies of it.
++            reason = error if isinstance(error, SharedSetupError) else exc
++            logger.warning(
++                "Gluon TP AR+norm+quant setup failed, disabled on every rank: %s",
++                reason,
++            )
++            return None
++        return state
++
++    def _rotate(self, ptrs: List[int]) -> Tuple[int, ...]:
++        """Reorder global-rank-ordered pointers to local-rank-first."""
++        return tuple(
++            ptrs[(self.rank + offset) % self.world_size]
++            for offset in range(self.world_size)
++        )
++
++    # ---- CUDA-graph capture -------------------------------------------------
++    #
++    # Outside capture the caller must copy its activations into `staging`, which
++    # peers already have mapped. That copy is a separate kernel launch per call
++    # (~4.2 us, ~95x per decode step) and dominates the fused kernel's own cost.
++    #
++    # Inside capture we avoid it: the activation tensor at a given call site is
++    # the *same buffer* on every replay, so we can publish that buffer over IPC
++    # and have peers read it directly. The exchange is a collective and cannot
++    # run mid-capture, but it does not need to: the kernel reads its peer
++    # pointers out of a table *tensor*, and the captured launch bakes in that
++    # table's address, not its contents. So we record pointers during capture
++    # and fill the table after capture ends, before any replay.
++    #
++    # A capture session runs from begin_capture() to finish_capture() (or
++    # abort_capture()). What a finished session registered stays until its
++    # owner's graphs are retired with release_captures().
++
++    @property
++    def capturing(self) -> bool:
++        return self._capturing
++
++    @property
++    def sites_in_use(self) -> int:
++        return self._sites.in_use
++
++    def begin_capture(self, owner=None) -> None:
++        """Start a capture session.
++
++        ``owner`` identifies whoever holds the graphs captured in this session,
++        typically the graph runner. Pass it again to :meth:`release_captures`
++        when those graphs are freed. Sessions without an owner are kept until
++        :meth:`close`.
++        """
++        if self._capturing:
++            raise RuntimeError("nested Gluon TP AR+norm+quant capture")
++        self._capturing = True
++        self._capture_owner = None if owner is None else id(owner)
++        self._pending = []
++
++    def record_site(self, hidden_states: torch.Tensor) -> Optional[int]:
++        """Claim a row for this captured call and remember its input buffer.
++
++        Returns None when every row is in use; the caller then captures the
++        staging copy for this call instead, which is slower but correct.
++        """
++        site = self._sites.take()
++        if site is None:
++            if not self._warned_full:
++                self._warned_full = True
++                logger.warning(
++                    "Gluon TP AR+norm+quant: all %d capture sites are in use; "
++                    "further captured calls copy through the staging buffer.",
++                    self._sites.capacity,
++                )
++            return None
++        self._pending.append((site, hidden_states))
++        return site
++
++    def abort_capture(self) -> None:
++        """Drop a capture session that will never be replayed."""
++        pending, self._pending = self._pending, []
++        self._capturing = False
++        self._capture_owner = None
++        self._sites.give_back(site for site, _ in pending)
++
++    def finish_capture(self) -> None:
++        """Exchange the captured buffers' pointers and fill their table rows.
++
++        Collective, and every rank takes part even with nothing captured: the
++        check that all ranks captured the same number of sites runs on the
++        gathered lists, so a rank that returned early would leave its peers
++        waiting for it instead of reporting the mismatch.
++        """
++        pending, self._pending = self._pending, []
++        owner, self._capture_owner = self._capture_owner, None
++        self._capturing = False
++        sites = [site for site, _ in pending]
++        opened: List[int] = []
++        try:
++            rows, opened = register_peer_pointers(
++                [t for _, t in pending], group=self.group
++            )
++            if not pending:
++                return
++            for site, row in zip(sites, rows):
++                self.capture_input_tables[site].copy_(
++                    torch.tensor(row, dtype=torch.uint64, device=self.device)
++                )
++            # Peers must see the filled tables before the first replay.
++            torch.cuda.synchronize(self.device)
++        except BaseException:
++            close_shared_tensor(opened)
++            self._sites.give_back(sites)
++            raise
++        self._captures.setdefault(owner, []).append(
++            _Capture(sites, opened, [t for _, t in pending])
++        )
++
++    def release_captures(self, owner) -> int:
++        """Release what the capture sessions of ``owner`` registered.
++
++        Call it once the graphs captured in those sessions are freed and can no
++        longer be replayed, on every rank at the same point. It closes the peer
++        mappings opened for them, drops the activation buffers they kept alive
++        and returns their rows for reuse. Other owners' captures are untouched.
++
++        The rows' synchronization words are left as they are. Every rank ran
++        the same number of launches at each site, so the counters agree across
++        ranks, and the kernel compares them with wrapping arithmetic; a later
++        capture simply continues the sequence.
++
++        Returns the number of rows released.
++        """
++        if owner is None:
++            return 0
++        released = 0
++        for capture in self._captures.pop(id(owner), []):
++            released += len(capture.sites)
++            self._release(capture)
++        return released
++
++    def _release(self, capture: _Capture) -> None:
++        if capture.sites and not self._closed:
++            # A stale replay must fault on a null pointer rather than read
++            # memory that has been handed back.
++            for site in capture.sites:
++                self.capture_input_tables[site].copy_(self._null_row)
++        close_shared_tensor(capture.opened_bases)
++        capture.inputs.clear()
++        self._sites.give_back(capture.sites)
++
++    def close(self) -> None:
++        """Close every peer mapping this state opened. Idempotent."""
++        if self._closed:
++            return
++        self._closed = True
++        for captures in self._captures.values():
++            for capture in captures:
++                self._release(capture)
++        self._captures.clear()
++        self._pending = []
++        close_shared_tensor(self._opened_bases)
++        self._opened_bases = []
++
++
++def fused_tp_ar_add_gemma_rmsnorm_group_fp8_quant(
++    state: GluonTpArNormQuantState,
++    hidden_states: torch.Tensor,
++    residual: torch.Tensor,
++    weight: torch.Tensor,
++) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Run the fused collective.
++
++    Returns ``(fp8_out, scale_out, residual_out, bf16_out)``. ``bf16_out`` is the
++    pre-quantization normed activation, which GDN-style layers need for their
++    bf16 gating projection (``keep_bf16=True`` in the caller); it is produced by
++    the same kernel, so obtaining it costs nothing extra.
++    """
++    from sglang.srt.distributed.device_communicators.gluon_tp_ar_norm_quant_kernel import (
++        tp4_allreduce_add_gemma_rmsnorm_group_fp8_quant_gluon,
++    )
++
++    rows = hidden_states.shape[0]
++    # `state.capturing` only says we are inside the graph_capture *context*.
++    # That context also brackets real eager warmup executions (the CUDA graph
++    # runner calls forward_fn() twice before torch.cuda.graph), and those must
++    # use the staging copy: the per-site peer table is not filled until capture
++    # finishes, so taking the no-copy path there dereferences a zeroed table.
++    # Gate on the actual stream-capture state, the same way aiter's
++    # custom_fused_ar_rms_* entry points do.
++    site = None
++    if state.capturing and torch.cuda.is_current_stream_capturing():
++        site = state.record_site(hidden_states)
++    if site is not None:
++        # Publish this call site's own activation buffer instead of copying into
++        # staging; peers will read it directly on every replay.
++        local_input = hidden_states
++        input_table = state.capture_input_tables[site]
++        lock_table = state.capture_lock_tables[site]
++    else:
++        local_input = state.staging[:rows]
++        local_input.copy_(hidden_states)
++        input_table = state.input_ptr_table
++        lock_table = state.lock_ptr_table
++    normalized, residual_out, quantized, scales, _reduced = (
++        tp4_allreduce_add_gemma_rmsnorm_group_fp8_quant_gluon(
++            local_input,
++            input_table,
++            lock_table,
++            residual,
++            weight,
++            eps=EPS,
++        )
++    )
++    from sglang.srt.layers.quantization.fp8_utils import (
++        _use_aiter_bpreshuffle_gfx95,
++        materialize_bpreshuffle_fp8_scale,
++    )
++
++    if _use_aiter_bpreshuffle_gfx95:
++        # On ROCm >= 7.2 the gfx95 bpreshuffle GEMM reads the activation scale
++        # column-major; the kernel writes it row-major. Relayout with
++        # upstream's own helper so both the CK and the Triton branch of
++        # w8a8_block_fp8_linear interpret it correctly. G == 16 at hidden
++        # 2048, so this copy is negligible.
++        scales = materialize_bpreshuffle_fp8_scale(scales)
++    return quantized, scales, residual_out, normalized
+diff --git a/python/sglang/srt/distributed/device_communicators/gluon_tp_ar_norm_quant_kernel.py b/python/sglang/srt/distributed/device_communicators/gluon_tp_ar_norm_quant_kernel.py
+new file mode 100644
+index 000000000000..356d516563ee
+--- /dev/null
++++ b/python/sglang/srt/distributed/device_communicators/gluon_tp_ar_norm_quant_kernel.py
+@@ -0,0 +1,478 @@
++"""TP4 all-reduce, Gemma RMSNorm, and BF16-to-group-FP8 conversion.
++
++M2 overlaps scalar pointer-table reads and keeps its acquisition address scalar.
++M16/M32 use scalar completion polling after the existing final-CTA election.
++All shapes preserve the production arithmetic and caller-owned epoch protocol.
++"""
++
++import torch
++import triton.experimental.gluon as gluon
++import triton.experimental.gluon.language as gl
++from triton.experimental.gluon.language.amd.cdna4 import buffer_load, buffer_store
++
++
++@gluon.jit
++def _notify(locks, increment: gl.constexpr, active, publish: gl.constexpr):
++    """One wave pushes integer notifications to the three peer-owned counters."""
++    if publish:
++        gl.inline_asm_elementwise(
++            """
++            v_cmp_ne_u32 vcc, 0, $3
++            s_and_saveexec_b64 $0, vcc
++            s_cbranch_execz 1f
++            s_waitcnt vmcnt(0) lgkmcnt(0)
++            global_atomic_add $1, $2, off sc1
++            1:
++            s_or_saveexec_b64 $0, $0
++            """,
++            "=&s,v,v,v,~{vcc},~{scc},~{memory}",
++            [locks, increment, active.to(gl.int32)],
++            dtype=gl.uint64,
++            is_pure=False,
++            pack=1,
++        )
++    else:
++        gl.inline_asm_elementwise(
++            """
++            v_cmp_ne_u32 vcc, 0, $3
++            s_and_saveexec_b64 $0, vcc
++            global_atomic_add $1, $2, off sc1
++            s_or_saveexec_b64 $0, $0
++            """,
++            "=&s,v,v,v,~{vcc},~{scc},~{memory}",
++            [locks, increment, active.to(gl.int32)],
++            dtype=gl.uint64,
++            is_pure=False,
++            pack=1,
++        )
++
++
++@gluon.jit
++def _scalar_acquire(counter, target, thread):
++    """Only wave zero polls; the caller subsequently joins the whole CTA."""
++    address = counter.to(gl.uint64)
++    gl.inline_asm_elementwise(
++        """
++        v_cmp_eq_u32 vcc, 0, $5
++        s_cbranch_vccz 2f
++        v_readfirstlane_b32 s0, $2
++        v_readfirstlane_b32 s1, $3
++        v_readfirstlane_b32 $1, $4
++        1:
++        s_load_dword $0, s[0:1], 0x0 glc
++        s_waitcnt lgkmcnt(0)
++        s_sub_u32 $0, $0, $1
++        s_cmp_ge_i32 $0, 0
++        s_cbranch_scc0 1b
++        2:
++        """,
++        "=&s,=&s,v,v,v,v,~{s0},~{s1},~{scc},~{vcc},~{memory}",
++        [address.to(gl.uint32), (address >> 32).to(gl.uint32), target, thread],
++        dtype=(gl.uint32, gl.uint32),
++        is_pure=False,
++        pack=1,
++    )
++
++
++# M2 already has a scalar local pointer; retain it through arrival acquisition.
++@gluon.jit
++def _scalar_acquire_uniform(counter, target, thread):
++    gl.inline_asm_elementwise(
++        """
++        v_cmp_eq_u32 vcc, 0, $4
++        s_cbranch_vccz 2f
++        v_readfirstlane_b32 $1, $3
++        1:
++        s_load_dword $0, $2, 0x0 glc
++        s_waitcnt lgkmcnt(0)
++        s_sub_u32 $0, $0, $1
++        s_cmp_ge_i32 $0, 0
++        s_cbranch_scc0 1b
++        2:
++        """,
++        "=&s,=&s,s,v,v,~{scc},~{vcc},~{memory}",
++        [counter.to(gl.uint64), target, thread],
++        dtype=(gl.uint32, gl.uint32),
++        is_pure=False,
++        pack=1,
++    )
++
++
++@gluon.jit
++def _vector_acquire(counter, target, thread, materialize: gl.constexpr):
++    condition = (thread == 0).to(gl.uint32) if materialize else thread
++    compare: gl.constexpr = (
++        "v_cmp_ne_u32 vcc, 0, $4" if materialize else "v_cmp_eq_u32 vcc, 0, $4"
++    )
++    gl.inline_asm_elementwise(
++        compare
++        + """
++        s_and_saveexec_b64 $0, vcc
++        s_cbranch_execz 2f
++        1:
++        global_load_dword $1, $2, off sc1
++        s_waitcnt vmcnt(0)
++        v_sub_u32 $1, $1, $3
++        v_cmp_ge_i32 vcc, $1, 0
++        s_cbranch_vccz 1b
++        2:
++        s_or_saveexec_b64 $0, $0
++        """,
++        "=&s,=&v,v,v,v,~{vcc},~{scc},~{memory}",
++        [counter, target, condition],
++        dtype=(gl.uint64, gl.uint32),
++        is_pure=False,
++        pack=1,
++    )
++
++
++@gluon.jit
++def _reserve_epoch(local, thread, step: gl.constexpr):
++    """Reserve a CTA ticket. Only lane zero consumes its returned epoch."""
++    _, ticket = gl.inline_asm_elementwise(
++        """
++        v_mov_b32 $1, 0
++        v_cmp_eq_u32 vcc, 0, $4
++        s_and_saveexec_b64 $0, vcc
++        s_cbranch_execz 1f
++        global_atomic_add $1, $2, $3, off offset:8 sc0 sc1
++        s_waitcnt vmcnt(0)
++        1:
++        s_or_saveexec_b64 $0, $0
++        """,
++        "=&s,=&v,v,v,v,~{vcc},~{scc},~{memory}",
++        [local, step, thread],
++        dtype=(gl.uint64, gl.uint32),
++        is_pure=False,
++        pack=1,
++    )
++    return ticket
++
++
++@gluon.jit
++def _advance_single_row(local, next_progress, thread):
++    """A one-CTA invocation needs no ticket-election atomic."""
++    gl.inline_asm_elementwise(
++        """
++        v_cmp_eq_u32 vcc, 0, $3
++        s_and_saveexec_b64 $0, vcc
++        global_store_dword $1, $2, off offset:8
++        s_or_saveexec_b64 $0, $0
++        """,
++        "=&s,v,v,v,~{vcc},~{scc},~{memory}",
++        [local, next_progress, thread],
++        dtype=gl.uint64,
++        is_pure=False,
++        pack=1,
++    )
++    return (thread == 0).to(gl.uint32)
++
++
++@gluon.jit
++def _finish(local, target, last):
++    gl.inline_asm_elementwise(
++        """
++        v_cmp_ne_u32 vcc, 0, $4
++        s_and_saveexec_b64 $0, vcc
++        s_cbranch_execz 2f
++        1:
++        global_load_dword $1, $2, off offset:4 sc1
++        s_waitcnt vmcnt(0)
++        v_sub_u32 $1, $1, $3
++        v_cmp_ge_i32 vcc, $1, 0
++        s_cbranch_vccz 1b
++        2:
++        s_or_saveexec_b64 $0, $0
++        """,
++        "=&s,=&v,v,v,v,~{vcc},~{scc},~{memory}",
++        [local, target, last],
++        dtype=(gl.uint64, gl.uint32),
++        is_pure=False,
++        pack=1,
++    )
++
++
++@gluon.jit
++def _load_pointer(table):
++    return gl.inline_asm_elementwise(
++        "s_load_dwordx2 $0, $1, 0x0\n s_waitcnt lgkmcnt(0)",
++        "=s,s,~{memory}",
++        [table.to(gl.uint64)],
++        dtype=gl.uint64,
++        is_pure=False,
++        pack=1,
++    )
++
++
++@gluon.jit
++def _load_inputs(table, owner):
++    return gl.inline_asm_elementwise(
++        """
++        s_load_dwordx2 $0, $4, $5
++        s_load_dwordx2 $1, $4, $6
++        s_load_dwordx2 $2, $4, $7
++        s_load_dwordx2 $3, $4, $8
++        s_waitcnt lgkmcnt(0)
++        """,
++        "=&s,=&s,=&s,=&s,s,s,s,s,s,~{memory}",
++        [
++            table.to(gl.uint64),
++            owner * 8,
++            ((owner + 1) % 4) * 8,
++            ((owner + 2) % 4) * 8,
++            ((owner + 3) % 4) * 8,
++        ],
++        dtype=(gl.uint64, gl.uint64, gl.uint64, gl.uint64),
++        is_pure=False,
++        pack=1,
++    )
++
++
++# Issue the five independent M2 pointer reads before a single scalar-memory wait.
++@gluon.jit
++def _load_tables(lock_table, input_table):
++    return gl.inline_asm_elementwise(
++        """
++        s_load_dwordx2 $0, $5, 0x0
++        s_load_dwordx2 $1, $6, 0x0
++        s_load_dwordx2 $2, $6, 0x8
++        s_load_dwordx2 $3, $6, 0x10
++        s_load_dwordx2 $4, $6, 0x18
++        s_waitcnt lgkmcnt(0)
++        """,
++        "=&s,=&s,=&s,=&s,=&s,s,s,~{memory}",
++        [lock_table.to(gl.uint64), input_table.to(gl.uint64)],
++        dtype=(gl.uint64, gl.uint64, gl.uint64, gl.uint64, gl.uint64),
++        is_pure=False,
++        pack=1,
++    )
++
++
++@gluon.jit
++def _store_local(pointer, offsets, values, use_buffer: gl.constexpr):
++    if use_buffer:
++        buffer_store(values.to(pointer.dtype.element_ty), pointer, offsets)
++    else:
++        gl.store(pointer + offsets, values)
++
++
++@gluon.jit
++def _fused(
++    input_peer_ptrs,
++    lock_peer_ptrs,
++    residual_ptr,
++    weight_ptr,
++    normalized_ptr,
++    residual_out_ptr,
++    quantized_ptr,
++    scales_ptr,
++    reduced_ptr,
++    M: gl.constexpr,
++    ROUND: gl.constexpr,
++    FP8_MAX: gl.constexpr,
++    EPS: gl.constexpr,
++):
++    PAIR: gl.constexpr = M == 64
++    NCTA: gl.constexpr = M // 2 if PAIR else M
++    # Every multi-CTA shape reserves its epoch atomically. Sampling word 2
++    # with a plain load instead (as M>=16 used to) races the finish-time
++    # writes: a CTA can observe a counter from a neighbouring epoch and
++    # wait on a target that is never signalled.
++    TICKET: gl.constexpr = M >= 2
++    NW: gl.constexpr = 16 if PAIR else 8
++    pid = gl.program_id(0)
++    if TICKET:
++        thread = gl.arange(0, NW * 64, layout=gl.BlockedLayout([1], [64], [NW], [0]))
++        peer = thread % 4
++        locks = gl.load(lock_peer_ptrs + peer).to(gl.pointer_type(gl.uint32))
++        if pid == 0:
++            _notify(locks, 128, (thread > 0) & (thread < 4), M <= 4)
++        if M == 2:
++            local_address, a0, a1, a2, a3 = _load_tables(
++                lock_peer_ptrs, input_peer_ptrs
++            )
++            local = local_address.to(gl.pointer_type(gl.uint32))
++        else:
++            local = _load_pointer(lock_peer_ptrs).to(gl.pointer_type(gl.uint32))
++        # Returned tickets stay valid even when another CTA advances word 2.
++        # Only lane zero uses target/last; arrival acquisition joins the CTA.
++        ticket = _reserve_epoch(local, thread, 128 // NCTA)
++        target = ((ticket & 0xFFFFFF80) + 128) * 3
++        last = ((thread == 0) & ((ticket & 127) == 128 - 128 // NCTA)).to(gl.uint32)
++    elif M == 1:
++        local = _load_pointer(lock_peer_ptrs).to(gl.pointer_type(gl.uint32))
++        # Local progress advances by 128 per call, regardless of grid size.
++        # The epoch cannot change until every CTA has sampled it.
++        progress = gl.inline_asm_elementwise(
++            "global_load_dword $0, $1, off offset:8 sc1\n s_waitcnt vmcnt(0)",
++            "=v,v,~{memory}",
++            [local],
++            dtype=gl.uint32,
++            is_pure=False,
++            pack=1,
++        )
++        next_progress = (progress & 0xFFFFFF80) + 128
++        target = next_progress * 3
++        thread = gl.arange(0, NW * 64, layout=gl.BlockedLayout([1], [64], [NW], [0]))
++        peer = thread % 4
++        locks = gl.load(lock_peer_ptrs + peer).to(gl.pointer_type(gl.uint32))
++        if pid == 0:
++            _notify(locks, 128, (thread > 0) & (thread < 4), True)
++    else:
++        thread = gl.arange(0, NW * 64, layout=gl.BlockedLayout([1], [64], [NW], [0]))
++        peer = thread % 4
++        locks = gl.load(lock_peer_ptrs + peer).to(gl.pointer_type(gl.uint32))
++        if pid == 0:
++            _notify(locks, 128, (thread > 0) & (thread < 4), False)
++        local = _load_pointer(lock_peer_ptrs).to(gl.pointer_type(gl.uint32))
++        progress = gl.inline_asm_elementwise(
++            "global_load_dword $0, $1, off offset:8 sc1\n s_waitcnt vmcnt(0)",
++            "=v,v,~{memory}",
++            [local],
++            dtype=gl.uint32,
++            is_pure=False,
++            pack=1,
++        )
++        next_progress = (progress & 0xFFFFFF80) + 128
++        target = next_progress * 3
++
++    # Four adjacent elements per lane preserve the production RMS sum tree.
++    L: gl.constexpr = gl.BlockedLayout(
++        [1, 1, 4], [1, 2, 32], [2 if PAIR else 1, 8, 1], [2, 1, 0]
++    )
++    rows = pid * (2 if PAIR else 1) + gl.arange(
++        0, 2 if PAIR else 1, layout=gl.SliceLayout(1, gl.SliceLayout(2, L))
++    )
++    groups = gl.arange(0, 16, layout=gl.SliceLayout(0, gl.SliceLayout(2, L)))
++    within = gl.arange(0, 128, layout=gl.SliceLayout(0, gl.SliceLayout(1, L)))
++    cols = groups[None, :, None] * 128 + within[None, None, :]
++    offsets = rows[:, None, None] * 2048 + cols
++    if M == 2 or M == 16:
++        residual = buffer_load(residual_ptr, offsets).to(gl.float32)
++        weight = buffer_load(weight_ptr, cols).to(gl.float32)
++    else:
++        residual = gl.load(residual_ptr + offsets).to(gl.float32)
++        weight = gl.load(weight_ptr + cols).to(gl.float32)
++    owner = pid // 8 if PAIR else 0
++    if M != 2:
++        a0, a1, a2, a3 = _load_inputs(input_peer_ptrs, owner)
++    p0 = a0.to(gl.pointer_type(gl.bfloat16))
++    p1 = a1.to(gl.pointer_type(gl.bfloat16))
++    p2 = a2.to(gl.pointer_type(gl.bfloat16))
++    p3 = a3.to(gl.pointer_type(gl.bfloat16))
++    if M == 2:
++        _scalar_acquire_uniform(local, target, thread)
++    elif M <= 4:
++        _scalar_acquire(local, target, thread)
++    else:
++        _vector_acquire(local, target, thread, M == 8)
++    gl.barrier()
++    x0 = gl.load(p0 + offsets, cache_modifier=".ca").to(gl.float32)
++    x1 = gl.load(p1 + offsets, cache_modifier=".ca").to(gl.float32)
++    x2 = gl.load(p2 + offsets, cache_modifier=".ca").to(gl.float32)
++    x3 = gl.load(p3 + offsets, cache_modifier=".ca").to(gl.float32)
++    reduced = (((x0 + x1) + x2) + x3).to(gl.bfloat16, fp_downcast_rounding=ROUND)
++    if M <= 2:
++        reduced = gl.inline_asm_elementwise(
++            "",
++            "=v,0,~{memory}",
++            [reduced],
++            dtype=gl.bfloat16,
++            is_pure=False,
++            pack=2,
++        )
++    else:
++        _store_local(reduced_ptr, offsets, reduced, M <= 2 or M == 16)
++        reduced = gl.inline_asm_elementwise(
++            "",
++            "=v,0,~{memory}",
++            [reduced],
++            dtype=gl.bfloat16,
++            is_pure=False,
++            pack=2,
++        )
++    # Publish only after every wave has consumed all four peer payloads.
++    # The final ticket holder waits; other CTAs can retire on a single-CU stream.
++    gl.barrier()
++    if M == 1:
++        last = _advance_single_row(local, next_progress, thread)
++    _notify(locks + 1, 128 // NCTA, (thread > 0) & (thread < 4), False)
++    if M <= 2:
++        _store_local(reduced_ptr, offsets, reduced, M <= 2 or M == 16)
++
++    value = reduced.to(gl.float32) + residual
++    residual_out = value.to(gl.bfloat16, fp_downcast_rounding=ROUND)
++    variance = gl.sum(gl.sum(value * value, 2), 1) / 2048.0
++    normalized = (value * gl.rsqrt(variance[:, None, None] + EPS)) * weight
++    normalized = normalized.to(gl.bfloat16, fp_downcast_rounding=ROUND)
++    _store_local(normalized_ptr, offsets, normalized, M <= 2 or M == 16)
++    _store_local(residual_out_ptr, offsets, residual_out, M <= 2 or M == 16)
++    values = normalized.to(gl.float32)
++    maximum = gl.maximum(gl.max(gl.abs(values), 2), 1.0e-10)
++    scales = maximum * (1.0 / FP8_MAX)
++    if M == 4:
++        _store_local(scales_ptr, rows[:, None] * 16 + groups[None, :], scales, False)
++    quantized = gl.clamp(values * (1.0 / scales[:, :, None]), -FP8_MAX, FP8_MAX)
++    _store_local(quantized_ptr, offsets, quantized, M <= 2 or M == 16)
++    if M != 4:
++        _store_local(
++            scales_ptr,
++            rows[:, None] * 16 + groups[None, :],
++            scales,
++            M <= 2 or M == 16,
++        )
++    _finish(local, target, last)
++
++
++def tp4_allreduce_add_gemma_rmsnorm_group_fp8_quant_gluon(
++    local_input: torch.Tensor,
++    input_peer_ptrs: torch.Tensor,
++    lock_peer_ptrs: torch.Tensor,
++    residual: torch.Tensor,
++    gemma_weight: torch.Tensor,
++    *,
++    eps: float = 1.0e-6,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Return normalized, residual, FP8, scales, and the all-reduce witness.
++
++    Caller-owned synchronization words start at zero and persist across ordered
++    invocations. Words 0/1 count arrivals/completed reads in 384-unit epochs;
++    word 2 tracks local CTA progress in 128-unit epochs. M2--M8 atomically
++    reserve tickets to acquire the epoch and elect the final CTA together.
++    M1 needs only one progress store; M16--M64 retain late completion election.
++    Signed differences handle 32-bit rollover. Word 3 is unused. No tensors
++    or host state are cached.
++    """
++    assert eps == 1.0e-6
++    m, width = local_input.shape
++    assert width == 2048 and m in (1, 2, 4, 8, 16, 32, 64)
++    arch = torch.cuda.get_device_properties(local_input.device).gcnArchName.split(
++        ":", 1
++    )[0]
++    assert arch == "gfx950"
++    rounding = "rtne"
++    fp8_dtype = torch.float8_e4m3fn
++    fp8_max = 448.0
++    normalized = torch.empty_like(local_input)
++    residual_out = torch.empty_like(local_input)
++    quantized = torch.empty_like(local_input, dtype=fp8_dtype)
++    scales = torch.empty((m, 16), dtype=torch.float32, device=local_input.device)
++    reduced = torch.empty_like(local_input)
++    _fused[(m // 2 if m == 64 else m,)](
++        input_peer_ptrs,
++        lock_peer_ptrs,
++        residual,
++        gemma_weight,
++        normalized,
++        residual_out,
++        quantized,
++        scales,
++        reduced,
++        m,
++        rounding,
++        fp8_max,
++        eps,
++        num_warps=16 if m == 64 else 8,
++        enable_fp_fusion=False,
++    )
++    return normalized, residual_out, quantized, scales, reduced
+diff --git a/python/sglang/srt/distributed/device_communicators/hip_ipc.py b/python/sglang/srt/distributed/device_communicators/hip_ipc.py
+new file mode 100644
+index 000000000000..dd741d5ce704
+--- /dev/null
++++ b/python/sglang/srt/distributed/device_communicators/hip_ipc.py
+@@ -0,0 +1,447 @@
++# SPDX-License-Identifier: Apache-2.0
++"""HIP IPC shared buffers: the ROCm counterpart of
++``CustomAllreduce.create_shared_buffer``.
++
++``CustomAllreduce.create_shared_buffer`` hands Python a list of peer device
++pointers, which is what a Triton/Gluon collective needs in order to address
++other ranks' memory directly. It is CUDA-only: it goes through
++``CudaRTLibrary``, which loads ``libcudart``.
++
++On ROCm the existing collectives keep their peer pointers inside C++
++(``quick_all_reduce`` exchanges handles via ``ops.qr_{get,open}_handles``; the
++HIP branch of ``custom_all_reduce`` opens them inside ``init_custom_ar``), so
++there is no in-tree way for a Python-level kernel to obtain them. This module
++fills that gap with the same API shape as the CUDA path.
++
++Pointers are raw ``hipMalloc`` allocations, not torch tensors, so they are
++stable for the process lifetime and are never moved by the caching allocator —
++a requirement for CUDA-graph capture, where the peer pointer table is baked
++into the captured launch.
++"""
++
++from __future__ import annotations
++
++import ctypes
++import logging
++from functools import lru_cache
++from typing import List, Optional
++
++import torch.distributed as dist
++from torch.distributed import ProcessGroup
++
++logger = logging.getLogger(__name__)
++
++# sizeof(hipIpcMemHandle_t); matches CUDA's cudaIpcMemHandle_t.
++_HANDLE_BYTES = 64
++# hipIpcMemLazyEnablePeerAccess
++_LAZY_ENABLE_PEER_ACCESS = 1
++# Sentinel written by hipMemGetAddressRange on builds where the query is broken.
++_SIZE_T_MAX = (1 << 64) - 1
++
++
++class HipIpcMemHandle(ctypes.Structure):
++    # c_ubyte, not c_char: a c_char array is treated as a NUL-terminated string
++    # by ctypes, so both reading and assigning would truncate the 64-byte handle
++    # at its first zero byte.
++    _fields_ = [("reserved", ctypes.c_ubyte * _HANDLE_BYTES)]
++
++
++class HipRTLibrary:
++    """Minimal ctypes binding for the HIP runtime calls we need."""
++
++    _instance: Optional[HipRTLibrary] = None
++
++    def __new__(cls) -> HipRTLibrary:
++        if cls._instance is None:
++            cls._instance = super().__new__(cls)
++            cls._instance._init_lib()
++        return cls._instance
++
++    def _init_lib(self) -> None:
++        import torch  # noqa: F401  (maps torch's HIP runtime before we look)
++
++        from sglang.srt.distributed.device_communicators.cuda_wrapper import (
++            find_loaded_library,
++        )
++
++        # Bind to the HIP runtime torch already loaded. Loading one by name can
++        # map a second copy (ROCm 10 torch wheels bundle their own), and a
++        # second runtime does not know torch's allocations: it reports a bogus
++        # address range for them and refuses to export them over IPC.
++        self.lib = ctypes.CDLL(find_loaded_library("libamdhip64") or "libamdhip64.so")
++        self.lib.hipMalloc.argtypes = [
++            ctypes.POINTER(ctypes.c_void_p),
++            ctypes.c_size_t,
++        ]
++        self.lib.hipMalloc.restype = ctypes.c_int
++        self.lib.hipFree.argtypes = [ctypes.c_void_p]
++        self.lib.hipFree.restype = ctypes.c_int
++        self.lib.hipMemset.argtypes = [
++            ctypes.c_void_p,
++            ctypes.c_int,
++            ctypes.c_size_t,
++        ]
++        self.lib.hipMemset.restype = ctypes.c_int
++        self.lib.hipIpcGetMemHandle.argtypes = [
++            ctypes.POINTER(HipIpcMemHandle),
++            ctypes.c_void_p,
++        ]
++        self.lib.hipIpcGetMemHandle.restype = ctypes.c_int
++        self.lib.hipIpcOpenMemHandle.argtypes = [
++            ctypes.POINTER(ctypes.c_void_p),
++            HipIpcMemHandle,
++            ctypes.c_uint,
++        ]
++        self.lib.hipIpcOpenMemHandle.restype = ctypes.c_int
++        self.lib.hipIpcCloseMemHandle.argtypes = [ctypes.c_void_p]
++        self.lib.hipIpcCloseMemHandle.restype = ctypes.c_int
++        self.lib.hipMemGetAddressRange.argtypes = [
++            ctypes.POINTER(ctypes.c_void_p),
++            ctypes.POINTER(ctypes.c_size_t),
++            ctypes.c_void_p,
++        ]
++        self.lib.hipMemGetAddressRange.restype = ctypes.c_int
++
++    @staticmethod
++    def _check(status: int, op: str) -> None:
++        if status != 0:
++            raise RuntimeError(f"{op} failed with HIP status {status}")
++
++    def malloc(self, size_in_bytes: int) -> ctypes.c_void_p:
++        ptr = ctypes.c_void_p()
++        self._check(self.lib.hipMalloc(ctypes.byref(ptr), size_in_bytes), "hipMalloc")
++        return ptr
++
++    def free(self, ptr: int) -> None:
++        self._check(self.lib.hipFree(ctypes.c_void_p(ptr)), "hipFree")
++
++    def memset(self, ptr: ctypes.c_void_p, value: int, size_in_bytes: int) -> None:
++        self._check(self.lib.hipMemset(ptr, value, size_in_bytes), "hipMemset")
++
++    def get_address_range(self, ptr: int) -> tuple[int, int]:
++        """Segment base and size containing ``ptr``, validated.
++
++        ``hipMemGetAddressRange`` can return success while writing nonsense
++        (observed: base ``0x100``, size ``2**64-1``) when asked by a HIP runtime
++        that does not own the pointer, e.g. a second runtime copy alongside the
++        one torch loaded. Trusting the status code alone forwards that garbage
++        to ``hipIpcGetMemHandle``, which then fails with an opaque
++        ``hipErrorInvalidValue``. Validate the payload instead.
++        """
++        base = ctypes.c_void_p()
++        size = ctypes.c_size_t()
++        self._check(
++            self.lib.hipMemGetAddressRange(
++                ctypes.byref(base), ctypes.byref(size), ctypes.c_void_p(ptr)
++            ),
++            "hipMemGetAddressRange",
++        )
++        base_value = base.value or 0
++        size_value = size.value
++        if not 0 < base_value <= ptr or size_value in (0, _SIZE_T_MAX):
++            raise RuntimeError(
++                "hipMemGetAddressRange reported success but returned an "
++                f"implausible range for 0x{ptr:x}: base=0x{base_value:x} "
++                f"size={size_value}. This memory cannot be shared over HIP IPC."
++            )
++        if ptr - base_value >= size_value:
++            raise RuntimeError(
++                f"hipMemGetAddressRange range [0x{base_value:x}, +{size_value}) "
++                f"does not contain 0x{ptr:x}"
++            )
++        return base_value, size_value
++
++    def get_ipc_handle(self, ptr: ctypes.c_void_p) -> bytes:
++        handle = HipIpcMemHandle()
++        self._check(
++            self.lib.hipIpcGetMemHandle(ctypes.byref(handle), ptr),
++            "hipIpcGetMemHandle",
++        )
++        return ctypes.string_at(ctypes.addressof(handle), _HANDLE_BYTES)
++
++    def open_ipc_handle(self, raw: bytes) -> int:
++        if len(raw) != _HANDLE_BYTES:
++            raise ValueError(
++                f"IPC handle must be {_HANDLE_BYTES} bytes, got {len(raw)}"
++            )
++        handle = HipIpcMemHandle()
++        ctypes.memmove(ctypes.addressof(handle), raw, _HANDLE_BYTES)
++        opened = ctypes.c_void_p()
++        self._check(
++            self.lib.hipIpcOpenMemHandle(
++                ctypes.byref(opened), handle, _LAZY_ENABLE_PEER_ACCESS
++            ),
++            "hipIpcOpenMemHandle",
++        )
++        if not opened.value:
++            raise RuntimeError("hipIpcOpenMemHandle returned NULL")
++        return opened.value
++
++    def close_ipc_handle(self, ptr: int) -> None:
++        self._check(
++            self.lib.hipIpcCloseMemHandle(ctypes.c_void_p(ptr)),
++            "hipIpcCloseMemHandle",
++        )
++
++
++class SharedSetupError(RuntimeError):
++    """A collective IPC step failed on at least one rank.
++
++    Raised by the same step on every rank of the group, so the ranks stay in
++    step: either all of them complete a setup or all of them abandon it.
++    """
++
++
++def exchange(group: Optional[ProcessGroup], value, error, what: str) -> list:
++    """Gather ``value`` from every rank, or fail on every rank together.
++
++    A rank whose local work failed must still take part in the collective:
++    skipping it would leave its peers blocked in the gather, or worse, running
++    a path this rank has abandoned. So the failure travels in the payload.
++    ``error`` is this rank's local exception (or message), ``None`` on success.
++    If any rank reports one, every rank raises :class:`SharedSetupError` here.
++
++    Returns the gathered values in global rank order.
++    """
++    world_size = dist.get_world_size(group=group)
++    report = None if error is None else f"{type(error).__name__}: {error}"
++    gathered: list = [None] * world_size
++    dist.all_gather_object(gathered, (value, report), group=group)
++    failed = {r: msg for r, (_, msg) in enumerate(gathered) if msg is not None}
++    if failed:
++        raise SharedSetupError(
++            f"{what} failed on rank(s) {sorted(failed)}: "
++            + "; ".join(f"rank {r}: {msg}" for r, msg in sorted(failed.items()))
++        )
++    return [v for v, _ in gathered]
++
++
++def agree(group: Optional[ProcessGroup], error, what: str) -> None:
++    """Collective check that a rank-local step succeeded on every rank."""
++    exchange(group, None, error, what)
++
++
++def create_shared_buffer(
++    size_in_bytes: int,
++    group: Optional[ProcessGroup] = None,
++    zero_fill: bool = False,
++) -> List[int]:
++    """Allocate ``size_in_bytes`` on every rank and return all peer pointers.
++
++    The returned list is in **global rank order**: entry ``i`` addresses rank
++    ``i``'s allocation, and entry ``dist.get_rank(group)`` is this rank's own.
++    Mirrors ``CustomAllreduce.create_shared_buffer``.
++
++    ``zero_fill`` is required for synchronization words, whose protocols assume
++    counters start at zero.
++    """
++    lib = HipRTLibrary()
++    pointer = lib.malloc(size_in_bytes)
++    if zero_fill:
++        lib.memset(pointer, 0, size_in_bytes)
++
++    handle = lib.get_ipc_handle(pointer)
++    world_size = dist.get_world_size(group=group)
++    rank = dist.get_rank(group=group)
++
++    handles: List[Optional[bytes]] = [None] * world_size
++    dist.all_gather_object(handles, handle, group=group)
++
++    pointers: List[int] = []
++    for i, h in enumerate(handles):
++        pointers.append(pointer.value if i == rank else lib.open_ipc_handle(h))
++    return pointers
++
++
++def create_shared_tensor(
++    shape,
++    dtype,
++    device,
++    group: Optional[ProcessGroup] = None,
++    zero_fill: bool = True,
++):
++    """Allocate a torch tensor and return ``(tensor, peer_pointers)``.
++
++    Unlike :func:`create_shared_buffer`, the local allocation is an ordinary
++    torch tensor, so callers can ``copy_()`` into it and pass it to kernels.
++    Because torch's caching allocator hands out offsets inside larger segments,
++    the IPC handle is taken on the *segment base* (via ``hipMemGetAddressRange``)
++    and the intra-segment offset is exchanged alongside it; peers reopen the base
++    and re-apply the offset.
++
++    ``peer_pointers`` is in global rank order; entry ``rank`` aliases
++    ``tensor.data_ptr()``.
++
++    Collective, and all-or-nothing across the group: a failure on any rank,
++    whether exporting its own tensor or mapping a peer's, raises
++    :class:`SharedSetupError` on every rank with nothing left mapped.
++    """
++    import torch
++
++    rank = dist.get_rank(group=group)
++    tensor, data_ptr, local, error = None, 0, None, None
++    try:
++        lib = HipRTLibrary()
++        # Always zero-initialised: the synchronisation rows require counters to
++        # start at zero, and a zeroed staging buffer is harmless.
++        tensor = torch.zeros(shape, dtype=dtype, device=device)
++        data_ptr = tensor.data_ptr()
++        base_value, _ = lib.get_address_range(data_ptr)
++        local = (
++            lib.get_ipc_handle(ctypes.c_void_p(base_value)),
++            data_ptr - base_value,
++        )
++    except Exception as exc:  # noqa: BLE001 - reported to the group below
++        error = exc
++    payload = exchange(group, local, error, "exporting a shared tensor")
++
++    pointers: List[int] = []
++    opened_bases: List[int] = []
++    error = None
++    try:
++        for i, (h, off) in enumerate(payload):
++            if i == rank:
++                pointers.append(data_ptr)
++            else:
++                peer_base = lib.open_ipc_handle(h)
++                opened_bases.append(peer_base)
++                pointers.append(peer_base + off)
++    except Exception as exc:  # noqa: BLE001 - reported to the group below
++        error = exc
++    try:
++        agree(group, error, "mapping the peers' shared tensor")
++    except SharedSetupError:
++        close_shared_tensor(opened_bases)
++        raise
++    # `opened_bases` must be handed to close_shared_tensor(); closing
++    # base+offset is invalid, and the local side is owned by torch.
++    return tensor, pointers, opened_bases
++
++
++@lru_cache(maxsize=1)
++def torch_memory_is_ipc_capable() -> bool:
++    """Can a torch-allocated tensor be published over HIP IPC on this build?
++
++    A safety net rather than a known limitation: it fails if the HIP runtime
++    bound by :class:`HipRTLibrary` is not the one that owns torch's
++    allocations, which is how a second runtime copy shows up (a bogus address
++    range and a rejected IPC handle). The capability is probed, not inferred
++    from a version number.
++
++    Single-process and side-effect free; the result is cached per process.
++    """
++    import torch
++
++    if not torch.cuda.is_available():
++        return False
++    try:
++        probe = torch.zeros(1024, dtype=torch.uint8, device="cuda")
++        lib = HipRTLibrary()
++        base_value, _ = lib.get_address_range(probe.data_ptr())
++        lib.get_ipc_handle(ctypes.c_void_p(base_value))
++    except Exception as exc:  # noqa: BLE001 - any failure means "unsupported"
++        logger.debug("HIP IPC on torch memory unavailable: %s", exc)
++        return False
++    return True
++
++
++def register_peer_pointers(tensors, group: Optional[ProcessGroup] = None):
++    """Publish existing tensors over IPC and return their peer pointers.
++
++    Unlike :func:`create_shared_tensor`, the tensors already exist and are owned
++    by someone else (here: activations captured inside a CUDA graph). One
++    batched ``all_gather_object`` covers the whole list, so this costs a single
++    collective no matter how many call sites were captured.
++
++    Returns ``(rows, opened_bases)`` where ``rows[i]`` is the global-rank-ordered
++    peer pointer list for ``tensors[i]``.
++
++    Every rank must pass the same number of tensors in the same order, and
++    every rank must call this, including one with nothing to publish: the
++    count check below runs on the gathered lists, so a rank that skipped the
++    call would leave its peers blocked instead of reporting the mismatch.
++
++    Collective, and all-or-nothing like :func:`create_shared_tensor`: a count
++    mismatch or a failure on any rank raises :class:`SharedSetupError` on every
++    rank with nothing left mapped.
++    """
++    world_size = dist.get_world_size(group=group)
++    rank = dist.get_rank(group=group)
++    local, error = [], None
++    try:
++        lib = HipRTLibrary() if tensors else None
++        for t in tensors:
++            data_ptr = t.data_ptr()
++            base_value, _ = lib.get_address_range(data_ptr)
++            local.append(
++                (
++                    lib.get_ipc_handle(ctypes.c_void_p(base_value)),
++                    data_ptr - base_value,
++                )
++            )
++    except Exception as exc:  # noqa: BLE001 - reported to the group below
++        error = exc
++    gathered = exchange(group, local, error, "exporting captured activations")
++    counts = [len(g) for g in gathered]
++    if len(set(counts)) != 1:
++        raise SharedSetupError(
++            "ranks captured different numbers of collective sites: "
++            f"{counts} (in rank order)"
++        )
++    if not counts[0]:
++        return [], []
++
++    rows, opened_bases = [], []
++    error = None
++    try:
++        # Reopening the same segment handle repeatedly is wasteful and can
++        # exhaust the mapping table, so cache per (rank, handle).
++        cache = {}
++        for i in range(len(local)):
++            row = []
++            for r in range(world_size):
++                handle, offset = gathered[r][i]
++                if r == rank:
++                    row.append(tensors[i].data_ptr())
++                    continue
++                key = (r, handle)
++                if key not in cache:
++                    peer_base = lib.open_ipc_handle(handle)
++                    cache[key] = peer_base
++                    opened_bases.append(peer_base)
++                row.append(cache[key] + offset)
++            rows.append(row)
++    except Exception as exc:  # noqa: BLE001 - reported to the group below
++        error = exc
++    try:
++        agree(group, error, "mapping the peers' captured activations")
++    except SharedSetupError:
++        close_shared_tensor(opened_bases)
++        raise
++    return rows, opened_bases
++
++
++def close_shared_tensor(opened_bases: List[int]) -> None:
++    """Close peer mappings created by :func:`create_shared_tensor`."""
++    lib = HipRTLibrary()
++    for base in opened_bases:
++        try:
++            lib.close_ipc_handle(base)
++        except RuntimeError as exc:  # teardown must not mask the real error
++            logger.debug("hipIpcCloseMemHandle failed during teardown: %s", exc)
++
++
++def free_shared_buffer(
++    pointers: List[int], group: Optional[ProcessGroup] = None
++) -> None:
++    """Close peer mappings and free this rank's own allocation."""
++    lib = HipRTLibrary()
++    rank = dist.get_rank(group=group)
++    for i, ptr in enumerate(pointers):
++        if ptr and i != rank:
++            try:
++                lib.close_ipc_handle(ptr)
++            except RuntimeError as exc:  # teardown must not mask the real error
++                logger.debug("hipIpcCloseMemHandle failed during teardown: %s", exc)
++    if pointers and pointers[rank]:
++        lib.free(pointers[rank])
+diff --git a/test/registered/amd/test_gluon_tp_ar_norm_quant.py b/test/registered/amd/test_gluon_tp_ar_norm_quant.py
+new file mode 100644
+index 000000000000..5529d79976a3
+--- /dev/null
++++ b/test/registered/amd/test_gluon_tp_ar_norm_quant.py
+@@ -0,0 +1,705 @@
++"""Correctness of the fused TP all-reduce + residual add + Gemma RMSNorm +
++per-1x128 FP8 quant Gluon kernel.
++
++Runs as a 4-rank torchrun job and compares every supported token count M
++against an fp32 reference, eagerly and through CUDA-graph capture and replay.
++Outside the serving stack, so it is fast and gives a per-call cost that does not
++depend on the torch profiler -- collectives absorb rank skew under profiling,
++which makes trace durations untrustworthy here.
++
++Requires 4 gfx950 GPUs; skipped everywhere else.
++
++    python -m unittest test.registered.amd.test_gluon_tp_ar_norm_quant
++    # or directly:
++    torchrun --nproc_per_node=4 test/registered/amd/test_gluon_tp_ar_norm_quant.py --worker [--bench]
++"""
++
++import os
++import subprocess
++import sys
++import time
++import unittest
++
++import torch
++
++from sglang.test.ci.ci_register import register_amd_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_amd_ci(est_time=240, suite="base-c-test-large-8-gpu-amd-mi35x")
++
++WORLD_SIZE = 4
++
++
++def _gfx950_gpus() -> int:
++    """Number of visible gfx950 devices (0 if CUDA/HIP unavailable)."""
++    if not torch.cuda.is_available():
++        return 0
++    n = 0
++    for i in range(torch.cuda.device_count()):
++        try:
++            arch = torch.cuda.get_device_properties(i).gcnArchName
++        except Exception:
++            return 0
++        if arch.split(":", 1)[0] == "gfx950":
++            n += 1
++    return n
++
++
++def _torch_memory_is_ipc_capable() -> bool:
++    """Probe HIP IPC on torch memory, which this kernel's rendezvous requires.
++
++    Deliberately a capability probe and not a version check, so the test runs
++    on any ROCm build where the rendezvous can actually share torch memory.
++    """
++    if _gfx950_gpus() < 1:
++        return False
++    from sglang.srt.distributed.device_communicators.hip_ipc import (
++        torch_memory_is_ipc_capable,
++    )
++
++    return torch_memory_is_ipc_capable()
++
++
++class TestGluonTpArNormQuant(CustomTestCase):
++    def _run_worker(self, *args):
++        env = dict(os.environ)
++        env.setdefault(
++            "HIP_VISIBLE_DEVICES", ",".join(str(i) for i in range(WORLD_SIZE))
++        )
++        return subprocess.run(
++            [
++                sys.executable,
++                "-m",
++                "torch.distributed.run",
++                f"--nproc_per_node={WORLD_SIZE}",
++                os.path.abspath(__file__),
++                "--worker",
++                *args,
++            ],
++            env=env,
++            capture_output=True,
++            text=True,
++            timeout=1800,
++        )
++
++    @unittest.skipUnless(
++        _gfx950_gpus() >= WORLD_SIZE,
++        f"needs {WORLD_SIZE} gfx950 GPUs",
++    )
++    @unittest.skipUnless(
++        _torch_memory_is_ipc_capable(),
++        "HIP IPC on torch-allocated memory is unsupported on this ROCm build",
++    )
++    def test_bit_exact_against_fp32_reference(self):
++        """Spawn the 4-rank worker; it exits non-zero on any mismatch."""
++        proc = self._run_worker()
++        self.assertEqual(
++            proc.returncode,
++            0,
++            f"4-rank kernel check failed\n--- stdout ---\n{proc.stdout}\n"
++            f"--- stderr ---\n{proc.stderr}",
++        )
++        self.assertIn("RESULT: PASS", proc.stdout)
++
++    @unittest.skipUnless(
++        _gfx950_gpus() >= WORLD_SIZE,
++        f"needs {WORLD_SIZE} gfx950 GPUs",
++    )
++    @unittest.skipUnless(
++        _torch_memory_is_ipc_capable(),
++        "HIP IPC on torch-allocated memory is unsupported on this ROCm build",
++    )
++    def test_one_failing_rank_fails_every_rank_promptly(self):
++        """A mismatch seen by one rank must end the run on every rank.
++
++        If the ranks branched on their own result, the failing rank would go to
++        teardown while its peers entered the next collective, and the original
++        error would surface as a timeout.
++        """
++        start = time.monotonic()
++        proc = self._run_worker("--inject-mismatch-rank", "2")
++        elapsed = time.monotonic() - start
++        output = f"--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}"
++        self.assertNotEqual(proc.returncode, 0, output)
++        self.assertIn("RESULT: FAIL", proc.stdout, output)
++        self.assertIn("[rank 2]", proc.stdout, output)
++        self.assertLess(elapsed, 600, "the workers did not stop promptly")
++
++    def test_comparator_rejects_a_wrong_scale(self):
++        """The output check must fail on a scale error that leaves the FP8
++        codes unchanged. CPU only."""
++        torch.manual_seed(0)
++        normed = (torch.randn(4, HIDDEN) * 0.5).to(torch.bfloat16)
++        residual = (torch.randn(4, HIDDEN) * 0.5).to(torch.bfloat16)
++        q, scales = quantize_reference(normed)
++        reference_outputs = (q, scales, residual, normed)
++        self.assertEqual(
++            check_outputs(q, scales, residual, normed, reference_outputs), []
++        )
++
++        wrong = scales.clone()
++        wrong[1, 3] *= 1.4
++        problems = check_outputs(q, wrong, residual, normed, reference_outputs)
++        self.assertTrue(problems, "a 40% scale error passed the check")
++
++        # A group whose maximum is 2: the scale must be 2 / 448, and 0.00625
++        # would reconstruct that maximum as 2.8.
++        normed = torch.zeros(1, HIDDEN, dtype=torch.bfloat16)
++        normed[0, :GROUP] = 2.0
++        q, scales = quantize_reference(normed)
++        self.assertAlmostEqual(scales[0, 0].item(), 2.0 / FP8_MAX, places=8)
++        reference_outputs = (q, scales, normed, normed)
++        wrong = scales.clone()
++        wrong[0, 0] = 0.00625
++        self.assertTrue(check_outputs(q, wrong, normed, normed, reference_outputs))
++
++
++# --------------------------------------------------------------------------
++# 4-rank worker (this file is also the torchrun entry point)
++# --------------------------------------------------------------------------
++
++import argparse
++
++import torch.distributed as dist
++
++from sglang.srt.distributed.device_communicators import gluon_tp_ar_norm_quant as G
++from sglang.srt.distributed.device_communicators import hip_ipc
++
++HIDDEN = G.HIDDEN_SIZE
++GROUP = G.GROUP_SIZE
++EPS = G.EPS
++FP8_MAX = 448.0
++# The kernel derives each scale from its own bf16 output, so the two must agree
++# to fp32 rounding. Against the reference the group maximum may differ by one
++# bf16 ULP (2**-7 relative at worst), which the looser bound allows.
++SCALE_SELF_RTOL = 1.0e-5
++SCALE_REF_RTOL = 1.0e-2
++# FP8 e4m3 keeps three mantissa bits: rounding moves a value by at most 1/16 of
++# its magnitude, or half the smallest subnormal step (2**-10) near zero.
++DEQUANT_RTOL = 0.07
++DEQUANT_ATOL_CODES = 2.0**-9
++
++
++def quantize_reference(normed_bf16, group_size=GROUP):
++    """Per-group FP8 codes and scales for a bf16 normed activation."""
++    v = normed_bf16.to(torch.float32).view(-1, HIDDEN // group_size, group_size)
++    amax = v.abs().amax(dim=-1).clamp_min(1.0e-10)
++    scales = amax / FP8_MAX
++    q = torch.clamp(v / scales[..., None], -FP8_MAX, FP8_MAX)
++    # The kernel stores fp8_e4m3; round the reference the same way, otherwise
++    # every comparison is off by up to one fp8 ULP (32 near the 448 ceiling).
++    q = q.to(torch.float8_e4m3fn).to(torch.float32)
++    return q.view(-1, HIDDEN), scales
++
++
++def reference(x_local, residual, weight):
++    """Eager reference: all-reduce -> +residual -> Gemma RMSNorm -> per-group FP8.
++
++    The reduction is done by gathering every rank's contribution and summing in
++    fp32 **in ascending rank order**, then rounding once to bf16 -- exactly what
++    the kernel does (``(((x0+x1)+x2)+x3)`` over the global-rank-ordered peer
++    table). Using ``dist.all_reduce`` here instead would introduce a different
++    accumulation order/precision and show up as a spurious mismatch.
++
++    The round-to-bf16 before the residual add is deliberate and matches aiter's
++    fused kernel, so the fused path equals the unfused one bit for bit.
++
++    Returns ``(q, scales, residual_out, normed)``, the order the kernel uses.
++    """
++    world = dist.get_world_size()
++    gathered = [torch.empty_like(x_local) for _ in range(world)]
++    dist.all_gather(gathered, x_local)
++    acc = gathered[0].to(torch.float32)
++    for i in range(1, world):
++        acc = acc + gathered[i].to(torch.float32)
++    reduced = acc.to(torch.bfloat16)
++
++    value = reduced.to(torch.float32) + residual.to(torch.float32)
++    residual_out = value.to(torch.bfloat16)
++
++    var = (value * value).mean(dim=-1, keepdim=True)
++    normed = value * torch.rsqrt(var + EPS) * weight.to(torch.float32)
++    normed_bf16 = normed.to(torch.bfloat16)
++
++    q, scales = quantize_reference(normed_bf16)
++    return q, scales, residual_out, normed_bf16
++
++
++def check_outputs(q, s, r, n, reference_outputs):
++    """Compare kernel outputs with the reference. Returns the problems found."""
++    ref_q, ref_s, ref_r, ref_n = reference_outputs
++    q = q.to(torch.float32)
++    s = s.to(torch.float32)
++    n32 = n.to(torch.float32)
++    ref_s = ref_s.to(torch.float32)
++    problems = []
++
++    # fp8 codes are integers in [-448, 448]; allow one unit.
++    dq = (q - ref_q).abs().max().item()
++    if dq > 1.001:
++        problems.append(f"fp8 codes differ by {dq:.4f}")
++    dr = (r.to(torch.float32) - ref_r.to(torch.float32)).abs().max().item()
++    if dr > 3e-2:
++        problems.append(f"residual differs by {dr:.4f}")
++    dn = (n32 - ref_n.to(torch.float32)).abs().max().item()
++    if dn > 3e-2:
++        problems.append(f"normed output differs by {dn:.4f}")
++
++    # Scales, element by element and relative: an absolute bound is far too
++    # loose for scales around 1e-3.
++    own_s = n32.view(-1, HIDDEN // GROUP, GROUP).abs().amax(dim=-1)
++    own_s = own_s.clamp_min(1.0e-10) / FP8_MAX
++    self_err = ((s - own_s).abs() / own_s).max().item()
++    if self_err > SCALE_SELF_RTOL:
++        problems.append(
++            f"scale is off its own output's group maximum by {self_err:.3e} relative"
++        )
++    ref_err = ((s - ref_s).abs() / ref_s).max().item()
++    if ref_err > SCALE_REF_RTOL:
++        problems.append(f"scale differs from the reference by {ref_err:.3e} relative")
++
++    # Dequantized output: codes times scale must reconstruct the normed output.
++    scale_per_element = s.repeat_interleave(GROUP, dim=1)
++    dequantized = q * scale_per_element
++    bound = DEQUANT_RTOL * n32.abs() + DEQUANT_ATOL_CODES * scale_per_element
++    excess = ((dequantized - n32).abs() - bound).max().item()
++    if excess > 0:
++        problems.append(
++            f"dequantized output is outside the fp8 rounding bound by {excess:.4e}"
++        )
++    return problems
++
++
++def all_ranks_ok(ok: bool, device) -> bool:
++    """Whether every rank passed. Collective, so every rank gets the same answer
++    and takes the same branch afterwards."""
++    flag = torch.tensor([1 if ok else 0], dtype=torch.int32, device=device)
++    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
++    return bool(flag.item())
++
++
++def report(rank, what, problems) -> bool:
++    """Print this rank's problems for one check; True when there are none."""
++    for problem in problems:
++        print(f"[rank {rank}] {what}: MISMATCH {problem}", flush=True)
++    return not problems
++
++
++def random_inputs(m, device):
++    x = (torch.randn(m, HIDDEN, device=device) * 0.5).to(torch.bfloat16)
++    residual = (torch.randn(m, HIDDEN, device=device) * 0.5).to(torch.bfloat16)
++    dist.broadcast(residual, src=0)  # residual is rank-identical in serving
++    return x, residual
++
++
++def _stress_multi_cta(state, weight, device, rank, rounds: int):
++    """Hammer the multi-CTA shapes back-to-back while the CUs are contended.
++
++    M>=16 launches NCTA = 16..32 workgroups that must all agree on one epoch.
++    If a CTA can observe a word-2 value from a neighbouring epoch, the elected
++    CTA waits on a target no peer will ever signal and the rank hangs. The race
++    needs the CTAs of one launch to be spread over time, so a background stream
++    is kept busy to deny them simultaneous residency, and the shapes are issued
++    back-to-back so consecutive epochs overlap in flight.
++    """
++    pressure = torch.cuda.Stream()
++    hog_a = torch.randn(4096, 4096, device=device, dtype=torch.bfloat16)
++    hog_b = torch.randn(4096, 4096, device=device, dtype=torch.bfloat16)
++    shapes = [m for m in G.SUPPORTED_M if m >= 16]
++    ok = True
++    for r in range(rounds):
++        with torch.cuda.stream(pressure):
++            for _ in range(8):
++                hog_a = torch.mm(hog_a, hog_b)
++        for m in shapes:
++            x, residual = random_inputs(m, device)
++            expected = reference(x, residual, weight)
++            # No barrier between shapes: consecutive epochs must stay in flight.
++            q, s, res, n = G.fused_tp_ar_add_gemma_rmsnorm_group_fp8_quant(
++                state, x, residual, weight
++            )
++            if r == rounds - 1:
++                ok &= report(
++                    rank, f"stress M={m}", check_outputs(q, s, res, n, expected)
++                )
++    torch.cuda.current_stream().wait_stream(pressure)
++    torch.cuda.synchronize()
++    dist.barrier()
++    if rank == 0:
++        print(f"  stress: {rounds} rounds x {shapes} completed, no hang")
++    return ok
++
++
++class _CapturedGraph:
++    """One CUDA graph running the kernel once per shape, as a runner would."""
++
++    def __init__(self, state, weight, device, shapes, owner, abort=False):
++        self.state = state
++        self.weight = weight
++        self.shapes = shapes
++        self.inputs = {
++            m: torch.zeros(m, HIDDEN, dtype=torch.bfloat16, device=device)
++            for m in shapes
++        }
++        self.residuals = {
++            m: torch.zeros(m, HIDDEN, dtype=torch.bfloat16, device=device)
++            for m in shapes
++        }
++        self.outputs = {}
++        self.sites = []
++        self.graph = torch.cuda.CUDAGraph()
++        stream = torch.cuda.Stream()
++        state.begin_capture(owner=owner)
++        try:
++            with torch.cuda.graph(self.graph, stream=stream):
++                for m in shapes:
++                    # A temporary owned by the graph, as the activation is in
++                    # serving; its buffer is what gets published to the peers.
++                    hidden = self.inputs[m] + 0
++                    before = state.sites_in_use
++                    self.outputs[m] = G.fused_tp_ar_add_gemma_rmsnorm_group_fp8_quant(
++                        state, hidden, self.residuals[m], weight
++                    )
++                    self.sites.append(state.sites_in_use - before)
++        except BaseException:
++            state.abort_capture()
++            raise
++        if abort:
++            state.abort_capture()
++            self.graph.reset()
++        else:
++            state.finish_capture()
++
++    def replay_and_check(self, rank, device, what, rounds=2) -> bool:
++        ok = True
++        for _ in range(rounds):
++            expected = {}
++            for m in self.shapes:
++                x, residual = random_inputs(m, device)
++                self.inputs[m].copy_(x)
++                self.residuals[m].copy_(residual)
++                expected[m] = reference(x, residual, self.weight)
++            torch.cuda.synchronize()
++            dist.barrier()
++            self.graph.replay()
++            torch.cuda.synchronize()
++            dist.barrier()
++            for m in self.shapes:
++                q, s, r, n = self.outputs[m]
++                ok &= report(
++                    rank, f"{what} M={m}", check_outputs(q, s, r, n, expected[m])
++                )
++        return ok
++
++    def retire(self, owner) -> int:
++        """Free the graph, then release what the kernel registered for it."""
++        torch.cuda.synchronize()
++        dist.barrier()
++        self.graph.reset()
++        self.outputs.clear()
++        return self.state.release_captures(owner)
++
++
++def _graph_checks(weight, device, rank) -> bool:
++    """Capture, replay, abort, replace and overflow, on a deliberately small
++    site table so the limits are reached quickly."""
++    shapes = list(G.SUPPORTED_M)
++    per_graph = len(shapes)
++    capacity = 2 * per_graph + 2
++    state = G.GluonTpArNormQuantState.create(
++        dist.group.WORLD, device, max_rows=max(shapes), capture_sites=capacity
++    )
++    if not all_ranks_ok(state is not None, device):
++        return report(rank, "graph", ["could not create the state"])
++    ok = True
++
++    def expect(what, condition, detail=""):
++        nonlocal ok
++        ok &= report(rank, what, [] if condition else [detail or "check failed"])
++
++    # 1. A committed graph replays correctly on fresh inputs.
++    keeper_owner = object()
++    keeper = _CapturedGraph(state, weight, device, shapes, keeper_owner)
++    expect("graph", keeper.sites == [1] * per_graph, f"sites per call {keeper.sites}")
++    ok &= keeper.replay_and_check(rank, device, "graph")
++    expect(
++        "graph", state.sites_in_use == per_graph, f"{state.sites_in_use} sites in use"
++    )
++
++    # 2. An aborted capture gives its rows back, and the committed graph still
++    #    replays from intact tables.
++    for _ in range(4):  # more aborted sites than the table holds
++        _CapturedGraph(state, weight, device, shapes, object(), abort=True)
++    expect(
++        "abort",
++        state.sites_in_use == per_graph,
++        f"{state.sites_in_use} sites in use after aborted captures",
++    )
++    ok &= keeper.replay_and_check(rank, device, "after abort", rounds=1)
++
++    # 3. Replacing a second graph again and again, cumulatively far past the
++    #    table size, reuses its rows while the first graph stays replayable.
++    runner_owner = object()
++    runner = _CapturedGraph(state, weight, device, shapes, runner_owner)
++    for generation in range(6):
++        released = runner.retire(runner_owner)
++        expect("replace", released == per_graph, f"released {released} rows")
++        runner_owner = object()
++        runner = _CapturedGraph(state, weight, device, shapes, runner_owner)
++        expect(
++            "replace",
++            runner.sites == [1] * per_graph and state.sites_in_use == 2 * per_graph,
++            f"generation {generation}: sites per call {runner.sites}, "
++            f"{state.sites_in_use} in use",
++        )
++    ok &= runner.replay_and_check(rank, device, "replaced graph")
++    ok &= keeper.replay_and_check(rank, device, "kept graph", rounds=1)
++
++    # 4. With the table nearly full, the calls that find no row are captured
++    #    through the staging copy and still replay correctly.
++    overflow = _CapturedGraph(state, weight, device, shapes, object())
++    expect(
++        "overflow",
++        overflow.sites == [1, 1] + [0] * (per_graph - 2)
++        and state.sites_in_use == capacity,
++        f"sites per call {overflow.sites}, {state.sites_in_use} in use",
++    )
++    ok &= overflow.replay_and_check(rank, device, "overflow graph")
++    ok &= keeper.replay_and_check(rank, device, "kept graph after overflow", rounds=1)
++
++    torch.cuda.synchronize()
++    dist.barrier()
++    state.close()
++    dist.barrier()
++    return ok
++
++
++def _site_count_checks(state, device, rank) -> bool:
++    """finish_capture() is a collective even for a rank that captured nothing."""
++    ok = True
++    before = state.sites_in_use
++
++    state.begin_capture()
++    state.finish_capture()  # [0, 0, 0, 0]: nothing to exchange, no error
++    ok &= report(
++        rank,
++        "site counts",
++        [] if state.sites_in_use == before else ["an empty capture changed the table"],
++    )
++
++    # [0, 1, 1, 1]: rank 0 captured nothing. Every rank must get the error,
++    # promptly, instead of three ranks waiting for the fourth.
++    buffer = torch.zeros(1, HIDDEN, dtype=torch.bfloat16, device=device)
++    state.begin_capture()
++    if rank != 0:
++        state.record_site(buffer)
++    try:
++        state.finish_capture()
++        problems = ["a site-count mismatch was not reported"]
++    except hip_ipc.SharedSetupError as exc:
++        problems = [] if "[0, 1, 1, 1]" in str(exc) else [f"unexpected error: {exc}"]
++    if state.sites_in_use != before:
++        problems.append("the failed capture kept its rows")
++    ok &= report(rank, "site counts", problems)
++    return ok
++
++
++def _setup_failure_checks(device, rank) -> bool:
++    """A setup failure on one rank must disable the path on every rank.
++
++    The failure is a peer mapping that cannot be opened on rank 0 only, once on
++    the first shared tensor and once on the last. Ranks 1-3 can finish their
++    own mappings in both cases; without a shared verdict they would keep a
++    state and wait forever on counters rank 0 never signals.
++    """
++    lib = hip_ipc.HipRTLibrary()
++    ok = True
++    for what, nth in (("first tensor", 1), ("last tensor", 2 * (G.TP_SIZE - 1) + 1)):
++        calls = {"n": 0}
++        real_open = lib.open_ipc_handle
++
++        def failing_open(raw, _real=real_open, _calls=calls, _nth=nth):
++            _calls["n"] += 1
++            if _calls["n"] == _nth:
++                raise RuntimeError("injected hipIpcOpenMemHandle failure")
++            return _real(raw)
++
++        if rank == 0:
++            lib.open_ipc_handle = failing_open
++        try:
++            state = G.GluonTpArNormQuantState.create(
++                dist.group.WORLD, device, max_rows=max(G.SUPPORTED_M)
++            )
++        finally:
++            if rank == 0:
++                del lib.open_ipc_handle
++        ok &= report(
++            rank,
++            f"setup failure on the {what}",
++            [] if state is None else ["this rank kept a state"],
++        )
++        if state is not None:
++            state.close()
++        dist.barrier()
++
++    # The group can still set up once the fault is gone.
++    state = G.GluonTpArNormQuantState.create(
++        dist.group.WORLD, device, max_rows=max(G.SUPPORTED_M)
++    )
++    ok &= report(rank, "setup after failure", [] if state is not None else ["no state"])
++    if state is not None:
++        state.close()
++    dist.barrier()
++    return ok
++
++
++def _layout_checks(state, weight, device, rank) -> bool:
++    """Views the kernel would misread are declined; contiguous copies of the
++    same values give the reference result."""
++    m = 2
++    x, residual = random_inputs(m, device)
++    padded = torch.full((m, 2 * HIDDEN), 9.0, dtype=torch.bfloat16, device=device)
++    padded[:, :HIDDEN] = residual
++    residual_view = padded[:, :HIDDEN]
++    wide = torch.ones(2 * HIDDEN, dtype=torch.bfloat16, device=device)
++    wide[::2] = weight
++    weight_view = wide[::2]
++
++    def supported(hidden, res, w):
++        return G.is_supported(hidden, res, w, EPS, dist.get_world_size())
++
++    problems = []
++    if not supported(x, residual, weight):
++        problems.append("contiguous inputs were declined")
++    if supported(x, residual_view, weight):
++        problems.append("a padded residual slice was accepted")
++    if supported(residual_view, residual, weight):
++        problems.append("a padded activation slice was accepted")
++    if supported(x, residual, weight_view):
++        problems.append("a stride-two weight was accepted")
++    ok = report(rank, "layout", problems)
++
++    expected = reference(x, residual, weight)
++    dist.barrier()
++    q, s, r, n = G.fused_tp_ar_add_gemma_rmsnorm_group_fp8_quant(
++        state, x, residual_view.contiguous(), weight_view.contiguous()
++    )
++    dist.barrier()
++    ok &= report(rank, "layout copies", check_outputs(q, s, r, n, expected))
++    return ok
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--bench", action="store_true")
++    ap.add_argument("--iters", type=int, default=200)
++    ap.add_argument("--stress-rounds", type=int, default=60)
++    ap.add_argument(
++        "--inject-mismatch-rank",
++        type=int,
++        default=-1,
++        help="corrupt one result on this rank, to test that every rank fails",
++    )
++    args = ap.parse_args()
++
++    rank = int(os.environ["RANK"])
++    torch.cuda.set_device(rank)
++    dist.init_process_group("nccl")
++    device = torch.device("cuda", rank)
++    torch.manual_seed(1234 + rank)
++
++    weight = (torch.randn(HIDDEN, device=device) * 0.02 + 1.0).to(torch.bfloat16)
++    dist.broadcast(weight, src=0)
++
++    state = G.GluonTpArNormQuantState.create(
++        dist.group.WORLD, device, max_rows=max(G.SUPPORTED_M)
++    )
++    if not all_ranks_ok(state is not None, device):
++        if rank == 0:
++            print("\nRESULT: FAIL (could not create the state)")
++        dist.destroy_process_group()
++        sys.exit(1)
++    if rank == 0:
++        print(f"rendezvous OK; peer input table = {state.input_ptr_table.tolist()}")
++
++    ok = True
++    for m in G.SUPPORTED_M:
++        x, residual = random_inputs(m, device)
++        expected = reference(x, residual, weight)
++        dist.barrier()
++        q, s, r, n = G.fused_tp_ar_add_gemma_rmsnorm_group_fp8_quant(
++            state, x, residual, weight
++        )
++        dist.barrier()
++        if rank == args.inject_mismatch_rank and m == G.SUPPORTED_M[0]:
++            s = s * 1.4
++        good = report(rank, f"M={m}", check_outputs(q, s, r, n, expected))
++        ok &= good
++        if rank == 0:
++            print(f"M={m:3d}  {'OK' if good else 'MISMATCH'}")
++
++    # Every later phase is a sequence of collectives, so the ranks must agree
++    # on whether to enter it: reduce the flag instead of branching on a
++    # rank-local result.
++    ok = all_ranks_ok(ok, device)
++    for name, phase in (
++        ("layout", lambda: _layout_checks(state, weight, device, rank)),
++        (
++            "stress",
++            lambda: _stress_multi_cta(
++                state, weight, device, rank, rounds=args.stress_rounds
++            ),
++        ),
++        ("site counts", lambda: _site_count_checks(state, device, rank)),
++        ("graph", lambda: _graph_checks(weight, device, rank)),
++        ("setup failure", lambda: _setup_failure_checks(device, rank)),
++    ):
++        if not ok:
++            break
++        ok = all_ranks_ok(phase(), device)
++        if rank == 0:
++            print(f"{name}: {'OK' if ok else 'FAILED'}", flush=True)
++
++    if args.bench and ok:
++        if rank == 0:
++            print("\nper-call cost (no profiler):")
++        for m in G.SUPPORTED_M:
++            x, residual = random_inputs(m, device)
++            for _ in range(20):
++                G.fused_tp_ar_add_gemma_rmsnorm_group_fp8_quant(
++                    state, x, residual, weight
++                )
++            dist.barrier()
++            torch.cuda.synchronize()
++            start = torch.cuda.Event(enable_timing=True)
++            end = torch.cuda.Event(enable_timing=True)
++            start.record()
++            for _ in range(args.iters):
++                G.fused_tp_ar_add_gemma_rmsnorm_group_fp8_quant(
++                    state, x, residual, weight
++                )
++            end.record()
++            torch.cuda.synchronize()
++            us = start.elapsed_time(end) * 1000.0 / args.iters
++            t = torch.tensor([us], device=device)
++            dist.all_reduce(t, op=dist.ReduceOp.MAX)
++            if rank == 0:
++                print(f"  M={m:3d}  {t.item():7.2f} us/call (max over ranks)")
++
++    state.close()
++    dist.barrier()
++    if rank == 0:
++        print("\nRESULT:", "PASS" if ok else "FAIL")
++    dist.destroy_process_group()
++    sys.exit(0 if ok else 1)
++
++
++if __name__ == "__main__":
++    # CI executes registered files as `python3 <file>`, so the default entry
++    # point must run the tests. The 4-rank worker is behind an explicit flag and
++    # is what the test case re-invokes under torchrun.
++    if "--worker" in sys.argv:
++        sys.argv.remove("--worker")
++        main()
++    else:
++        unittest.main()
+diff --git a/test/registered/unit/distributed/test_gluon_tp_ar_norm_quant_state.py b/test/registered/unit/distributed/test_gluon_tp_ar_norm_quant_state.py
+new file mode 100644
+index 000000000000..a3e710951ee6
+--- /dev/null
++++ b/test/registered/unit/distributed/test_gluon_tp_ar_norm_quant_state.py
+@@ -0,0 +1,424 @@
++"""CPU tests for the rank-agreement and capture bookkeeping of the Gluon TP
++all-reduce + RMSNorm + FP8 quant backend.
++
++The backend's setup and capture steps are collectives over four ranks. These
++tests run the four ranks as threads against a fake ``all_gather_object`` and a
++fake HIP runtime, so they can inject a failure on one rank and check that every
++rank reaches the same verdict without a GPU. A rank that skips a collective
++shows up as a broken barrier instead of a hang.
++"""
++
++import itertools
++import threading
++import unittest
++from unittest import mock
++
++import torch
++import torch.distributed as dist
++
++from sglang.srt.distributed.device_communicators import gluon_tp_ar_norm_quant as G
++from sglang.srt.distributed.device_communicators import hip_ipc
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cpu_ci(est_time=10, suite="base-a-test-cpu")
++
++WORLD = 4
++CPU = torch.device("cpu")
++
++
++class _Ranks:
++    """Four ranks as threads sharing one fake collective."""
++
++    def __init__(self):
++        self._local = threading.local()
++        self._cond = threading.Condition()
++        self._steps = {}
++        self._finished = set()
++        self._run = 0
++
++    def rank(self, group=None) -> int:
++        return self._local.rank
++
++    def world_size(self, group=None) -> int:
++        return WORLD
++
++    def all_gather_object(self, out, obj, group=None) -> None:
++        step = self._local.step
++        self._local.step += 1
++        with self._cond:
++            arrived = self._steps.setdefault((self._run, step), {})
++            arrived[self.rank()] = obj
++            self._cond.notify_all()
++            while len(arrived) < WORLD:
++                gone = (set(range(WORLD)) - set(arrived)) & self._finished
++                if gone:
++                    raise AssertionError(
++                        f"rank(s) {sorted(gone)} never reached collective "
++                        f"{step}; their peers would hang"
++                    )
++                if not self._cond.wait(timeout=30):
++                    raise AssertionError(f"collective {step} timed out")
++            for r in range(WORLD):
++                out[r] = arrived[r]
++
++    def run(self, fn):
++        """Run ``fn(rank)`` on every rank; return results, exceptions included."""
++        results = [None] * WORLD
++
++        def body(r):
++            self._local.rank = r
++            self._local.step = 0
++            try:
++                results[r] = fn(r)
++            except BaseException as exc:  # noqa: BLE001 - returned to the test
++                results[r] = exc
++            finally:
++                with self._cond:
++                    self._finished.add(r)
++                    self._cond.notify_all()
++
++        with self._cond:
++            self._run += 1
++            self._finished = set()
++        threads = [threading.Thread(target=body, args=(r,)) for r in range(WORLD)]
++        for t in threads:
++            t.start()
++        for t in threads:
++            t.join(timeout=120)
++        return results
++
++
++class _FakeHip:
++    """Stands in for the HIP runtime: hands out handles, counts opens/closes."""
++
++    def __init__(self, ranks: _Ranks):
++        self._ranks = ranks
++        self._bases = itertools.count(1)
++        self._lock = threading.Lock()
++        self.opened = {r: [] for r in range(WORLD)}
++        self.closed = {r: [] for r in range(WORLD)}
++        self.fail_open = None  # (rank, nth open on that rank)
++        self.fail_export = None  # rank whose exports fail
++
++    def get_address_range(self, ptr):
++        if self.fail_export == self._ranks.rank():
++            raise RuntimeError("injected export failure")
++        return ptr, 1 << 20
++
++    def get_ipc_handle(self, ptr):
++        return f"{self._ranks.rank()}:{ptr.value}".encode()
++
++    def open_ipc_handle(self, raw):
++        r = self._ranks.rank()
++        with self._lock:
++            nth = len(self.opened[r]) + 1
++            if self.fail_open == (r, nth):
++                self.fail_open = None
++                raise RuntimeError("injected open failure")
++            base = next(self._bases) << 32
++            self.opened[r].append(base)
++        return base
++
++    def close_ipc_handle(self, ptr):
++        with self._lock:
++            self.closed[self._ranks.rank()].append(ptr)
++
++    def leaked(self):
++        return {
++            r: sorted(set(self.opened[r]) - set(self.closed[r])) for r in range(WORLD)
++        }
++
++
++class _Harness(CustomTestCase):
++    def setUp(self):
++        self.ranks = _Ranks()
++        self.hip = _FakeHip(self.ranks)
++        for target, attr, value in (
++            (dist, "get_rank", self.ranks.rank),
++            (dist, "get_world_size", self.ranks.world_size),
++            (dist, "all_gather_object", self.ranks.all_gather_object),
++            (hip_ipc, "HipRTLibrary", lambda: self.hip),
++            (torch.cuda, "synchronize", lambda *a, **k: None),
++            (G, "is_available", lambda world_size, device: True),
++        ):
++            patcher = mock.patch.object(target, attr, value)
++            patcher.start()
++            self.addCleanup(patcher.stop)
++
++    def create_states(self, capture_sites=8):
++        states = self.ranks.run(
++            lambda r: G.GluonTpArNormQuantState.create(
++                None, CPU, max_rows=16, capture_sites=capture_sites
++            )
++        )
++        for state in states:
++            self.assertIsInstance(state, G.GluonTpArNormQuantState)
++        return states
++
++    def assert_nothing_leaked(self):
++        self.assertEqual(self.hip.leaked(), {r: [] for r in range(WORLD)})
++
++
++class TestSiteAllocator(CustomTestCase):
++    def test_lowest_free_row_first_and_none_when_full(self):
++        sites = G._SiteAllocator(4)
++        self.assertEqual([sites.take() for _ in range(4)], [0, 1, 2, 3])
++        self.assertIsNone(sites.take())
++        self.assertEqual(sites.in_use, 4)
++
++        sites.give_back([2, 0])
++        self.assertEqual(sites.in_use, 2)
++        self.assertEqual([sites.take(), sites.take()], [0, 2])
++        self.assertIsNone(sites.take())
++
++
++class TestSupportCheck(CustomTestCase):
++    """The kernel reads dense row-major storage, so views must be declined."""
++
++    def setUp(self):
++        for attr, value in (
++            ("_is_hip", True),
++            ("_arch_is_gfx950", lambda device: True),
++            ("_gluon_available", lambda: True),
++        ):
++            patcher = mock.patch.object(G, attr, value)
++            patcher.start()
++            self.addCleanup(patcher.stop)
++
++    def supported(self, hidden, residual, weight):
++        return G.is_supported(hidden, residual, weight, G.EPS, G.TP_SIZE)
++
++    def test_contiguous_inputs_are_supported(self):
++        hidden = torch.zeros(2, G.HIDDEN_SIZE, dtype=torch.bfloat16)
++        weight = torch.ones(G.HIDDEN_SIZE, dtype=torch.bfloat16)
++        self.assertTrue(self.supported(hidden, hidden.clone(), weight))
++
++    def test_padded_row_slices_are_declined(self):
++        hidden = torch.zeros(2, G.HIDDEN_SIZE, dtype=torch.bfloat16)
++        weight = torch.ones(G.HIDDEN_SIZE, dtype=torch.bfloat16)
++        padded = torch.zeros(2, 2 * G.HIDDEN_SIZE, dtype=torch.bfloat16)
++        view = padded[:, : G.HIDDEN_SIZE]
++        self.assertEqual(view.shape, hidden.shape)
++        self.assertFalse(self.supported(hidden, view, weight))
++        self.assertFalse(self.supported(view, hidden, weight))
++        self.assertTrue(self.supported(hidden, view.contiguous(), weight))
++
++    def test_strided_weight_is_declined(self):
++        hidden = torch.zeros(2, G.HIDDEN_SIZE, dtype=torch.bfloat16)
++        wide = torch.ones(2 * G.HIDDEN_SIZE, dtype=torch.bfloat16)
++        strided = wide[::2]
++        self.assertEqual(strided.numel(), G.HIDDEN_SIZE)
++        self.assertFalse(self.supported(hidden, hidden.clone(), strided))
++        self.assertTrue(self.supported(hidden, hidden.clone(), strided.contiguous()))
++
++
++class TestExchange(_Harness):
++    def test_a_local_failure_is_raised_on_every_rank(self):
++        def step(r):
++            error = RuntimeError("boom") if r == 2 else None
++            return hip_ipc.exchange(None, r, error, "the step")
++
++        results = self.ranks.run(step)
++        for result in results:
++            self.assertIsInstance(result, hip_ipc.SharedSetupError)
++            self.assertIn("rank(s) [2]", str(result))
++            self.assertIn("boom", str(result))
++
++    def test_values_come_back_in_rank_order(self):
++        results = self.ranks.run(
++            lambda r: hip_ipc.exchange(None, r * 10, None, "the step")
++        )
++        self.assertEqual(results, [[0, 10, 20, 30]] * WORLD)
++
++
++class TestGroupSetup(_Harness):
++    """Setup is a group decision: a state on every rank, or on none."""
++
++    def test_every_rank_gets_a_state(self):
++        states = self.create_states()
++        # Three shared tensors, three peers each.
++        self.assertEqual([len(self.hip.opened[r]) for r in range(WORLD)], [9] * WORLD)
++        self.ranks.run(lambda r: states[r].close())
++        self.assert_nothing_leaked()
++
++    def _single_rank_open_failure(self, nth_open):
++        self.hip.fail_open = (0, nth_open)
++        states = self.ranks.run(
++            lambda r: G.GluonTpArNormQuantState.create(None, CPU, max_rows=16)
++        )
++        self.assertEqual(states, [None] * WORLD)
++        self.assert_nothing_leaked()
++        # The group can still set up afterwards.
++        states = self.create_states()
++        self.ranks.run(lambda r: states[r].close())
++        self.assert_nothing_leaked()
++
++    def test_open_failure_on_the_first_tensor_disables_every_rank(self):
++        self._single_rank_open_failure(nth_open=1)
++
++    def test_open_failure_on_the_last_tensor_disables_every_rank(self):
++        self._single_rank_open_failure(nth_open=7)
++
++    def test_export_failure_on_one_rank_disables_every_rank(self):
++        self.hip.fail_export = 3
++        states = self.ranks.run(
++            lambda r: G.GluonTpArNormQuantState.create(None, CPU, max_rows=16)
++        )
++        self.assertEqual(states, [None] * WORLD)
++        self.assert_nothing_leaked()
++
++    def test_local_failure_after_the_exchanges_disables_every_rank(self):
++        """Three ranks finish construction; the fourth fails building its
++        tables. Only the final agreement can tell the three to stand down."""
++
++        def synchronize(*args, **kwargs):
++            if self.ranks.rank() == 2:
++                raise RuntimeError("injected failure after the exchanges")
++
++        with mock.patch.object(torch.cuda, "synchronize", synchronize):
++            states = self.ranks.run(
++                lambda r: G.GluonTpArNormQuantState.create(None, CPU, max_rows=16)
++            )
++        self.assertEqual(states, [None] * WORLD)
++        self.assert_nothing_leaked()
++
++    def test_one_unavailable_rank_disables_every_rank_before_any_exchange(self):
++        with mock.patch.object(
++            G, "is_available", lambda world_size, device: self.ranks.rank() != 1
++        ):
++            states = self.ranks.run(
++                lambda r: G.GluonTpArNormQuantState.create(None, CPU, max_rows=16)
++            )
++        self.assertEqual(states, [None] * WORLD)
++        self.assertEqual(self.hip.opened, {r: [] for r in range(WORLD)})
++
++
++class TestCapture(_Harness):
++    def _capture(self, states, owner, counts):
++        """One capture session; ``counts[r]`` sites recorded on rank r."""
++
++        def session(r):
++            state = states[r]
++            state.begin_capture(owner=owner)
++            sites = [
++                state.record_site(torch.zeros(1, G.HIDDEN_SIZE))
++                for _ in range(counts[r])
++            ]
++            state.finish_capture()
++            return sites
++
++        return self.ranks.run(session)
++
++    def test_no_sites_on_any_rank_finishes(self):
++        states = self.create_states()
++        self.assertEqual(self._capture(states, None, [0] * WORLD), [[]] * WORLD)
++
++    def test_a_rank_with_no_sites_still_reports_the_mismatch(self):
++        states = self.create_states()
++        opened_before = {r: list(v) for r, v in self.hip.opened.items()}
++        results = self._capture(states, None, [0, 1, 1, 1])
++        for result in results:
++            self.assertIsInstance(result, hip_ipc.SharedSetupError)
++            self.assertIn("[0, 1, 1, 1]", str(result))
++        # Nothing mapped and no row kept for the failed session.
++        self.assertEqual(self.hip.opened, opened_before)
++        self.assertEqual([s.sites_in_use for s in states], [0] * WORLD)
++        self.assertFalse(any(s.capturing for s in states))
++
++    def test_every_rank_gets_the_same_rows(self):
++        states = self.create_states()
++        self.assertEqual(self._capture(states, None, [3] * WORLD), [[0, 1, 2]] * WORLD)
++        self.assertEqual(self._capture(states, None, [2] * WORLD), [[3, 4]] * WORLD)
++
++    def test_abort_returns_its_rows_and_keeps_the_committed_capture(self):
++        states = self.create_states()
++        committed = object()
++        self._capture(states, committed, [3] * WORLD)
++        tables = [s.capture_input_tables[:3].tolist() for s in states]
++
++        def aborted(r):
++            state = states[r]
++            state.begin_capture(owner=object())
++            for _ in range(4):
++                state.record_site(torch.zeros(1, G.HIDDEN_SIZE))
++            state.abort_capture()
++
++        for _ in range(5):  # more aborted sites than the table holds
++            self.ranks.run(aborted)
++        self.assertEqual([s.sites_in_use for s in states], [3] * WORLD)
++
++        # The retry reuses only the aborted rows.
++        self.assertEqual(
++            self._capture(states, object(), [4] * WORLD), [[3, 4, 5, 6]] * WORLD
++        )
++        for state, before in zip(states, tables):
++            self.assertEqual(
++                state.capture_input_tables[:3].tolist(),
++                before,
++                "the committed capture's rows changed",
++            )
++
++    def test_replacing_one_owner_reuses_its_rows_while_another_stays_live(self):
++        states = self.create_states(capture_sites=8)
++        keeper = object()
++        self.assertEqual(self._capture(states, keeper, [2] * WORLD), [[0, 1]] * WORLD)
++        keeper_rows = [s.capture_input_tables[:2].tolist() for s in states]
++
++        runner = object()
++        self._capture(states, runner, [5] * WORLD)
++        # Replace the 5-site graph many times: cumulatively far past the 8 rows.
++        for _ in range(20):
++            released = self.ranks.run(lambda r: states[r].release_captures(runner))
++            self.assertEqual(released, [5] * WORLD)
++            self.assertEqual([s.sites_in_use for s in states], [2] * WORLD)
++            runner = object()
++            self.assertEqual(
++                self._capture(states, runner, [5] * WORLD), [[2, 3, 4, 5, 6]] * WORLD
++            )
++
++        for state, before in zip(states, keeper_rows):
++            self.assertEqual(state.capture_input_tables[:2].tolist(), before)
++        # Only the live captures still hold mappings: 9 from setup, and one per
++        # peer for each captured site (2 + 5).
++        self.assertEqual(
++            [len(v) for v in self.hip.leaked().values()], [9 + 3 * 7] * WORLD
++        )
++
++    def test_released_rows_are_nulled(self):
++        states = self.create_states()
++        runner = object()
++        self._capture(states, runner, [2] * WORLD)
++        for state in states:
++            for row in state.capture_input_tables[:2].tolist():
++                self.assertTrue(all(row), "a captured row has an unfilled pointer")
++        self.ranks.run(lambda r: states[r].release_captures(runner))
++        for state in states:
++            self.assertFalse(any(itertools.chain(*state.capture_input_tables.tolist())))
++
++    def test_releasing_an_unknown_owner_or_none_is_a_no_op(self):
++        states = self.create_states()
++        self._capture(states, None, [2] * WORLD)
++        self.assertEqual(states[0].release_captures(object()), 0)
++        self.assertEqual(states[0].release_captures(None), 0)
++        self.assertEqual(states[0].sites_in_use, 2)
++
++    def test_a_full_table_falls_back_instead_of_failing(self):
++        states = self.create_states(capture_sites=2)
++        self.assertEqual(
++            self._capture(states, None, [3] * WORLD), [[0, 1, None]] * WORLD
++        )
++        self.assertEqual([s.sites_in_use for s in states], [2] * WORLD)
++
++    def test_close_releases_every_mapping(self):
++        states = self.create_states()
++        self._capture(states, object(), [3] * WORLD)
++        self._capture(states, None, [2] * WORLD)
++        self.ranks.run(lambda r: states[r].close())
++        self.assert_nothing_leaked()
++        self.ranks.run(lambda r: states[r].close())  # idempotent
++        self.assert_nothing_leaked()
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,483 @@
+diff --git a/python/sglang/srt/layers/cp/async_projection.py b/python/sglang/srt/layers/cp/async_projection.py
+new file mode 100644
+index 000000000000..c315d48f5d16
+--- /dev/null
++++ b/python/sglang/srt/layers/cp/async_projection.py
+@@ -0,0 +1,230 @@
++"""Automatic CP input gather/projection overlap for eligible GLM KDA inputs.
++
++The mixer keeps its inputs CP-sharded until the first projection. Output
++reduction, mHC residual placement and recurrent state ownership are unchanged.
++Small batches and unsupported layouts retain the original path. Graph support
++reserves its symmetric workspace before capture only for eligible graph buckets.
++"""
++
++import logging
++import os
++import socket
++import sys
++
++import torch
++
++from sglang.srt.environ import envs
++
++_GRAPH_WORKSPACE_CAPACITY: dict[tuple[int, str], int] = {}
++_GROUP_CAPABILITY: dict[tuple[int, str], bool] = {}
++_MIN_LOCAL_TOKENS = 4096
++_CAPTURE_LOGGED = False
++logger = logging.getLogger(__name__)
++
++
++def _ipc_rendezvous_directory():
++    """Mirror PyTorch IpcChannel's directory selection, without opening sockets.
++
++    Linux sockaddr_un.sun_path has 108 bytes including the terminating NUL.
++    Each rank checks its own socket path before the group votes.
++    Do not use tempfile.gettempdir(): its fallback and normalization differ
++    from PyTorch's first-present environment lookup.
++    """
++    directory = next(
++        (
++            os.environ[name]
++            for name in ("TMPDIR", "TMP", "TEMP", "TEMPDIR")
++            if name in os.environ
++        ),
++        "/tmp",
++    )
++    if (
++        sys.platform != "linux"
++        or not os.path.isabs(directory)
++        or "\0" in directory
++        or len(os.fsencode(f"{directory}/symm_mem-{os.getpid()}")) >= 108
++    ):
++        return None
++    return directory
++
++
++def _compatible_group(reports):
++    """Require peer access, a shared CUDA namespace and safe IPC paths."""
++    devices = [r[2] for r in reports]
++    return (
++        all(r[4] and r[5] is not None for r in reports)
++        and len({r[5] for r in reports}) == 1
++        and len({r[0] for r in reports}) == 1
++        and len({r[1] for r in reports}) == 1
++        and len(set(devices)) == len(devices)
++        and all(set(devices).issubset(r[3]) for r in reports)
++    )
++
++
++def _group_supported(device, projection_eligible=True):
++    """Make one group-wide decision before any symmetric-memory rendezvous.
++
++    Unsupported groups still own their input gather in the KDA forward,
++    using the ordinary gather fallback.
++    """
++    from sglang.srt.runtime_context import get_parallel
++
++    group = get_parallel().attn_cp_group
++    key = (device, group.device_group.group_name)
++    if key in _GROUP_CAPABILITY:
++        return _GROUP_CAPABILITY[key]
++    if torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing():
++        return False
++    peers = {device}
++    try:
++        peers.update(
++            i
++            for i in range(torch.cuda.device_count())
++            if i != device and torch.cuda.can_device_access_peer(device, i)
++        )
++    except RuntimeError:
++        projection_eligible = False
++    report = (
++        socket.gethostname(),
++        os.environ.get("CUDA_VISIBLE_DEVICES"),
++        device,
++        peers,
++        projection_eligible and not envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get(),
++        _ipc_rendezvous_directory(),
++    )
++    reports = [None] * get_parallel().attn_cp_size
++    torch.distributed.all_gather_object(reports, report, group=group.cpu_group)
++    supported = _compatible_group(reports)
++    _GROUP_CAPABILITY[key] = supported
++    if not supported:
++        logger.info("KDA Async-TP: unsupported CP group; using ordinary input gather")
++    return supported
++
++
++def prepare_kda_cp_async_graph(
++    max_local_tokens: int, hidden_size: int, device, *, projection_eligible=True
++):
++    """Reserve a fixed workspace outside capture; never grow a captured pool."""
++    if not kda_cp_async_tp_enabled() or max_local_tokens < _MIN_LOCAL_TOKENS:
++        return
++    from torch.distributed import _symmetric_memory as symm_mem
++
++    from sglang.srt.runtime_context import get_parallel
++
++    with torch.cuda.device(device):
++        if torch.cuda.is_current_stream_capturing():
++            raise RuntimeError("KDA Async-TP workspace must be prepared before capture")
++        if not _group_supported(torch.cuda.current_device(), projection_eligible):
++            return
++        group_name = get_parallel().attn_cp_group.device_group.group_name
++        capacity = max_local_tokens * hidden_size * 2  # BF16 input shard
++        symm_mem.get_symm_mem_workspace(group_name, min_size=capacity)
++        # Create the communication stream before graph capture as well.
++        symm_mem._get_backend_stream()
++        _GRAPH_WORKSPACE_CAPACITY[(torch.cuda.current_device(), group_name)] = capacity
++
++
++@torch.library.custom_op(
++    "sglang::kda_cp_async_graph_projection", mutates_args=(), device_types="cuda"
++)
++def _kda_cp_async_graph_projection(
++    shard: torch.Tensor, weight: torch.Tensor, group_name: str, cp_size: int
++) -> torch.Tensor:
++    """Opaque compiler boundary retaining PyTorch's multi-stream Async-TP."""
++    global _CAPTURE_LOGGED
++    from torch.distributed import _symmetric_memory as symm_mem  # noqa: F401
++
++    capacity = _GRAPH_WORKSPACE_CAPACITY.get((shard.device.index, group_name), 0)
++    if shard.numel() * shard.element_size() > capacity:
++        raise RuntimeError(
++            "KDA Async-TP graph workspace is not prepared for this shape"
++        )
++    if not _CAPTURE_LOGGED and torch.cuda.is_current_stream_capturing():
++        logger.info(
++            "KDA Async-TP BCG capture: local_rows=%s, hidden=%s, output=%s, workspace_bytes=%s",
++            shard.shape[0],
++            shard.shape[1],
++            weight.shape[0],
++            capacity,
++        )
++        _CAPTURE_LOGGED = True
++    _, outputs = torch.ops.symm_mem.fused_all_gather_matmul(
++        shard, [weight.t()], 0, group_name, return_A=False
++    )
++    return outputs[0]
++
++
++@_kda_cp_async_graph_projection.register_fake
++def _kda_cp_async_graph_projection_fake(shard, weight, group_name, cp_size):
++    return shard.new_empty((shard.shape[0] * cp_size, weight.shape[0]))
++
++
++def kda_cp_async_tp_enabled() -> bool:
++    """Select compute-owned gathering for the supported parallel layout.
++
++    Actual overlap additionally requires an eligible projection/input and a
++    group-wide capability check. Unsupported cases retain the ordinary gather.
++    """
++    if torch.version.cuda is None:
++        return False
++    from sglang.srt.runtime_context import get_parallel
++
++    p = get_parallel()
++    return (
++        p.enable_prefill_cp
++        and p.enable_cp_tp_group_sharing
++        and p.cp_strategy == "interleave"
++        and p.attn_cp_size == p.tp_size
++        and p.attn_cp_size > 1
++        and p.attn_dp_size == 1
++    )
++
++
++def try_kda_cp_async_projection(shard: torch.Tensor, weight: torch.Tensor):
++    """Return rank-major projected rows, or None for the original path.
++
++    Only the unquantized, bias-free BF16 merged projection is audited. The
++    caller restores sequence order *after* projection, then runs the same
++    KDA gate projections, convolution and recurrent update as before.
++    """
++    if (
++        not shard.is_cuda
++        or shard.ndim != 2
++        or shard.dtype != torch.bfloat16
++        or weight.ndim != 2
++        or weight.dtype != torch.bfloat16
++        or weight.shape[1] != shard.shape[1]
++        or shard.shape[0] < _MIN_LOCAL_TOKENS
++        or not shard.is_contiguous()
++        or not weight.is_contiguous()
++    ):
++        return None
++    # Importing the module registers the Python CUDA implementations of the op.
++    from torch.distributed import _symmetric_memory as _symm_mem  # noqa: F401
++
++    from sglang.srt.runtime_context import get_parallel
++
++    group = get_parallel().attn_cp_group.device_group
++    if not _group_supported(shard.device.index):
++        return None
++    if (
++        torch.compiler.is_compiling()
++        or torch.cuda.is_current_stream_capturing()
++        or (shard.device.index, group.group_name) in _GRAPH_WORKSPACE_CAPACITY
++    ):
++        capacity = _GRAPH_WORKSPACE_CAPACITY.get(
++            (shard.device.index, group.group_name), 0
++        )
++        if shard.numel() * shard.element_size() > capacity:
++            # Larger eager requests must not invalidate workspace retained by
++            # existing graphs. The caller falls back to its ordinary gather.
++            return None
++        return _kda_cp_async_graph_projection(
++            shard, weight, group.group_name, get_parallel().attn_cp_size
++        )
++    # PyTorch owns the symmetric workspace and shard/GEMM stream dependencies.
++    # All CP ranks must invoke this with the same physical shard shape.
++    _, outputs = torch.ops.symm_mem.fused_all_gather_matmul(
++        shard, [weight.t()], 0, group.group_name, return_A=False
++    )
++    return outputs[0]
+diff --git a/python/sglang/srt/layers/cp/bcg/interleave_bcg.py b/python/sglang/srt/layers/cp/bcg/interleave_bcg.py
+index eaf90aa0e46a..37e0fd23fcc4 100644
+--- a/python/sglang/srt/layers/cp/bcg/interleave_bcg.py
++++ b/python/sglang/srt/layers/cp/bcg/interleave_bcg.py
+@@ -72,6 +72,10 @@ def create(cls, runner):
+         result.moe_local_token_count = torch.zeros(
+             (), dtype=torch.int32, device=runner.device
+         )
++        cp_size = get_parallel().attn_cp_size
++        prepare = getattr(runner.model_runner.model, "prepare_kda_cp_async_graph", None)
++        if prepare is not None:
++            prepare((capacity + cp_size - 1) // cp_size, runner.device)
+         return result
+ 
+     def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
+diff --git a/python/sglang/srt/layers/layer_boundary/factories.py b/python/sglang/srt/layers/layer_boundary/factories.py
+index 8f00254de86e..f9157124659f 100644
+--- a/python/sglang/srt/layers/layer_boundary/factories.py
++++ b/python/sglang/srt/layers/layer_boundary/factories.py
+@@ -313,6 +313,7 @@ class StageDeclaration:
+         reduction: Whether the next stage's input always completes the sum
+             (an attention's), or the exit decides (an FFN's or a mixer's).
+         gathers_attn_tp_input: Whether attention gathers TP-sharded input itself.
++        gathers_attn_cp_input: Compute owns the CP gather, including its fallback.
+         tp_group: Group partitioning attention heads. Full TP consumers require
+             full token rows, including when TP shares the prefill CP group.
+         in_token_order: Whether an attention reads the whole sequence in token
+@@ -366,6 +367,7 @@ class StageDeclaration:
+     output_transform: Optional[OutputTransform] = None
+     reduction: ProducerReduction = ProducerReduction.EXIT_SCOPED
+     gathers_attn_tp_input: bool = False
++    gathers_attn_cp_input: bool = False
+     tp_group: SumGroup = SumGroup.ATTN_TP
+     ordinary_tp_group: Optional[SumGroup] = None
+     in_token_order: bool = False
+@@ -480,6 +482,7 @@ def declare_attn(
+     update=PLAIN_ADD,
+     reduction=ProducerReduction.ALWAYS_PARTIAL,
+     gathers_attn_tp_input=True,
++    gathers_attn_cp_input=False,
+     output_transform=None,
+     tp_group=SumGroup.ATTN_TP,
+     ordinary_tp_group=None,
+@@ -496,6 +499,7 @@ def declare_attn(
+         reduction: ALWAYS_PARTIAL for an attention whose sum the next stage's
+             input always completes; EXIT_SCOPED for a mixer whose exit decides.
+         gathers_attn_tp_input: Whether compute gathers attention-TP input slices itself.
++        gathers_attn_cp_input: Compute owns the interleave CP input gather.
+         output_transform: Optional operation on the output once its sum is
+             complete, before the residual update (a sandwich norm). The next
+             stage's input runs it, so no fused add + norm takes that input.
+@@ -528,6 +532,7 @@ def declare_attn(
+         output_transform=output_transform,
+         reduction=reduction,
+         gathers_attn_tp_input=gathers_attn_tp_input,
++        gathers_attn_cp_input=gathers_attn_cp_input,
+         tp_group=tp_group,
+         ordinary_tp_group=ordinary_tp_group,
+         attn_tp_gather=attn_tp_gather,
+@@ -775,6 +780,21 @@ def _resolve_stage(
+         if stage.gathers_attn_tp_input and (sp or scattered or _use_ag_after_qlora)
+         else frozenset()
+     )
++    if stage.gathers_attn_cp_input and variant is BatchVariant.CONTEXT_PARALLEL:
++        parallel = get_parallel()
++        if not (
++            stage.tp_group is SumGroup.TP
++            and not stage.in_token_order
++            and parallel.enable_cp_tp_group_sharing
++            and parallel.cp_strategy == "interleave"
++            and parallel.attn_cp_size == parallel.tp_size
++            and parallel.attn_cp_size > 1
++            and parallel.attn_dp_size == 1
++        ):
++            raise NotImplementedError(
++                "compute-owned CP attention gather requires interleave CP/TP group sharing"
++            )
++        gathers = gathers | {TokenAxis.ATTN_CP}
+     owes = not sp and axes[TokenAxis.ATTN_TP] > 1
+     group = SumGroup.ATTN_TP
+     compute_rows = attention
+diff --git a/python/sglang/srt/models/glm5_next.py b/python/sglang/srt/models/glm5_next.py
+index 9457b2aab278..09e98441bb47 100644
+--- a/python/sglang/srt/models/glm5_next.py
++++ b/python/sglang/srt/models/glm5_next.py
+@@ -42,6 +42,11 @@
+ from sglang.srt.layers.attention.vision import VisionAttention
+ from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+ from sglang.srt.layers.conv import Conv2dLayer
++from sglang.srt.layers.cp.async_projection import (
++    kda_cp_async_tp_enabled,
++    prepare_kda_cp_async_graph,
++    try_kda_cp_async_projection,
++)
+ from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+ from sglang.srt.layers.layer_boundary import (
+     PLAIN_RESIDUAL_OPS,
+@@ -648,6 +653,8 @@ def __init__(
+         head_parallel_group = linear_attn_parallel_group()
+ 
+         self.hidden_size = hidden_size
++        # Bound from the attention stage declaration after boundary planning.
++        self.kda_cp_async_input_gather = False
+         self.config = config
+         self.head_dim = config.linear_attn_config["head_dim"]
+         self.num_heads = config.linear_attn_config["num_heads"]
+@@ -866,6 +873,22 @@ def __init__(
+         self._kda_fused_decode_max_tokens = 0
+         self._direct_weight_update_error = None
+ 
++    def kda_cp_async_projection_weight(self):
++        if not self.do_fuse_qkvbfg:
++            return None
++        projection = self.fused_qkvbfg_a_proj
++        weight = projection.weight
++        if (
++            getattr(projection, "bias", None) is not None
++            or not weight.is_cuda
++            or weight.dtype != torch.bfloat16
++            or weight.ndim != 2
++            or weight.shape[1] != self.hidden_size
++            or not weight.is_contiguous()
++        ):
++            return None
++        return weight
++
+     def _prepare_fused_decode(self) -> None:
+         """Static inputs of the fused KDA decode kernel, stashed on the attention
+         layer for the KDA backend: per-segment transposed fp32 conv weights, dense
+@@ -945,9 +968,16 @@ def forward_qkvbfg(self, hidden_states: torch.Tensor, forward_batch: ForwardBatc
+         )
+ 
+     def forward_qkvbfg_fused(
+-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
++        self,
++        hidden_states: torch.Tensor,
++        forward_batch: ForwardBatch,
++        projected_states: Optional[torch.Tensor] = None,
+     ):
+-        fused_states = self.fused_qkvbfg_a_proj(hidden_states)
++        fused_states = (
++            self.fused_qkvbfg_a_proj(hidden_states)
++            if projected_states is None
++            else projected_states
++        )
+ 
+         qkv, beta, fg_a_states = torch.split(fused_states, self.split_sizes, dim=-1)
+ 
+@@ -972,16 +1002,34 @@ def forward(
+             return hidden_states
+ 
+         from sglang.srt.layers.cp.interleave import (
++            attn_cp_interleave_gather,
+             cp_interleave_to_sequence_order,
+             cp_sequence_to_interleave_order,
++            is_interleave_extend,
+         )
+ 
+         gathered_rows = hidden_states.shape[0]
+-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
++        projected_states = None
++        if self.kda_cp_async_input_gather and is_interleave_extend(forward_batch):
++            gathered_rows *= get_parallel().attn_cp_size
++            weight = self.kda_cp_async_projection_weight()
++            if weight is not None:
++                projected_states = try_kda_cp_async_projection(hidden_states, weight)
++            if projected_states is None:
++                hidden_states = attn_cp_interleave_gather(hidden_states)
++        if projected_states is None:
++            hidden_states = cp_interleave_to_sequence_order(
++                hidden_states, forward_batch
++            )
++        else:
++            # A bias-free row-wise projection commutes with the CP token reorder.
++            projected_states = cp_interleave_to_sequence_order(
++                projected_states, forward_batch
++            )
+ 
+         if self.do_fuse_qkvbfg:
+             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
+-                hidden_states, forward_batch
++                hidden_states, forward_batch, projected_states=projected_states
+             )
+         else:
+             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg(
+@@ -1163,6 +1211,10 @@ def __init__(
+             cp_moe_fp8_transport=cp_moe_fp8_transport,
+             moe=self.mlp,
+         )
++        if self.is_linear_attn:
++            # Reuse the boundary's ownership decision; decode must not query
++            # the CP topology in each KDA layer on every token.
++            self.self_attn.kda_cp_async_input_gather = attn.gathers_attn_cp_input
+         self.attn_boundary, self.ffn_boundary = append_stages(
+             (
+                 attn,
+@@ -1208,6 +1260,9 @@ def stage_facts(
+             declare_attn(
+                 read=residual.attn_readout,
+                 update=residual.attn_update,
++                gathers_attn_cp_input=(
++                    config.is_kda_layer(layer_id) and kda_cp_async_tp_enabled()
++                ),
+                 tp_group=SumGroup.TP
+                 if config.is_kda_layer(layer_id)
+                 and linear_attn_parallel_group() == "tp"
+@@ -1842,6 +1897,21 @@ def __init__(
+             self.config.rope_scaling or {}
+         )
+ 
++    def prepare_kda_cp_async_graph(self, max_local_tokens, device):
++        # Only this model consumes the workspace. Shared CP BCG initialization
++        # must not reserve symmetric memory for Kimi or other architectures.
++        eligible = self.model is not None and any(
++            isinstance(module, Glm5NextLinearAttention)
++            and module.kda_cp_async_projection_weight() is not None
++            for module in self.model.modules()
++        )
++        prepare_kda_cp_async_graph(
++            max_local_tokens,
++            self.config.hidden_size,
++            device,
++            projection_eligible=eligible,
++        )
++
+     def get_input_embeddings(self) -> nn.Embedding:
+         if self.model is None:
+             raise AttributeError(
+diff --git a/test/registered/unit/layer_boundary/test_independent_stage_construction.py b/test/registered/unit/layer_boundary/test_independent_stage_construction.py
+index d9f4fcde2a5f..e4982e622294 100644
+--- a/test/registered/unit/layer_boundary/test_independent_stage_construction.py
++++ b/test/registered/unit/layer_boundary/test_independent_stage_construction.py
+@@ -42,6 +42,14 @@ def next_layer():
+ 
+ 
+ class TestIndependentStageConstruction(CustomTestCase):
++    def test_attention_facts_preserve_cp_gather_ownership(self):
++        from sglang.srt.layers.layer_boundary import SumGroup
++
++        baseline = facts_of(declare_attn(tp_group=SumGroup.TP))
++        owned = facts_of(declare_attn(tp_group=SumGroup.TP, gathers_attn_cp_input=True))
++        self.assertFalse(baseline.gathers_attn_cp_input)
++        self.assertEqual(owned, replace(baseline, gathers_attn_cp_input=True))
++
+     def test_line_connections_carry_the_stack_decisions(self):
+         # Dense FFNs on this rank's rows (attention DP, dense TP 1): one before
+         # a trailing attention that always leaves its sum, one ending the line.

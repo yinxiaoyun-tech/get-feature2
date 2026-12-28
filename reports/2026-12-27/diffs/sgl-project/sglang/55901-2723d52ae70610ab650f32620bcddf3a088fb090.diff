@@ -1,0 +1,2262 @@
+diff --git a/docs/cookbook/autoregressive/ThinkingMachines/Inkling-2-Small.mdx b/docs/cookbook/autoregressive/ThinkingMachines/Inkling-2-Small.mdx
+index 14f42fa..a374455 100644
+--- a/docs/cookbook/autoregressive/ThinkingMachines/Inkling-2-Small.mdx
++++ b/docs/cookbook/autoregressive/ThinkingMachines/Inkling-2-Small.mdx
+@@ -102,7 +102,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
+ 
+ **PD disaggregation.** The Playground's **PD Disaggregation** card turns the selected recipe into a prefill or decode role and prints the router command; on GB200 / GB300 it adds the Mooncake MNNVL environment. It was validated with the NVFP4 checkpoint as 1P1D on one 4-GPU GB300 tray: prefill at TP2 / EP2 on GPUs 0–1 and decode at TP2 / EP2 on GPUs 2–3. With MegaMoE, the default there, set `SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=8192` on the prefill server so one MegaMoE call covers the 16384-token chunk at EP2; it cut prefill time to first token by 24–28% against the routed kernels. Set `--mem-fraction-static 0.86` on the decode server there; the automatic value (0.963) ran out of memory at startup. This split does not fit the MXFP8 checkpoint, whose weights take about 311 GB per GPU at TP2; keep each MXFP8 role at the TP of its recipe. See [PD disaggregation](../../../docs/advanced_features/pd_disaggregation) for the general setup.
+ 
+-**AMD.** The ROCm image exports `ROCM_QUICK_REDUCE_QUANTIZATION=INT8`, a lossy all-reduce; the recipe sets it to `NONE`. Attention runs on the Triton backend. Inkling-2-Small on ROCm is validated on gfx950 (MI350X / MI355X) only; other ROCm GPUs refuse at launch.
++**AMD.** The ROCm image exports `ROCM_QUICK_REDUCE_QUANTIZATION=INT8`, a lossy all-reduce; the recipe sets it to `NONE`. Attention runs on the Triton backend. Inkling-2-Small on ROCm is validated on gfx950 (MI350X / MI355X) only; other ROCm GPUs refuse at launch. At TP8 / EP8 with `SGLANG_USE_AITER=1` (set by the ROCm image), the routed experts run on AITER's fused MoE: NVFP4 experts are requantized to MXFP4 at load (A4W4) and MXFP8 experts run A8W8. `--enable-deterministic-inference` keeps them on SGLang's own kernels, and so do other EP sizes for now.
+ 
+ **Vera Rubin.** The recipes run on one 4-GPU VR200 tray with the GB300 flags (TP4 / EP4, FA4, MegaMoE). The pinned sgl-deep-gemm 0.2.9 runs MegaMoE on SM107; with it, a launch without `--moe-a2a-backend` cut NVFP4 prefill time to first token by 35% against the routed kernels (8K and 32K prompts, TP4 / EP4). Both set `SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS=192`.
+ 
+diff --git a/python/sglang/kernels/ops/moe/__init__.py b/python/sglang/kernels/ops/moe/__init__.py
+index 787ed08..d46cecc 100644
+--- a/python/sglang/kernels/ops/moe/__init__.py
++++ b/python/sglang/kernels/ops/moe/__init__.py
+@@ -277,6 +277,15 @@ for _fn in ("moe_routing", "moe_router_topk_align", "tpmoe_mxfp4"):
+ del _fn
+ 
+ 
++# Inkling2 on gfx950: decode-size front of AITER's fused MoE (route + top-8 + AITER's sorted layout + MX activation
++# quantization in one launch); inkling2_moe_aiter calls it for 1-16 tokens.
++register_op(
++    "moe.inkling2_aiter_fused_front",
++    KernelBackend.TRITON,
++    spec.HIP_ONLY,
++    target="sglang.kernels.ops.moe.inkling2_aiter_front:fused_front",
++)
++
+ # Muse Spark on gfx950 (MI355X): Triton kernels the ROCm Muse Spark model and the aiter /
+ # Triton attention backends dispatch to by shape; registered for inventory.
+ for _mod, _fn in (
+diff --git a/python/sglang/kernels/ops/moe/inkling2_aiter_front.py b/python/sglang/kernels/ops/moe/inkling2_aiter_front.py
+new file mode 100644
+index 0000000..c5ec170
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/inkling2_aiter_front.py
+@@ -0,0 +1,242 @@
++"""Fused decode MoE front for Inkling2's experts on AITER's fused MoE.
++
++One launch after the router's k-group partials replaces route_topk, AITER's moe_sorting and its MX activation
++quantization: per-token programs take the top-8 (as route_topk), mark their local experts in per-expert token
++bitmasks, wait for every token once, and write their rows of AITER's sorted layout plus their e8m0 scales in its
++swizzled sorted-scale layout; the other programs quantize x per row (unsorted, as AITER's stage 1 reads it) and zero
++the output that AITER's atomic stage 2 accumulates into.
++
++Coverage: 1-16 tokens, top-8, block_m 32, hidden a multiple of 512, at most 64 local experts; MXFP4 (A4W4) or MXFP8
++(a8w8) activations; gfx950 (AITER's FlyDSL MX MoE). AITER's layout, as moe_sorting and
++fused_dynamic_mxfp4_quant_moe_sort write it: every active local expert holds one 32-row block, experts ascending,
++tokens ascending inside it; entries are token | (slot << 24), padding token_num | (topk << 24); sorted_expert_ids =
++local expert index per block; num_valid_ids = [blocks * 32, token_num]; the scale of sorted row r, column c sits at
++mx_scale_shuffle_idx(pad8(H / 32), r, c) (aiter csrc/include/mx_quant_utils.h).
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.moe.inkling2_route import _topk_row
++
++MAX_TOKENS = 16
++BLOCK_M = 32
++MAX_LOCAL_EXPERTS = 64  # one int32 token bitmask per local expert in FrontState
++QUANT_CHUNK = 512  # elements per quantizing program (16 MX blocks)
++
++
++@triton.jit
++def _spin_until(Counter, value):
++    while tl.atomic_add(Counter, 0, sem="acquire") < value:
++        pass
++
++
++@triton.jit
++def _e8m0(amax, FP8: tl.constexpr):
++    """AITER's RoundUp e8m0 exponent, ceil_pow2(amax / max_pos) from the float bits of amax * fp32(1 / max_pos)
++    (max_pos 6 for e2m1, 448 for e4m3fn), with amax floored at 1e-10 as AITER does for all-zero blocks. Returns
++    (biased exponent, 1 / scale)."""
++    amax = tl.maximum(amax, 1e-10)
++    if FP8:
++        bits = (amax * 0.002232142863795161).to(tl.uint32, bitcast=True)
++    else:
++        bits = (amax * 0.16666667163372040).to(tl.uint32, bitcast=True)
++    e = (bits >> 23) & 0xFF
++    e = tl.where((e < 0xFF) & ((bits & 0x7FFFFF) != 0), e + 1, e)
++    inv = ((254 - e) << 23).to(tl.float32, bitcast=True)
++    return e, inv
++
++
++@triton.jit
++def _e2m1_codes(v):
++    """Round-to-nearest-even e2m1 code (sign in bit 3), saturating at 6; negative values that round to zero keep
++    the sign bit (code 8), as AITER's conversion does."""
++    a = tl.abs(v)
++    mag = tl.where(a <= 0.25, 0, tl.where(a < 0.75, 1, tl.where(a <= 1.25, 2,
++          tl.where(a < 1.75, 3, tl.where(a <= 2.5, 4, tl.where(a < 3.5, 5,
++          tl.where(a <= 5.0, 6, 7)))))))  # fmt: skip
++    return tl.where(v < 0, mag + 8, mag)
++
++
++@triton.jit
++def _popc(v):
++    """Population count of int32 bitmasks (SWAR)."""
++    v = v - ((v >> 1) & 0x55555555)
++    v = (v & 0x33333333) + ((v >> 2) & 0x33333333)
++    v = (v + (v >> 4)) & 0x0F0F0F0F
++    return (v * 0x01010101) >> 24
++
++
++@triton.jit
++def _shuffle_idx(npad, x, y):
++    # mx_scale_shuffle_idx (aiter csrc/include/mx_quant_utils.h): sorted row x, scale column y
++    return (
++        (x // 32 * npad) * 32
++        + (y // 8) * 256
++        + (y % 4) * 64
++        + (x % 16) * 4
++        + (y % 8) // 4 * 2
++        + (x % 32) // 16
++    )
++
++
++@triton.jit
++def _quantize_chunk(
++    X, Q, MoeBuf, q, H: tl.constexpr, CHUNK: tl.constexpr, FP8: tl.constexpr
++):
++    """Quantize one CHUNK of one row of x (unsorted) and zero the same slice of the output."""
++    chunks: tl.constexpr = H // CHUNK
++    row = (q // chunks).to(tl.int64)
++    c0 = (q % chunks) * CHUNK
++    cols = c0 + tl.arange(0, CHUNK)
++    x = tl.load(X + row * H + cols).to(tl.float32)
++    blocks = tl.reshape(x, (CHUNK // 32, 32))
++    _, inv = _e8m0(tl.max(tl.abs(blocks), 1), FP8)
++    if FP8:
++        # e4m3fn, round to nearest even, saturating at +-448 (AITER clamps before its non-saturating convert)
++        v = tl.minimum(tl.maximum(blocks * inv[:, None], -448.0), 448.0)
++        f8 = tl.reshape(v, (CHUNK,)).to(tl.float8e4nv, fp_downcast_rounding="rtne")
++        tl.store(Q + row * H + cols, f8.to(tl.uint8, bitcast=True))
++    else:
++        codes = _e2m1_codes(blocks * inv[:, None]).to(tl.uint8)
++        lo, hi = tl.split(tl.reshape(codes, (CHUNK // 2, 2)))
++        qcols = c0 // 2 + tl.arange(0, CHUNK // 2)
++        tl.store(Q + row * (H // 2) + qcols, lo | (hi << 4))
++    tl.store(MoeBuf + row * H + cols, tl.zeros((CHUNK,), tl.bfloat16))
++
++
++@triton.jit
++def _front_kernel(
++    P, Bias, GlobalScale, route_scale, Logits, Ids, Weights,
++    X, Q, MoeBuf, SortedIds, SortedW, SortedE, NValid, SortedScales,
++    Masks, Counters, T, start,
++    E: tl.constexpr, E_POW2: tl.constexpr, GROUPS: tl.constexpr, TOPK: tl.constexpr,
++    NUM_LOCAL: tl.constexpr, LOCAL_POW2: tl.constexpr, H: tl.constexpr, NPAD: tl.constexpr,
++    SCALE_COLS: tl.constexpr, SCALE_POW2: tl.constexpr, CHUNK: tl.constexpr, FP8: tl.constexpr,
++):  # fmt: skip
++    token = tl.program_id(0)
++    if token >= T:
++        _quantize_chunk(X, Q, MoeBuf, token - T, H, CHUNK, FP8)
++        return
++    _topk_row(P, Bias, Logits, Ids, Weights, GlobalScale, route_scale, T, token,
++              E, GROUPS, True, TOPK, TOPK, E_POW2, True)  # fmt: skip
++    tl.debug_barrier()
++    slots = tl.arange(0, TOPK)
++    ids = tl.load(Ids + token * TOPK + slots)
++    weights = tl.load(Weights + token * TOPK + slots)
++    local = tl.where((ids >= start) & (ids < start + NUM_LOCAL), ids - start, -1)
++    tl.atomic_or(Masks + local, 1 << token, mask=local >= 0, sem="relaxed")
++    # The ORs complete before the count: Triton's AMD barrier is s_waitcnt vmcnt(0) lgkmcnt(0) then s_barrier, so a
++    # program that acquires the count T reads every token's bits.
++    tl.debug_barrier()
++    tl.atomic_add(Counters + 0, 1, sem="release")
++    # this token's e8m0 scales, while the other tokens are marked
++    scols = tl.arange(0, SCALE_POW2)
++    j = tl.arange(0, 32)
++    xb = tl.load(X + token.to(tl.int64) * H + scols[:, None] * 32 + j[None, :],
++                 mask=(scols < SCALE_COLS)[:, None], other=0.0).to(tl.float32)  # fmt: skip
++    sexp, _ = _e8m0(tl.max(tl.abs(xb), 1), FP8)
++    # The T token programs are the grid's first T (<= 16) and the quantizing programs never wait: all co-resident.
++    _spin_until(Counters + 0, T)
++    experts = tl.arange(0, LOCAL_POW2)
++    masks = tl.load(
++        Masks + experts, mask=experts < NUM_LOCAL, other=0, cache_modifier=".cg"
++    )
++    active = masks != 0
++    # block of each local expert = number of active experts below it
++    block_of = tl.cumsum(active.to(tl.int32), 0) - active.to(tl.int32)
++    mine = tl.load(Masks + local, mask=local >= 0, other=0, cache_modifier=".cg")
++    lmask = tl.where(local >= 0, local, 0)
++    blk = tl.sum(tl.where(experts[None, :] == lmask[:, None], block_of[None, :], 0), 1)
++    rank = _popc(mine & ((1 << token) - 1))
++    dst = tl.where(local >= 0, blk * 32 + rank, -1)
++    tl.store(SortedIds + dst, token | (slots << 24), mask=dst >= 0)
++    tl.store(SortedW + dst, weights, mask=dst >= 0)
++    for s in tl.static_range(TOPK):
++        d = tl.sum(tl.where(slots == s, dst, 0), 0)
++        if d >= 0:
++            tl.store(
++                SortedScales + _shuffle_idx(NPAD, d, scols),
++                sexp.to(tl.uint8),
++                mask=scols < SCALE_COLS,
++            )
++    if token == 0:
++        counts = _popc(masks)
++        tl.store(SortedE + block_of, experts, mask=active)
++        nblocks = tl.sum(active.to(tl.int32), 0)
++        tl.store(NValid, nblocks * 32)
++        tl.store(NValid + 1, T)
++        pad = T | (TOPK << 24)
++        r = tl.arange(0, 32)
++        rows = block_of[:, None] * 32 + r[None, :]
++        is_pad = active[:, None] & (r[None, :] >= counts[:, None])
++        tl.store(SortedIds + rows, pad, mask=is_pad)
++        tl.store(SortedW + rows, 0.0, mask=is_pad)
++    # the last token program resets the masks and counters for the next launch
++    tl.debug_barrier()
++    if tl.atomic_add(Counters + 1, 1, sem="acq_rel") == T - 1:
++        tl.store(Masks + experts, 0, mask=experts < NUM_LOCAL)
++        tl.store(Counters + 0, 0)
++        tl.store(Counters + 1, 0)
++
++
++class FrontState:
++    """Zeroed sync words, persistent per layer: CUDA-graph replays reuse them and each launch resets them, so at most
++    one launch per layer may be in flight (one stream per layer, as the model runs)."""
++
++    def __init__(self, device, num_local):
++        assert num_local <= MAX_LOCAL_EXPERTS
++        self.masks = torch.zeros(MAX_LOCAL_EXPERTS, dtype=torch.int32, device=device)
++        self.counters = torch.zeros(2, dtype=torch.int32, device=device)
++        self.num_local = num_local
++
++
++def fused_front(
++    state,
++    partials,
++    bias,
++    global_scale,
++    route_scale,
++    x,
++    start,
++    num_experts,
++    topk=8,
++    fp8=False,
++):
++    """Router partials (GROUPS, T, E) + bf16 x (T, H) -> (weights, ids, sorted_ids, sorted_weights,
++    sorted_expert_ids, num_valid_ids, q, sorted_scales, moe_buf) in AITER's layouts for block_m 32. q is packed
++    MXFP4 (T, H / 2), or with fp8 MXFP8 e4m3 bytes (T, H); experts [start, start + state.num_local) are local."""
++    groups, t, e = partials.shape
++    h = x.shape[1]
++    assert (
++        1 <= t <= MAX_TOKENS and e == num_experts and topk == 8 and h % QUANT_CHUNK == 0
++    )
++    assert x.is_contiguous() and x.dtype == torch.bfloat16
++    dev = x.device
++    padded = t * topk + num_experts * BLOCK_M - topk
++    padded = (padded + BLOCK_M - 1) // BLOCK_M * BLOCK_M
++    npad = ((h // 32) + 7) // 8 * 8
++    logits = torch.empty((t, e), dtype=torch.float32, device=dev)
++    ids = torch.empty((t, topk), dtype=torch.int32, device=dev)
++    weights = torch.empty((t, topk), dtype=torch.float32, device=dev)
++    sorted_ids = torch.empty(padded, dtype=torch.int32, device=dev)
++    sorted_w = torch.empty(padded, dtype=torch.float32, device=dev)
++    sorted_e = torch.empty(padded // BLOCK_M, dtype=torch.int32, device=dev)
++    nvalid = torch.empty(2, dtype=torch.int32, device=dev)
++    q = torch.empty((t, h if fp8 else h // 2), dtype=torch.uint8, device=dev)
++    scales = torch.empty(
++        ((padded + 31) // 32 * 32, npad), dtype=torch.uint8, device=dev
++    )
++    moe_buf = torch.empty((t, h), dtype=torch.bfloat16, device=dev)
++    _front_kernel[(t + t * (h // QUANT_CHUNK),)](
++        partials, bias, global_scale, route_scale, logits, ids, weights,
++        x, q, moe_buf, sorted_ids, sorted_w, sorted_e, nvalid, scales,
++        state.masks, state.counters, t, start,
++        e, triton.next_power_of_2(e), groups, topk,
++        state.num_local, triton.next_power_of_2(state.num_local), h, npad,
++        h // 32, triton.next_power_of_2(h // 32), QUANT_CHUNK, fp8,
++        num_warps=4,
++        enable_fp_fusion=False,  # as route_topk, for bitwise routing
++    )  # fmt: skip
++    return weights, ids, sorted_ids, sorted_w, sorted_e, nvalid, q, scales, moe_buf
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 24d51fc..805c2cf 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -2568,6 +2568,10 @@ class Envs:
+     # EP MoE combine sums each rank's own top-k rows per token, then all-reduces
+     # the FP32 token sums.
+     SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE = EnvBool(True)
++    # ROCm gfx95 Inkling2 NVFP4 and MXFP8 experts at EP8 on AITER's fused MoE: NVFP4
++    # experts are requantized to MXFP4 at load and activations MX-quantized per row,
++    # which changes numerics. False keeps SGLang's own ROCm experts path.
++    SGLANG_OPT_USE_INKLING2_AITER_MOE = EnvBool(True)
+     # With --moe-a2a-backend megamoe, Inkling2 forwards with fewer tokens (all
+     # ranks) keep the routed expert kernels instead of DeepGEMM MegaMoE.
+     SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS = EnvInt(64)
+diff --git a/python/sglang/srt/models/inkling2.py b/python/sglang/srt/models/inkling2.py
+index 38bc6c5..2f209d3 100644
+--- a/python/sglang/srt/models/inkling2.py
++++ b/python/sglang/srt/models/inkling2.py
+@@ -852,6 +852,9 @@ class Inkling2ForConditionalGeneration(nn.Module):
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         params = dict(self.named_parameters())
++        for module in self.modules():
++            if isinstance(module, Inkling2Experts):
++                module.discard_staged_reload()
+         if isinstance(weights, Collection):
+             for checkpoint_name, _ in weights:
+                 name = checkpoint_name.removeprefix("model.")
+diff --git a/python/sglang/srt/models/inkling_common/inkling2_attn_hip.py b/python/sglang/srt/models/inkling_common/inkling2_attn_hip.py
+index 7ae00aa..af4de37 100644
+--- a/python/sglang/srt/models/inkling_common/inkling2_attn_hip.py
++++ b/python/sglang/srt/models/inkling_common/inkling2_attn_hip.py
+@@ -73,8 +73,8 @@ def forward(
+ 
+ def apply_wo_ud(layer, x):
+     """wo_ud on aiter's Triton BF16 GEMM (gfx95) where SGLang's aiter linear path routes
+-    decode shapes to it, else the layer's own GEMM; at TP8 (K 768) the two are bitwise
+-    equal up to 64 rows."""
++    decode shapes to it, else the layer's own GEMM; at TP8 (K 768), up to 64 rows, the two
++    differ only in the order of their fp32 sums."""
+     if (
+         _aiter_a16w16 is not None
+         and not is_batch_invariant_mode_enabled()
+diff --git a/python/sglang/srt/models/inkling_common/inkling2_moe.py b/python/sglang/srt/models/inkling_common/inkling2_moe.py
+index b7c2c6c..a3a8a36 100644
+--- a/python/sglang/srt/models/inkling_common/inkling2_moe.py
++++ b/python/sglang/srt/models/inkling_common/inkling2_moe.py
+@@ -180,8 +180,23 @@ class Inkling2Experts(nn.Module):
+         )
+         self._nvfp4_scale_shapes: dict[str, tuple[int, ...]] = {}
+         self.hip = get_platform().is_hip
+-        # The ROCm path (uses_hip_path) loads quantized experts in MFMA order.
++        self.gate_cap, self.up_cap = config.mlp_gate_softcap, config.mlp_up_softcap
++        # The ROCm path (uses_hip_path) loads quantized experts in MFMA order, except
++        # for AITER's fused MoE, which requantizes the checkpoint layout at load.
+         hip_path = self.uses_hip_path()
++        self.aiter_layout = hip_path and self._aiter_moe_applies(
++            quant_config,
++            checkpoint_prefix,
++            config.hidden_size,
++            intermediate,
++            num_experts,
++        )
++        # AITER's prepared state (inkling2_moe_aiter.prepare); None until prepared.
++        self.aiter_moe = None
++        # In-place reloads of prepared AITER experts stage every tensor in checkpoint layout and requantize the
++        # layer into the AITER storage only once all of them arrived, so no layer ever serves checkpoint bytes.
++        self.aiter_staged: dict[str, torch.Tensor] = {}
++        self._aiter_checkpoint: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
+         for name, shape, dim, quantized in (
+             (
+                 "w13",
+@@ -202,7 +217,7 @@ class Inkling2Experts(nn.Module):
+                 and checkpoint_prefix + name + "_weight" in quant_config.nvfp4_weights
+             )
+             weight_reorder = scale_reorder = None
+-            if quantized and hip_path:
++            if quantized and hip_path and not self.aiter_layout:
+                 from sglang.srt.models.inkling_common import inkling2_moe_hip
+ 
+                 weight_reorder, scale_reorder = inkling2_moe_hip.mfma_reorders(shape)
+@@ -229,7 +244,10 @@ class Inkling2Experts(nn.Module):
+                 self._empty_weight(weight_shape, weight_dtype), requires_grad=False
+             )
+             self.register_parameter(name + "_weight", weight)
+-            set_weight_attrs(weight, {"weight_loader": loader})
++            self._aiter_checkpoint[name + "_weight"] = (weight_shape, weight_dtype)
++            set_weight_attrs(
++                weight, {"weight_loader": partial(loader, aiter_name=name + "_weight")}
++            )
+             if quantized:
+                 scale = nn.Parameter(
+                     torch.empty(
+@@ -240,6 +258,10 @@ class Inkling2Experts(nn.Module):
+                     requires_grad=False,
+                 )
+                 self.register_parameter(name + "_scale", scale)
++                self._aiter_checkpoint[name + "_scale"] = (
++                    tuple(scale.shape),
++                    scale.dtype,
++                )
+                 if nvfp4:
+                     # Replaced by the swizzled GEMM layout after loading.
+                     self._nvfp4_scale_shapes[name] = tuple(scale.shape)
+@@ -248,7 +270,10 @@ class Inkling2Experts(nn.Module):
+                     )
+                 if scale_reorder is not None:
+                     loader = partial(loader, reorder=scale_reorder)
+-                set_weight_attrs(scale, {"weight_loader": loader})
++                set_weight_attrs(
++                    scale,
++                    {"weight_loader": partial(loader, aiter_name=name + "_scale")},
++                )
+             else:
+                 self.register_buffer(name + "_scale", None, persistent=False)
+             if nvfp4:
+@@ -260,15 +285,21 @@ class Inkling2Experts(nn.Module):
+                         torch.empty(size, dtype=torch.float32), requires_grad=False
+                     )
+                     self.register_parameter(name + "_" + suffix, param)
++                    self._aiter_checkpoint[name + "_" + suffix] = (
++                        tuple(param.shape),
++                        param.dtype,
++                    )
+                     set_weight_attrs(
+                         param,
+                         {
+                             "weight_loader": partial(
+-                                self._load_shard, dim=None, expert_axis=suffix == "amax"
++                                self._load_shard,
++                                dim=None,
++                                expert_axis=suffix == "amax",
++                                aiter_name=name + "_" + suffix,
+                             )
+                         },
+                     )
+-        self.gate_cap, self.up_cap = config.mlp_gate_softcap, config.mlp_up_softcap
+         platform = get_platform()
+         # SM120 has no NVLink multicast.
+         self.multicast_combine = not platform.is_sm120
+@@ -335,14 +366,74 @@ class Inkling2Experts(nn.Module):
+                 return weight
+         return torch.empty(shape, dtype=dtype)
+ 
++    def _aiter_moe_applies(
++        self, quant_config, checkpoint_prefix, hidden, intermediate, num_local
++    ):
++        from sglang.srt.models.inkling_common import inkling2_moe_aiter
++
++        names = [checkpoint_prefix + name + "_weight" for name in ("w13", "w2")]
++        if not (self.quantize_w13 and self.quantize_w2):
++            fmt = None
++        elif all(name in quant_config.nvfp4_weights for name in names):
++            fmt = "nvfp4"
++        elif not any(name in quant_config.nvfp4_weights for name in names):
++            fmt = "mxfp8"
++        else:
++            fmt = None
++        return inkling2_moe_aiter.applies(
++            fmt=fmt,
++            hidden=hidden,
++            intermediate=intermediate,
++            moe_tp_size=self.tp_size,
++            ep_size=self.ep_size,
++            num_local=num_local,
++            gate_cap=self.gate_cap,
++            up_cap=self.up_cap,
++        )
++
+     def _load_shard(
+-        self, param, loaded, dim, expert_axis=True, checkpoint_shape=None, reorder=None
++        self,
++        param,
++        loaded,
++        dim,
++        expert_axis=True,
++        checkpoint_shape=None,
++        reorder=None,
++        aiter_name=None,
+     ):
++        if self.aiter_moe is not None and aiter_name is not None:
++            self._stage_aiter_reload(aiter_name, loaded, dim, expert_axis, param.device)
++            return
+         # Reload in place: captured CUDA graphs hold the swizzled buffer address.
+         swizzled = (
+             checkpoint_shape is not None and tuple(param.shape) != checkpoint_shape
+         )
+         target = param.data.new_empty(checkpoint_shape) if swizzled else param.data
++        self._copy_shard(target, loaded, dim, expert_axis)
++        if swizzled:
++            param.data.copy_(swizzle_blockscale(target).flatten(1))
++        if reorder is not None:
++            # One expert at a time bounds the temporary.
++            for expert in param.data:
++                expert.copy_(reorder(expert[None])[0])
++            param.mfma_order = True
++
++    def _stage_aiter_reload(self, name, loaded, dim, expert_axis, device):
++        shape, dtype = self._aiter_checkpoint[name]
++        staged = torch.empty(shape, dtype=dtype, device=device)
++        self._copy_shard(staged, loaded, dim, expert_axis)
++        self.aiter_staged[name] = staged
++        if self.aiter_staged.keys() == self._aiter_checkpoint.keys():
++            from sglang.srt.models.inkling_common import inkling2_moe_aiter
++
++            staged, self.aiter_staged = self.aiter_staged, {}
++            inkling2_moe_aiter.reprepare(self, staged)
++
++    def discard_staged_reload(self):
++        """Drop tensors a failed reload staged, so they never pair with the next reload's."""
++        self.aiter_staged = {}
++
++    def _copy_shard(self, target, loaded, dim, expert_axis):
+         expected = list(target.shape)
+         if expert_axis:
+             expected[0] *= self.ep_size
+@@ -352,22 +443,15 @@ class Inkling2Experts(nn.Module):
+             raise ValueError(
+                 f"Expert tensor shape mismatch: {loaded.shape} != {expected}"
+             )
+-        if loaded.dtype != param.dtype:
++        if loaded.dtype != target.dtype:
+             raise ValueError(
+-                f"Expert tensor dtype mismatch: {loaded.dtype} != {param.dtype}"
++                f"Expert tensor dtype mismatch: {loaded.dtype} != {target.dtype}"
+             )
+         if expert_axis:
+             loaded = loaded.chunk(self.ep_size, dim=0)[self.ep_rank]
+         target.copy_(
+             loaded if dim is None else loaded.chunk(self.tp_size, dim=dim)[self.tp_rank]
+         )
+-        if swizzled:
+-            param.data.copy_(swizzle_blockscale(target).flatten(1))
+-        if reorder is not None:
+-            # One expert at a time bounds the temporary.
+-            for expert in param.data:
+-                expert.copy_(reorder(expert[None])[0])
+-            param.mfma_order = True
+ 
+     def in_mfma_order(self, name):
+         """Whether name's quantized weights and scales were loaded in MFMA order."""
+@@ -591,7 +675,8 @@ class Inkling2Experts(nn.Module):
+     def swizzle_nvfp4_scales(self):
+         """Convert freshly loaded NVFP4 block scales to the GEMM layout once (on Hopper
+         and SM120 without the native path, repack NVFP4 and MXFP8 experts for
+-        Marlin; ROCm keeps the checkpoint layout)."""
++        Marlin; on ROCm, inkling2_moe_hip.prepare_experts: AITER's layout where its
++        fused MoE applies, else the checkpoint or MFMA-order layout as loaded)."""
+         if self.hip:
+             from sglang.srt.models.inkling_common import inkling2_moe_hip
+ 
+diff --git a/python/sglang/srt/models/inkling_common/inkling2_moe_aiter.py b/python/sglang/srt/models/inkling_common/inkling2_moe_aiter.py
+new file mode 100644
+index 0000000..3e37eea
+--- /dev/null
++++ b/python/sglang/srt/models/inkling_common/inkling2_moe_aiter.py
+@@ -0,0 +1,484 @@
++"""Inkling2's NVFP4 and MXFP8 experts on AITER's fused MoE (ROCm gfx950).
++
++AITER's SiTUv2 activation, beta * tanh(g / beta) * sigmoid(g) * lbeta * tanh(u / lbeta), is Inkling2's capped
++SwiGLU with beta = mlp_gate_softcap and lbeta = mlp_up_softcap. At load, each NVFP4 expert is decoded, its outer
++scale (amax / denominator) folded in, w13's interleaved (gate, up) rows regrouped into AITER's [gate; up] blocks,
++and the result requantized to MXFP4 (e2m1 codes, one e8m0 exponent per 32 values) in place, followed by AITER's
++FlyDSL weight and scale shuffles; MXFP8 experts keep their values and are regrouped and shuffled for the a8w8
++kernels. Activations are MX-quantized per row (MXFP4 for the NVFP4 layers, A4W4; MXFP8 otherwise), by AITER or, for
++decode batches, by the fused front (inkling2_aiter_front), so the numerics differ from the fake-quantized path in
++inkling2_moe_hip. Every EP rank runs all tokens on its own experts (expert_mask) and the outputs are all-reduced over
++EP in the dtypes of that path, FP32 up to BF16_COMBINE_MIN_TOKENS tokens and bf16 above; AITER's stage 2 already
++writes bf16, so the FP32 sum only avoids rounding between ranks' partial sums.
++
++The experts take this path wherever it applies (applies()); the checkpoint then loads in its natural layout (no MFMA
++reorder), since the requantization reads it. A reload stages every expert tensor in checkpoint layout and
++requantizes the layer into the same storage once all of them arrived, converting in full before it writes
++(reprepare). A reload that fails part way leaves every layer either as it was or fully reloaded, never in checkpoint
++layout; the scale parameters keep their checkpoint dtype (e8m0 has the same width), so a reload's tensors match them.
++"""
++
++import functools
++import inspect
++from types import SimpleNamespace
++
++import torch
++
++from sglang.srt.environ import envs
++from sglang.srt.layers.quantization.dequantization import dequantize_nvfp4
++from sglang.srt.models.inkling_common.inkling2_moe import (
++    BF16_COMBINE_MIN_TOKENS,
++    RoutedOutput,
++)
++from sglang.srt.runtime_context import get_exec, get_parallel
++from sglang.srt.utils.aiter import use_aiter
++from sglang.srt.utils.device import is_gfx95_supported
++
++# e2m1 code -> value (bit 3 is the sign)
++_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
++
++# The measured expert layout: Inkling-2-Small at EP8 (48 local experts). Other EP sizes keep SGLang's own kernels.
++_MEASURED_EP_SIZE = 8
++
++
++# The keywords each AITER entry point is called with; a pin whose entry point lacks one keeps the layer off that call.
++_FUSED_MOE_KEYWORDS = (
++    "hidden_states", "w1", "w2", "topk_weight", "topk_ids", "expert_mask", "activation", "quant_type", "w1_scale",
++    "w2_scale", "beta", "linear_beta", "gate_mode", "quant_dtype_a",
++)  # fmt: skip
++_FRONT_STAGES_KEYWORDS = (
++    "hidden_states", "w1", "w2", "topk", "sorted_ids", "sorted_weights", "sorted_expert_ids", "num_valid_ids",
++    "moe_out", "isG1U1", "block_size_M", "activation", "quant_type", "q_dtype_a", "q_dtype_w", "w1_scale", "w2_scale",
++    "topk_ids", "topk_weights", "beta", "linear_beta", "expert_mask", "routing_num_experts", "gate_mode",
++    "prequantized_a1", "prequantized_a1_scale",
++)  # fmt: skip
++
++
++def _takes(fn, keywords) -> bool:
++    accepted = inspect.signature(fn).parameters
++    return all(keyword in accepted for keyword in keywords)
++
++
++@functools.cache
++def _aiter_moe_available() -> bool:
++    """AITER with everything the unfused path calls: SiTUv2 fused_moe taking our keywords, the MX dtypes, the
++    FlyDSL weight and scale shuffles."""
++    try:
++        import aiter.fused_moe as fused_moe
++        from aiter import ActivationType, QuantType, dtypes
++        from aiter.ops.shuffle import (  # noqa: F401
++            shuffle_scale_a16w4,
++            shuffle_weight,
++            shuffle_weight_a16w4,
++        )
++        from aiter.utility.fp4_utils import e8m0_shuffle  # noqa: F401
++    except ImportError:
++        return False
++    return (
++        hasattr(ActivationType, "Situv2")
++        and hasattr(QuantType, "per_1x32")
++        and all(hasattr(dtypes, name) for name in ("fp4x2", "fp8", "fp8_e8m0"))
++        and _takes(fused_moe.fused_moe, _FUSED_MOE_KEYWORDS)
++    )
++
++
++@functools.cache
++def _front_available() -> bool:
++    """AITER with everything the fused front relies on: fused_moe_2stages reading a pre-sorted, pre-quantized
++    input, and the config resolver it consults."""
++    try:
++        from aiter.fused_moe import (  # noqa: F401
++            GateMode,
++            _normalize_mxfp4_activation_params,
++            fused_moe_2stages,
++            get_2stage_cfgs,
++            get_inter_dim,
++            get_padded_M,
++        )
++    except ImportError:
++        return False
++    return _takes(fused_moe_2stages, _FRONT_STAGES_KEYWORDS)
++
++
++def applies(
++    fmt: str | None,
++    hidden: int,
++    intermediate: int,
++    moe_tp_size: int,
++    ep_size: int,
++    num_local: int,
++    gate_cap: float,
++    up_cap: float,
++) -> bool:
++    """fmt "nvfp4" / "mxfp8" experts on gfx950 with AITER, pure EP (expert_mask covers whole experts), 256-aligned
++    widths, positive softcaps (SGLang's kernels read 0 as no cap, AITER's SiTUv2 rejects it); not under deterministic
++    inference, since AITER's stage 2 accumulates atomically. Only the measured layout, EP8 with at most
++    MAX_LOCAL_EXPERTS local experts (Inkling-2-Small: 48), with the fused front's AITER;
++    SGLANG_OPT_USE_INKLING2_AITER_MOE=0 keeps every layout on SGLang's own kernels."""
++    from sglang.kernels.ops.moe.inkling2_aiter_front import MAX_LOCAL_EXPERTS
++
++    return (
++        fmt in ("nvfp4", "mxfp8")
++        and ep_size == _MEASURED_EP_SIZE
++        and num_local <= MAX_LOCAL_EXPERTS
++        and use_aiter()
++        and is_gfx95_supported()
++        and envs.SGLANG_OPT_USE_INKLING2_AITER_MOE.get()
++        and moe_tp_size == 1
++        and hidden % 256 == 0
++        and intermediate % 256 == 0
++        and gate_cap > 0
++        and up_cap > 0
++        and not get_exec().deterministic.enable_deterministic_inference
++        and _aiter_moe_available()
++        and _front_available()
++    )
++
++
++def _e2m1_codes(x):
++    """Round-to-nearest-even e2m1 code (sign in bit 3), saturating at 6; values rounding to zero give +0."""
++    a = x.abs()
++    mag = torch.where(
++        a <= 0.25, 0, torch.where(a < 0.75, 1, torch.where(a <= 1.25, 2,
++        torch.where(a < 1.75, 3, torch.where(a <= 2.5, 4, torch.where(a < 3.5, 5,
++        torch.where(a <= 5.0, 6, 7)))))))  # fmt: skip
++    neg = (x < 0) & (mag > 0)
++    return (mag + 8 * neg).to(torch.uint8)
++
++
++def _quantize_mxfp4(values):
++    """(n, k) FP32 -> (e2m1 codes, (n, k // 32) exponents); per block, ceil(log2(max / 6)) or one below,
++    whichever has the lower L1 error (the lower one saturates the largest values but resolves the rest finer)."""
++    n, k = values.shape
++    blocks = values.view(n, k // 32, 32)
++    bmax = blocks.abs().amax(-1)
++    mant, ex = torch.frexp(bmax / 6.0)
++    e_hi = torch.where(mant == 0.5, ex - 1, ex)  # ceil(log2(t)) for t > 0
++    e_hi = torch.where(bmax > 0, e_hi, torch.full_like(e_hi, -126)).clamp(-126, 127)
++    lut = torch.tensor(_E2M1, dtype=torch.float32, device=values.device)
++    lut = torch.cat([lut, -lut])
++    best_codes = best_exp = best_err = None
++    for e in (e_hi, e_hi - 1):
++        scale = torch.ldexp(torch.ones_like(bmax), e)[..., None]
++        codes = _e2m1_codes(blocks / scale)
++        err = (lut[codes.long()] * scale - blocks).abs().sum(-1)
++        if best_err is None:
++            best_codes, best_exp, best_err = codes, e, err
++        else:
++            take = err < best_err
++            best_codes = torch.where(take[..., None], codes, best_codes)
++            best_exp = torch.where(take, e, best_exp)
++            best_err = torch.where(take, err, best_err)
++    return best_codes.view(n, k), best_exp
++
++
++def _pack_codes(codes):
++    """(n, k) e2m1 codes -> (n, k // 2) bytes, element 2i in the low nibble."""
++    return (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()
++
++
++@torch.no_grad()
++def requantize(weight, scale, amax, denominator, interleaved_gate_up):
++    """NVFP4 (E, n, k // 2) + e4m3 (E, n, k // 16) -> MXFP4 codes and biased e8m0 (E, n, k // 32), outer scale
++    folded in; interleaved_gate_up regroups rows (g0, u0, g1, u1, ...) into [gate; up]."""
++    experts, n, half_k = weight.shape
++    codes_out = torch.empty_like(weight)
++    exps_out = torch.empty(
++        experts, n, half_k // 16, dtype=torch.uint8, device=weight.device
++    )
++    for e in range(experts):  # one expert at a time bounds the FP32 temporary
++        values = dequantize_nvfp4(weight[e], scale[e], None, torch.float32) * (
++            amax[e] / denominator[0]
++        )
++        if interleaved_gate_up:
++            values = torch.cat((values[0::2], values[1::2]))
++        codes, exp = _quantize_mxfp4(values)
++        codes_out[e] = _pack_codes(codes)
++        exps_out[e] = (exp + 127).clamp(0, 254).to(torch.uint8)
++    return codes_out, exps_out
++
++
++def _expert_mask(experts):
++    num_local = experts.w13_weight.shape[0]
++    start = experts.ep_rank * num_local
++    # One extra slot: AITER's sort sends padded routes to expert id E.
++    mask = torch.zeros(
++        experts.num_global_experts + 1,
++        dtype=torch.int32,
++        device=experts.w13_weight.device,
++    )
++    mask[start : start + num_local] = 1
++    return mask
++
++
++@torch.no_grad()
++def _nvfp4_to_aiter(weight, scale, amax, denominator, interleaved):
++    from aiter import dtypes
++    from aiter.ops.shuffle import shuffle_weight
++    from aiter.utility import fp4_utils
++
++    codes, exps = requantize(
++        weight=weight, scale=scale, amax=amax, denominator=denominator, interleaved_gate_up=interleaved
++    )  # fmt: skip
++    num, n, half_k = codes.shape
++    shuffled = shuffle_weight(codes.view(dtypes.fp4x2), layout=(16, 16))
++    scales = fp4_utils.e8m0_shuffle(
++        exps.view(num * n, half_k // 16).view(dtypes.fp8_e8m0)
++    )
++    return shuffled.view(torch.uint8), scales
++
++
++@torch.no_grad()
++def _mxfp8_to_aiter(weight, scale, gate_up):
++    from aiter import dtypes
++    from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
++
++    w, s = weight, scale
++    if gate_up:
++        w = torch.cat((w[:, 0::2], w[:, 1::2]), 1)
++        s = torch.cat((s[:, 0::2], s[:, 1::2]), 1)
++    num, n, k = w.shape
++    shuffled = shuffle_weight_a16w4(w.contiguous(), 16, gate_up)
++    scales = shuffle_scale_a16w4(
++        s.contiguous().view(num * n, k // 32).view(dtypes.fp8_e8m0), num, gate_up
++    )
++    return shuffled, scales
++
++
++def _converted(experts, tensors):
++    """AITER's (weight, e8m0 scales) of w13 and w2 from checkpoint-layout ``tensors`` (name -> tensor, as the
++    experts' parameters are named); computed in full before anything is written."""
++    fp8 = experts.w13_weight.dtype == torch.float8_e4m3fn
++    out = {}
++    for name in ("w13", "w2"):
++        weight, scale = tensors[name + "_weight"], tensors[name + "_scale"]
++        if fp8:
++            out[name] = _mxfp8_to_aiter(weight, scale, gate_up=name == "w13")
++        else:
++            out[name] = _nvfp4_to_aiter(
++                weight, scale, tensors[name + "_amax"], tensors[name + "_outer_scale_denominator"], name == "w13"
++            )  # fmt: skip
++    return out
++
++
++def _weight_view(experts, name):
++    from aiter import dtypes
++
++    weight = getattr(experts, name + "_weight").data
++    fp8 = weight.dtype == torch.float8_e4m3fn
++    view = weight.view(torch.float8_e4m3fn if fp8 else dtypes.fp4x2)
++    view.is_shuffled = True
++    return view
++
++
++def _scale_view(experts, name):
++    from aiter import dtypes
++
++    return getattr(experts, name + "_scale").data.view(dtypes.fp8_e8m0)
++
++
++def prepare(experts):
++    """Rewrite the freshly loaded experts in place into AITER's layout; returns forward()'s state. The scale
++    parameters keep their checkpoint dtype (same width as e8m0), so a reload's tensors still match them. Everything
++    that can fail runs before the first write, so a failed first load can be retried."""
++    fp8 = experts.w13_weight.dtype == torch.float8_e4m3fn
++    keys = [n + suffix for n in ("w13", "w2") for suffix in ("_weight", "_scale")]
++    if not fp8:
++        keys += [
++            n + suffix
++            for n in ("w13", "w2")
++            for suffix in ("_amax", "_outer_scale_denominator")
++        ]
++    converted = _converted(experts, {key: getattr(experts, key).data for key in keys})
++    layout = SimpleNamespace(
++        w13=_weight_view(experts, "w13"), w2=_weight_view(experts, "w2"),
++        gate_mode="interleave" if fp8 else "separated", quant_dtype=_quant_dtype(fp8),
++    )  # fmt: skip
++    front = _front_state(experts, layout)
++    for name, (weight, scales) in converted.items():
++        getattr(experts, name + "_weight").data.copy_(weight)
++        scale = getattr(experts, name + "_scale")
++        scale.data = scales.contiguous().view(scale.dtype)
++    del converted
++    torch.cuda.empty_cache()
++    return SimpleNamespace(
++        w13=layout.w13, w2=layout.w2,
++        w13_scale=_scale_view(experts, "w13"), w2_scale=_scale_view(experts, "w2"),
++        expert_mask=_expert_mask(experts), gate_mode=layout.gate_mode,
++        quant_dtype=layout.quant_dtype, front=front,
++    )  # fmt: skip
++
++
++def reprepare(experts, staged):
++    """An in-place reload staged in checkpoint layout (every weight, scale and NVFP4 outer-scale tensor):
++    converted in full first, then written into the storage the AITER state and captured graphs hold, so a failed
++    conversion leaves the layer as it was."""
++    converted = _converted(experts, staged)
++    for key, value in staged.items():
++        if key.endswith(("_amax", "_outer_scale_denominator")):
++            getattr(experts, key).data.copy_(value)
++    for name, (weight, scales) in converted.items():
++        getattr(experts, name + "_weight").data.copy_(weight)
++        scale = getattr(experts, name + "_scale").data
++        scale.copy_(scales.contiguous().view(scale.dtype))
++
++
++def _quant_dtype(fp8):
++    from aiter import dtypes
++
++    return dtypes.fp8 if fp8 else dtypes.fp4x2
++
++
++def decode_configs(state, gate_cap, up_cap):
++    """The config AITER's fused_moe_2stages resolves for each padded decode bucket of this layer: the get_2stage_cfgs
++    call it makes per forward (the tuned row for this GPU and key, its discard rules, AITER_BYPASS_TUNE_CONFIG)."""
++    from aiter import ActivationType, QuantType
++    from aiter.fused_moe import (
++        GateMode,
++        _normalize_mxfp4_activation_params,
++        get_2stage_cfgs,
++        get_inter_dim,
++        get_padded_M,
++    )
++
++    from sglang.kernels.ops.moe.inkling2_aiter_front import BLOCK_M, MAX_TOKENS
++
++    num, model_dim, inter_dim = get_inter_dim(state.w13.shape, state.w2.shape)
++    beta, linear_beta, _ = _normalize_mxfp4_activation_params(
++        ActivationType.Situv2, gate_cap, up_cap, None
++    )
++    keywords = dict(
++        is_ep=True, has_stage1_bias=False, has_stage2_bias=False, situ_beta=beta, situ_linear_beta=linear_beta,
++        swiglu_limit=None, opus_weights_shuffled=True, gate_up_interleave=None, config_file=None,
++        input_dtype=torch.bfloat16, _has_input_activation_scales=False, block_size_M=BLOCK_M,
++    )  # fmt: skip
++    # AITER pins differ in the resolver's keywords; fused_moe_2stages passes only those its resolver takes (the
++    # forward's block_size_M too, where the resolver takes it and discards rows of another block_m).
++    accepted = inspect.signature(get_2stage_cfgs).parameters
++    keywords = {key: value for key, value in keywords.items() if key in accepted}
++    buckets = sorted({get_padded_M(tokens) for tokens in range(1, MAX_TOKENS + 1)})
++    return {
++        bucket: get_2stage_cfgs(
++            bucket, model_dim, inter_dim, num, 8, torch.bfloat16, state.quant_dtype, state.quant_dtype,
++            QuantType.per_1x32, True, ActivationType.Situv2, False, 0, 0, True, GateMode(state.gate_mode),
++            **keywords,
++        )
++        for bucket in buckets
++    }  # fmt: skip
++
++
++def _front_fits(config, block_m) -> bool:
++    """A resolved fused-MoE config that reads the front's input: its sorted layout (block_m), and two stages whose
++    stage 1 takes the pre-quantized MX input (fused_moe_2stages uses it whatever the config), so not one stage,
++    split-K (stage 1 then reads BF16), an auxiliary output, a whole-MoE implementation or a BF16-input stage 1."""
++    return (
++        config.block_m == block_m
++        and not config.run_1stage
++        and config.ksplit <= 1
++        and not config.output_aux
++        and config.full_impl is None
++        and config.prequant
++    )
++
++
++def _front_state(experts, state):
++    """The fused front's per-layer sync words, allocated here rather than during graph capture, where the front
++    covers the layer: an AITER with the front's entry points, at most MAX_LOCAL_EXPERTS local experts, a hidden
++    size of whole quantizing chunks, and AITER resolving a config that reads the front's input (the front's sorted layout) for every decode bucket; else None (the unfused path)."""
++    from sglang.kernels.ops.moe.inkling2_aiter_front import (
++        BLOCK_M,
++        MAX_LOCAL_EXPERTS,
++        QUANT_CHUNK,
++        FrontState,
++    )
++
++    num_local = experts.w13_weight.shape[0]
++    if (
++        not _front_available()
++        or num_local > MAX_LOCAL_EXPERTS
++        or experts.w2_weight.shape[1] % QUANT_CHUNK
++    ):
++        return None
++    configs = decode_configs(
++        state=state, gate_cap=experts.gate_cap, up_cap=experts.up_cap
++    )
++    if not all(_front_fits(config, BLOCK_M) for config in configs.values()):
++        return None
++    return FrontState(experts.w13_weight.device, num_local)
++
++
++def uses_fused_front(experts, gate, x) -> bool:
++    """Decode-size batches take the fused front (inkling2_aiter_front) in place of route_topk + AITER's sort and
++    activation quantization, where the layer has one and the gate is its kind (top-8 with a bias)."""
++    from sglang.kernels.ops.moe.inkling2_aiter_front import MAX_TOKENS
++
++    return (
++        experts.aiter_moe.front is not None
++        and gate.topk == 8
++        and gate.bias is not None
++        and x.shape[0] <= MAX_TOKENS
++    )
++
++
++def _reduce(experts, out, tokens, combine, dtype):
++    if experts.ep_size > 1:
++        # The fake-quantized path's dtypes: FP32 sums for small batches, bf16 above (stage 2 writes bf16)
++        if tokens <= BF16_COMBINE_MIN_TOKENS:
++            out = out.float()
++        out = get_parallel().moe_ep_group.all_reduce(out)
++    if not combine:
++        return RoutedOutput(out, None, 0)
++    return out.to(dtype)
++
++
++def forward_fused_front(experts, gate, x, combine):
++    """forward() with the router's top-k, AITER's sort and the input quantization from the fused front; same
++    experts and stage-1 / stage-2 kernels (block_m 32), same EP reduction."""
++    from aiter import ActivationType, QuantType, dtypes
++    from aiter.fused_moe import fused_moe_2stages
++
++    from sglang.kernels.ops.moe.inkling2_aiter_front import BLOCK_M, fused_front
++
++    state = experts.aiter_moe
++    x = x.contiguous()
++    qdtype = state.quant_dtype
++    weights, ids, sorted_ids, sorted_w, sorted_e, nvalid, q, scales, moe_buf = fused_front(
++        state=state.front, partials=gate.partials(x), bias=gate.bias, global_scale=gate._one,
++        route_scale=gate.route_scale, x=x, start=experts.ep_rank * state.w13.shape[0],
++        num_experts=experts.num_global_experts, fp8=state.gate_mode == "interleave",
++    )  # fmt: skip
++    out = fused_moe_2stages(
++        hidden_states=x, w1=state.w13, w2=state.w2, topk=8, sorted_ids=sorted_ids, sorted_weights=sorted_w,
++        sorted_expert_ids=sorted_e, num_valid_ids=nvalid, moe_out=moe_buf, isG1U1=True, block_size_M=BLOCK_M,
++        activation=ActivationType.Situv2, quant_type=QuantType.per_1x32,
++        q_dtype_a=qdtype, q_dtype_w=qdtype, w1_scale=state.w13_scale, w2_scale=state.w2_scale,
++        topk_ids=ids, topk_weights=weights, beta=experts.gate_cap, linear_beta=experts.up_cap,
++        expert_mask=state.expert_mask, routing_num_experts=experts.num_global_experts, gate_mode=state.gate_mode,
++        prequantized_a1=q.view(qdtype), prequantized_a1_scale=scales.view(dtypes.fp8_e8m0),
++    )  # fmt: skip
++    return _reduce(experts, out, x.shape[0], combine, x.dtype)
++
++
++def forward(experts, x, weights, ids, combine):
++    """All tokens' expert output, reduced over EP; combine=False wraps it as combined rows (top_k 0)."""
++    from aiter import ActivationType, QuantType
++    from aiter.fused_moe import fused_moe
++
++    state = experts.aiter_moe
++    out = fused_moe(
++        hidden_states=x.contiguous(),
++        w1=state.w13,
++        w2=state.w2,
++        topk_weight=weights.float().contiguous(),
++        topk_ids=ids.int().contiguous(),
++        expert_mask=state.expert_mask,
++        activation=ActivationType.Situv2,
++        quant_type=QuantType.per_1x32,
++        w1_scale=state.w13_scale,
++        w2_scale=state.w2_scale,
++        beta=experts.gate_cap,
++        linear_beta=experts.up_cap,
++        gate_mode=state.gate_mode,
++        quant_dtype_a=state.quant_dtype,
++    )
++    return _reduce(experts, out, x.shape[0], combine, x.dtype)
+diff --git a/python/sglang/srt/models/inkling_common/inkling2_moe_hip.py b/python/sglang/srt/models/inkling_common/inkling2_moe_hip.py
+index 8e34ebe..5a5bb5b 100644
+--- a/python/sglang/srt/models/inkling_common/inkling2_moe_hip.py
++++ b/python/sglang/srt/models/inkling_common/inkling2_moe_hip.py
+@@ -32,8 +32,22 @@ def mfma_reorders(shape):
+ 
+ 
+ def prepare_experts(experts):
+-    """After loading: the identity src2dst for the combined decode rows (as on
+-    Hopper), kept across reloads, since captured graphs hold its address."""
++    """After loading: AITER's layout where its fused MoE applies; else the identity
++    src2dst for the combined decode rows (as on Hopper), kept across reloads, since
++    captured graphs hold its address."""
++    if experts.aiter_layout:
++        from sglang.srt.models.inkling_common import inkling2_moe_aiter
++
++        assert not experts.in_mfma_order("w13") and not experts.in_mfma_order("w2")
++        if experts.aiter_moe is None:
++            experts.aiter_moe = inkling2_moe_aiter.prepare(experts)
++        elif experts.aiter_staged:
++            # A reload requantizes each layer once all its tensors arrived; until then nothing changed.
++            raise ValueError(
++                "Inkling2 AITER experts: incomplete reload, still missing "
++                f"{sorted(experts._aiter_checkpoint.keys() - experts.aiter_staged.keys())}"
++            )
++        return
+     if experts._identity is None:
+         experts._identity = torch.arange(
+             1 << 17, dtype=torch.int32, device=experts.w13_weight.device
+@@ -41,8 +55,18 @@ def prepare_experts(experts):
+ 
+ 
+ def moe_forward(moe, x, combine):
+-    """Inkling2MoE.forward on this path: gate_and_route's route and quantized x go
++    """Inkling2MoE.forward on this path: AITER's fused MoE where it applies (the fused
++    front for decode batches); otherwise gate_and_route's route and quantized x go
+     straight to forward_experts."""
++    if moe.experts.aiter_moe is not None:
++        from sglang.srt.models.inkling_common import inkling2_moe_aiter
++
++        if inkling2_moe_aiter.uses_fused_front(moe.experts, moe.gate, x):
++            return inkling2_moe_aiter.forward_fused_front(
++                moe.experts, moe.gate, x, combine
++            )
++        weights, ids = moe.gate(x)
++        return inkling2_moe_aiter.forward(moe.experts, x, weights, ids, combine)
+     weights, ids, route, quantized = gate_and_route(moe.gate, moe.experts, x)
+     if not combine and get_parallel().moe_tp_size == 1:
+         return forward_experts(moe.experts, x, weights, ids, False, route, quantized)
+@@ -53,12 +77,18 @@ def moe_forward(moe, x, combine):
+ 
+ 
+ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=None):
+-    """ROCm NVFP4 / MXFP8 experts in source (token, top-k) order, with the Hopper
+-    path's numerics: fake-quantized activations against BF16-dequantized weights.
++    """ROCm NVFP4 / MXFP8 experts in source (token, top-k) order: on AITER's fused
++    MoE where it applies (inkling2_moe_aiter), else with the Hopper path's numerics,
++    fake-quantized activations against BF16-dequantized weights.
+     quantized is x's (fake-quantized rows, amax) when already computed.
+-    combine=False returns the all-reduced sums as Hopper's _forward_source does:
+-    rows in token order (identity src2dst, top_k 1) for the conv epilogue, which
+-    rounds them to BF16 and, for FP32 sums, keeps its own math in FP32."""
++    combine=False returns the all-reduced sums for the conv epilogue, which rounds
++    them to BF16 and, for FP32 sums, keeps its own math in FP32: rows in token order,
++    as Hopper's _forward_source (identity src2dst, top_k 1) here, and on AITER as
++    already combined rows (no src2dst, top_k 0)."""
++    if experts.aiter_moe is not None:
++        from sglang.srt.models.inkling_common import inkling2_moe_aiter
++
++        return inkling2_moe_aiter.forward(experts, x, weights, ids, combine)
+     tokens, top_k = ids.shape
+     num_local = experts.w13_weight.shape[0]
+     start = experts.ep_rank * num_local
+diff --git a/python/sglang/srt/utils/aiter_tuned_configs/fmoe/inkling2_small_tp8.csv b/python/sglang/srt/utils/aiter_tuned_configs/fmoe/inkling2_small_tp8.csv
+new file mode 100644
+index 0000000..3736b47
+--- /dev/null
++++ b/python/sglang/srt/utils/aiter_tuned_configs/fmoe/inkling2_small_tp8.csv
+@@ -0,0 +1,31 @@
++gfx,cu_num,token,model_dim,inter_dim,expert,topk,act_type,dtype,q_dtype_a,q_dtype_w,q_type,use_g1u1,doweight_stage1,block_m,ksplit,us1,kernelName1,err1,us2,kernelName2,err2,us,run_1stage,xbf16,flat,tflops,bw,_tag,base_block_m,base_ksplit,base_kernelName1,base_kernelName2,base_run_1stage
++gfx950,256,1,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp4_wfp4_bf16_t32x32x256_w4_kw2_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_persist_nt_sbm32,0.0%,25.8,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,2,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp4_wfp4_bf16_t32x32x256_w2_bnt0_kw2_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_sbm32,0.0%,22.4,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,4,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp4_wfp4_bf16_t32x64x256_w3_kw2_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_nt_sbm32,0.0%,30.9,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,8,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp4_wfp4_bf16_t32x64x256_w3_kw2_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_nt_sbm32,0.0%,32.8,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,16,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp4_wfp4_bf16_t32x64x256_w3_kw2_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t32x256x256_atomic_nt_sbm32,0.0%,47.4,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,32,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp4_wfp4_bf16_t32x64x256_w4_kw2_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_sbm32,0.0%,69.9,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,64,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp4_wfp4_bf16_t32x32x256_w4_kw2_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x128_atomic_sbm32,0.0%,109.4,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,128,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp4_wfp4_bf16_t32x64x256_w4_kw2_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t32x256x256_atomic_nt_sbm32,0.0%,142.1,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,256,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp4_wfp4_bf16_t32x64x256_w4_kw2_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t32x256x128_atomic_nt_sbm32,0.0%,148.4,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,512,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp4_wfp4_bf16_t32x64x256_w4_kw2_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_nt_sbm32,0.0%,149.8,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,1024,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp4_wfp4_bf16_t32x128x256_w2_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t32x256x256_atomic_nt_sbm32,0.0%,166.7,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,2048,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,64,0,0,flydsl_moe1_afp4_wfp4_bf16_t64x128x256_w4_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t64x128x256_atomic_persist_nt_sbm64,0.0%,186.3,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,4096,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,128,0,0,flydsl_moe1_afp4_wfp4_bf16_t128x128x256_w4_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t128x128x128_atomic_nt_sbm128,0.0%,246.0,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,8192,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,64,0,0,flydsl_moe1_afp4_wfp4_bf16_t64x64x256_w4_bnt0_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t64x256x256_atomic_sbm64,0.0%,386.6,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,16384,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float4_e2m1fn_x2,torch.float4_e2m1fn_x2,QuantType.per_1x32,1,0,64,0,0,flydsl_moe1_afp4_wfp4_bf16_t64x64x256_w4_bnt0_fp4,0.0%,0,flydsl_moe2_layout_afp4_wfp4_bf16_t64x256x128_atomic_sbm64,0.0%,634.4,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,1,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp8_wfp8_bf16_t32x64x256_w2_gui_kw2_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t32x128x256_atomic_nt_sbm32,0.0%,10.1,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,2,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp8_wfp8_bf16_t32x64x256_w4_gui_kw2_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t32x128x256_atomic_nt_sbm32,0.0%,28.6,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,4,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp8_wfp8_bf16_t32x128x256_w2_gui_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t32x128x256_atomic_nt_sbm32,0.0%,37.8,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,8,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp8_wfp8_bf16_t32x128x256_w4_gui_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t32x128x256_atomic_nt_sbm32,0.0%,72.8,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,16,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp8_wfp8_bf16_t32x128x256_w2_gui_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t32x128x256_atomic_nt_sbm32,0.0%,70.6,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,32,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp8_wfp8_bf16_t32x128x256_w3_gui_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t32x128x256_atomic_nt_sbm32,0.0%,153.1,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,64,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp8_wfp8_bf16_t32x128x256_w3_gui_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t32x128x256_atomic_nt_sbm32,0.0%,204.9,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,128,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp8_wfp8_bf16_t32x128x256_w3_gui_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t32x128x256_atomic_nt_sbm32,0.0%,243.4,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,256,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp8_wfp8_bf16_t32x128x256_w3_gui_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t32x128x256_atomic_nt_sbm32,0.0%,255.3,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,512,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp8_wfp8_bf16_t32x64x256_w4_gui_kw2_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t32x128x256_atomic_nt_sbm32,0.0%,272.1,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,1024,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,32,0,0,flydsl_moe1_afp8_wfp8_bf16_t32x64x256_w4_gui_kw2_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t32x128x256_atomic_nt_sbm32,0.0%,292.8,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,2048,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,64,0,0,flydsl_moe1_afp8_wfp8_bf16_t64x128x256_gui_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t64x128x256_atomic_nt_sbm64,0.0%,330.4,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,4096,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,128,0,0,flydsl_moe1_afp8_wfp8_bf16_t128x128x256_w3_gui_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t128x128x128_atomic_nt_sbm128,0.0%,420.6,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,8192,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,64,0,0,flydsl_moe1_afp8_wfp8_bf16_t64x128x256_w3_bnt0_gui_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t64x128x128_atomic_sbm64,0.0%,791.9,0,0,0,0,0,inkling2_small_tp8,,,,,
++gfx950,256,16384,4608,2304,48,8,ActivationType.Situv2,torch.bfloat16,torch.float8_e4m3fn,torch.float8_e4m3fn,QuantType.per_1x32,1,0,128,0,0,flydsl_moe1_afp8_wfp8_bf16_t128x128x256_w2_bnt0_gui_fp8,0.0%,0,flydsl_moe2_layout_afp8_wfp8_bf16_t128x128x128_atomic_sbm128,0.0%,0,0,0,0,0,0,inkling2_small_tp8,,,,,
+diff --git a/test/registered/kernels/ops/moe/test_inkling2_moe_rocm.py b/test/registered/kernels/ops/moe/test_inkling2_moe_rocm.py
+index b60700d..0c33590 100644
+--- a/test/registered/kernels/ops/moe/test_inkling2_moe_rocm.py
++++ b/test/registered/kernels/ops/moe/test_inkling2_moe_rocm.py
+@@ -9,7 +9,7 @@ import torch
+ from sglang.test.ci.ci_register import register_amd_ci
+ 
+ # backend-specific: the ROCm kernels and dispatch Inkling2 runs on MI35x
+-register_amd_ci(est_time=50, suite="base-b-test-1-gpu-small-amd-mi35x")
++register_amd_ci(est_time=80, suite="base-b-test-1-gpu-small-amd-mi35x")
+ 
+ pytestmark = pytest.mark.skipif(
+     not torch.cuda.is_available() or torch.version.hip is None,
+@@ -433,5 +433,169 @@ def test_expert_gemm_mfma_order(monkeypatch, fmt, tokens, gather):
+     assert all(torch.equal(plain[:, local], o[:, local]) for o in order)
+ 
+ 
++# Inkling2's fused decode MoE front against the chain it replaces: route_topk, then AITER's moe_sorting and its
++# fused MX quant-sort; every buffer AITER's 2-stage MoE reads must match bitwise.
++_needs_gfx950_front = pytest.mark.skipif(
++    not torch.cuda.is_available()
++    or "gfx95" not in torch.cuda.get_device_properties(0).gcnArchName,
++    reason="Requires a gfx950 GPU",
++)
++EXPERTS, LOCAL, HIDDEN, TOP_K, BLOCK_M = 384, 48, 4608, 8, 32
++ROUTE_SCALE = 2.5
++
++
++def _shuffle_idx(npad, x, y):
++    # mx_scale_shuffle_idx (aiter csrc/include/mx_quant_utils.h): sorted row x, scale column y
++    return (
++        (x // 32 * npad) * 32
++        + (y // 8) * 256
++        + (y % 4) * 64
++        + (x % 16) * 4
++        + (y % 8) // 4 * 2
++        + (x % 32) // 16
++    )
++
++
++def _aiter_chain(partials, bias, one, x, start, fp8):
++    from aiter.fused_moe import moe_sorting
++    from aiter.ops.quant import (
++        fused_dynamic_mxfp4_quant_moe_sort,
++        fused_dynamic_mxfp8_quant_moe_sort,
++    )
++
++    from sglang.kernels.ops.moe.inkling2_route import route_topk
++
++    _, ids, weights = route_topk(partials, bias, TOP_K, ROUTE_SCALE, one)
++    mask = torch.zeros(EXPERTS + 1, dtype=torch.int32, device="cuda")
++    mask[start : start + LOCAL] = 1
++    sorted_ids, sorted_w, sorted_e, nvalid, moe_buf = moe_sorting(
++        ids,
++        weights,
++        EXPERTS,
++        HIDDEN,
++        torch.bfloat16,
++        BLOCK_M,
++        mask,
++        None,
++        0,
++        accumulate=True,
++    )[:5]
++    quant_sort = (
++        fused_dynamic_mxfp8_quant_moe_sort
++        if fp8
++        else fused_dynamic_mxfp4_quant_moe_sort
++    )
++    q, scales = quant_sort(
++        x,
++        sorted_ids=sorted_ids,
++        num_valid_ids=nvalid,
++        token_num=x.shape[0],
++        topk=TOP_K,
++        block_size=BLOCK_M,
++    )
++    return weights, ids, sorted_ids, sorted_w, sorted_e, nvalid, q, scales, moe_buf
++
++
++def _inputs(tokens, start, case, seed):
++    from sglang.kernels.ops.gemm.inkling2_linear import linear_k_group_partials
++
++    g = torch.Generator(device="cuda").manual_seed(seed)
++    gate = (torch.randn(EXPERTS, HIDDEN, device="cuda", generator=g) * 0.02).bfloat16()
++    bias = torch.randn(EXPERTS, device="cuda", generator=g) * 0.01
++    if case == "one_expert":
++        bias[start + 5] += (
++            100.0  # every token routes to the same local expert (bitmask bit T - 1 set)
++        )
++    if case == "all_local":
++        bias[start : start + LOCAL] += (
++            100.0  # all T x 8 routes local: the most mask ORs
++        )
++    x = torch.randn(tokens, HIDDEN, device="cuda", generator=g).bfloat16()
++    if case == "zero_rows":
++        # amax 0, AITER's e8m0 rule on empty blocks: whole rows, and one 32-block inside the other rows
++        x[::2] = 0
++        x[1::2, 64:96] = 0
++    return linear_k_group_partials(x, gate), bias, x
++
++
++@_needs_gfx950_front
++@pytest.mark.parametrize("case", ["random", "one_expert", "zero_rows"])
++@pytest.mark.parametrize("fp8", [False, True])
++@pytest.mark.parametrize("start", [0, LOCAL])
++@pytest.mark.parametrize("tokens", [1, 4, 16])
++def test_fused_front_matches_aiter_chain(tokens, start, fp8, case):
++    """Routing, sorted layout, valid counts, the quantized x of routed tokens and the sorted e8m0 scales of real rows
++    match bitwise, and the output buffer is zeroed, over two launches with different inputs on the same state (a
++    graph replay after the in-kernel reset)."""
++    pytest.importorskip("aiter")
++    from sglang.kernels.ops.moe.inkling2_aiter_front import FrontState, fused_front
++
++    one = torch.ones((), device="cuda")
++    state = FrontState(torch.device("cuda"), LOCAL)
++    npad = ((HIDDEN // 32) + 7) // 8 * 8
++    for launch in range(2):
++        partials, bias, x = _inputs(tokens, start, case, seed=1000 * launch + tokens)
++        ref = [t.cpu() for t in _aiter_chain(partials, bias, one, x, start, fp8)]
++        r_w, r_ids, r_si, r_sw, r_se, r_nv, r_q, r_s, _ = ref
++        n0 = int(r_nv[0])
++        real = [row for row in range(n0) if int(r_si[row]) & 0xFFFFFF < tokens]
++        idx = torch.tensor(
++            [_shuffle_idx(npad, row, c) for row in real for c in range(HIDDEN // 32)],
++            dtype=torch.long,
++        )
++        # AITER quantizes only tokens with a local route; stage 1 reads no other row
++        routed = ((r_ids >= start) & (r_ids < start + LOCAL)).any(1)
++        out = fused_front(
++            state=state, partials=partials, bias=bias, global_scale=one, route_scale=ROUTE_SCALE, x=x,
++            start=start, num_experts=EXPERTS, fp8=fp8,
++        )  # fmt: skip
++        w, ids, si, sw, se, nv, q, s, moe_buf = [t.cpu() for t in out]
++        assert torch.equal(w, r_w) and torch.equal(ids, r_ids)
++        assert torch.equal(nv, r_nv)
++        assert torch.equal(si[:n0], r_si[:n0]) and torch.equal(sw[:n0], r_sw[:n0])
++        assert torch.equal(se[: n0 // BLOCK_M], r_se[: n0 // BLOCK_M])
++        assert torch.equal(q.view(torch.uint8)[routed], r_q.view(torch.uint8)[routed])
++        assert torch.equal(
++            s.view(torch.uint8).flatten()[idx], r_s.view(torch.uint8).flatten()[idx]
++        )
++        assert (moe_buf == 0).all()
++
++
++@_needs_gfx950_front
++@pytest.mark.parametrize("case", ["one_expert", "all_local"])
++@pytest.mark.parametrize("tokens", [2, 16])
++def test_fused_front_graph_replays_keep_the_sorted_layout(tokens, case):
++    """Serving replays the front in a CUDA graph on one state, which the front's last program resets after each
++    launch: 1,000 back-to-back replays all write AITER's sorted layout bitwise."""
++    pytest.importorskip("aiter")
++    from sglang.kernels.ops.moe.inkling2_aiter_front import FrontState, fused_front
++
++    one = torch.ones((), device="cuda")
++    state = FrontState(torch.device("cuda"), LOCAL)
++    partials, bias, x = _inputs(tokens, 0, case, seed=tokens)
++    _, _, r_si, r_sw, r_se, r_nv = _aiter_chain(partials, bias, one, x, 0, False)[:6]
++    n0 = int(r_nv[0])
++    ref = torch.cat(
++        [r_si[:n0], r_sw[:n0].view(torch.int32), r_se[: n0 // BLOCK_M], r_nv]
++    )
++
++    def layout():
++        out = fused_front(
++            state=state, partials=partials, bias=bias, global_scale=one, route_scale=ROUTE_SCALE, x=x, start=0,
++            num_experts=EXPERTS,
++        )  # fmt: skip
++        si, sw, se, nv = out[2:6]
++        return torch.cat([si[:n0], sw[:n0].view(torch.int32), se[: n0 // BLOCK_M], nv])
++
++    assert torch.equal(layout(), ref)
++    mismatches = torch.zeros((), dtype=torch.int64, device="cuda")
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        mismatches += (layout() != ref).sum()
++    for _ in range(1000):
++        graph.replay()
++    assert int(mismatches) == 0
++
++
+ if __name__ == "__main__":
+     sys.exit(pytest.main([__file__, "-v", "-s"]))
+diff --git a/test/registered/unit/models/test_inkling2_rocm.py b/test/registered/unit/models/test_inkling2_rocm.py
+index 7a5f9f6..c056453 100644
+--- a/test/registered/unit/models/test_inkling2_rocm.py
++++ b/test/registered/unit/models/test_inkling2_rocm.py
+@@ -1,7 +1,10 @@
+ """Inkling2's ROCm kernels against float64 / torch references, and their run-to-run
+-determinism (two ROCm Triton miscompilations showed up only as nondeterminism)."""
++determinism (two ROCm Triton miscompilations showed up only as nondeterminism); its experts on
++AITER's fused MoE: the load-time MXFP4 requantization and the output against an FP32 reference."""
+ 
++import os
+ import sys
++from types import SimpleNamespace
+ 
+ import pytest
+ import torch
+@@ -9,7 +12,7 @@ import torch
+ from sglang.test.ci.ci_register import register_amd_ci
+ 
+ # backend-specific: the ROCm kernels and dispatch Inkling2 runs on MI35x
+-register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
++register_amd_ci(est_time=90, suite="base-b-test-1-gpu-small-amd-mi35x")
+ 
+ pytestmark = pytest.mark.skipif(
+     not torch.cuda.is_available() or torch.version.hip is None,
+@@ -70,7 +73,8 @@ def test_fused_kv_write_declines_translated_locs(monkeypatch):
+ @pytest.mark.parametrize("rows", [1, 64, 128])
+ def test_apply_wo_ud_matches_hipblaslt(rows):
+     """Attention's wo_ud on ROCm at TP8 (K 768): aiter's Triton GEMM where it routes, up to
+-    64 rows, is bitwise F.linear (hipBLASLt); larger batches keep the layer's own path."""
++    64 rows, is within fp32 summation error of the exact product, as F.linear (hipBLASLt) is;
++    larger batches keep the layer's own path."""
+     from sglang.srt.models.inkling_common import inkling2_attn_hip
+ 
+     if inkling2_attn_hip._aiter_a16w16 is None:
+@@ -87,29 +91,46 @@ def test_apply_wo_ud_matches_hipblaslt(rows):
+ 
+     torch.manual_seed(rows)
+     wo_ud = OutProjection((torch.randn(4608, 768, device="cuda") * 0.03).bfloat16())
++    w = wo_ud.weight.double()
+     for scale in (1, 3):
+         x = (torch.randn(rows, 768, device="cuda") * scale).bfloat16()
+         out = inkling2_attn_hip.apply_wo_ud(wo_ud, x)
+-        assert torch.equal(out, torch.nn.functional.linear(x, wo_ud.weight))
++        if rows > 64:
++            assert torch.equal(out, torch.nn.functional.linear(x, wo_ud.weight))
++            continue
++        # Both GEMMs sum the exact bf16 products in fp32, in an order that depends on the
++        # kernel hipBLASLt picks, so they need not be bitwise equal. Bound the error against
++        # fp64: twice the worst case of an fp32 sum over K, plus one bf16 ulp.
++        ref = x.double() @ w.T
++        fp32_sum = (x.double().abs() @ w.abs().T) * (2 * 768 * 2.0**-24)
++        assert ((out.double() - ref).abs() <= fp32_sum + ref.abs() * 2.0**-7).all()
+     assert wo_ud.calls == (0 if rows <= 64 else 2)
+ 
+ 
++@pytest.mark.parametrize("aiter", [False, True])
+ @pytest.mark.parametrize("precision", ["nvfp4", "mxfp8"])
+ @pytest.mark.parametrize("tokens", [3, 40, 600])
+-def test_experts_load_in_mfma_order(monkeypatch, precision, tokens):
++def test_experts_load_in_mfma_order(monkeypatch, precision, tokens, aiter):
+     """ROCm quantized experts load in MFMA order: their forward (Gluon at 6 and 80
+     routed rows, the Triton MFMA-order tile at 1,200) is bitwise the same experts
+-    written in the checkpoint layout, and a reload rewrites the buffers in place."""
++    written in the checkpoint layout, and a reload rewrites the buffers in place.
++    Where AITER's fused MoE applies, they load in checkpoint order instead, and a
++    reload requantizes into the same buffers: the output matches experts freshly
++    loaded from that checkpoint, up to stage 2's atomic accumulation order."""
+     from types import SimpleNamespace
+ 
+     from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
+     from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
+     from sglang.srt.model_loader.utils import set_default_torch_dtype
+     from sglang.srt.models.inkling_common import inkling2_moe as moe
++    from sglang.srt.models.inkling_common import inkling2_moe_aiter
+     from sglang.test.inkling2_test_utils import precision_group
+ 
+     if not experts_hip.MFMA_ORDER:
+         pytest.skip("MFMA-order experts need gfx950 and Gluon")
++    if aiter:
++        pytest.importorskip("aiter")
++    monkeypatch.setattr(inkling2_moe_aiter, "applies", lambda **kw: aiter)
+     parallel = SimpleNamespace(
+         moe_tp_size=1,
+         moe_tp_rank=0,
+@@ -135,13 +156,19 @@ def test_experts_load_in_mfma_order(monkeypatch, precision, tokens):
+     with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+         plain = moe.Inkling2Experts(config, 8, prefix, quant)
+         loaded = moe.Inkling2Experts(config, 8, prefix, quant)
++        assert loaded.aiter_layout == aiter
+         x = torch.randn(tokens, 256)
+         ids = torch.randint(0, 8, (tokens, 2), dtype=torch.int32)
+         gammas = torch.rand(tokens, 2, dtype=torch.float32)
+         buffers = [p.data_ptr() for p in loaded.parameters()]
+-        for _ in range(2):
++        target = _model_around(monkeypatch, loaded, quant) if aiter else None
++        # checkpoint layout, before any preparation rewrites the AITER experts' scales
++        shapes = {
++            name: torch.empty_like(value) for name, value in plain.named_parameters()
++        }
++        for load in range(2):
+             checkpoint = {}
+-            for name, value in plain.named_parameters():
++            for name, value in shapes.items():
+                 if name.endswith("outer_scale_denominator"):
+                     checkpoint[name] = torch.full_like(value, 2688)
+                 elif value.dtype == torch.uint8:
+@@ -153,11 +180,39 @@ def test_experts_load_in_mfma_order(monkeypatch, precision, tokens):
+                     )
+                 else:
+                     checkpoint[name] = (torch.rand(value.shape) + 0.125).to(value.dtype)
+-                value.copy_(checkpoint[name])
+-            for name, value in loaded.named_parameters():
+-                value.weight_loader(value, checkpoint[name])
++            if not aiter:
++                for name, value in plain.named_parameters():
++                    value.copy_(checkpoint[name])
++            if aiter:
++                # through the model's load_weights, as a server load and reload run
++                if load:
++                    _check_failed_reloads_change_nothing(
++                        monkeypatch, target, loaded, checkpoint, prefix, x, gammas, ids
++                    )
++                target.load_weights(_checkpoint_names(prefix, checkpoint))
++                for name, value in loaded.named_parameters():
++                    assert value.dtype == checkpoint[name].dtype, name
++            else:
++                for name, value in loaded.named_parameters():
++                    value.weight_loader(value, checkpoint[name])
++                loaded.swizzle_nvfp4_scales()
++            if aiter:
++                _check_aiter_reload(
++                    moe,
++                    config,
++                    prefix,
++                    quant,
++                    loaded,
++                    checkpoint,
++                    x,
++                    gammas,
++                    ids,
++                    load,
++                    buffers,
++                )
++                buffers = [p.data_ptr() for p in loaded.parameters()]
++                continue
+             plain.swizzle_nvfp4_scales()
+-            loaded.swizzle_nvfp4_scales()
+             assert [p.data_ptr() for p in loaded.parameters()] == buffers
+             assert loaded.in_mfma_order("w13") and loaded.in_mfma_order("w2")
+             assert not plain.in_mfma_order("w13") and not plain.in_mfma_order("w2")
+@@ -167,5 +222,794 @@ def test_experts_load_in_mfma_order(monkeypatch, precision, tokens):
+             assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+ 
+ 
++def _checkpoint_names(prefix, tensors):
++    """(checkpoint name, tensor) pairs: the checkpoint calls an expert's w13_scale w13_weight_scale, and so on."""
++    out = []
++    for name, tensor in tensors.items():
++        stem, _, suffix = name.partition("_")
++        if suffix != "weight":
++            name = f"{stem}_weight_{suffix}"
++        out.append((prefix + name, tensor))
++    return out
++
++
++def _model_around(monkeypatch, experts, quant):
++    """An Inkling2ForConditionalGeneration holding only these experts, for its load_weights.
++
++    Built through its constructor: only the runtime context it reads (one process, language model only) and its
++    language tower, here a single layer holding the experts, are stood in, and only while it is constructed."""
++    from torch import nn
++
++    from sglang.srt.models import inkling2
++
++    llm = nn.Module()
++    layer = nn.Module()
++    layer.mlp = nn.Module()
++    layer.mlp.experts = experts
++    llm.layers = nn.ModuleList([layer])
++    config = SimpleNamespace(
++        text_config=SimpleNamespace(num_layer_visits=1), vision_config=None
++    )
++    with monkeypatch.context() as patch:
++        patch.setattr(
++            inkling2,
++            "get_parallel",
++            lambda: SimpleNamespace(
++                pp_group=SimpleNamespace(world_size=1), attn_dp_enabled=False
++            ),
++        )
++        patch.setattr(
++            inkling2,
++            "get_disagg",
++            lambda: SimpleNamespace(encoder_only=False, language_only=False),
++        )
++        patch.setattr(
++            inkling2,
++            "get_exec",
++            lambda: SimpleNamespace(comm=SimpleNamespace(enable_scattered_sconv=False)),
++        )
++        patch.setattr(
++            inkling2, "get_mm", lambda: SimpleNamespace(enable_multimodal=False)
++        )
++        patch.setattr(inkling2, "Inkling2CausalLLM", lambda *args: llm)
++        target = inkling2.Inkling2ForConditionalGeneration(config, quant)
++    assert target.llm is llm and target.visual is None
++    assert target.quant_config is quant
++    return target
++
++
++def _check_failed_reloads_change_nothing(
++    monkeypatch, target, loaded, checkpoint, prefix, x, gammas, ids
++):
++    """Reloads of prepared AITER experts that fail leave the layer byte for byte as it was and serving: one stopping
++    before its last tensor (refused at the end, its staging refused by the post-load check and dropped by the next
++    load, which so cannot complete the layer from it), and one whose requantization raises after every tensor
++    arrived."""
++    from sglang.srt.models.inkling_common import inkling2_moe_aiter
++
++    before = {n: p.detach().clone() for n, p in loaded.named_parameters()}
++    expected = loaded(x, gammas, ids).double()
++
++    def unchanged():
++        for name, value in loaded.named_parameters():
++            assert torch.equal(
++                value.view(torch.uint8), before[name].view(torch.uint8)
++            ), name
++        actual = loaded(x, gammas, ids).double()
++        assert ((actual - expected).norm() / expected.norm()).item() < 1e-2
++
++    weights = _checkpoint_names(prefix, checkpoint)
++    with pytest.raises(ValueError, match="Missing checkpoint tensors"):
++        target.load_weights(weights[:-1])
++    unchanged()
++    assert loaded.aiter_staged
++    with pytest.raises(ValueError, match="incomplete reload"):
++        loaded.swizzle_nvfp4_scales()
++    # A second reload must not pair with the first one's leftovers: sending the missing tensor first and then failing
++    # would otherwise complete the layer from stale tensors.
++    name, last = weights[-1]
++
++    def stale_pairing():
++        yield name, (last.view(torch.uint8) ^ 1).view(last.dtype)
++        raise RuntimeError("injected reload failure")
++
++    with pytest.raises(RuntimeError, match="injected reload failure"):
++        target.load_weights(stale_pairing())
++    unchanged()
++
++    def fail(*args, **kwargs):
++        raise RuntimeError("injected requantization failure")
++
++    with monkeypatch.context() as patch:
++        patch.setattr(inkling2_moe_aiter, "_converted", fail)
++        with pytest.raises(RuntimeError, match="injected"):
++            target.load_weights(weights)
++    unchanged()
++
++
++def _check_aiter_reload(
++    moe, config, prefix, quant, loaded, checkpoint, x, gammas, ids, load, buffers
++):
++    """AITER layout: checkpoint order, buffers kept across the reload, output as freshly loaded experts'."""
++    assert not loaded.in_mfma_order("w13") and not loaded.in_mfma_order("w2")
++    assert loaded.aiter_moe is not None
++    if load:
++        assert [p.data_ptr() for p in loaded.parameters()] == buffers
++    fresh = moe.Inkling2Experts(config, 8, prefix, quant)
++    for name, value in fresh.named_parameters():
++        value.weight_loader(value, checkpoint[name])
++    fresh.swizzle_nvfp4_scales()
++    expected = fresh(x, gammas, ids).double()
++    actual = loaded(x, gammas, ids).double()
++    assert ((actual - expected).norm() / expected.norm()).item() < 1e-2
++
++
++# Inkling2's NVFP4 and MXFP8 experts on AITER's fused MoE.
++HIDDEN, INTER, GLOBAL_EXPERTS, LOCAL_EXPERTS, TOP_K = 4608, 2304, 384, 8, 8
++GATE_CAP, UP_CAP = 4.0, 25.0
++# Measured on MI350X at 1 / 16 / 256 tokens (accumulation order): NVFP4 0.0053-0.0058, MXFP8 0.0032-0.0033.
++REL_BOUND = 0.01
++REL_BOUND_MXFP8 = 0.006
++# Fused front vs unfused: stage 2's atomic bf16 accumulation order; measured 0.0024-0.0031.
++FRONT_BOUND = 0.005
++
++
++def _lut(device):
++    v = torch.tensor(E2M1, device=device)
++    return torch.cat([v, -v])
++
++
++def _decode_mxfp4(codes, exps):
++    """(n, k // 2) packed e2m1 + (n, k // 32) biased e8m0 -> (n, k) FP32."""
++    lut = _lut(codes.device)
++    v = torch.stack([lut[(codes & 0xF).long()], lut[(codes >> 4).long()]], -1).flatten(
++        -2
++    )
++    return v * torch.exp2(exps.float() - 127).repeat_interleave(32, -1)
++
++
++def _nvfp4_from_mxfp4(experts, n, k, seed):
++    """NVFP4 experts whose values are exactly MXFP4: random e2m1 codes, per 32-block one power-of-two scale stored
++    as both of the block's e4m3 16-block scales, and a per-expert power-of-two outer scale amax / denominator, which
++    the MXFP4 exponents must absorb. Returns the expected biased exponents too."""
++    g = torch.Generator(device="cuda").manual_seed(seed)
++    codes = torch.randint(
++        0, 256, (experts, n, k // 2), device="cuda", dtype=torch.uint8, generator=g
++    )
++    # no -0 (code 8): requantization writes +0 for zero values
++    lo, hi = codes & 0xF, codes >> 4
++    codes = torch.where(lo == 8, 0, lo) | (torch.where(hi == 8, 0, hi) << 4)
++    # every 32-block holds a 6 (code 7), so the chosen exponent is unambiguous
++    codes[..., ::16] = 0x77
++    exps = torch.randint(-6, 6, (experts, n, k // 32), device="cuda", generator=g)
++    scales = torch.exp2(exps.float()).repeat_interleave(2, -1).to(torch.float8_e4m3fn)
++    shift = torch.arange(experts, device="cuda") - 1  # amax / den = 2^shift per expert
++    amax = torch.exp2(shift.float() + 3)
++    den = torch.full((1,), 8.0, device="cuda")
++    return codes, scales, amax, den, (exps + shift[:, None, None] + 127).to(torch.uint8)
++
++
++@pytest.mark.parametrize("interleaved", [False, True])
++def test_requantize_is_lossless_on_mxfp4_values(interleaved):
++    """NVFP4 values that MXFP4 represents exactly come back bitwise: codes unchanged, exponents shifted by each
++    expert's outer scale; with the w13 regroup, the rows come back as [gate; up]."""
++    from sglang.srt.models.inkling_common.inkling2_moe_aiter import requantize
++
++    n, k = 64, 256
++    codes, scales, amax, den, exps = _nvfp4_from_mxfp4(3, n, k, seed=0)
++    out_codes, out_exps = requantize(
++        codes, scales, amax, den, interleaved_gate_up=interleaved
++    )
++    if interleaved:
++        codes = torch.cat((codes[:, 0::2], codes[:, 1::2]), 1)
++        exps = torch.cat((exps[:, 0::2], exps[:, 1::2]), 1)
++    assert torch.equal(out_codes, codes)
++    assert torch.equal(out_exps, exps)
++
++
++def _brute_mxfp4(blocks):
++    """Reference MXFP4 of (b, 32) FP64 blocks by exhaustion: each value's nearest e2m1 magnitude (ties to the even
++    code, saturating at 6), for the two candidate exponents (the smallest with max / 2^e <= 6, and one below);
++    the candidate with the lower L1 error, the larger on a tie. Returns (codes, exponents, errors)."""
++    mags = torch.tensor(E2M1, dtype=torch.float64)
++    bmax = blocks.abs().amax(-1)
++    grid = torch.arange(-140, 140, dtype=torch.float64)
++    fits = bmax[:, None] / torch.exp2(grid) <= 6.0
++    e_hi = grid[fits.int().argmax(-1)]  # first (smallest) exponent that fits
++    out = []
++    for e in (e_hi, e_hi - 1):
++        scale = torch.exp2(e)[:, None]
++        dist = ((blocks / scale).abs()[..., None] - mags).abs()
++        nearest = dist == dist.amin(-1, keepdim=True)
++        even = nearest & (torch.arange(8) % 2 == 0)
++        mag = torch.where(even.any(-1), even.int().argmax(-1), nearest.int().argmax(-1))
++        codes = mag + 8 * ((blocks < 0) & (mag > 0))
++        err = (mags[mag] * torch.sign(blocks) * scale - blocks).abs().sum(-1)
++        out.append((codes, e, err))
++    (c_hi, e_hi, err_hi), (c_lo, e_lo, err_lo) = out
++    low = err_lo < err_hi
++    return (
++        torch.where(low[:, None], c_lo, c_hi),
++        torch.where(low, e_lo, e_hi),
++        torch.minimum(err_lo, err_hi),
++    )
++
++
++def _tie_blocks(count, gen):
++    """Blocks holding a 6 * 2^s and otherwise e2m1 rounding midpoints (+-0.25 .. +-5.0) * 2^s."""
++    mids = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=torch.float64)
++    vals = mids[torch.randint(0, 7, (count, 32), generator=gen)]
++    vals = vals * (torch.randint(0, 2, (count, 32), generator=gen) * 2 - 1)
++    vals[:, 0] = 6.0
++    return vals * torch.exp2(torch.randint(-8, 8, (count, 1), generator=gen).double())
++
++
++def test_mxfp4_rounding_and_exponent_match_brute_force():
++    """Codes and exponents on values MXFP4 cannot represent, and on exact rounding midpoints, match exhaustion;
++    some Gaussian blocks must pick the lower exponent, so dropping that candidate fails too."""
++    from sglang.srt.models.inkling_common.inkling2_moe_aiter import _quantize_mxfp4
++
++    gen = torch.Generator().manual_seed(0)
++    gauss = torch.randn(4096, 32, generator=gen, dtype=torch.float64)
++    gauss = gauss * torch.exp2(
++        torch.randint(-10, 10, (4096, 1), generator=gen).double()
++    )
++    blocks = torch.cat([gauss.float().double(), _tie_blocks(1024, gen)])
++    codes, exps = _quantize_mxfp4(blocks.float().view(1, -1))
++    ref_codes, ref_exps, _ = _brute_mxfp4(blocks)
++    assert torch.equal(codes.view(-1, 32).long(), ref_codes)
++    assert torch.equal(exps.view(-1).long(), ref_exps.long())
++    assert (ref_exps[:4096] < torch.ceil(torch.log2(gauss.abs().amax(-1) / 6))).any()
++
++
++def test_requantize_reaches_the_brute_force_error():
++    """NVFP4 with non-power-of-two block and outer scales, requantized with the outer scale folded in: every
++    block's L1 error equals exhaustion's minimum (an exponent off by one, a dropped candidate or a wrong fold
++    raises it)."""
++    from sglang.srt.models.inkling_common.inkling2_moe_aiter import requantize
++
++    gen = torch.Generator().manual_seed(1)
++    experts, n, k = 2, 32, 256
++    weight = torch.randint(
++        0, 256, (experts, n, k // 2), generator=gen, dtype=torch.uint8
++    )
++    scale = (torch.rand(experts, n, k // 16, generator=gen) * 3 + 0.1).to(
++        torch.float8_e4m3fn
++    )
++    amax = torch.tensor([3.7, 0.29])
++    den = torch.tensor([6.0 * 448.0])
++    codes, exps = requantize(weight, scale, amax, den, interleaved_gate_up=False)
++    lut = _lut("cpu").double()
++    values = torch.stack(
++        [lut[(weight & 0xF).long()], lut[(weight >> 4).long()]], -1
++    ).flatten(-2)
++    values = (
++        values
++        * scale.double().repeat_interleave(16, -1)
++        * (amax.double() / den.double())[:, None, None]
++    )
++    _, _, ref_err = _brute_mxfp4(values.view(-1, 32))
++    err = (_decode_mxfp4(codes, exps).double() - values).abs().view(-1, 32).sum(-1)
++    torch.testing.assert_close(err, ref_err, rtol=1e-5, atol=1e-30)
++    ceiling = torch.ceil(torch.log2(values.view(-1, 32).abs().amax(-1) / 6))
++    assert (
++        exps.view(-1).double() - 127 < ceiling
++    ).any()  # some blocks take the lower exponent
++
++
++def _nvfp4_experts(seed):
++    """Synthetic NVFP4 experts in the checkpoint layout (w13 rows interleaved gate, up)."""
++    g = torch.Generator(device="cuda").manual_seed(seed)
++    out = {}
++    for name, n, k in (("w13", 2 * INTER, HIDDEN), ("w2", HIDDEN, INTER)):
++        out[name + "_weight"] = torch.randint(
++            0,
++            256,
++            (LOCAL_EXPERTS, n, k // 2),
++            device="cuda",
++            dtype=torch.uint8,
++            generator=g,
++        )
++        out[name + "_scale"] = (
++            torch.rand(LOCAL_EXPERTS, n, k // 16, device="cuda", generator=g) * 2 + 0.25
++        ).to(torch.float8_e4m3fn)
++        out[name + "_amax"] = (
++            torch.rand(LOCAL_EXPERTS, device="cuda", generator=g) + 0.5
++        )
++        out[name + "_outer_scale_denominator"] = torch.full(
++            (1,), 6.0 * 448.0 * 40.0, device="cuda"
++        )
++    return out
++
++
++def _mx_round_trip(rows, fp8):
++    """Rows through AITER's own MX activation quantization (per row, 32-wide e8m0 blocks; MXFP8 or MXFP4),
++    decoded to FP32."""
++    from aiter import dtypes
++    from aiter.ops.quant import per_1x32_mx_quant_hip
++    from aiter.utility import fp4_utils
++
++    qdtype = dtypes.fp8 if fp8 else dtypes.fp4x2
++    q, s = per_1x32_mx_quant_hip(
++        rows.bfloat16().contiguous(), scale=None, quant_dtype=qdtype, scale_type=dtypes.fp8_e8m0, shuffle=False
++    )  # fmt: skip
++    n, k = rows.shape
++    values = (
++        q.float().view(n, k)
++        if fp8
++        else fp4_utils.mxfp4_to_f32(q.view(dtypes.fp4x2)).view(n, k)
++    )
++    return values * fp4_utils.e8m0_to_f32(s.view(dtypes.fp8_e8m0)).view(
++        n, k // 32
++    ).repeat_interleave(32, -1)
++
++
++def _reference(x, weights, ids, w13, w2, fp8=False, start=0):
++    """FP32 capped-SwiGLU MoE over this rank's experts (w13 rows [gate; up]), with both GEMM inputs MX-quantized
++    as AITER quantizes them and the routing weight applied after the down projection."""
++    out = torch.zeros(x.shape[0], HIDDEN, device="cuda")
++    xq = _mx_round_trip(x, fp8)
++    for e in range(LOCAL_EXPERTS):
++        tok, slot = (ids == start + e).nonzero(as_tuple=True)
++        if tok.numel() == 0:
++            continue
++        gu = xq[tok] @ w13[e].t()
++        g, u = gu[:, :INTER], gu[:, INTER:]
++        h = (
++            GATE_CAP
++            * torch.tanh(g / GATE_CAP)
++            * torch.sigmoid(g)
++            * UP_CAP
++            * torch.tanh(u / UP_CAP)
++        )
++        out.index_add_(
++            0, tok, (_mx_round_trip(h, fp8) @ w2[e].t()) * weights[tok, slot, None]
++        )
++    return out
++
++
++def _routing(tokens, start=0):
++    g = torch.Generator(device="cuda").manual_seed(tokens)
++    x = torch.randn(tokens, HIDDEN, device="cuda", generator=g).bfloat16()
++    # half of each token's routes go to the local experts [start, start + 8), half to experts 16-79 (other ranks)
++    ids = torch.cat(
++        [start + torch.rand(tokens, LOCAL_EXPERTS, device="cuda", generator=g).argsort(-1)[:, :4],
++         2 * LOCAL_EXPERTS + torch.rand(tokens, 64, device="cuda", generator=g).argsort(-1)[:, :4]], 1,
++    ).int()  # fmt: skip
++    weights = torch.rand(tokens, TOP_K, device="cuda", generator=g) + 0.05
++    return x, weights, ids
++
++
++def _stand_in(ck, num_global=GLOBAL_EXPERTS, ep_rank=0):
++    """A stand-in for Inkling2Experts loaded in checkpoint order, prepared for AITER."""
++    from sglang.srt.models.inkling_common import inkling2_moe_hip
++
++    experts = SimpleNamespace(
++        **{k: torch.nn.Parameter(v.clone(), requires_grad=False) for k, v in ck.items()},
++        aiter_layout=True, aiter_moe=None, aiter_staged={},
++        in_mfma_order=lambda name: False, gate_cap=GATE_CAP, up_cap=UP_CAP, num_global_experts=num_global,
++        ep_rank=ep_rank, ep_size=1,
++    )  # fmt: skip
++    inkling2_moe_hip.prepare_experts(experts)
++    assert experts.aiter_moe is not None
++    return experts
++
++
++def _run_aiter_experts(ck, x, weights, ids, ep_rank=0):
++    """prepare_experts + forward_experts; combine=False returns the same rows as combined (top_k 0)."""
++    from sglang.srt.models.inkling_common import inkling2_moe_hip
++
++    experts = _stand_in(ck, ep_rank=ep_rank)
++    out = inkling2_moe_hip.forward_experts(experts, x, weights, ids, combine=True)
++    assert out.dtype == x.dtype and torch.isfinite(out).all()
++    rows = inkling2_moe_hip.forward_experts(experts, x, weights, ids, combine=False)
++    assert rows.top_k == 0 and _rel(rows[0], out) < REL_BOUND
++    return out
++
++
++def _rel(out, ref):
++    return ((out.double() - ref.double()).norm() / ref.double().norm()).item()
++
++
++_needs_gfx950 = pytest.mark.skipif(
++    torch.version.hip is None
++    or not torch.cuda.is_available()
++    or "gfx95" not in torch.cuda.get_device_properties(0).gcnArchName,
++    reason="AITER's MX MoE kernels need gfx950",
++)
++
++
++@_needs_gfx950
++@pytest.mark.parametrize("ep_rank", [0, 1])
++@pytest.mark.parametrize("tokens", [1, 16, 256])
++def test_aiter_nvfp4_experts_match_fp32_reference(tokens, ep_rank):
++    """NVFP4 experts on the AITER path against FP32 on the requantized weights and AITER's MXFP4 activation
++    quantization; routes to other ranks' experts contribute nothing."""
++    pytest.importorskip("aiter")
++    from sglang.srt.models.inkling_common.inkling2_moe_aiter import requantize
++
++    ck = _nvfp4_experts(seed=1)
++    true = {}
++    for name, interleaved in (("w13", True), ("w2", False)):
++        codes, exps = requantize(
++            ck[name + "_weight"], ck[name + "_scale"], ck[name + "_amax"],
++            ck[name + "_outer_scale_denominator"], interleaved,
++        )  # fmt: skip
++        true[name] = torch.stack(
++            [_decode_mxfp4(codes[e], exps[e]) for e in range(LOCAL_EXPERTS)]
++        )
++    start = ep_rank * LOCAL_EXPERTS
++    x, weights, ids = _routing(tokens, start)
++    out = _run_aiter_experts(ck, x, weights, ids, ep_rank=ep_rank)
++    rel = _rel(out, _reference(x, weights, ids, true["w13"], true["w2"], start=start))
++    assert rel < REL_BOUND, rel
++
++
++def _mxfp8_experts(seed):
++    """Synthetic MXFP8 experts in the checkpoint layout (w13 rows interleaved gate, up) and their FP32 values with
++    w13 regrouped [gate; up]."""
++    g = torch.Generator(device="cuda").manual_seed(seed)
++    ck, true = {}, {}
++    for name, n, k in (("w13", 2 * INTER, HIDDEN), ("w2", HIDDEN, INTER)):
++        w = (torch.randn(LOCAL_EXPERTS, n, k, device="cuda", generator=g) * 8).to(
++            torch.float8_e4m3fn
++        )
++        s = torch.randint(
++            115,
++            121,
++            (LOCAL_EXPERTS, n, k // 32),
++            device="cuda",
++            dtype=torch.uint8,
++            generator=g,
++        )
++        ck[name + "_weight"], ck[name + "_scale"] = w, s
++        v = w.float() * torch.exp2(s.float() - 127).repeat_interleave(32, -1)
++        true[name] = torch.cat((v[:, 0::2], v[:, 1::2]), 1) if name == "w13" else v
++    return ck, true
++
++
++@_needs_gfx950
++@pytest.mark.parametrize("tokens,ep_rank", [(1, 0), (16, 1), (256, 0)])
++def test_aiter_mxfp8_experts_match_fp32_reference(tokens, ep_rank):
++    """MXFP8 experts on AITER's a8w8 path (w13 regrouped, a16w4 shuffles) against FP32 on the checkpoint values
++    and AITER's MXFP8 activation quantization; routes to other ranks' experts contribute nothing."""
++    pytest.importorskip("aiter")
++    ck, true = _mxfp8_experts(seed=2)
++    start = ep_rank * LOCAL_EXPERTS
++    x, weights, ids = _routing(tokens, start)
++    out = _run_aiter_experts(ck, x, weights, ids, ep_rank=ep_rank)
++    rel = _rel(
++        out,
++        _reference(x, weights, ids, true["w13"], true["w2"], fp8=True, start=start),
++    )
++    assert rel < REL_BOUND_MXFP8, rel
++
++
++@pytest.mark.parametrize("tokens", [512, 513])
++def test_aiter_ep_reduce_keeps_the_fake_quantized_paths_dtypes(monkeypatch, tokens):
++    """Across EP ranks the outputs are summed in FP32 up to BF16_COMBINE_MIN_TOKENS tokens and in bf16 above,
++    as on the fake-quantized path; the combined result comes back in the activation dtype."""
++    from sglang.srt.models.inkling_common import inkling2_moe_aiter
++    from sglang.srt.models.inkling_common.inkling2_moe import BF16_COMBINE_MIN_TOKENS
++
++    assert BF16_COMBINE_MIN_TOKENS == 512
++    seen = []
++    group = SimpleNamespace(all_reduce=lambda t: seen.append(t.dtype) or t)
++    monkeypatch.setattr(
++        inkling2_moe_aiter, "get_parallel", lambda: SimpleNamespace(moe_ep_group=group)
++    )
++    out = torch.ones(tokens, 8, dtype=torch.bfloat16)
++    combined = inkling2_moe_aiter._reduce(
++        SimpleNamespace(ep_size=2), out, tokens, True, torch.bfloat16
++    )
++    assert seen == [torch.float32 if tokens <= 512 else torch.bfloat16]
++    assert combined.dtype == torch.bfloat16
++    rows = inkling2_moe_aiter._reduce(
++        SimpleNamespace(ep_size=2), out, tokens, False, torch.bfloat16
++    )
++    assert rows.top_k == 0 and rows.src2dst is None
++
++
++@_needs_gfx950
++def test_aiter_layout_is_off_under_deterministic_inference():
++    """AITER's stage 2 accumulates atomically, so deterministic inference keeps the experts off its path, decided
++    before batch-invariant mode is on; the same layer takes it otherwise, but only in the measured layout (EP8, at
++    most 64 local experts), with both softcaps positive and not with SGLANG_OPT_USE_INKLING2_AITER_MOE=0."""
++    pytest.importorskip("aiter")
++    from sglang.srt.environ import envs
++    from sglang.srt.models.inkling_common.inkling2_moe_aiter import applies
++    from sglang.srt.runtime_context import get_context
++
++    def decide(deterministic, ep_size=8, num_local=48, enabled=True, caps=(4.0, 25.0)):
++        override = get_context().override_server_args(
++            enable_deterministic_inference=deterministic
++        )
++        override.install()
++        try:
++            with (
++                envs.SGLANG_USE_AITER.override(True),
++                envs.SGLANG_OPT_USE_INKLING2_AITER_MOE.override(enabled),
++            ):
++                return applies(
++                    fmt="nvfp4", hidden=HIDDEN, intermediate=INTER, moe_tp_size=1, ep_size=ep_size,
++                    num_local=num_local, gate_cap=caps[0], up_cap=caps[1],
++                )  # fmt: skip
++        finally:
++            override.restore()
++
++    assert decide(False)
++    assert not decide(True)
++    assert not decide(False, enabled=False)
++    # a softcap of 0 (no cap) is valid in the config, but AITER's SiTUv2 rejects it
++    for caps in ((0, 25), (4, 0)):
++        assert not decide(False, caps=caps), caps
++    # only the measured layout: Inkling-2-Small at EP8 (48 local experts); EP16 (24), EP4 / EP2 (96 / 192) keep the
++    # existing path, as does EP8 with more local experts than the fused front covers
++    assert decide(False, num_local=64)
++    assert not decide(False, num_local=96)
++    for ep_size in (2, 4, 16):
++        assert not decide(False, ep_size=ep_size, num_local=384 // ep_size)
++
++
++@_needs_gfx950
++@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
++@pytest.mark.parametrize("tokens", [1, 16])
++def test_fused_front_forward_matches_unfused(fmt, tokens):
++    """Decode batches through the fused front (route + sort + quantization in one launch, then AITER's 2 stages)
++    equal the unfused AITER forward on the same routing up to stage 2's atomic accumulation order."""
++    pytest.importorskip("aiter")
++    from sglang.kernels.ops.gemm.inkling2_linear import linear_k_group_partials
++    from sglang.kernels.ops.moe.inkling2_aiter_front import FrontState
++    from sglang.kernels.ops.moe.inkling2_route import route_topk
++    from sglang.srt.models.inkling_common import inkling2_moe_aiter
++
++    ck = _nvfp4_experts(seed=3) if fmt == "nvfp4" else _mxfp8_experts(seed=3)[0]
++    experts = _stand_in(ck)
++    # this test shape has no tuned rows, so prepare left the front off; force it
++    experts.aiter_moe.front = FrontState(torch.device("cuda"), LOCAL_EXPERTS)
++    g = torch.Generator(device="cuda").manual_seed(tokens)
++    weight = (
++        torch.randn(GLOBAL_EXPERTS, HIDDEN, device="cuda", generator=g) * 0.02
++    ).bfloat16()
++    # bias toward the local experts so most routes are local
++    bias = torch.zeros(GLOBAL_EXPERTS, device="cuda")
++    bias[:LOCAL_EXPERTS] = 0.5
++    one = torch.ones((), device="cuda")
++    gate = SimpleNamespace(
++        partials=lambda x: linear_k_group_partials(x, weight),
++        bias=bias,
++        _one=one,
++        route_scale=2.5,
++        topk=8,
++    )
++    x = torch.randn(tokens, HIDDEN, device="cuda", generator=g).bfloat16()
++    fused = inkling2_moe_aiter.forward_fused_front(experts, gate, x, combine=True)
++    _, ids, weights = route_topk(gate.partials(x), bias, 8, 2.5, one)
++    unfused = inkling2_moe_aiter.forward(experts, x, weights, ids, combine=True)
++    assert _rel(fused, unfused) < FRONT_BOUND, _rel(fused, unfused)
++
++
++_ALL_32 = {1: 32, 2: 32, 4: 32, 8: 32, 16: 32}
++
++
++def _row(**changed):
++    """A resolved two-stage fused-MoE config that reads the front's input (AITER's MOEMetadata fields)."""
++    row = dict(
++        block_m=32, run_1stage=False, ksplit=0, output_aux=False, full_impl=None, prequant=True
++    )  # fmt: skip
++    return SimpleNamespace(**{**row, **changed})
++
++
++@pytest.mark.parametrize(
++    "num_local,hidden,bucket16,covered",
++    [
++        (48, 512, {}, True),
++        (64, 512, {}, True),
++        (
++            96,
++            512,
++            {},
++            False,
++        ),  # Inkling-2-Small at EP4: the bitmasks cover 64 local experts
++        (48, 768, {}, False),  # not whole quantizing chunks
++        (48, 512, dict(block_m=64), False),  # the 32-row layout read with 64-row tiles
++        (48, 512, dict(run_1stage=True), False),
++        (48, 512, dict(ksplit=2), False),  # stage 1 would read BF16
++        (48, 512, dict(output_aux="opus"), False),
++        (48, 512, dict(full_impl=object()), False),
++        (48, 512, dict(prequant=False), False),
++    ],
++)
++def test_front_state_only_where_the_front_covers_the_layer(
++    monkeypatch, num_local, hidden, bucket16, covered
++):
++    """Layers the fused front cannot serve get no front state (and keep the unfused path) instead of failing at
++    load or feeding its sorted, pre-quantized input to a config that reads something else."""
++    pytest.importorskip("aiter")
++    from sglang.srt.models.inkling_common import inkling2_moe_aiter
++
++    configs = {bucket: _row() for bucket in _ALL_32}
++    configs[16] = _row(**bucket16)
++    monkeypatch.setattr(inkling2_moe_aiter, "decode_configs", lambda **kw: configs)
++    experts = SimpleNamespace(
++        w13_weight=torch.empty(num_local, 1, 1, device="cuda"),
++        w2_weight=torch.empty(num_local, hidden, 1, device="cuda", dtype=torch.uint8),
++        gate_cap=GATE_CAP,
++        up_cap=UP_CAP,
++    )
++    front = inkling2_moe_aiter._front_state(experts, state=None)
++    assert (front is not None) == covered
++
++
++def test_fused_front_takes_decode_batches_with_a_biased_top8_gate():
++    from sglang.srt.models.inkling_common import inkling2_moe_aiter
++
++    experts = SimpleNamespace(aiter_moe=SimpleNamespace(front=object()))
++    gate = SimpleNamespace(topk=8, bias=torch.zeros(1))
++    assert inkling2_moe_aiter.uses_fused_front(experts, gate, torch.empty(16, 1))
++    assert not inkling2_moe_aiter.uses_fused_front(experts, gate, torch.empty(17, 1))
++    assert not inkling2_moe_aiter.uses_fused_front(
++        experts, SimpleNamespace(topk=8, bias=None), torch.empty(1, 1)
++    )
++    assert not inkling2_moe_aiter.uses_fused_front(
++        SimpleNamespace(aiter_moe=SimpleNamespace(front=None)), gate, torch.empty(1, 1)
++    )
++
++
++@pytest.mark.parametrize("tokens,fused", [(1, True), (32, False)])
++def test_moe_forward_takes_the_aiter_paths(monkeypatch, tokens, fused):
++    """With AITER experts prepared, decode batches take the fused front and larger ones the gate's route into
++    AITER's fused MoE; the existing ROCm path is not reached."""
++    from sglang.srt.models.inkling_common import inkling2_moe_aiter, inkling2_moe_hip
++
++    calls = []
++    monkeypatch.setattr(
++        inkling2_moe_aiter, "forward_fused_front",
++        lambda experts, gate, x, combine: calls.append("front") or "front",
++    )  # fmt: skip
++    monkeypatch.setattr(
++        inkling2_moe_aiter, "forward",
++        lambda experts, x, weights, ids, combine: calls.append(("forward", weights, ids)) or "forward",
++    )  # fmt: skip
++    monkeypatch.setattr(
++        inkling2_moe_hip, "gate_and_route", lambda *a: pytest.fail("existing path")
++    )
++
++    class Gate:
++        topk, bias = 8, torch.zeros(1)
++
++        def __call__(self, x):
++            return "weights", "ids"
++
++    moe = SimpleNamespace(
++        experts=SimpleNamespace(aiter_moe=SimpleNamespace(front=object())), gate=Gate()
++    )
++    out = inkling2_moe_hip.moe_forward(moe, torch.empty(tokens, 1), combine=True)
++    assert calls == (["front"] if fused else [("forward", "weights", "ids")])
++    assert out == ("front" if fused else "forward")
++
++
++@_needs_gfx950
++def test_older_aiter_pins_fall_back_instead_of_failing():
++    """Images pin older AITERs: a fused_moe_2stages without the pre-quantized input turns only the fused front off,
++    and a fused_moe without one of the path's keywords keeps the layers on the existing path; neither fails a load."""
++    pytest.importorskip("aiter")
++    import aiter.fused_moe as fused_moe
++
++    from sglang.srt.models.inkling_common import inkling2_moe_aiter as aiter_moe
++
++    probes = (aiter_moe._aiter_moe_available, aiter_moe._front_available)
++
++    def clear():
++        for probe in probes:
++            probe.cache_clear()
++
++    clear()
++    assert all(probe() for probe in probes)
++    experts = SimpleNamespace(
++        w13_weight=torch.empty(8, 1, 1),
++        w2_weight=torch.empty(8, HIDDEN, 1, dtype=torch.uint8),
++        gate_cap=GATE_CAP,
++        up_cap=UP_CAP,
++    )
++    try:
++        with pytest.MonkeyPatch.context() as patch:
++            patch.setattr(
++                fused_moe, "fused_moe_2stages", lambda hidden_states, w1, w2, topk: None
++            )
++            clear()
++            assert aiter_moe._aiter_moe_available() and not aiter_moe._front_available()
++            assert aiter_moe._front_state(experts, state=None) is None
++            patch.setattr(fused_moe, "fused_moe", lambda hidden_states, w1, w2: None)
++            clear()
++            assert not aiter_moe._aiter_moe_available()
++    finally:
++        clear()
++
++
++@_needs_gfx950
++@pytest.mark.parametrize("takes_block_size", [False, True])
++def test_decode_configs_pass_only_the_resolvers_keywords(monkeypatch, takes_block_size):
++    """AITER pins differ in get_2stage_cfgs' keywords (a pin without _has_input_activation_scales made every load
++    raise); the front's resolver call passes only those the installed resolver takes. One that takes block_size_M
++    (AITER main, which discards tuned rows of another block_m) gets the front's 32, as fused_moe_2stages passes it
++    in the forward, so the check approves the config the forward runs."""
++    pytest.importorskip("aiter")
++    import aiter.fused_moe as fused_moe
++    from aiter import dtypes
++
++    from sglang.srt.models.inkling_common import inkling2_moe_aiter
++
++    def older_resolver(
++        token, model_dim, inter_dim, expert, topk, dtype, q_dtype_a, q_dtype_w, q_type, use_g1u1, activation,
++        doweight_stage1, hidden_pad, intermediate_pad, is_shuffled=True, gate_mode="separated", is_ep=False,
++        has_stage1_bias=False, has_stage2_bias=False, situ_beta=1.0, situ_linear_beta=1.0, swiglu_limit=None,
++        opus_weights_shuffled=None, gate_up_interleave=None, config_file=None, input_dtype=None,
++    ):  # fmt: skip
++        return _row()
++
++    block_sizes = []
++
++    def newer_resolver(*args, block_size_M=None, **keywords):
++        block_sizes.append(block_size_M)
++        return older_resolver(*args, **keywords)
++
++    resolver = newer_resolver if takes_block_size else older_resolver
++    monkeypatch.setattr(fused_moe, "get_2stage_cfgs", resolver)
++    state = SimpleNamespace(
++        w13=torch.empty(48, 2 * 2304, 4608 // 2, device="meta"),
++        w2=torch.empty(48, 4608, 2304 // 2, device="meta"),
++        gate_mode="separated",
++        quant_dtype=dtypes.fp4x2,
++    )
++    configs = inkling2_moe_aiter.decode_configs(
++        state=state, gate_cap=GATE_CAP, up_cap=UP_CAP
++    )
++    assert configs.keys() == _ALL_32.keys()
++    assert block_sizes == ([32] * len(_ALL_32) if takes_block_size else [])
++
++
++@_needs_gfx950
++@pytest.mark.parametrize("fp8", [False, True])
++def test_intree_table_keeps_block_m_32_for_inkling2_small_decode(
++    monkeypatch, tmp_path, fp8
++):
++    """With the in-tree fused-MoE rows installed, AITER's own resolver picks, for every decode bucket of
++    Inkling-2-Small at TP8, a two-stage config that reads the fused front's input (block_m 32, pre-quantized MX);
++    a row tuned again with another tile or mode would silently turn the front off."""
++    pytest.importorskip("aiter")
++    import aiter.fused_moe as fused_moe
++    from aiter import dtypes
++
++    from sglang.srt.models.inkling_common import inkling2_moe_aiter
++    from sglang.srt.utils.aiter_tuned_tables import TABLES, install_intree_table
++
++    table = next(t for t in TABLES if t.env == "AITER_CONFIG_FMOE")
++    if table.env in os.environ:
++        monkeypatch.setenv(table.env, os.environ[table.env])
++    else:
++        monkeypatch.delenv(table.env, raising=False)
++    monkeypatch.setattr(fused_moe, "cfg_2stages", None)
++    fused_moe.get_2stage_cfgs.cache_clear()
++    install_intree_table(table, table.csv_paths(), out_dir=str(tmp_path))
++    # one EP8 rank of Inkling-2-Small: 48 local experts, hidden 4608, intermediate 2304 (FP4 packs two per byte)
++    pack = 1 if fp8 else 2
++    state = SimpleNamespace(
++        w13=torch.empty(48, 2 * 2304, 4608 // pack, device="meta"),
++        w2=torch.empty(48, 4608, 2304 // pack, device="meta"),
++        gate_mode="interleave" if fp8 else "separated",
++        quant_dtype=dtypes.fp8 if fp8 else dtypes.fp4x2,
++    )
++    try:
++        configs = inkling2_moe_aiter.decode_configs(
++            state=state, gate_cap=GATE_CAP, up_cap=UP_CAP
++        )
++    finally:
++        fused_moe.get_2stage_cfgs.cache_clear()
++    assert configs.keys() == _ALL_32.keys()
++    for bucket, config in configs.items():
++        assert inkling2_moe_aiter._front_fits(config, 32), (bucket, config)
++
++
+ if __name__ == "__main__":
+     sys.exit(pytest.main([__file__, "-v", "-s"]))

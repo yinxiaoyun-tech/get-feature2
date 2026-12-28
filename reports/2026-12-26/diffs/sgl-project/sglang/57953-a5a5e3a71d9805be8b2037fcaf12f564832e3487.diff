@@ -1,0 +1,3486 @@
+diff --git a/python/sglang/kernels/ops/attention/__init__.py b/python/sglang/kernels/ops/attention/__init__.py
+index 1f4a25a0..9668b52e 100644
+--- a/python/sglang/kernels/ops/attention/__init__.py
++++ b/python/sglang/kernels/ops/attention/__init__.py
+@@ -605,6 +605,12 @@ register_op(
+ for _op in ("attention.indexer_q_quant_head_gate", "attention.indexer_head_gate"):
+     register_op(_op, KernelBackend.TRITON, spec.CUDA_SM89_PLUS, module="dsa.head_gate")
+ del _op
++register_op(
++    "attention.indexer_fp4_front_prenorm",
++    KernelBackend.TRITON,
++    spec.HIP_ONLY,
++    module="dsa.fp4_index_hip",
++)
+ for _mod, _fn in (
+     ("dsa.flashindexer_select_heads", "flashindexer_select_heads_fused"),
+     ("dsv4.fp4_indexer", "finish_prefill_indexer_topk"),
+diff --git a/python/sglang/kernels/ops/attention/dsa/fp4_index_hip.py b/python/sglang/kernels/ops/attention/dsa/fp4_index_hip.py
+index 889478d8..e774ec44 100644
+--- a/python/sglang/kernels/ops/attention/dsa/fp4_index_hip.py
++++ b/python/sglang/kernels/ops/attention/dsa/fp4_index_hip.py
+@@ -16,11 +16,15 @@ from typing import NamedTuple, Optional
+ import torch
+ import triton
+ import triton.language as tl
++from triton.language.target_info import is_hip_cdna4
+ 
+-from sglang.kernels.ops.quantization.fp4_indexer_quant import (
+-    _fp4_e2m1_code_rne,
+-    quantize_fp4_indexer_row,
++from sglang.kernels.ops.kvcache.mla_buffer import (
++    Fp8DsMlaRows,
++    fp8_ds_mla_row_views,
++    set_mla_kv_buffer_fp8_ds_mla_covered,
++    store_fp8_ds_mla_block,
+ )
++from sglang.kernels.ops.quantization.fp4_indexer_quant import _fp4_e2m1_code_rne
+ 
+ PAGE_KEYS = 64
+ HEAD_DIM = 128
+@@ -29,6 +33,7 @@ SCALE_PAGE_BYTES = PAGE_KEYS * HEAD_DIM // 32
+ # a gathered key: 64 payload bytes, then its 4 exponents in chunk order
+ ROW_BYTES = HEAD_DIM // 2 + HEAD_DIM // 32
+ _Q_HEADS_PER_PROGRAM = 16
++_FRONT_Q_HEADS_PER_PROGRAM = 4
+ 
+ 
+ @dataclass(frozen=True)
+@@ -60,7 +65,38 @@ class Fp4IndexKeys(NamedTuple):
+ 
+ 
+ @triton.jit
+-def _q_fp4_head_gate_kernel(
++def _pack_fp4_groups(values, HEAD_ROWS: tl.constexpr):
++    """Match software RNE: NaNs encode as +6 and zero nibbles have no sign bit."""
++    groups = tl.reshape(values, (HEAD_ROWS, 4, 32))
++    amax = tl.max(tl.abs(groups), axis=2)
++    bits = tl.maximum(amax / 6.0, 1.0e-4).to(tl.int32, bitcast=True)
++    exp = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0)
++    exp = tl.minimum(tl.maximum(exp, 1), 254)
++    scale = (exp << 23).to(tl.float32, bitcast=True)[:, :, None]
++    if is_hip_cdna4():
++        lo, hi = tl.split(
++            tl.reshape(tl.minimum(groups, float("inf")), (HEAD_ROWS, 4, 16, 2))
++        )
++        packed = tl.inline_asm_elementwise(
++            "v_cvt_scalef32_pk_fp4_f32 $0, $1, $2, $3",
++            "=v,v,v,v",
++            [lo, hi, tl.broadcast_to(scale, lo.shape)],
++            dtype=tl.uint32,
++            is_pure=True,
++            pack=1,
++        ).to(tl.uint8)
++        nonzero_sign_bits = ((packed & 0x77) + 0x77) & 0x88
++        packed &= 0x77 | nonzero_sign_bits
++    else:
++        lo, hi = tl.split(tl.reshape(groups / scale, (HEAD_ROWS, 4, 16, 2)))
++        packed = _fp4_e2m1_code_rne(lo) | (_fp4_e2m1_code_rne(hi) << 4)
++    return tl.reshape(packed, (HEAD_ROWS, 64)), exp.to(tl.uint8)
++
++
++@triton.jit
++def _pack_q_fp4_head_gate_block(
++    t,
++    g,
+     Q,
+     G,
+     QP,
+@@ -74,37 +110,86 @@ def _q_fp4_head_gate_kernel(
+ ):
+     # HB of a token's heads, as quantize_fp4_indexer_row quantizes each of them; the
+     # scale tile spans 64 heads and AITER reads the unused slots, which get 0
+-    t = tl.program_id(0)
+-    h = tl.program_id(1) * HB + tl.arange(0, HB)
+-    live = h < HEADS
++    h = g * HB + tl.arange(0, HB)
+     values = tl.load(
+         Q + (t * HEADS + h)[:, None] * 128 + tl.arange(0, 128)[None, :],
+-        mask=live[:, None],
+-        other=0.0,
+     ).to(tl.float32)
+-    groups = tl.reshape(values, (HB, 4, 32))
+-    amax = tl.max(tl.abs(groups), axis=2)
+-    bits = tl.maximum(amax / 6.0, 1.0e-4).to(tl.int32, bitcast=True)
+-    exp = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0)
+-    exp = tl.minimum(tl.maximum(exp, 1), 254)
+-    scaled = groups / (exp << 23).to(tl.float32, bitcast=True)[:, :, None]
+-    lo, hi = tl.split(tl.reshape(scaled, (HB, 4, 16, 2)))
+-    packed = (_fp4_e2m1_code_rne(lo) & 0x0F) | ((_fp4_e2m1_code_rne(hi) & 0x0F) << 4)
++    packed, exp = _pack_fp4_groups(values, HB)
+     tl.store(
+         QP + (t * HEADS + h)[:, None] * 64 + tl.arange(0, 64)[None, :],
+-        tl.reshape(packed, (HB, 64)),
+-        mask=live[:, None],
++        packed,
+     )
+     chunks = tl.arange(0, 4)
+     tl.store(
+         QS + t * 256 + chunks[None, :] * 64 + (h % 16 * 4 + h // 16)[:, None],
+-        tl.where(live[:, None], exp, 0).to(tl.uint8),
++        exp.to(tl.uint8),
+     )
++    # Real-head programs also zero the unused 16-head scale tiles so no padding-only
++    # programs are launched.
++    if HEADS == 32:
++        tl.store(
++            QS + t * 256 + chunks[None, :] * 64 + (h % 16 * 4 + h // 16 + 2)[:, None],
++            tl.zeros((HB, 4), dtype=tl.uint8),
++        )
++    elif HEADS < 64:
++        if g < (16 // HB):
++            pad_h = g * HB + tl.arange(0, HB)
++            for pad_tile in tl.static_range(HEADS // 16, 4):
++                tl.store(
++                    QS
++                    + t * 256
++                    + chunks[None, :] * 64
++                    + (pad_h * 4 + pad_tile)[:, None],
++                    tl.zeros((HB, 4), dtype=tl.uint8),
++                )
+     # the FP8 path's BF16 rounding point of the gate, without a query scale
+-    gate = tl.load(G + t * GATE_STRIDE + h, mask=live, other=0.0).to(tl.float32)
++    gate = tl.load(G + t * GATE_STRIDE + h).to(tl.float32)
+     gate = (gate * GATE_SCALE).to(tl.bfloat16).to(tl.float32)
++    tl.store(W + t * HEADS + h, (gate * SOFTMAX_SCALE).to(W.dtype.element_ty))
++
++
++@triton.jit
++def _quant_store_fp4_index_k_row(values, loc, PAYLOAD, SCALE):
++    packed, exp = _pack_fp4_groups(values, 1)
++    page, slot = loc // 64, loc % 64
++    byte = tl.arange(0, 64)
+     tl.store(
+-        W + t * HEADS + h, (gate * SOFTMAX_SCALE).to(W.dtype.element_ty), mask=live
++        PAYLOAD + page * 4096 + byte // 16 * 1024 + slot * 16 + byte % 16,
++        tl.reshape(packed, (64,)),
++    )
++    chunks = tl.arange(0, 4)
++    tl.store(
++        SCALE + page * 256 + chunks * 64 + slot % 16 * 4 + slot // 16,
++        tl.reshape(exp, (4,)),
++    )
++
++
++@triton.jit
++def _q_fp4_head_gate_kernel(
++    Q,
++    G,
++    QP,
++    QS,
++    W,
++    HEADS: tl.constexpr,
++    GATE_STRIDE: tl.constexpr,
++    GATE_SCALE: tl.constexpr,
++    SOFTMAX_SCALE: tl.constexpr,
++    HB: tl.constexpr,
++):
++    _pack_q_fp4_head_gate_block(
++        tl.program_id(0),
++        tl.program_id(1),
++        Q,
++        G,
++        QP,
++        QS,
++        W,
++        HEADS,
++        GATE_STRIDE,
++        GATE_SCALE,
++        SOFTMAX_SCALE,
++        HB,
+     )
+ 
+ 
+@@ -132,7 +217,7 @@ def indexer_q_fp4_head_gate(
+     weights = torch.empty((tokens, heads, 1), dtype=weights_dtype, device=query.device)
+     if tokens:
+         hb = _Q_HEADS_PER_PROGRAM
+-        _q_fp4_head_gate_kernel[(tokens, 64 // hb)](
++        _q_fp4_head_gate_kernel[(tokens, heads // hb)](
+             query,
+             gate,
+             payload,
+@@ -148,30 +233,29 @@ def indexer_q_fp4_head_gate(
+ 
+ 
+ @triton.jit
+-def _store_fp4_index_k_kernel(K, LOC, PAYLOAD, SCALE, K_STRIDE: tl.constexpr):
++def _store_fp4_index_k_kernel(
++    K, LOC, PAYLOAD, SCALE, K_STRIDE: tl.constexpr, SKIP_RESERVED: tl.constexpr
++):
+     t = tl.program_id(0)
+     loc = tl.load(LOC + t).to(tl.int64)
+     if loc < 0:
+         return
++    if SKIP_RESERVED:
++        if loc == 0:
++            return
+     values = tl.load(K + t * K_STRIDE + tl.arange(0, 128)).to(tl.float32)
+-    v0, v1 = tl.split(tl.reshape(values, (64, 2)))
+-    packed, packed_sf = quantize_fp4_indexer_row(
+-        values, v0, v1, BLOCK_N=128, GROUP_N=32, RNE=True
+-    )
+-    page, slot = loc // 64, loc % 64
+-    byte = tl.arange(0, 64)
+-    tl.store(PAYLOAD + page * 4096 + byte // 16 * 1024 + slot * 16 + byte % 16, packed)
+-    chunks = tl.arange(0, 4)
+-    tl.store(
+-        SCALE + page * 256 + chunks * 64 + slot % 16 * 4 + slot // 16,
+-        ((packed_sf >> (8 * chunks)) & 0xFF).to(tl.uint8),
+-    )
++    _quant_store_fp4_index_k_row(values, loc, PAYLOAD, SCALE)
+ 
+ 
+ def store_fp4_index_k(
+-    key: torch.Tensor, payload: torch.Tensor, scale: torch.Tensor, loc: torch.Tensor
++    key: torch.Tensor,
++    payload: torch.Tensor,
++    scale: torch.Tensor,
++    loc: torch.Tensor,
++    skip_reserved: bool = False,
+ ) -> None:
+-    """Quantize [T, 128] keys into their pages at row ``loc``; a negative loc skips the key."""
++    """Quantize [T, 128] keys into their pages at row ``loc``; a negative loc, and
++    with ``skip_reserved`` the reserved padding row 0, skips the key."""
+     assert key.shape[-1] == HEAD_DIM and key.stride(-1) == 1
+     assert payload.dtype == scale.dtype == torch.uint8
+     assert payload.shape[1:] == (PAYLOAD_PAGE_BYTES,) and scale.shape[1:] == (
+@@ -179,7 +263,344 @@ def store_fp4_index_k(
+     )
+     tokens = min(key.shape[0], loc.shape[0])
+     if tokens:
+-        _store_fp4_index_k_kernel[(tokens,)](key, loc, payload, scale, key.stride(0))
++        _store_fp4_index_k_kernel[(tokens,)](
++            key, loc, payload, scale, key.stride(0), SKIP_RESERVED=skip_reserved
++        )
++
++
++@triton.jit
++def _fp4_k_norm_store_and_q_head_gate_kernel(
++    K,
++    KN_W,
++    KN_B,
++    LOC,
++    K_PAYLOAD,
++    K_SCALE,
++    Q,
++    G,
++    QP,
++    QS,
++    W,
++    Q_TOKENS,
++    K_TOKENS,
++    K_STRIDE: tl.constexpr,
++    LOC_STRIDE,
++    KN_EPS,
++    HEADS: tl.constexpr,
++    GATE_STRIDE: tl.constexpr,
++    GATE_SCALE: tl.constexpr,
++    SOFTMAX_SCALE: tl.constexpr,
++    HB: tl.constexpr,
++    Q_GROUPS: tl.constexpr,
++    K_DCP_RANK: tl.constexpr,
++    K_DCP_WORLD_SIZE: tl.constexpr,
++    MLA_DCP_RANK: tl.constexpr,
++    MLA_DCP_WORLD_SIZE: tl.constexpr,
++    MLA_Q,
++    MLA_S,
++    MLA_ROPE,
++    MLA_K_NOPE,
++    MLA_K_ROPE,
++    mla_k_nope_stride,
++    mla_k_rope_stride,
++    MLA_ROW_BYTES: tl.constexpr,
++    MLA_NOPE_BLOCKS: tl.constexpr,
++    MLA_DIM_ROPE: tl.constexpr,
++    FP8_MIN: tl.constexpr,
++    FP8_MAX: tl.constexpr,
++    MLA_SCALE_UE8M0: tl.constexpr,
++):
++    t = tl.program_id(0)
++    g = tl.program_id(1)
++    if MLA_NOPE_BLOCKS > 0:
++        if g > Q_GROUPS:
++            if t >= K_TOKENS:
++                return
++            loc = tl.load(LOC + t * LOC_STRIDE).to(tl.int64)
++            # slot 0 is the pool's reserved padding row
++            if loc <= 0 or loc % MLA_DCP_WORLD_SIZE != MLA_DCP_RANK:
++                return
++            store_fp8_ds_mla_block(
++                t.to(tl.int64),
++                g - Q_GROUPS - 1,
++                loc // MLA_DCP_WORLD_SIZE * MLA_ROW_BYTES,
++                MLA_Q,
++                MLA_S,
++                MLA_ROPE,
++                MLA_K_NOPE,
++                MLA_K_ROPE,
++                mla_k_nope_stride,
++                mla_k_rope_stride,
++                MLA_NOPE_BLOCKS,
++                MLA_DIM_ROPE,
++                FP8_MIN,
++                FP8_MAX,
++                MLA_SCALE_UE8M0,
++            )
++            return
++    if g == Q_GROUPS:
++        if t >= K_TOKENS:
++            return
++        loc = tl.load(LOC + t * LOC_STRIDE).to(tl.int64)
++        # slot 0 is the reserved padding row; padding programs must not write it concurrently
++        if loc <= 0:
++            return
++        if K_DCP_WORLD_SIZE > 1:
++            if loc % K_DCP_WORLD_SIZE != K_DCP_RANK:
++                return
++            loc = loc // K_DCP_WORLD_SIZE
++        cols = tl.arange(0, 128)
++        # 2D [1, 128] axis=1 reduction matches Fp32LayerNormHip / layernorm_gated tree order.
++        x = tl.load(K + t * K_STRIDE + cols[None, :]).to(tl.float32)
++        mean = tl.sum(x, axis=1) / 128.0
++        xbar = x - mean[:, None]
++        var = tl.sum(xbar * xbar, axis=1) / 128.0
++        rstd = tl.rsqrt(var + KN_EPS)
++        w = tl.load(KN_W + cols).to(tl.float32)
++        b = tl.load(KN_B + cols).to(tl.float32)
++        values = tl.reshape(
++            ((x - mean[:, None]) * rstd[:, None] * w[None, :] + b[None, :])
++            .to(tl.bfloat16)
++            .to(tl.float32),
++            (128,),
++        )
++        _quant_store_fp4_index_k_row(values, loc, K_PAYLOAD, K_SCALE)
++        return
++
++    if t >= Q_TOKENS:
++        return
++    _pack_q_fp4_head_gate_block(
++        t,
++        g,
++        Q,
++        G,
++        QP,
++        QS,
++        W,
++        HEADS,
++        GATE_STRIDE,
++        GATE_SCALE,
++        SOFTMAX_SCALE,
++        HB,
++    )
++
++
++def front_covered(
++    heads: int, norm_weight: torch.Tensor, norm_bias: Optional[torch.Tensor]
++) -> bool:
++    """Whether indexer_fp4_front_prenorm takes an indexer of ``heads`` 128-dim
++    heads and this k_norm: AITER's FP4 query layout packs 16-head groups, at most
++    64 heads, and the fused LayerNorm is FP32 affine with a bias over 128."""
++    return (
++        heads % 16 == 0
++        and 0 < heads <= 64
++        and norm_bias is not None
++        and norm_weight.dtype == norm_bias.dtype == torch.float32
++        and norm_weight.shape == norm_bias.shape == (HEAD_DIM,)
++        and norm_weight.is_contiguous()
++        and norm_bias.is_contiguous()
++    )
++
++
++def front_operands_covered(
++    *,
++    key: torch.Tensor,
++    norm_weight: torch.Tensor,
++    norm_bias: Optional[torch.Tensor],
++    k_payload: torch.Tensor,
++    k_scale: torch.Tensor,
++    loc: torch.Tensor,
++    query: torch.Tensor,
++    gate: torch.Tensor,
++) -> bool:
++    """Full operand coverage check for indexer_fp4_front_prenorm."""
++    if query.ndim != 3 or key.ndim != 2 or loc.ndim != 1 or gate.ndim != 2:
++        return False
++    heads = query.shape[1]
++    if not front_covered(heads, norm_weight, norm_bias):
++        return False
++    device = query.device
++    return (
++        query.is_cuda
++        and all(
++            t.device == device
++            for t in (key, norm_weight, norm_bias, loc, k_payload, k_scale, gate)
++        )
++        and key.dtype == query.dtype == gate.dtype == torch.bfloat16
++        and key.shape[-1] == HEAD_DIM
++        and key.stride(-1) == 1
++        and loc.dtype in (torch.int32, torch.int64)
++        and k_payload.dtype == k_scale.dtype == torch.uint8
++        and k_payload.is_contiguous()
++        and k_scale.is_contiguous()
++        and k_payload.shape[0] == k_scale.shape[0]
++        and k_payload.shape[1:] == (PAYLOAD_PAGE_BYTES,)
++        and k_scale.shape[1:] == (SCALE_PAGE_BYTES,)
++        and query.shape[-1] == HEAD_DIM
++        and query.is_contiguous()
++        and gate.shape == query.shape[:2]
++        and gate.stride(-1) == 1
++    )
++
++
++class _FrontMlaArgs(NamedTuple):
++    """The MLA store's kernel arguments; zero nope blocks compile it out."""
++
++    tensors: tuple
++    nope: int = 0
++    rope: int = 0
++    row_bytes: int = 0
++
++
++def _front_mla_args(
++    key: torch.Tensor,
++    k_tokens: int,
++    mla_rows: Optional[Fp8DsMlaRows],
++    mla_kv_buffer: Optional[torch.Tensor],
++) -> _FrontMlaArgs:
++    if mla_rows is None:
++        return _FrontMlaArgs(tensors=(key,) * 5 + (0, 0))
++    k_nope, k_rope = mla_rows.k_nope, mla_rows.k_rope
++    if mla_kv_buffer is None:
++        raise ValueError("mla_rows requires mla_kv_buffer")
++    if {mla_kv_buffer.device, k_nope.device, k_rope.device} != {key.device}:
++        raise ValueError(
++            f"MLA KV buffer on {mla_kv_buffer.device}, k_nope on {k_nope.device}, "
++            f"k_rope on {k_rope.device} must all be on the indexer device {key.device}"
++        )
++    assert set_mla_kv_buffer_fp8_ds_mla_covered(mla_kv_buffer, k_nope, k_rope)
++    k_nope = k_nope.reshape(-1, k_nope.shape[-1])
++    k_rope = k_rope.reshape(-1, k_rope.shape[-1])
++    if k_nope.shape[0] != k_rope.shape[0] or k_nope.shape[0] < k_tokens:
++        raise ValueError(
++            f"MLA k_nope {tuple(k_nope.shape)} and k_rope {tuple(k_rope.shape)} "
++            f"must have equal row counts >= {k_tokens}"
++        )
++    nope, rope = k_nope.shape[-1], k_rope.shape[-1]
++    return _FrontMlaArgs(
++        tensors=(
++            *fp8_ds_mla_row_views(mla_kv_buffer, nope, rope),
++            k_nope,
++            k_rope,
++            k_nope.stride(0),
++            k_rope.stride(0),
++        ),
++        nope=nope,
++        rope=rope,
++        row_bytes=mla_kv_buffer.shape[-1],
++    )
++
++
++def indexer_fp4_front_prenorm(
++    *,
++    key: torch.Tensor,
++    norm_weight: torch.Tensor,
++    norm_bias: torch.Tensor,
++    norm_eps: float,
++    k_payload: torch.Tensor,
++    k_scale: torch.Tensor,
++    loc: torch.Tensor,
++    query: torch.Tensor,
++    gate: torch.Tensor,
++    softmax_scale: float,
++    k_dcp_world_size: int = 1,
++    k_dcp_rank: int = 0,
++    mla_rows: Optional[Fp8DsMlaRows] = None,
++    mla_kv_buffer: Optional[torch.Tensor] = None,
++    mla_scale_ue8m0: bool = False,
++    mla_dcp_world_size: int = 1,
++    mla_dcp_rank: int = 0,
++) -> tuple[Fp4IndexQuery, torch.Tensor]:
++    """k_norm, the MXFP4 index-K store and the MXFP4 indexer query/gate pack in
++    one launch, plus the fp8_ds_mla store of ``mla_rows`` when given.
++
++    Takes BF16 key [Tk, 128], query [Tq, H, 128] and gate [Tq, H] (front_covered
++    for H and the norm), contiguous 64-key uint8 pages (4096 B payload, 256 B
++    scale) and int32/int64 loc, a negative loc skipping its key. A row's
++    LayerNorm is Fp32LayerNormHip's single-row kernel bit for bit (its multi-row
++    tiles differ by FP32 summation order). ``mla_rows`` use the MLA pool's own
++    DCP ownership independently of the index keys, byte for byte as
++    set_mla_kv_buffer_fp8_ds_mla_triton; ``mla_rows.stored`` is then set.
++    """
++    if k_payload.shape[0] != k_scale.shape[0]:
++        raise ValueError(
++            f"k_payload pages ({k_payload.shape[0]}) and k_scale pages "
++            f"({k_scale.shape[0]}) must match"
++        )
++    assert front_operands_covered(
++        key=key,
++        norm_weight=norm_weight,
++        norm_bias=norm_bias,
++        k_payload=k_payload,
++        k_scale=k_scale,
++        loc=loc,
++        query=query,
++        gate=gate,
++    ), "operands not covered by indexer_fp4_front_prenorm"
++    tokens, heads, _ = query.shape
++    if k_dcp_world_size < 1 or not (0 <= k_dcp_rank < k_dcp_world_size):
++        raise ValueError(
++            f"invalid k_dcp rank/world: rank={k_dcp_rank}, world={k_dcp_world_size}"
++        )
++    if not 0 <= mla_dcp_rank < mla_dcp_world_size:
++        raise ValueError(
++            f"invalid MLA DCP rank/world: {mla_dcp_rank}/{mla_dcp_world_size}"
++        )
++    device = query.device
++    q_payload = torch.empty(
++        (tokens, heads, HEAD_DIM // 2), dtype=torch.uint8, device=device
++    )
++    q_scale = torch.empty((tokens, 1, 4, 16, 4), dtype=torch.uint8, device=device)
++    weights = torch.empty((tokens, heads, 1), dtype=torch.float32, device=device)
++    k_tokens = min(key.shape[0], loc.shape[0])
++    fuse_mla = mla_rows if 0 < k_tokens == loc.shape[0] else None
++    mla = _front_mla_args(key, k_tokens, fuse_mla, mla_kv_buffer)
++    mla_blocks = mla.nope // 128
++    rows = max(tokens, k_tokens)
++    if rows:
++        fp8 = torch.finfo(torch.float8_e4m3fn)
++        hb = _FRONT_Q_HEADS_PER_PROGRAM
++        q_groups = heads // hb
++        grid_y = q_groups + ((2 + mla_blocks if mla_blocks else 1) if k_tokens else 0)
++        _fp4_k_norm_store_and_q_head_gate_kernel[(rows, grid_y)](
++            key,
++            norm_weight,
++            norm_bias,
++            loc,
++            k_payload,
++            k_scale,
++            query,
++            gate,
++            q_payload,
++            q_scale,
++            weights,
++            tokens,
++            k_tokens,
++            key.stride(0),
++            loc.stride(0),
++            float(norm_eps),
++            heads,
++            gate.stride(0),
++            heads**-0.5,
++            softmax_scale,
++            hb,
++            q_groups,
++            k_dcp_rank,
++            k_dcp_world_size,
++            mla_dcp_rank,
++            mla_dcp_world_size,
++            *mla.tensors,
++            MLA_ROW_BYTES=mla.row_bytes,
++            MLA_NOPE_BLOCKS=mla_blocks,
++            MLA_DIM_ROPE=mla.rope,
++            FP8_MIN=fp8.min,
++            FP8_MAX=fp8.max,
++            MLA_SCALE_UE8M0=mla_scale_ue8m0,
++            num_warps=1,
++        )
++        if fuse_mla is not None:
++            fuse_mla.stored = True
++    return Fp4IndexQuery(q_payload, q_scale), weights
+ 
+ 
+ @triton.jit
+diff --git a/python/sglang/kernels/ops/kvcache/__init__.py b/python/sglang/kernels/ops/kvcache/__init__.py
+index 59a0edfb..0198a9ab 100644
+--- a/python/sglang/kernels/ops/kvcache/__init__.py
++++ b/python/sglang/kernels/ops/kvcache/__init__.py
+@@ -71,6 +71,12 @@ for _mod, _fn in _TRITON_KERNELS:
+     register_op(f"kvcache.{_fn}", KernelBackend.TRITON, module=_mod)
+ del _mod, _fn
+ 
++register_op(
++    "kvcache.set_mla_kv_buffer_fp8_ds_mla_triton",
++    KernelBackend.TRITON,
++    spec.CUDA_OR_HIP,
++    module="mla_buffer",
++)
+ register_op(
+     "kvcache.store_fp4_index_k_cache",
+     KernelBackend.TRITON,
+diff --git a/python/sglang/kernels/ops/kvcache/mla_buffer.py b/python/sglang/kernels/ops/kvcache/mla_buffer.py
+index 87eb78e4..d5333bb0 100644
+--- a/python/sglang/kernels/ops/kvcache/mla_buffer.py
++++ b/python/sglang/kernels/ops/kvcache/mla_buffer.py
+@@ -2,12 +2,17 @@ from __future__ import annotations
+ 
+ from typing import Optional
+ 
++import msgspec
+ import torch
+ import triton
+ import triton.language as tl
+ 
+ from sglang.kernels.jit.utils import is_arch_support_pdl
+ from sglang.kernels.ops.kvcache.paged_rows import paged_layout, paged_row_offset
++from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
++    fp8_ds_mla_quant_tile,
++    fp8_ds_mla_row_width,
++)
+ from sglang.srt.runtime_context import get_parallel
+ 
+ 
+@@ -403,6 +408,208 @@ def set_mla_kv_buffer_cast_triton(
+     )
+ 
+ 
++class Fp8DsMlaRows(msgspec.Struct, kw_only=True):
++    """NoPE / RoPE rows of an fp8_ds_mla pool write that a fused launch may store in
++    place of the pool's own write; ``stored`` says whether it did."""
++
++    k_nope: torch.Tensor  # [T, nope_dim] bf16
++    k_rope: torch.Tensor  # [T, 64] bf16
++    stored: bool = False
++
++
++def fp8_ds_mla_row_views(
++    kv_buffer: torch.Tensor, nope_dim: int, rope_dim: int
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """An fp8_ds_mla pool's bytes seen as fp8 from byte 0, fp32 from the NoPE scales
++    and bf16 from the RoPE tail: the pointers store_fp8_ds_mla_block takes."""
++    flat = kv_buffer.view(torch.uint8).view(-1)
++    return (
++        flat.view(torch.float8_e4m3fn),
++        flat[nope_dim:].view(torch.float32),
++        flat[kv_buffer.shape[-1] - 2 * rope_dim :].view(torch.bfloat16),
++    )
++
++
++@triton.jit
++def store_fp8_ds_mla_block(
++    token,
++    blk,
++    row,
++    nope_q_ptr,
++    nope_s_ptr,
++    rope_ptr,
++    k_nope_ptr,
++    k_rope_ptr,
++    k_nope_stride,
++    k_rope_stride,
++    NUM_NOPE_BLOCKS: tl.constexpr,
++    DIM_ROPE: tl.constexpr,
++    FP8_MIN: tl.constexpr,
++    FP8_MAX: tl.constexpr,
++    SCALE_UE8M0: tl.constexpr,
++):
++    # the branches name their offsets apart: Triton merges a name both assign
++    if blk < NUM_NOPE_BLOCKS:
++        nope_offs = blk * 128 + tl.arange(0, 128)
++        y = tl.load(k_nope_ptr + token * k_nope_stride + nope_offs).to(tl.float32)
++        y_q, y_s = fp8_ds_mla_quant_tile(y, FP8_MIN, FP8_MAX, SCALE_UE8M0)
++        tl.store(nope_q_ptr + row + nope_offs, y_q.to(nope_q_ptr.dtype.element_ty))
++        tl.store(nope_s_ptr + row // 4 + blk, y_s)
++    else:
++        rope_offs = tl.arange(0, DIM_ROPE)
++        tl.store(
++            rope_ptr + row // 2 + rope_offs,
++            tl.load(k_rope_ptr + token * k_rope_stride + rope_offs),
++        )
++
++
++@triton.jit
++def _set_mla_kv_buffer_fp8_ds_mla_kernel(
++    nope_q_ptr,
++    nope_s_ptr,
++    rope_ptr,
++    k_nope_ptr,
++    k_rope_ptr,
++    loc_ptr,
++    reserved_skip_index,
++    loc_stride,
++    k_nope_stride,
++    k_rope_stride,
++    ROW_BYTES: tl.constexpr,
++    NUM_NOPE_BLOCKS: tl.constexpr,
++    DIM_ROPE: tl.constexpr,
++    FP8_MIN: tl.constexpr,
++    FP8_MAX: tl.constexpr,
++    SCALE_UE8M0: tl.constexpr,
++    DCP_RANK: tl.constexpr,
++    DCP_WORLD_SIZE: tl.constexpr,
++):
++    token = tl.program_id(0).to(tl.int64)
++    loc = tl.load(loc_ptr + token * loc_stride).to(tl.int64)
++    if (loc < 0) | (loc == reserved_skip_index) | (loc % DCP_WORLD_SIZE != DCP_RANK):
++        return
++    store_fp8_ds_mla_block(
++        token,
++        tl.program_id(1),
++        loc // DCP_WORLD_SIZE * ROW_BYTES,
++        nope_q_ptr,
++        nope_s_ptr,
++        rope_ptr,
++        k_nope_ptr,
++        k_rope_ptr,
++        k_nope_stride,
++        k_rope_stride,
++        NUM_NOPE_BLOCKS,
++        DIM_ROPE,
++        FP8_MIN,
++        FP8_MAX,
++        SCALE_UE8M0,
++    )
++
++
++def set_mla_kv_buffer_fp8_ds_mla_covered(
++    kv_buffer: torch.Tensor, cache_k_nope: torch.Tensor, cache_k_rope: torch.Tensor
++) -> bool:
++    """Coverage of set_mla_kv_buffer_fp8_ds_mla_triton: a contiguous byte pool of
++    unpaged fp8_ds_mla rows [S, W], bf16 [T, 128k] NoPE and [T, 64] RoPE rows with
++    a unit inner stride; each may also be [N, 1, D]."""
++    for rows in (kv_buffer, cache_k_nope, cache_k_rope):
++        if rows.ndim not in (2, 3) or (rows.ndim == 3 and rows.shape[1] != 1):
++            return False
++    nope_dim, rope_dim = cache_k_nope.shape[-1], cache_k_rope.shape[-1]
++    return (
++        kv_buffer.element_size() == 1
++        and cache_k_nope.device == kv_buffer.device
++        and cache_k_rope.device == kv_buffer.device
++        and kv_buffer.is_contiguous()
++        and kv_buffer.storage_offset() % 4 == 0
++        and paged_layout(kv_buffer) is None
++        and kv_buffer.shape[-1] == fp8_ds_mla_row_width(nope_dim, rope_dim)
++        and cache_k_nope.dtype == cache_k_rope.dtype == torch.bfloat16
++        and nope_dim > 0
++        and nope_dim % 128 == 0
++        and rope_dim == 64
++        and cache_k_nope.stride(-1) == cache_k_rope.stride(-1) == 1
++    )
++
++
++# Rows up to which the one-launch writer beats quantize + scatter on MI355X when
++# every row is stored: with cold buffers it ties at 4096 rows and loses from 8192.
++FP8_DS_MLA_ONE_LAUNCH_MAX_ROWS = 2048
++
++
++def set_mla_kv_buffer_fp8_ds_mla_faster(rows: int, dcp_world_size: int) -> bool:
++    """Whether set_mla_kv_buffer_fp8_ds_mla_triton beats quantize + scatter: at
++    every size on a DCP rank, which quantizes only the rows it owns, and up to
++    FP8_DS_MLA_ONE_LAUNCH_MAX_ROWS rows otherwise."""
++    return dcp_world_size > 1 or rows <= FP8_DS_MLA_ONE_LAUNCH_MAX_ROWS
++
++
++def set_mla_kv_buffer_fp8_ds_mla_triton(
++    kv_buffer: torch.Tensor,
++    loc: torch.Tensor,
++    cache_k_nope: torch.Tensor,
++    cache_k_rope: torch.Tensor,
++    *,
++    scale_ue8m0: bool,
++    dcp_world_size: int,
++    dcp_rank: int,
++    reserved_skip_index: int = 0,
++) -> None:
++    """quantize_k_cache_separate followed by the scatter of its rows, in one launch:
++    the same bytes at the same rows of an fp8_ds_mla pool, without the staging
++    rows. Caller checks set_mla_kv_buffer_fp8_ds_mla_covered."""
++    if not set_mla_kv_buffer_fp8_ds_mla_covered(kv_buffer, cache_k_nope, cache_k_rope):
++        raise ValueError(
++            "kv_buffer/cache_k_nope/cache_k_rope not covered by fp8_ds_mla writer"
++        )
++    if not kv_buffer.is_cuda:
++        raise ValueError("kv_buffer must reside on a CUDA/HIP device")
++    if loc.ndim != 1 or loc.dtype not in (torch.int32, torch.int64):
++        raise ValueError(
++            f"loc must be 1-D int32/int64, got shape {tuple(loc.shape)} dtype {loc.dtype}"
++        )
++    if loc.device != kv_buffer.device:
++        raise ValueError(
++            f"loc device {loc.device} != kv_buffer device {kv_buffer.device}"
++        )
++    if dcp_world_size < 1 or not (0 <= dcp_rank < dcp_world_size):
++        raise ValueError(
++            f"invalid DCP rank/world: rank={dcp_rank}, world={dcp_world_size}"
++        )
++    k_nope = cache_k_nope.reshape(-1, cache_k_nope.shape[-1])
++    k_rope = cache_k_rope.reshape(-1, cache_k_rope.shape[-1])
++    nope_dim = k_nope.shape[-1]
++    n_loc = loc.numel()
++    if k_nope.shape[0] != k_rope.shape[0] or k_nope.shape[0] < n_loc:
++        raise ValueError(
++            f"cache_k_nope rows ({k_nope.shape[0]}) and cache_k_rope rows "
++            f"({k_rope.shape[0]}) must match and cover {n_loc} cache locations"
++        )
++    if n_loc == 0:
++        return
++    fp8 = torch.finfo(torch.float8_e4m3fn)
++    _set_mla_kv_buffer_fp8_ds_mla_kernel[(n_loc, nope_dim // 128 + 1)](
++        *fp8_ds_mla_row_views(kv_buffer, nope_dim, k_rope.shape[-1]),
++        k_nope,
++        k_rope,
++        loc,
++        reserved_skip_index,
++        loc.stride(0),
++        k_nope.stride(0),
++        k_rope.stride(0),
++        ROW_BYTES=kv_buffer.shape[-1],
++        NUM_NOPE_BLOCKS=nope_dim // 128,
++        DIM_ROPE=k_rope.shape[-1],
++        FP8_MIN=fp8.min,
++        FP8_MAX=fp8.max,
++        SCALE_UE8M0=scale_ue8m0,
++        DCP_RANK=dcp_rank,
++        DCP_WORLD_SIZE=dcp_world_size,
++        num_warps=1 if dcp_world_size > 1 else 4,
++    )
++
++
+ @triton.jit
+ def set_mla_kv_buffer_fp8_quant_kernel(
+     kv_buffer_fp8_ptr,
+diff --git a/python/sglang/kernels/ops/quantization/dsa_quant_k_cache.py b/python/sglang/kernels/ops/quantization/dsa_quant_k_cache.py
+index 22cbe319..a81625b5 100644
+--- a/python/sglang/kernels/ops/quantization/dsa_quant_k_cache.py
++++ b/python/sglang/kernels/ops/quantization/dsa_quant_k_cache.py
+@@ -259,6 +259,21 @@ def _quantize_k_cache_fast_separate(
+     return nope_part_u8.unsqueeze(1), rope_part_u8.unsqueeze(1)
+ 
+ 
++@triton.jit
++def fp8_ds_mla_quant_tile(y, FP8_MIN, FP8_MAX, SCALE_UE8M0: tl.constexpr):
++    """(clamped y / scale, scale) of one fp32 128-wide NoPE tile of an fp8_ds_mla row."""
++    # no eps floor on the scale: the reference implementation has none
++    y_s = tl.max(tl.abs(y)) / FP8_MAX
++    if SCALE_UE8M0:
++        # exp2(ceil(log2(max(s, 1e-4)))) on the exponent bits, so exact
++        # powers of two stay put
++        y_s_bits = tl.maximum(y_s, 1e-4).to(tl.int32, bitcast=True)
++        y_s_exp = (y_s_bits >> 23) + ((y_s_bits & 0x7FFFFF) != 0).to(tl.int32)
++        y_s = (y_s_exp << 23).to(tl.float32, bitcast=True)
++    y_s_inv = 1.0 / y_s
++    return tl.clamp(y * y_s_inv, FP8_MIN, FP8_MAX), y_s
++
++
+ @triton.jit
+ def _quantize_k_cache_fast_kernel(
+     output_nope_q_ptr,
+@@ -292,18 +307,8 @@ def _quantize_k_cache_fast_kernel(
+ 
+         y = tl.load(ptr, mask=mask, other=0.0).to(tl.float32)
+ 
+-        # the ref impl do not have a `tl.maximum(... eps)`, so we remove it here
+-        y_s = tl.max(tl.abs(y)) / FP8_MAX
+-        if SCALE_UE8M0:
+-            # exp2(ceil(log2(max(s, 1e-4)))) on the exponent bits, so exact
+-            # powers of two stay put
+-            y_s_bits = tl.maximum(y_s, 1e-4).to(tl.int32, bitcast=True)
+-            y_s_exp = (y_s_bits >> 23) + ((y_s_bits & 0x7FFFFF) != 0).to(tl.int32)
+-            y_s = (y_s_exp << 23).to(tl.float32, bitcast=True)
+-        y_s_inv = 1.0 / y_s
+-        y_q = tl.clamp(y * y_s_inv, FP8_MIN, FP8_MAX).to(
+-            output_nope_q_ptr.dtype.element_ty
+-        )
++        y_q, y_s = fp8_ds_mla_quant_tile(y, FP8_MIN, FP8_MAX, SCALE_UE8M0)
++        y_q = y_q.to(output_nope_q_ptr.dtype.element_ty)
+ 
+         dst_q_ptr = output_nope_q_ptr + token_id * output_nope_q_stride_0 + offs
+         dst_s_ptr = (
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+index 85ff21d1..a7ce7636 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer.py
+@@ -217,6 +217,7 @@ from sglang.srt.model_executor.forward_context import (
+ from sglang.srt.model_executor.runner import get_is_capture_mode
+ 
+ if TYPE_CHECKING:
++    from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
+     from sglang.srt.hardware_backend.mlu.attention.dsa_backend import (
+         MLUDSAIndexerMetadata,
+     )
+@@ -3202,6 +3203,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+         layer_id: int,
+         return_indices: bool = True,
+         use_cuda_graph: bool = True,
++        # Stored only by the ROCm NoPE prologue's fused FP4 front.
++        mla_rows: Optional[Fp8DsMlaRows] = None,
+     ) -> Optional[torch.Tensor]:
+         # A padded eager IDLE rank has no real requests and therefore no valid
+         # DSA page-table rows to index. Return invalid rows with the physical DP
+@@ -3326,7 +3329,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+             x, forward_batch, in_piecewise_or_breakable_cuda_graph, weights_proj_lora
+         ):
+             q_fp8, weights = self.rocm_nope_prologue.forward(
+-                self, x, q_lora, forward_batch, layer_id, act_quant
++                self, x, q_lora, forward_batch, layer_id, act_quant, mla_rows=mla_rows
+             )
+         elif is_graph_dsa_split_op_surface(forward_batch):
+             # Prefill under PCG/BCG (including CP) runs the whole indexer as one eager,
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer_hip.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer_hip.py
+index a970558c..9b8b54ad 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_indexer_hip.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer_hip.py
+@@ -4,7 +4,7 @@ from __future__ import annotations
+ 
+ import functools
+ import logging
+-from typing import Any, Callable, Optional, Tuple
++from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
+ 
+ import torch
+ 
+@@ -17,6 +17,9 @@ from sglang.srt.layers.dcp.layout import get_dcp_lens
+ from sglang.srt.layers.layernorm import LayerNorm
+ from sglang.srt.utils import is_gfx95_supported, print_info_once
+ 
++if TYPE_CHECKING:
++    from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
++
+ logger = logging.getLogger(__name__)
+ 
+ _is_gfx95 = is_gfx95_supported()
+@@ -57,21 +60,29 @@ _paged_logits_schedule = _PerForwardMemo()
+ 
+ 
+ def _localize_store_loc(
+-    out_loc: torch.Tensor, dcp_size: int, dcp_rank: int
++    out_loc: torch.Tensor, dcp_size: int, dcp_rank: int, skip_reserved: bool = False
+ ) -> torch.Tensor:
+     # Widened slot s lives on rank s % N at local row s // N; -1 skips the write.
+-    owned = (out_loc >= 0) & (out_loc % dcp_size == dcp_rank)
++    # Reserved slot 0 is padding on every rank: localized, it would become row 0.
++    owned = (out_loc > 0 if skip_reserved else out_loc >= 0) & (
++        out_loc % dcp_size == dcp_rank
++    )
+     return torch.where(owned, out_loc // dcp_size, -1)
+ 
+ 
+ def dcp_local_store_loc(
+-    forward_batch, layer_id: int, out_loc: torch.Tensor, dcp_size: int, dcp_rank: int
++    forward_batch,
++    layer_id: int,
++    out_loc: torch.Tensor,
++    dcp_size: int,
++    dcp_rank: int,
++    skip_reserved: bool = False,
+ ) -> torch.Tensor:
+     """This rank's index-K rows for the widened write locs, -1 where AITER's store skips."""
+     return _dcp_local_store_loc.get(
+-        key=(id(forward_batch), out_loc.data_ptr(), out_loc.shape),
++        key=(id(forward_batch), out_loc.data_ptr(), out_loc.shape, skip_reserved),
+         layer_id=layer_id,
+-        compute=lambda: _localize_store_loc(out_loc, dcp_size, dcp_rank),
++        compute=lambda: _localize_store_loc(out_loc, dcp_size, dcp_rank, skip_reserved),
+     )
+ 
+ 
+@@ -81,13 +92,18 @@ def store_fp4_index_k(
+     """The MXFP4 index-K store: this DCP rank's rows of the batch's keys."""
+     from sglang.kernels.ops.attention.dsa import fp4_index_hip
+ 
++    # Global slot 0 is padding that many rows may name at once; a localized row 0
++    # on a DCP rank is a real row, so the localization drops slot 0 instead.
+     out_loc = forward_batch.out_cache_loc
+     if dcp_size > 1:
+         out_loc = dcp_local_store_loc(
+-            forward_batch, layer_id, out_loc, dcp_size, dcp_rank
++            forward_batch, layer_id, out_loc, dcp_size, dcp_rank, skip_reserved=True
+         )
+     fp4_index_hip.store_fp4_index_k(
+-        key, *pool.get_index_k_fp4_buffers(layer_id), out_loc.contiguous()
++        key,
++        *pool.get_index_k_fp4_buffers(layer_id),
++        out_loc.contiguous(),
++        skip_reserved=dcp_size == 1,
+     )
+ 
+ 
+@@ -411,6 +427,154 @@ def store_index_k_prenorm(indexer, forward_batch, layer_id: int, key) -> None:
+     )
+ 
+ 
++def fp4_index_front_static_ok(indexer) -> bool:
++    """Init-static portion of ``fuse_fp4_index_front`` (model/indexer geometry)."""
++    from sglang.kernels.ops.attention.dsa import fp4_index_hip
++
++    kn = indexer.k_norm
++    return (
++        indexer.fp4_index_k
++        and indexer.skip_rope
++        and indexer.bf16_head_gate
++        and indexer.head_dim == 128
++        and indexer.block_size == 128
++        and isinstance(kn, Fp32LayerNormHip)
++        and kn.use_bias
++        and kn.elementwise_affine
++        and fp4_index_hip.front_covered(indexer.n_heads, kn.weight, kn.bias)
++    )
++
++
++def fuse_fp4_index_front(
++    indexer,
++    forward_batch,
++    *,
++    num_rows: Optional[int] = None,
++    device: Optional[torch.device] = None,
++    static_ok: Optional[bool] = None,
++) -> bool:
++    """Whether the FP4 indexer's k_norm, key store, and query/gate pack run in one launch."""
++    from sglang.kernels.ops.attention.fla.layernorm_gated import calc_rows_per_block
++    from sglang.srt.layers.attention.dsa.dsa_indexer import _index_k_dcp
++    from sglang.srt.layers.cp.utils import is_cp_active
++    from sglang.srt.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
++    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
++    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
++
++    if static_ok is None:
++        static_ok = fp4_index_front_static_ok(indexer)
++    if not static_ok:
++        return False
++    mode = forward_batch.forward_mode
++    dcp_size = _index_k_dcp()[0]
++    if not (
++        (
++            mode.is_decode_or_idle()
++            or mode.is_target_verify()
++            or (dcp_size == 1 and mode.is_draft_extend_v2())
++        )
++        and not is_cp_active(forward_batch)
++    ):
++        return False
++    if num_rows is not None and num_rows > 0:
++        row_device = device if device is not None else indexer.k_norm.weight.device
++        if row_device.type == "cuda" and calc_rows_per_block(num_rows, row_device) != 1:
++            return False
++    pool = get_token_to_kv_pool()
++    inner_pool = pool.full_kv_pool if isinstance(pool, HybridLinearKVPool) else pool
++    return pool.index_page_size == 64 and not isinstance(
++        inner_pool, LayerSplitDSATokenToKVPool
++    )
++
++
++def _fp8_ds_mla_layer_buffer(
++    pool, layer_id: int, rows: Fp8DsMlaRows, loc: torch.Tensor
++) -> Optional[Tuple[torch.Tensor, bool, int, int]]:
++    from sglang.kernels.ops.kvcache.mla_buffer import (
++        set_mla_kv_buffer_fp8_ds_mla_covered,
++    )
++    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
++
++    inner_pool = pool
++    if isinstance(pool, HybridLinearKVPool):
++        route = pool.layer_router.layer(layer_id)
++        if not route.owner or route.view is not pool.full_kv_pool:
++            return None
++        inner_pool = pool.full_kv_pool
++    if not (
++        isinstance(inner_pool, DSATokenToKVPool)
++        and inner_pool.dsa_kv_cache_store_fp8
++        and inner_pool.supports_external_mla_kv_write
++        and not inner_pool.write_loc_is_dcp_resolved
++    ):
++        return None
++    kv_buffer = pool.get_key_buffer(layer_id)
++    if kv_buffer.device != loc.device or not set_mla_kv_buffer_fp8_ds_mla_covered(
++        kv_buffer, rows.k_nope, rows.k_rope
++    ):
++        return None
++    inner_pool.detect_mla_write_oob(loc, "set_mla_kv_buffer (MLA, FP4 front)")
++    return kv_buffer, inner_pool.kv_scale_ue8m0, *inner_pool.fp8_ds_mla_write_dcp()
++
++
++def fp4_index_front_prenorm(
++    indexer,
++    forward_batch,
++    layer_id: int,
++    key: torch.Tensor,
++    query: torch.Tensor,
++    gate: torch.Tensor,
++    mla_rows: Optional[Fp8DsMlaRows] = None,
++) -> Optional[Tuple[Any, torch.Tensor]]:
++    """Declined MLA rows retain the backend's KV write (``stored=False``)."""
++    from sglang.kernels.ops.attention.dsa import fp4_index_hip
++    from sglang.srt.layers.attention.dsa.dsa_indexer import _index_k_dcp
++    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
++
++    pool = get_token_to_kv_pool()
++    out_loc = forward_batch.out_cache_loc
++    dcp_size, dcp_rank = _index_k_dcp()
++    kn = indexer.k_norm
++    k_payload, k_scale = pool.get_index_k_fp4_buffers(layer_id)
++    q_3d = query.view(-1, indexer.n_heads, indexer.head_dim)
++    if not fp4_index_hip.front_operands_covered(
++        key=key,
++        norm_weight=kn.weight,
++        norm_bias=kn.bias,
++        k_payload=k_payload,
++        k_scale=k_scale,
++        loc=out_loc,
++        query=q_3d,
++        gate=gate,
++    ):
++        return None
++    mla_store = (
++        _fp8_ds_mla_layer_buffer(pool, layer_id, mla_rows, out_loc)
++        if mla_rows is not None
++        else None
++    )
++    mla_buffer, ue8m0, mla_world, mla_rank = mla_store or (None, False, 1, 0)
++    return fp4_index_hip.indexer_fp4_front_prenorm(
++        key=key,
++        norm_weight=kn.weight,
++        norm_bias=kn.bias,
++        norm_eps=kn.variance_epsilon,
++        k_payload=k_payload,
++        k_scale=k_scale,
++        loc=out_loc,
++        query=q_3d,
++        gate=gate,
++        softmax_scale=indexer.softmax_scale,
++        k_dcp_world_size=dcp_size,
++        k_dcp_rank=dcp_rank,
++        mla_rows=mla_rows if mla_buffer is not None else None,
++        mla_kv_buffer=mla_buffer,
++        mla_scale_ue8m0=ue8m0,
++        mla_dcp_world_size=mla_world,
++        mla_dcp_rank=mla_rank,
++    )
++
++
+ def _fp4_fixed_table_cols(block_tables: torch.Tensor, *, forward_mode) -> int:
+     from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+     from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+diff --git a/python/sglang/srt/layers/attention/dsa/indexer_prologue_hip.py b/python/sglang/srt/layers/attention/dsa/indexer_prologue_hip.py
+index 1a68a0e5..cdc6b43a 100644
+--- a/python/sglang/srt/layers/attention/dsa/indexer_prologue_hip.py
++++ b/python/sglang/srt/layers/attention/dsa/indexer_prologue_hip.py
+@@ -9,6 +9,7 @@ import torch
+ 
+ from sglang.kernels.ops.attention.dsa.fp4_index_hip import indexer_q_fp4_head_gate
+ from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
++from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
+ from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+ from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
+ from sglang.srt.layers.cp.utils import is_cp_active
+@@ -58,6 +59,7 @@ class RocmNoPEPrologue:
+         self.k_gate_weight: Optional[torch.Tensor] = None
+         # the monokernel's index-K store may apply k_norm itself (fuse_index_k_norm)
+         self.mono_k_norm = mono_k_norm
++        self._fp4_front_static_ok: Optional[bool] = None
+         self.fp4_index_k = fp4_index_k
+         self.allow_draft_extend_v2 = allow_draft_extend_v2
+         self.lora_enabled = lora_enabled
+@@ -104,6 +106,7 @@ class RocmNoPEPrologue:
+         forward_batch,
+         layer_id: int,
+         act_quant,
++        mla_rows: Optional[Fp8DsMlaRows] = None,
+     ) -> Tuple[torch.Tensor, torch.Tensor]:
+         fuse_k_norm = self.mono_k_norm and dsa_indexer_hip.fuse_index_k_norm(
+             indexer, forward_batch
+@@ -126,6 +129,28 @@ class RocmNoPEPrologue:
+                     [indexer.head_dim, indexer.n_heads], dim=-1
+                 )
+             query = indexer.wq_b(q_lora)[0]
++        if self._fp4_front_static_ok is None:
++            self._fp4_front_static_ok = dsa_indexer_hip.fp4_index_front_static_ok(
++                indexer
++            )
++        if dsa_indexer_hip.fuse_fp4_index_front(
++            indexer,
++            forward_batch,
++            num_rows=key.shape[0],
++            device=key.device,
++            static_ok=self._fp4_front_static_ok,
++        ):
++            fused = dsa_indexer_hip.fp4_index_front_prenorm(
++                indexer=indexer,
++                forward_batch=forward_batch,
++                layer_id=layer_id,
++                key=key,
++                query=query,
++                gate=gate,
++                mla_rows=mla_rows,
++            )
++            if fused is not None:
++                return fused
+         if fuse_k_norm:
+             # key is k_norm's input; the fused store applies k_norm
+             dsa_indexer_hip.store_index_k_prenorm(indexer, forward_batch, layer_id, key)
+diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
+index 006553e0..72d0edfd 100644
+--- a/python/sglang/srt/mem_cache/memory_pool.py
++++ b/python/sglang/srt/mem_cache/memory_pool.py
+@@ -52,6 +52,9 @@ from sglang.kernels.ops.kvcache.mla_buffer import (
+     get_mla_kv_buffer_triton,
+     set_mla_kv_buffer_cast_triton,
+     set_mla_kv_buffer_dcp_sharded_triton,
++    set_mla_kv_buffer_fp8_ds_mla_covered,
++    set_mla_kv_buffer_fp8_ds_mla_faster,
++    set_mla_kv_buffer_fp8_ds_mla_triton,
+     set_mla_kv_buffer_triton,
+     set_mla_kv_buffer_triton_fp8_quant,
+     set_mla_kv_scale_buffer_triton,
+@@ -5900,9 +5903,20 @@ class MLATokenToKVPool(KVCache, MLAKVView):
+             and type(self)._write_mla_kv_buffer is MLATokenToKVPool._write_mla_kv_buffer
+             and type(self)._scatter_mla_rows is MLATokenToKVPool._scatter_mla_rows
+             and not self.requires_physical_write_loc
+-            and self._write_loc_dcp_span == get_parallel().attn_dcp_size
+         )
+ 
++    def detect_mla_write_oob(self, loc: torch.Tensor, where: str) -> None:
++        # loc is widened under DCP unless the pool declares it resolved.
++        maybe_detect_oob(
++            loc, 0, (self.size + self.page_size) * self._write_loc_dcp_span, where
++        )
++
++    def fp8_ds_mla_write_dcp(self) -> tuple[int, int]:
++        if self.write_loc_is_dcp_resolved or self.dcp_replicated:
++            return 1, 0
++        parallel = get_parallel()
++        return parallel.attn_dcp_size, parallel.attn_dcp_rank
++
+     def owned_write_rows(self, loc: torch.Tensor) -> torch.Tensor:
+         """``loc`` as this rank's rows, -1 at the reserved slot 0 or another rank's."""
+         span = self._write_loc_dcp_span
+@@ -6094,6 +6108,27 @@ class MLATokenToKVPool(KVCache, MLAKVView):
+                 dcp_rank=get_parallel().attn_dcp_rank,
+             )
+         elif self.dsa_kv_cache_store_fp8:
++            if (
++                _is_gfx95_supported
++                and cache_k_rope is not None
++                and set_mla_kv_buffer_fp8_ds_mla_covered(
++                    dst_buffer, cache_k_nope, cache_k_rope
++                )
++                and set_mla_kv_buffer_fp8_ds_mla_faster(
++                    loc.numel(), self.fp8_ds_mla_write_dcp()[0]
++                )
++            ):
++                world, rank = self.fp8_ds_mla_write_dcp()
++                set_mla_kv_buffer_fp8_ds_mla_triton(
++                    dst_buffer,
++                    loc,
++                    cache_k_nope,
++                    cache_k_rope,
++                    scale_ue8m0=self.kv_scale_ue8m0,
++                    dcp_world_size=world,
++                    dcp_rank=rank,
++                )
++                return
+             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
+             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
+             # quantize_k_cache_separate returns (nope_part, rope_part) as uint8 bytes
+@@ -6164,13 +6199,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
+     ):
+         loc, _, _ = unwrap_write_loc(loc_info)
+         self._check_physical_write_loc(loc_info, "set_mla_kv_buffer (MLA)")
+-        # loc is widened under DCP unless the pool declares it resolved.
+-        maybe_detect_oob(
+-            loc,
+-            0,
+-            (self.size + self.page_size) * self._write_loc_dcp_span,
+-            "set_mla_kv_buffer (MLA)",
+-        )
++        self.detect_mla_write_oob(loc, "set_mla_kv_buffer (MLA)")
+         layer_id = (
+             layer_id_override if layer_id_override is not None else layer.layer_id
+         )
+diff --git a/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py b/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py
+index 8b7da1cb..fc7db73c 100644
+--- a/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py
++++ b/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py
+@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
+ 
+ import torch
+ 
++from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
+ from sglang.kernels.ops.quantization.fp8_kernel import (
+     fp8_dtype,
+     per_token_group_quant_mla_deep_gemm_masked_fp8,
+@@ -544,11 +545,50 @@ def _fused_rope_cat_and_cache(
+     )
+ 
+ 
++def _indexer_front_mla_rows(
++    attn: DeepseekV2AttentionMLA,
++    forward_batch: ForwardBatch,
++    k_nope: torch.Tensor,
++    latent_cache: torch.Tensor,
++    pack_q8_for_asm: bool,
++) -> Optional[Fp8DsMlaRows]:
++    """Offer unmodified KV rows only when DSA would write at the indexer's loc."""
++    from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
++
++    mode = forward_batch.forward_mode
++    indexer = attn.indexer
++    if not (
++        _use_aiter_gfx95
++        and isinstance(indexer, Indexer)
++        and indexer.fp4_index_k
++        and attn.save_kv_cache
++        and attn.rotary_emb is None
++        and attn.current_attention_backend == "dsa"
++        and not pack_q8_for_asm
++        and (mode.is_decode_or_idle() or mode.is_target_verify())
++    ):
++        return None
++    layer = (
++        attn.attn_mqa_for_dcp_decode
++        if attn.is_dcp_mla_decode_phase(forward_batch)
++        else attn.attn_mqa
++    )
++    loc = KVWriteLoc.for_layer(forward_batch, layer)
++    if loc.loc is not forward_batch.out_cache_loc or (
++        loc.full_loc is not None and loc.full_loc is not loc.loc
++    ):
++        return None
++    return Fp8DsMlaRows(k_nope=k_nope, k_rope=latent_cache[..., attn.kv_lora_rank :])
++
++
+ def _dcp_fused_kv_write_matches_pool() -> bool:
+     """Whether the fused kernel's KV write is the pool's own: fp8 DSA rows."""
+     pool = get_token_to_kv_pool()
+     return (
+-        pool.use_dsa and pool.supports_external_mla_kv_write and pool.dtype == fp8_dtype
++        pool.use_dsa
++        and pool.supports_external_mla_kv_write
++        and not (pool.write_loc_is_dcp_resolved or pool.dcp_replicated)
++        and pool.dtype == fp8_dtype
+     )
+ 
+ 
+@@ -723,7 +763,11 @@ class DeepseekMLARocmForwardMixin:
+ 
+     save_kv_cache: bool = True
+ 
+-    def _dcp_asm_mla_eligible(self: DeepseekV2AttentionMLA, q_nope) -> bool:
++    def _pack_q8_for_asm(
++        self: DeepseekV2AttentionMLA, q_replicate_active: bool, query: torch.Tensor
++    ) -> bool:
++        if not q_replicate_active or is_in_tc_piecewise_cuda_graph():
++            return False
+         from sglang.kernels.ops.attention.dsa.asm_sparse_mla_dcp import (
+             ASM_KV_LORA_RANK,
+             ASM_MAX_ROWS,
+@@ -732,7 +776,7 @@ class DeepseekMLARocmForwardMixin:
+             asm_sparse_mla_dcp_available,
+         )
+ 
+-        if q_nope.shape[0] > ASM_MAX_ROWS:
++        if query.shape[0] > ASM_MAX_ROWS:
+             return False
+         eligible = getattr(self, "_dcp_asm_mla_ok", None)
+         if eligible is None:
+@@ -771,23 +815,30 @@ class DeepseekMLARocmForwardMixin:
+         q_replicate_active = (
+             self.is_dcp_q_replicate_phase(forward_batch) and self._dcp_q_replicated()
+         )
++        pack_q8_for_asm = False
+         q_lora = None
+         topk_indices = None
++        mla_rows = None
+         # A monokernel plugin that already ran the projection front (fused_qkv_a,
+         # the q / kv norms, q_b: ``_mono_pre``) hands its outputs in.
+         pre = self.__dict__.get("_mono_pre")
+         if self.q_lora_rank is not None and pre is not None:
+             q = pre["q"].view(-1, self.num_local_heads, self.qk_head_dim)
++            pack_q8_for_asm = self._pack_q8_for_asm(q_replicate_active, q)
+             latent_cache = pre["latent"]
+             k_nope = pre["k_nope"].unsqueeze(1)
+             q_lora = pre["q_lora"]
+             if self.should_run_indexer(prev_topk_indices):
++                mla_rows = _indexer_front_mla_rows(
++                    self, forward_batch, pre["k_nope"], latent_cache, pack_q8_for_asm
++                )
+                 topk_indices = self.indexer(
+                     x=hidden_states,
+                     q_lora=q_lora,
+                     positions=positions,
+                     forward_batch=forward_batch,
+                     layer_id=self.layer_id,
++                    **({} if mla_rows is None else {"mla_rows": mla_rows}),
+                 )
+             else:
+                 topk_indices = maybe_capture_indexer_topk(
+@@ -891,18 +942,23 @@ class DeepseekMLARocmForwardMixin:
+                 and q_lora is not None
+                 and not q_replicate_active
+             ):
++                k_nope_2d = k_nope
+                 current_stream = torch.cuda.current_stream()
+                 self.alt_stream.wait_stream(current_stream)
+                 with torch.cuda.stream(self.alt_stream):
+                     k_nope = k_nope.unsqueeze(1)
+                     q = self.q_b_proj_forward(q)
+                 if self.should_run_indexer(prev_topk_indices):
++                    mla_rows = _indexer_front_mla_rows(
++                        self, forward_batch, k_nope_2d, latent_cache, pack_q8_for_asm
++                    )
+                     topk_indices = self.indexer(
+                         x=hidden_states,
+                         q_lora=q_lora,
+                         positions=positions,
+                         forward_batch=forward_batch,
+                         layer_id=self.layer_id,
++                        **({} if mla_rows is None else {"mla_rows": mla_rows}),
+                     )
+                 else:
+                     # skip_topk reuses prev layer's indices; mirror into this
+@@ -912,6 +968,7 @@ class DeepseekMLARocmForwardMixin:
+                     )
+                 current_stream.wait_stream(self.alt_stream)
+             else:
++                k_nope_2d = k_nope
+                 k_nope = k_nope.unsqueeze(1)
+                 if q_replicate_active:
+                     q = a16w16_linear(q, self.q_b_proj_qrep_weight).view(
+@@ -921,15 +978,24 @@ class DeepseekMLARocmForwardMixin:
+                     )
+                 else:
+                     q = self.q_b_proj_forward(q)
++                pack_q8_for_asm = self._pack_q8_for_asm(q_replicate_active, q)
+ 
+                 if q_lora is not None:
+                     if self.should_run_indexer(prev_topk_indices):
++                        mla_rows = _indexer_front_mla_rows(
++                            self,
++                            forward_batch,
++                            k_nope_2d,
++                            latent_cache,
++                            pack_q8_for_asm,
++                        )
+                         topk_indices = self.indexer(
+                             x=hidden_states,
+                             q_lora=q_lora,
+                             positions=positions,
+                             forward_batch=forward_batch,
+                             layer_id=self.layer_id,
++                            **({} if mla_rows is None else {"mla_rows": mla_rows}),
+                         )
+                     else:
+                         topk_indices = maybe_capture_indexer_topk(
+@@ -946,6 +1012,7 @@ class DeepseekMLARocmForwardMixin:
+                 q = self.q_proj(hidden_states)[0].view(
+                     -1, self.num_local_heads, self.qk_head_dim
+                 )
++            pack_q8_for_asm = self._pack_q8_for_asm(q_replicate_active, q)
+             latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
+             k_nope = latent_cache[..., : self.kv_lora_rank]
+             k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
+@@ -963,11 +1030,6 @@ class DeepseekMLARocmForwardMixin:
+             and _can_fuse_bmm_rope_cat_and_cache(self)
+         )
+ 
+-        pack_q8_for_asm = (
+-            q_replicate_active
+-            and not is_in_tc_piecewise_cuda_graph()
+-            and self._dcp_asm_mla_eligible(q_nope)
+-        )
+         if pre_qn is not None:
+             # the plugin's q_nope @ w_kc, already token-major
+             q_nope_out = pre_qn
+@@ -1098,6 +1160,7 @@ class DeepseekMLARocmForwardMixin:
+             llama_4_scaling,
+             q_nope if fuse_bmm_rope_cache else None,
+             pack_q8_for_asm,
++            mla_rows,
+         )
+ 
+     def _applies_rope_in_prepare(
+@@ -1150,8 +1213,9 @@ class DeepseekMLARocmForwardMixin:
+         llama_4_scaling,
+         q_nope_unabsorbed=None,
+         asm_q8: bool = False,
++        mla_rows: Optional[Fp8DsMlaRows] = None,
+     ):
+-        save_kv_cache = self.save_kv_cache
++        save_kv_cache = self.save_kv_cache and (mla_rows is None or not mla_rows.stored)
+ 
+         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
+             if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
+diff --git a/test/manual/kernels/benchmark/attention/bench_dsa_fp4_front_kv.py b/test/manual/kernels/benchmark/attention/bench_dsa_fp4_front_kv.py
+new file mode 100644
+index 00000000..006a2604
+--- /dev/null
++++ b/test/manual/kernels/benchmark/attention/bench_dsa_fp4_front_kv.py
+@@ -0,0 +1,227 @@
++"""Benchmark the gfx950 FP4 indexer front and the fp8_ds_mla KV store.
++
++Run it once per tree, with PYTHONPATH pointing at that tree. Two benches, one JSON
++line per case:
++
++- fp4_front_kv, decode / verify / draft-extend rows at 16..64 indexer heads, with
++  and without MLA rows: the unfused sequence (k_norm, index-K store, Q/gate pack,
++  and KV quantize + scatter when there are MLA rows) and, without --baseline, the
++  one-launch front, which stores the KV rows too when it is handed them.
++- fp8_ds_mla_kv, decode to prefill rows: the KV store alone, as quantize + scatter
++  and, without --baseline, as the one-launch writer the pool takes for the rows
++  no front stored. One line per DCP rank: a rank that owns none of a small
++  batch's slots returns early, so compare the slowest rank.
++
++    PYTHONPATH=python python test/manual/kernels/benchmark/attention/bench_dsa_fp4_front_kv.py
++"""
++
++import argparse
++import json
++import statistics
++import sys
++
++import torch
++
++CALLS = 50
++REPLAYS = 7
++FLUSH_BYTES = 512 << 20
++
++
++def graph_us(build, call, cold):
++    sets = [build() for _ in range(CALLS if cold else 1)]
++    flush = torch.empty(FLUSH_BYTES, dtype=torch.uint8, device="cuda") if cold else None
++
++    def body():
++        for i in range(CALLS):
++            call(sets[i % len(sets)])
++
++    body()
++    torch.cuda.synchronize()
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        body()
++    graph.replay()
++    torch.cuda.synchronize()
++    times = []
++    for _ in range(REPLAYS):
++        if cold:
++            flush.zero_()
++        start = torch.cuda.Event(enable_timing=True)
++        end = torch.cuda.Event(enable_timing=True)
++        start.record()
++        graph.replay()
++        end.record()
++        torch.cuda.synchronize()
++        times.append(start.elapsed_time(end) * 1000.0 / CALLS)
++    return statistics.median(times)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--baseline", action="store_true")
++    parser.add_argument("--only", choices=("fp4_front_kv", "fp8_ds_mla_kv"))
++    args = parser.parse_args()
++
++    from sglang.kernels.ops.attention.dsa import fp4_index_hip
++    from sglang.kernels.ops.kvcache.mla_buffer import (
++        set_mla_kv_buffer_dcp_sharded_triton,
++        set_mla_kv_buffer_triton,
++    )
++    from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
++        quantize_k_cache_separate,
++    )
++    from sglang.srt.layers.attention.dsa.dsa_indexer_hip import Fp32LayerNormHip
++    from sglang.srt.runtime_context import get_parallel
++
++    fused = not args.baseline
++    if fused:
++        from sglang.kernels.ops.kvcache.mla_buffer import (
++            Fp8DsMlaRows,
++            set_mla_kv_buffer_fp8_ds_mla_triton,
++        )
++    kn = Fp32LayerNormHip(128).cuda()
++    scale = 128**-0.5
++
++    def quantize_and_scatter(s, world):
++        nope, rope = quantize_k_cache_separate(
++            s["k_nope"], s["k_rope"], scale_ue8m0=True
++        )
++        if world == 1:
++            set_mla_kv_buffer_triton(s["kv"], s["loc"], nope, rope)
++        else:
++            set_mla_kv_buffer_dcp_sharded_triton(s["kv"], s["loc"], nope, rope)
++
++    for heads, (rows, world), mla in (
++        (h, rw, m)
++        for h in ((16, 32, 48, 64) if args.only != "fp8_ds_mla_kv" else ())
++        for rw in ((1, 1), (8, 1), (32, 1), (128, 1), (512, 1), (96, 8), (288, 8))
++        for m in (True, False)
++    ):
++        # loc 1..rows: every rank owns rows / 8 of them
++        rank = 3 if world > 1 else 0
++        pages = rows // 64 + 2
++
++        def build():
++            latent = (torch.randn(rows, 576, device="cuda") * 4).bfloat16()
++            loc = torch.arange(1, rows + 1, dtype=torch.int64, device="cuda")
++            return {
++                "key": torch.randn(rows, 128, dtype=torch.bfloat16, device="cuda"),
++                "query": torch.randn(
++                    rows, heads, 128, dtype=torch.bfloat16, device="cuda"
++                ),
++                "gate": torch.randn(rows, heads, dtype=torch.bfloat16, device="cuda"),
++                "loc": loc,
++                "local": torch.where(
++                    (loc % world == rank) & (loc > 0), loc // world, -1
++                ),
++                "k_nope": latent[:, :512].contiguous(),
++                "k_rope": latent[:, 512:],
++                "pay": torch.zeros(pages, 4096, dtype=torch.uint8, device="cuda"),
++                "scl": torch.zeros(pages, 256, dtype=torch.uint8, device="cuda"),
++                "kv": torch.zeros(rows + 8, 1, 656, dtype=torch.uint8, device="cuda"),
++            }
++
++        def unfused(s):
++            fp4_index_hip.store_fp4_index_k(
++                kn(s["key"]), s["pay"], s["scl"], s["local"]
++            )
++            fp4_index_hip.indexer_q_fp4_head_gate(s["query"], s["gate"], scale)
++            if mla:
++                quantize_and_scatter(s, world)
++
++        def fused_call(s):
++            fp4_index_hip.indexer_fp4_front_prenorm(
++                key=s["key"],
++                norm_weight=kn.weight,
++                norm_bias=kn.bias,
++                norm_eps=kn.variance_epsilon,
++                k_payload=s["pay"],
++                k_scale=s["scl"],
++                loc=s["loc"],
++                query=s["query"],
++                gate=s["gate"],
++                softmax_scale=scale,
++                k_dcp_world_size=world,
++                k_dcp_rank=rank,
++                mla_rows=(
++                    Fp8DsMlaRows(k_nope=s["k_nope"], k_rope=s["k_rope"])
++                    if mla
++                    else None
++                ),
++                mla_kv_buffer=s["kv"] if mla else None,
++                mla_scale_ue8m0=mla,
++                mla_dcp_world_size=world,
++                mla_dcp_rank=rank,
++            )
++
++        with get_parallel().override(attn_dcp_size=world, attn_dcp_rank=rank):
++            variants = {"unfused": unfused}
++            if fused:
++                variants["fused"] = fused_call
++            for name, call in variants.items():
++                print(
++                    json.dumps(
++                        {
++                            "bench": "fp4_front_kv",
++                            "heads": heads,
++                            "rows": rows,
++                            "dcp": world,
++                            "mla_rows": mla,
++                            "variant": name,
++                            "hot_us": round(graph_us(build, call, False), 3),
++                            "cold_us": round(graph_us(build, call, True), 3),
++                        }
++                    ),
++                    flush=True,
++                )
++
++    for world, rows, rank in (
++        (w, r, k)
++        for w in ((1, 2, 4, 8) if args.only != "fp4_front_kv" else ())
++        for r in (1, 8, 32, 128, 512, 2048, 4096, 8192, 16384)
++        for k in range(w)
++    ):
++
++        def build():
++            latent = (torch.randn(rows, 576, device="cuda") * 4).bfloat16()
++            return {
++                "loc": torch.arange(1, rows + 1, dtype=torch.int64, device="cuda"),
++                "k_nope": latent[:, :512].contiguous(),
++                "k_rope": latent[:, 512:],
++                "kv": torch.zeros(rows + 8, 1, 656, dtype=torch.uint8, device="cuda"),
++            }
++
++        def one_launch(s):
++            set_mla_kv_buffer_fp8_ds_mla_triton(
++                s["kv"],
++                s["loc"],
++                s["k_nope"],
++                s["k_rope"],
++                scale_ue8m0=True,
++                dcp_world_size=world,
++                dcp_rank=rank,
++            )
++
++        with get_parallel().override(attn_dcp_size=world, attn_dcp_rank=rank):
++            variants = {"quantize_scatter": lambda s: quantize_and_scatter(s, world)}
++            if fused:
++                variants["one_launch"] = one_launch
++            for name, call in variants.items():
++                print(
++                    json.dumps(
++                        {
++                            "bench": "fp8_ds_mla_kv",
++                            "rows": rows,
++                            "dcp": world,
++                            "rank": rank,
++                            "variant": name,
++                            "hot_us": round(graph_us(build, call, False), 3),
++                            "cold_us": round(graph_us(build, call, True), 3),
++                        }
++                    ),
++                    flush=True,
++                )
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/test/registered/kernels/ops/attention/test_dsa_indexer_hip.py b/test/registered/kernels/ops/attention/test_dsa_indexer_hip.py
+index f26f6636..ada774bd 100644
+--- a/test/registered/kernels/ops/attention/test_dsa_indexer_hip.py
++++ b/test/registered/kernels/ops/attention/test_dsa_indexer_hip.py
+@@ -1,6 +1,7 @@
+ """Kimi-K3.1 ROCm DSA indexer hooks (dsa_indexer_hip) against their plain paths."""
+ 
+ import contextlib
++import itertools
+ import sys
+ import unittest
+ from types import SimpleNamespace
+@@ -19,6 +20,7 @@ from sglang.kernels.ops.attention.dsa.fp4_index_hip import (
+     store_fp4_index_k,
+ )
+ from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
++from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+ from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+ from sglang.srt.layers.dcp import layout as dcp_layout
+ from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+@@ -29,7 +31,7 @@ from sglang.test.ci.ci_register import register_amd_ci
+ from sglang.test.test_utils import CustomTestCase, published_topology
+ 
+ # backend-specific: AITER's preshuffled index-K, paged-MQA logits and NoPE prologue.
+-register_amd_ci(est_time=18, suite="base-b-test-1-gpu-small-amd-mi35x")
++register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
+ 
+ PAGE, HEADS, HEAD_DIM = 64, 32, 128
+ ROWS = 4096
+@@ -51,6 +53,11 @@ def _make_pool() -> DSATokenToKVPool:
+     )
+ 
+ 
++def _make_mla_pool() -> DSATokenToKVPool:
++    with published_topology():
++        return _make_pool()
++
++
+ class _IndexerStub:
+     _store_index_k_cache = Indexer._store_index_k_cache
+     _write_index_k_cache = Indexer._write_index_k_cache
+@@ -452,5 +459,762 @@ class TestFp4IndexKHip(CustomTestCase):
+             self.assertEqual(set(row), expected_set)
+ 
+ 
++class TestDsaDecodeFusionsGfx950(CustomTestCase):
++    """Parity and edge-case contracts for gfx950 DSA decode kernels."""
++
++    def setUp(self):
++        if not dsa_indexer_hip._is_gfx95:
++            self.skipTest("gfx950-only DSA decode kernels")
++
++    def test_fp4_front_prenorm_matches_unfused_bit_exact(self):
++        """The fused front writes the unfused sequence's bytes, and declines
++        non-contiguous page buffers."""
++        from sglang.kernels.ops.attention.dsa import fp4_index_hip
++
++        torch.manual_seed(0)
++        device = torch.device("cuda")
++        kn = dsa_indexer_hip.Fp32LayerNormHip(128, dtype=torch.float32, eps=1e-6).to(
++            device
++        )
++        with torch.no_grad():
++            kn.weight.normal_(1.0, 0.2)
++            kn.bias.normal_(0.0, 0.2)
++
++        for q_tokens, k_tokens, canceling in (
++            (16, 16, False),
++            (16, 16, True),
++            (288, 288, True),
++            (1, 4, False),
++            (0, 3, False),
++        ):
++            key = torch.randn(k_tokens, 128, dtype=torch.bfloat16, device=device) * 3.0
++            if canceling:
++                from sglang.kernels.ops.attention.fla.layernorm_gated import (
++                    calc_rows_per_block,
++                )
++
++                if calc_rows_per_block(k_tokens, device) != 1:
++                    continue
++                # Catastrophic FP32 cancellation (+/-2^24) pins down single-row reduction order.
++                key = torch.randint(-8, 9, (k_tokens, 128), device=device).bfloat16()
++                key[:, 0] = 0
++                key[:, 1:25] = 2**24
++                key[:, 25:49] = -(2**24)
++                perm = torch.rand(k_tokens, 127, device=device).argsort(dim=1)
++                key[:, 1:] = key[:, 1:].gather(1, perm)
++                with torch.no_grad():
++                    kn.weight.zero_()
++                    kn.weight[0] = 2**24
++                    kn.bias[1] = 4
++            query = (
++                torch.randn(q_tokens, 32, 128, dtype=torch.bfloat16, device=device)
++                * 2.0
++            )
++            gate = torch.randn(q_tokens, 32, dtype=torch.bfloat16, device=device)
++            loc = torch.arange(k_tokens, dtype=torch.int64, device=device)
++            if k_tokens > 3:
++                loc[1::3] = -1
++
++            pages = max(2, (k_tokens + 63) // 64)
++            p_ref = torch.full((pages, 4096), 0x5A, dtype=torch.uint8, device=device)
++            s_ref = torch.full((pages, 256), 0x3C, dtype=torch.uint8, device=device)
++            p_got, s_got = p_ref.clone(), s_ref.clone()
++
++            fp4_index_hip.store_fp4_index_k(
++                kn(key), p_ref, s_ref, torch.where(loc > 0, loc, -1)
++            )
++            q_ref, w_ref = fp4_index_hip.indexer_q_fp4_head_gate(query, gate, 128**-0.5)
++            q_got, w_got = fp4_index_hip.indexer_fp4_front_prenorm(
++                key=key,
++                norm_weight=kn.weight,
++                norm_bias=kn.bias,
++                norm_eps=kn.variance_epsilon,
++                k_payload=p_got,
++                k_scale=s_got,
++                loc=loc,
++                query=query,
++                gate=gate,
++                softmax_scale=128**-0.5,
++            )
++            self.assertTrue(
++                torch.equal(p_ref, p_got),
++                msg=f"k_payload mismatch q={q_tokens},k={k_tokens},canceling={canceling}",
++            )
++            self.assertTrue(
++                torch.equal(s_ref, s_got),
++                msg=f"k_scale mismatch q={q_tokens},k={k_tokens},canceling={canceling}",
++            )
++            self.assertTrue(torch.equal(q_ref.payload, q_got.payload))
++            self.assertTrue(torch.equal(q_ref.scale, q_got.scale))
++            self.assertTrue(torch.equal(w_ref, w_got))
++
++        # Non-contiguous (padded) page views must be rejected rather than corrupting page 0.
++        key = torch.randn(2, 128, dtype=torch.bfloat16, device=device)
++        query = torch.randn(2, 32, 128, dtype=torch.bfloat16, device=device)
++        gate = torch.randn(2, 32, dtype=torch.bfloat16, device=device)
++        loc = torch.tensor([0, 64], dtype=torch.int64, device=device)
++        p_padded = torch.empty((2, 4160), dtype=torch.uint8, device=device)[:, :4096]
++        s_dense = torch.empty((2, 256), dtype=torch.uint8, device=device)
++        with self.assertRaises(AssertionError):
++            fp4_index_hip.indexer_fp4_front_prenorm(
++                key=key,
++                norm_weight=kn.weight,
++                norm_bias=kn.bias,
++                norm_eps=kn.variance_epsilon,
++                k_payload=p_padded,
++                k_scale=s_dense,
++                loc=loc,
++                query=query,
++                gate=gate,
++                softmax_scale=128**-0.5,
++            )
++
++    def test_fp4_front_stores_mla_rows_as_the_pool_write(self):
++        """Index and MLA stores independently honor ownership; both skip reserved slot 0."""
++        from sglang.kernels.ops.attention.dsa import fp4_index_hip
++        from sglang.kernels.ops.kvcache.mla_buffer import (
++            Fp8DsMlaRows,
++            set_mla_kv_buffer_fp8_ds_mla_triton,
++        )
++
++        torch.manual_seed(1)
++        device = torch.device("cuda")
++        kn = dsa_indexer_hip.Fp32LayerNormHip(128, dtype=torch.float32, eps=1e-6).to(
++            device
++        )
++        for tokens, index_world, mla_world, rank, scale_ue8m0 in (
++            (8, 1, 1, 0, True),
++            (16, 1, 1, 0, False),
++            (24, 1, 1, 0, True),
++            (32, 1, 1, 0, False),
++            (1, 1, 1, 0, True),
++            (96, 8, 8, 0, False),
++            (288, 8, 8, 7, True),
++            (96, 8, 1, 3, True),
++            (96, 1, 8, 3, False),
++        ):
++            key, gate = torch.randn(
++                tokens, 160, dtype=torch.bfloat16, device=device
++            ).split((128, 32), dim=-1)
++            query = torch.randn(tokens, 32, 128, dtype=torch.bfloat16, device=device)
++            latent = (torch.randn(tokens, 576, device=device) * 4).bfloat16()
++            latent[-1, :128] = 0
++            rows = Fp8DsMlaRows(
++                k_nope=latent[:, :512].contiguous(), k_rope=latent[:, 512:]
++            )
++            loc = torch.randperm(tokens, device=device)
++            loc[loc == 1] = -1
++            pages = (tokens + 63) // 64
++            p_ref = torch.full((pages, 4096), 0x5A, dtype=torch.uint8, device=device)
++            s_ref = torch.full((pages, 256), 0x3C, dtype=torch.uint8, device=device)
++            kv_ref = torch.randint(
++                0, 256, (tokens, 1, 656), dtype=torch.uint8, device=device
++            )
++            p_got, s_got, kv_got = p_ref.clone(), s_ref.clone(), kv_ref.clone()
++            indexer = SimpleNamespace(
++                k_norm=kn, n_heads=32, head_dim=128, softmax_scale=128**-0.5
++            )
++
++            index_rank = rank % index_world
++            mla_rank = rank % mla_world
++            local_loc = torch.where(
++                (loc > 0) & (loc % index_world == index_rank), loc // index_world, -1
++            )
++            fp4_index_hip.store_fp4_index_k(kn(key), p_ref, s_ref, local_loc)
++            q_ref, w_ref = fp4_index_hip.indexer_q_fp4_head_gate(
++                query, gate, indexer.softmax_scale
++            )
++            set_mla_kv_buffer_fp8_ds_mla_triton(
++                kv_ref,
++                loc,
++                rows.k_nope,
++                rows.k_rope,
++                scale_ue8m0=scale_ue8m0,
++                dcp_world_size=mla_world,
++                dcp_rank=mla_rank,
++            )
++            pool = _make_mla_pool()
++            pool.kv_scale_ue8m0 = scale_ue8m0
++            pool.dcp_replicated = index_world > mla_world
++            pool.get_key_buffer = lambda layer_id: kv_got
++            pool.size, pool.page_size = kv_got.shape[0] - 1, 1
++            pool.get_index_k_fp4_buffers = lambda layer_id: (p_got, s_got)
++            backend = SimpleNamespace(token_to_kv_pool=pool)
++            with (
++                forward_context(ForwardContext(attn_backend=backend)),
++                get_parallel().override(
++                    attn_dcp_size=max(index_world, mla_world), attn_dcp_rank=rank
++                ),
++                patch.object(
++                    dsa_indexer, "dsa_shards_index_k", return_value=index_world > 1
++                ),
++            ):
++                q_got, w_got = dsa_indexer_hip.fp4_index_front_prenorm(
++                    indexer,
++                    SimpleNamespace(out_cache_loc=loc),
++                    0,
++                    key,
++                    query,
++                    gate,
++                    rows,
++                )
++
++            self.assertTrue(rows.stored)
++            self.assertTrue(torch.equal(kv_ref, kv_got), msg=f"MLA rows, T={tokens}")
++            self.assertTrue(torch.equal(p_ref, p_got) and torch.equal(s_ref, s_got))
++            self.assertTrue(torch.equal(q_ref.payload, q_got.payload))
++            self.assertTrue(torch.equal(q_ref.scale, q_got.scale))
++            self.assertTrue(
++                torch.equal(w_ref.view(torch.uint8), w_got.view(torch.uint8))
++            )
++
++    def test_native_fp4_codes_match_software_rne(self):
++        """Hardware conversion must preserve RNE ties, unsigned zero codes and NaNs."""
++        from sglang.kernels.ops.quantization.fp4_indexer_quant import (
++            quantize_fp4_indexer_tensor,
++        )
++
++        ties = torch.tensor(
++            [0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5, 6],
++            device="cuda",
++            dtype=torch.bfloat16,
++        )
++        query = torch.cat([ties, -ties]).repeat(8)[:128].repeat(1, 16, 1)
++        query[0, 0, :32] = torch.nan
++        packed, scales = quantize_fp4_indexer_tensor(query, rne=True)
++        result, _ = indexer_q_fp4_head_gate(query, query[..., 0].contiguous(), 1.0)
++        self.assertTrue(
++            torch.equal(
++                result.payload, packed.view(torch.uint8).view_as(result.payload)
++            )
++        )
++        self.assertTrue(
++            torch.equal(
++                result.scale[:, 0, :, :, 0].transpose(1, 2),
++                scales.view(torch.uint8).view(1, 16, 4),
++            )
++        )
++
++    def test_native_fp4_pack_matches_the_rne_reference_on_every_finite_bf16(self):
++        """Every finite BF16 bit pattern, in groups of mixed and of similar
++        magnitude so the UE8M0 scales span the range, at 16..64 heads."""
++        from sglang.kernels.ops.quantization.fp4_indexer_quant import (
++            quantize_fp4_indexer_tensor,
++        )
++
++        bits = torch.arange(-32768, 32768, dtype=torch.int32, device="cuda")
++        values = bits.to(torch.int16).view(torch.bfloat16)
++        values = values[values.isfinite()]
++        g = torch.Generator(device="cuda").manual_seed(0)
++        orders = (
++            values[torch.randperm(values.numel(), device="cuda", generator=g)],
++            values[values.float().abs().argsort(stable=True)],
++        )
++        for v, heads in itertools.product(orders, (16, 32, 48, 64)):
++            tokens = -(-v.numel() // (heads * 128))
++            q = torch.cat([v, v])[: tokens * heads * 128].view(tokens, heads, 128)
++            packed, scales = quantize_fp4_indexer_tensor(q, rne=True)
++            result, _ = indexer_q_fp4_head_gate(q, q[..., 0].contiguous(), 1.0)
++            self.assertTrue(
++                torch.equal(
++                    result.payload, packed.view(torch.uint8).view_as(result.payload)
++                )
++            )
++            ref = scales.view(torch.uint8).view(tokens, heads // 16, 16, 4)
++            got = result.scale[:, 0].permute(0, 3, 2, 1)
++            self.assertTrue(torch.equal(got[:, : heads // 16], ref))
++            self.assertEqual(int(got[:, heads // 16 :].count_nonzero()), 0)
++
++    def test_hip_graph_capture_and_replay_parity(self):
++        """The fused FP4 front must capture cleanly into a HIP graph and match eager
++        outputs after mutating input buffers in place across replays."""
++        from sglang.kernels.ops.attention.dsa import fp4_index_hip
++
++        torch.manual_seed(7)
++        device = torch.device("cuda")
++        tokens = 8
++        kn = dsa_indexer_hip.Fp32LayerNormHip(128, dtype=torch.float32, eps=1e-6).to(
++            device
++        )
++        key = torch.randn(tokens, 128, dtype=torch.bfloat16, device=device)
++        query = torch.randn(tokens, 32, 128, dtype=torch.bfloat16, device=device)
++        idx_gate = torch.randn(tokens, 32, dtype=torch.bfloat16, device=device)
++        loc = torch.arange(tokens, dtype=torch.int64, device=device)
++        k_pay = torch.zeros((2, 4096), dtype=torch.uint8, device=device)
++        k_scl = torch.zeros((2, 256), dtype=torch.uint8, device=device)
++
++        # Warmup before capture
++        fp4_index_hip.indexer_fp4_front_prenorm(
++            key=key,
++            norm_weight=kn.weight,
++            norm_bias=kn.bias,
++            norm_eps=kn.variance_epsilon,
++            k_payload=k_pay,
++            k_scale=k_scl,
++            loc=loc,
++            query=query,
++            gate=idx_gate,
++            softmax_scale=128**-0.5,
++        )
++        torch.cuda.synchronize()
++
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            q_cap, w_cap = fp4_index_hip.indexer_fp4_front_prenorm(
++                key=key,
++                norm_weight=kn.weight,
++                norm_bias=kn.bias,
++                norm_eps=kn.variance_epsilon,
++                k_payload=k_pay,
++                k_scale=k_scl,
++                loc=loc,
++                query=query,
++                gate=idx_gate,
++                softmax_scale=128**-0.5,
++            )
++
++        # Mutate inputs in place and replay on fresh slots.
++        key.normal_(0.0, 2.0)
++        query.normal_(0.0, 1.5)
++        idx_gate.normal_(0.0, 1.0)
++        loc.copy_(torch.arange(64, 64 + tokens, dtype=torch.int64, device=device))
++        k_pay.zero_()
++        k_scl.zero_()
++        graph.replay()
++        torch.cuda.synchronize()
++
++        k_pay_ref = torch.zeros_like(k_pay)
++        k_scl_ref = torch.zeros_like(k_scl)
++        fp4_index_hip.store_fp4_index_k(kn(key), k_pay_ref, k_scl_ref, loc)
++        q_ref, w_ref = fp4_index_hip.indexer_q_fp4_head_gate(query, idx_gate, 128**-0.5)
++
++        self.assertTrue(torch.equal(k_pay, k_pay_ref))
++        self.assertTrue(torch.equal(k_scl, k_scl_ref))
++        self.assertTrue(torch.equal(q_cap.payload, q_ref.payload))
++        self.assertTrue(torch.equal(q_cap.scale, q_ref.scale))
++        self.assertTrue(torch.equal(w_cap, w_ref))
++
++    def test_unfused_index_k_store_skips_repeated_padding_slots(self):
++        """Repeated padding never writes row 0; rank 1's positive slot still does."""
++        from sglang.kernels.ops.attention.dsa import fp4_index_hip
++
++        torch.manual_seed(9)
++        device = torch.device("cuda")
++        for world, rank, global_loc in (
++            (1, 0, [0, 0, 0, 3, 5, 0, 70]),
++            (2, 0, [0, 0, 2, 4, 0, 9, 130]),
++            (2, 1, [0, 0, 1, 3, 0, 8, 131]),
++        ):
++            loc = torch.tensor(global_loc, dtype=torch.int64, device=device)
++            key = torch.randn(loc.numel(), 128, device=device).bfloat16()
++            got_p = torch.full((4, 4096), 0x5A, dtype=torch.uint8, device=device)
++            got_s = torch.full((4, 256), 0x3C, dtype=torch.uint8, device=device)
++            ref_p, ref_s = got_p.clone(), got_s.clone()
++            pool = SimpleNamespace(
++                get_index_k_fp4_buffers=lambda layer_id: (got_p, got_s)
++            )
++            batch = SimpleNamespace(out_cache_loc=loc)
++            with patch.object(
++                dsa_indexer_hip,
++                "_dcp_local_store_loc",
++                dsa_indexer_hip._PerForwardMemo(),
++            ):
++                dsa_indexer_hip.store_fp4_index_k(batch, pool, 0, key, world, rank)
++            owned = (loc > 0) & (loc % world == rank)
++            fp4_index_hip.store_fp4_index_k(
++                key, ref_p, ref_s, torch.where(owned, loc // world, -1)
++            )
++            torch.cuda.synchronize()
++            case = f"world={world}"
++            self.assertTrue(torch.equal(got_p, ref_p), case)
++            self.assertTrue(torch.equal(got_s, ref_s), case)
++
++    @unittest.skipUnless(dsa_indexer._use_aiter, "needs SGLANG_USE_AITER=1")
++    def test_indexer_forward_hands_mla_rows_to_the_fused_front(self):
++        """Indexer.forward_cuda hands the MLA rows to the fused front; a pool it
++        cannot serve leaves them unstored for the backend."""
++        from sglang.kernels.ops.attention.dsa import fp4_index_hip
++        from sglang.kernels.ops.kvcache.mla_buffer import (
++            Fp8DsMlaRows,
++            set_mla_kv_buffer_fp8_ds_mla_triton,
++        )
++        from sglang.srt.layers.attention.dsa.indexer_prologue_hip import (
++            RocmNoPEPrologue,
++        )
++
++        torch.manual_seed(5)
++        device = torch.device("cuda")
++        tokens = 16
++        for world, rank, index_page_size, fused in (
++            (1, 0, 64, True),
++            (8, 3, 64, True),
++            (1, 0, 128, False),
++        ):
++            indexer = _kimi_k31_indexer()
++            indexer.fp4_index_k = True
++            indexer.rocm_nope_prologue = RocmNoPEPrologue(fp4_index_k=True)
++            indexer.k_norm = dsa_indexer_hip.Fp32LayerNormHip(
++                128, dtype=torch.float32, eps=1e-6
++            ).to(device)
++            with torch.no_grad():
++                indexer.k_norm.weight.uniform_(0.5, 1.5)
++                indexer.k_norm.bias.normal_()
++            x = torch.randn(tokens, HIDDEN, device=device).bfloat16()
++            q_lora = torch.randn(tokens, Q_LORA, device=device).bfloat16()
++            latent = (torch.randn(tokens, 576, device=device) * 4).bfloat16()
++            rows = Fp8DsMlaRows(
++                k_nope=latent[:, :512].contiguous(), k_rope=latent[:, 512:]
++            )
++            # Slot 8 + rank is this rank's; 9 + rank is another rank's under DCP8.
++            picked = [8 + rank, 9 + rank]
++            rest = torch.randperm(4 * tokens - 1).add(1).tolist()
++            loc = torch.tensor(
++                picked + [slot for slot in rest if slot not in picked][: tokens - 2],
++                device=device,
++            )
++            pages = 4 * tokens // world // 64 + 1
++            p_got = torch.full((pages, 4096), 0x5A, dtype=torch.uint8, device=device)
++            s_got = torch.full((pages, 256), 0x3C, dtype=torch.uint8, device=device)
++            kv_got = torch.full(
++                (4 * tokens // world + 1, 1, 656),
++                0x77,
++                dtype=torch.uint8,
++                device=device,
++            )
++            p_ref, s_ref, kv_ref = p_got.clone(), s_got.clone(), kv_got.clone()
++            pool = _make_mla_pool()
++            pool.kv_scale_ue8m0 = True
++            pool.dcp_replicated = False
++            pool.index_page_size = index_page_size
++            pool.get_key_buffer = lambda layer_id: kv_got
++            pool.size, pool.page_size = kv_got.shape[0] - 1, 1
++            pool.get_index_k_fp4_buffers = lambda layer_id: (p_got, s_got)
++            forward_batch = SimpleNamespace(
++                forward_mode=ForwardMode.TARGET_VERIFY,
++                out_cache_loc=loc,
++                seq_lens=torch.full((tokens,), 3000, dtype=torch.int32, device=device),
++                attn_cp_metadata=None,
++            )
++            backend = SimpleNamespace(
++                token_to_kv_pool=pool, get_indexer_metadata=lambda *_: object()
++            )
++            captured = {}
++
++            def capture_topk(fb, layer_id, q_fp4, weights, metadata):
++                captured.update(q=q_fp4, w=weights)
++                return torch.zeros(tokens, 1, dtype=torch.int32, device=device)
++
++            with (
++                forward_context(ForwardContext(attn_backend=backend)),
++                get_parallel().override(attn_dcp_size=world, attn_dcp_rank=rank),
++                patch.object(dsa_indexer, "dsa_shards_index_k", return_value=world > 1),
++                patch.object(indexer, "_get_topk_paged", capture_topk),
++            ):
++                indexer.forward_cuda(
++                    x,
++                    q_lora,
++                    torch.arange(tokens, device=device),
++                    forward_batch,
++                    0,
++                    mla_rows=rows,
++                )
++            torch.cuda.synchronize()
++
++            case = f"world={world}, page={index_page_size}"
++            self.assertEqual(rows.stored, fused, case)
++            key = indexer.wk(x)[0]
++            gate = indexer.weights_proj(x)[0]
++            query = indexer.wq_b(q_lora)[0].view(-1, HEADS, HEAD_DIM)
++            owned = (loc > 0) & (loc % world == rank)
++            fp4_index_hip.store_fp4_index_k(
++                indexer.k_norm(key), p_ref, s_ref, torch.where(owned, loc // world, -1)
++            )
++            q_ref, w_ref = fp4_index_hip.indexer_q_fp4_head_gate(
++                query, gate, indexer.softmax_scale
++            )
++            if fused:
++                set_mla_kv_buffer_fp8_ds_mla_triton(
++                    kv_ref,
++                    loc,
++                    rows.k_nope,
++                    rows.k_rope,
++                    scale_ue8m0=True,
++                    dcp_world_size=world,
++                    dcp_rank=rank,
++                )
++            self.assertTrue(torch.equal(kv_got, kv_ref), msg=f"KV bytes, {case}")
++            self.assertEqual(bool((kv_got != 0x77).any()), fused, case)
++            self.assertTrue(torch.equal(p_got, p_ref), msg=case)
++            self.assertTrue(torch.equal(s_got, s_ref), msg=case)
++            self.assertTrue(torch.equal(captured["q"].payload, q_ref.payload), msg=case)
++            self.assertTrue(torch.equal(captured["w"], w_ref), msg=case)
++
++    def test_hip_graph_replay_stores_index_and_mla_rows_as_the_unfused_writes(self):
++        """A HIP graph of the production front, MLA rows included, replayed on new
++        rows, new slots and padding, leaves both caches as the unfused writes do:
++        store_fp4_index_k, then quantize_k_cache_separate and the pool's scatter."""
++        from sglang.kernels.ops.attention.dsa import fp4_index_hip
++        from sglang.kernels.ops.kvcache.mla_buffer import (
++            Fp8DsMlaRows,
++            set_mla_kv_buffer_dcp_sharded_triton,
++            set_mla_kv_buffer_triton,
++        )
++        from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
++            quantize_k_cache_separate,
++        )
++
++        torch.manual_seed(11)
++        device = torch.device("cuda")
++        kn = dsa_indexer_hip.Fp32LayerNormHip(128, dtype=torch.float32, eps=1e-6).to(
++            device
++        )
++        indexer = SimpleNamespace(
++            k_norm=kn, n_heads=32, head_dim=128, softmax_scale=128**-0.5
++        )
++        for tokens, world, rank, scale_ue8m0 in (
++            (8, 1, 0, True),
++            (96, 8, 3, False),
++        ):
++            slots = 4 * tokens
++            key = torch.randn(tokens, 128, dtype=torch.bfloat16, device=device)
++            query = torch.randn(tokens, 32, 128, dtype=torch.bfloat16, device=device)
++            gate = torch.randn(tokens, 32, dtype=torch.bfloat16, device=device)
++            rows = Fp8DsMlaRows(
++                k_nope=torch.randn(tokens, 512, dtype=torch.bfloat16, device=device),
++                k_rope=torch.randn(tokens, 64, dtype=torch.bfloat16, device=device),
++            )
++            loc = torch.arange(1, tokens + 1, dtype=torch.int64, device=device)
++            pages = slots // world // 64 + 1
++            k_pay = torch.zeros((pages, 4096), dtype=torch.uint8, device=device)
++            k_scl = torch.zeros((pages, 256), dtype=torch.uint8, device=device)
++            kv = torch.zeros(
++                (slots // world + 1, 1, 656), dtype=torch.uint8, device=device
++            )
++            pool = _make_mla_pool()
++            pool.kv_scale_ue8m0 = scale_ue8m0
++            pool.dcp_replicated = False
++            pool.get_key_buffer = lambda layer_id: kv
++            pool.size, pool.page_size = kv.shape[0] - 1, 1
++            pool.get_index_k_fp4_buffers = lambda layer_id: (k_pay, k_scl)
++
++            def front():
++                return dsa_indexer_hip.fp4_index_front_prenorm(
++                    indexer,
++                    SimpleNamespace(out_cache_loc=loc),
++                    0,
++                    key,
++                    query,
++                    gate,
++                    rows,
++                )
++
++            with (
++                forward_context(
++                    ForwardContext(attn_backend=SimpleNamespace(token_to_kv_pool=pool))
++                ),
++                get_parallel().override(attn_dcp_size=world, attn_dcp_rank=rank),
++                patch.object(dsa_indexer, "dsa_shards_index_k", return_value=world > 1),
++            ):
++                front()
++                torch.cuda.synchronize()
++                rows.stored = False
++                graph = torch.cuda.CUDAGraph()
++                with torch.cuda.graph(graph):
++                    q_cap, w_cap = front()
++                self.assertTrue(rows.stored, "the pool's own write must be skipped")
++
++                for replay in range(2):
++                    key.normal_(0.0, 2.0)
++                    query.normal_(0.0, 1.5)
++                    gate.normal_()
++                    rows.k_nope.normal_(0.0, 4.0)
++                    rows.k_rope.normal_()
++                    picked = [8 + rank, 9 + rank]
++                    shuffled = torch.randperm(slots - 1).add(1).tolist()
++                    remaining = [slot for slot in shuffled if slot not in picked]
++                    loc.copy_(
++                        torch.tensor(
++                            remaining[:2] + picked + remaining[2 : tokens - 2],
++                            device=device,
++                        )
++                    )
++                    loc[replay::5] = 0
++                    k_pay.fill_(0x5A)
++                    k_scl.fill_(0x3C)
++                    kv.fill_(0x77)
++                    graph.replay()
++                    torch.cuda.synchronize()
++
++                    pay_ref, scl_ref, kv_ref = (
++                        torch.full_like(k_pay, 0x5A),
++                        torch.full_like(k_scl, 0x3C),
++                        torch.full_like(kv, 0x77),
++                    )
++                    owned = (loc > 0) & (loc % world == rank)
++                    fp4_index_hip.store_fp4_index_k(
++                        kn(key), pay_ref, scl_ref, torch.where(owned, loc // world, -1)
++                    )
++                    q_ref, w_ref = fp4_index_hip.indexer_q_fp4_head_gate(
++                        query, gate, indexer.softmax_scale
++                    )
++                    nope, rope = quantize_k_cache_separate(
++                        rows.k_nope, rows.k_rope, scale_ue8m0=scale_ue8m0
++                    )
++                    if world == 1:
++                        set_mla_kv_buffer_triton(kv_ref, loc, nope, rope)
++                    else:
++                        set_mla_kv_buffer_dcp_sharded_triton(kv_ref, loc, nope, rope)
++                    case = f"T={tokens}, world={world}, replay={replay}"
++                    self.assertTrue(owned.any() and not owned.all(), msg=case)
++                    self.assertTrue(torch.equal(kv, kv_ref), msg=f"MLA rows, {case}")
++                    self.assertTrue(torch.equal(k_pay, pay_ref), msg=case)
++                    self.assertTrue(torch.equal(k_scl, scl_ref), msg=case)
++                    self.assertTrue(torch.equal(q_cap.payload, q_ref.payload))
++                    self.assertTrue(torch.equal(q_cap.scale, q_ref.scale))
++                    self.assertTrue(torch.equal(w_cap, w_ref))
++
++    def test_pool_write_takes_the_one_launch_writer_only_where_it_is_faster(self):
++        """Without DCP the pool hands rows to the one-launch writer up to its row
++        limit and to quantize + scatter above it; a DCP rank always takes the
++        writer. Either way the stored bytes are the same."""
++        from sglang.kernels.ops.kvcache import mla_buffer
++        from sglang.srt.mem_cache import memory_pool
++
++        limit = mla_buffer.FP8_DS_MLA_ONE_LAUNCH_MAX_ROWS
++        device = torch.device("cuda")
++        torch.manual_seed(3)
++        for tokens, world, rank, one_launch in (
++            (limit, 1, 0, True),
++            (limit + 1, 1, 0, False),
++            (limit + 1, 8, 3, True),
++        ):
++            k_nope = torch.randn(tokens, 512, dtype=torch.bfloat16, device=device) * 4
++            k_rope = torch.randn(tokens, 64, dtype=torch.bfloat16, device=device)
++            loc = torch.randperm(tokens + 8, device=device)[:tokens]
++            kv_ref = torch.full(
++                ((tokens + 8) // world + 1, 1, 656), 0x77, dtype=torch.uint8
++            ).to(device)
++            kv_got = kv_ref.clone()
++            mla_buffer.set_mla_kv_buffer_fp8_ds_mla_triton(
++                kv_ref,
++                loc,
++                k_nope,
++                k_rope,
++                scale_ue8m0=True,
++                dcp_world_size=world,
++                dcp_rank=rank,
++            )
++            pool = _make_mla_pool()
++            pool.kv_scale_ue8m0 = True
++            pool.dcp_replicated = False
++            pool.write_loc_is_dcp_resolved = False
++            with (
++                get_parallel().override(attn_dcp_size=world, attn_dcp_rank=rank),
++                patch.object(
++                    memory_pool,
++                    "set_mla_kv_buffer_fp8_ds_mla_triton",
++                    wraps=mla_buffer.set_mla_kv_buffer_fp8_ds_mla_triton,
++                ) as writer,
++            ):
++                pool._write_mla_kv_buffer(kv_got, loc, k_nope, k_rope)
++            self.assertEqual(writer.call_count, int(one_launch), (tokens, world))
++            self.assertTrue(torch.equal(kv_got, kv_ref), (tokens, world))
++
++    def test_fp4_front_dcp_owner_and_unused_q_scales(self):
++        """Fused front computes DCP ownership inline and zeros all unused Q-scale tiles."""
++        from sglang.kernels.ops.attention.dsa import fp4_index_hip
++        from sglang.srt.layers.attention.dsa.dsa_indexer_hip import Fp32LayerNormHip
++
++        kn = Fp32LayerNormHip(128).cuda()
++        for heads in (16, 32, 48, 64):
++            tokens = 6
++            key = torch.randn((tokens, 128), dtype=torch.bfloat16, device="cuda")
++            query = torch.randn(
++                (tokens, heads, 128), dtype=torch.bfloat16, device="cuda"
++            )
++            gate = torch.randn((tokens, heads), dtype=torch.bfloat16, device="cuda")
++            # Widened loc=3 owned by rank 3 of world 4 maps to local row 0.
++            widened_loc = torch.tensor(
++                [-1, 3, 4, 7, 11, 2], dtype=torch.int64, device="cuda"
++            )
++            k_pay = torch.full((4, 4096), 0xAB, dtype=torch.uint8, device="cuda")
++            k_scl = torch.full((4, 256), 0xCD, dtype=torch.uint8, device="cuda")
++            q_out, w_out = fp4_index_hip.indexer_fp4_front_prenorm(
++                key=key,
++                norm_weight=kn.weight,
++                norm_bias=kn.bias,
++                norm_eps=kn.variance_epsilon,
++                k_payload=k_pay,
++                k_scale=k_scl,
++                loc=widened_loc,
++                query=query,
++                gate=gate,
++                softmax_scale=128**-0.5,
++                k_dcp_world_size=4,
++                k_dcp_rank=3,
++            )
++            local_loc = torch.where(
++                (widened_loc >= 0) & (widened_loc % 4 == 3), widened_loc // 4, -1
++            )
++            k_pay_ref = torch.full_like(k_pay, 0xAB)
++            k_scl_ref = torch.full_like(k_scl, 0xCD)
++            fp4_index_hip.store_fp4_index_k(kn(key), k_pay_ref, k_scl_ref, local_loc)
++            q_ref, w_ref = fp4_index_hip.indexer_q_fp4_head_gate(query, gate, 128**-0.5)
++            self.assertTrue(torch.equal(k_pay, k_pay_ref))
++            self.assertTrue(torch.equal(k_scl, k_scl_ref))
++            self.assertTrue(torch.equal(q_out.payload, q_ref.payload))
++            self.assertTrue(torch.equal(q_out.scale, q_ref.scale))
++            self.assertTrue(torch.equal(w_out, w_ref))
++            scale_tiles = q_out.scale.reshape(tokens, 4, 16, 4)
++            self.assertEqual(int(scale_tiles[..., heads // 16 :].count_nonzero()), 0)
++            # Non-bf16 gate must be declined by operand coverage check.
++            self.assertFalse(
++                fp4_index_hip.front_operands_covered(
++                    key=key,
++                    norm_weight=kn.weight,
++                    norm_bias=kn.bias,
++                    k_payload=k_pay,
++                    k_scale=k_scl,
++                    loc=widened_loc,
++                    query=query,
++                    gate=gate.float(),
++                )
++            )
++
++    def test_fp4_front_padding_slot_zero_is_never_written(self):
++        """Repeated zero padding locs leave the reserved slot 0 untouched and the valid rows exact."""
++        from sglang.kernels.ops.attention.dsa import fp4_index_hip
++        from sglang.srt.layers.attention.dsa.dsa_indexer_hip import Fp32LayerNormHip
++
++        kn = Fp32LayerNormHip(128).cuda()
++        tokens, heads = 288, 32
++        key = torch.randn((tokens, 128), dtype=torch.bfloat16, device="cuda")
++        query = torch.randn((tokens, heads, 128), dtype=torch.bfloat16, device="cuda")
++        gate = torch.randn((tokens, heads), dtype=torch.bfloat16, device="cuda")
++        loc = torch.zeros(tokens, dtype=torch.int64, device="cuda")
++        loc[:11] = torch.arange(1, 12, device="cuda")
++        k_pay = torch.full((4, 4096), 0xAB, dtype=torch.uint8, device="cuda")
++        k_scl = torch.full((4, 256), 0xCD, dtype=torch.uint8, device="cuda")
++        fp4_index_hip.indexer_fp4_front_prenorm(
++            key=key,
++            norm_weight=kn.weight,
++            norm_bias=kn.bias,
++            norm_eps=kn.variance_epsilon,
++            k_payload=k_pay,
++            k_scale=k_scl,
++            loc=loc,
++            query=query,
++            gate=gate,
++            softmax_scale=128**-0.5,
++        )
++        k_pay_ref = torch.full_like(k_pay, 0xAB)
++        k_scl_ref = torch.full_like(k_scl, 0xCD)
++        local_loc = torch.where(loc > 0, loc, -1)
++        fp4_index_hip.store_fp4_index_k(kn(key), k_pay_ref, k_scl_ref, local_loc)
++        torch.cuda.synchronize()
++        self.assertTrue(torch.equal(k_pay, k_pay_ref))
++        self.assertTrue(torch.equal(k_scl, k_scl_ref))
++
++
+ if __name__ == "__main__":
+     sys.exit(unittest.main())
+diff --git a/test/registered/kernels/ops/kvcache/test_set_mla_kv_buffer.py b/test/registered/kernels/ops/kvcache/test_set_mla_kv_buffer.py
+index a875675e..8dd12963 100644
+--- a/test/registered/kernels/ops/kvcache/test_set_mla_kv_buffer.py
++++ b/test/registered/kernels/ops/kvcache/test_set_mla_kv_buffer.py
+@@ -6,7 +6,10 @@ import torch
+ 
+ from sglang.kernels.jit.utils import get_ci_test_range
+ from sglang.kernels.ops.kvcache.mla_buffer import (
++    _set_mla_kv_buffer_impl,
+     set_mla_kv_buffer_dcp_sharded_triton,
++    set_mla_kv_buffer_fp8_ds_mla_covered,
++    set_mla_kv_buffer_fp8_ds_mla_triton,
+     set_mla_kv_buffer_naive,
+     set_mla_kv_buffer_triton,
+     set_mla_kv_buffer_triton_fp8_quant,
+@@ -16,10 +19,14 @@ from sglang.kernels.ops.kvcache.set_mla_kv_buffer import (
+     can_use_set_mla_kv_buffer,
+     set_mla_kv_buffer,
+ )
++from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
++    quantize_k_cache_separate,
++)
+ from sglang.kernels.ops.quantization.fp8_kernel import saturate_to_fp8_range
+ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+ 
+ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
++# backend-specific: the ROCm fp8_ds_mla writer and its sharded num_warps=1 path only run on AMD
+ register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
+ 
+ DEVICE = "cuda"
+@@ -364,6 +371,132 @@ def test_set_mla_kv_buffer_triton_fp8_quant_dcp_owner_rows(dcp_rank):
+     torch.testing.assert_close(kv_buffer, expected, rtol=0.0, atol=0.0)
+ 
+ 
++@pytest.mark.skipif(
++    torch.version.hip is None, reason="only the ROCm DSA pool writes through it"
++)
++@pytest.mark.parametrize("scale_ue8m0", [True, False])
++@pytest.mark.parametrize("dcp_world_size,dcp_rank", [(1, 0), (4, 0), (4, 3)])
++def test_set_mla_kv_buffer_fp8_ds_mla_matches_quantize_then_scatter(
++    scale_ue8m0, dcp_world_size, dcp_rank
++):
++    """The one-launch fp8_ds_mla write stores the bytes of quantize_k_cache_separate
++    plus the row scatter, at the same rows: the reserved slot 0 and the rows of
++    other DCP ranks stay untouched, a zero tile takes the scale floor, and the
++    RoPE rows are a column slice of the kv_a output, as the model passes them."""
++    nope_dim, rope_dim = 512, 64
++    loc = torch.tensor(
++        [0, 1, 2, 3, 4, 7, 9, 14, dcp_world_size * CACHE_SIZE - 1],
++        dtype=torch.int64,
++        device=DEVICE,
++    )
++    torch.manual_seed(dcp_rank)
++    kv_a = torch.randn(loc.numel(), nope_dim + rope_dim, device=DEVICE) * 4
++    kv_a[3, :128] = 0
++    kv_a[4, 128:256] *= 1000
++    kv_a = kv_a.bfloat16()
++    k_nope, k_rope = kv_a[:, :nope_dim].contiguous(), kv_a[:, nope_dim:]
++    pool = torch.randint(0, 256, (CACHE_SIZE, 1, 656), dtype=torch.uint8, device=DEVICE)
++    assert set_mla_kv_buffer_fp8_ds_mla_covered(pool, k_nope, k_rope)
++    expected = pool.clone()
++    nope_part, rope_part = quantize_k_cache_separate(
++        k_nope, k_rope, scale_ue8m0=scale_ue8m0
++    )
++    _set_mla_kv_buffer_impl(
++        expected,
++        loc,
++        nope_part,
++        rope_part,
++        reserved_skip_index=0,
++        dcp_world_size=dcp_world_size,
++        dcp_rank=dcp_rank,
++    )
++
++    set_mla_kv_buffer_fp8_ds_mla_triton(
++        pool,
++        loc,
++        k_nope,
++        k_rope,
++        scale_ue8m0=scale_ue8m0,
++        dcp_world_size=dcp_world_size,
++        dcp_rank=dcp_rank,
++    )
++
++    assert torch.equal(pool, expected)
++
++
++def _fp8_ds_mla_reference_rows(k_nope, k_rope, scale_ue8m0, scale=None):
++    """fp8_ds_mla rows from the format's definition: per 128-wide tile, scale =
++    max|x| / 448 (UE8M0: 2**ceil(log2(max(scale, 1e-4)))), x * (1 / scale) clamped
++    and rounded to e4m3fn; then the four fp32 scales and the bf16 RoPE bytes."""
++    tiles = k_nope.float().view(-1, 4, 128)
++    if scale is None:
++        scale = tiles.abs().amax(dim=-1) / 448.0
++    if scale_ue8m0:
++        scale = torch.exp2(torch.ceil(torch.log2(scale.double().clamp_min(1e-4))))
++        scale = scale.float()
++    q = (tiles * (1.0 / scale).unsqueeze(-1)).clamp(-448.0, 448.0)
++    q = q.to(torch.float8_e4m3fn).view(torch.uint8).view(-1, 512)
++    return torch.cat(
++        [q, scale.view(torch.uint8), k_rope.contiguous().view(torch.uint8)], dim=1
++    )
++
++
++@pytest.mark.skipif(
++    torch.version.hip is None, reason="only the ROCm DSA pool writes through it"
++)
++@pytest.mark.parametrize("scale_ue8m0", [True, False])
++def test_fp8_ds_mla_bytes_match_an_independent_reference(scale_ue8m0):
++    """quantize_k_cache_separate and the one-launch writer, which share their tile
++    math, against a reference built from the format alone: exact power-of-two
++    scales and the bf16 neighbours either side, round-half-to-even fp8 midpoints,
++    a zero tile (UE8M0 floor), and a tile past the fp8 range."""
++    torch.manual_seed(0)
++    rows = 8
++    kv_a = torch.randn(rows, 576, device=DEVICE) * 4
++    # tile max 56 = 448 / 8: a scale of exactly 2**-3, then 56.25 and 55.75 either side
++    for row, peak in ((1, 56.0), (2, 56.25), (3, 55.75)):
++        kv_a[row, :128] = torch.linspace(-50, 50, 128)
++        kv_a[row, 7] = peak
++    # at scale 2**-3: 1.0625 and 1.1875 are fp8 midpoints, which round to 1.0 and 1.25
++    kv_a[1, 128:256] = 0.25
++    kv_a[1, 128] = 56.0
++    kv_a[1, 129:133] = torch.tensor([1.0625, 1.1875, -1.0625, -1.1875]) * 0.125
++    kv_a[4, 256:384] = 0 if scale_ue8m0 else 1e-3
++    kv_a[5, 384:] *= 1e4
++    kv_a = kv_a.bfloat16()
++    k_nope, k_rope = kv_a[:, :512].contiguous(), kv_a[:, 512:]
++    nope_part, rope_part = quantize_k_cache_separate(
++        k_nope, k_rope, scale_ue8m0=scale_ue8m0
++    )
++    got = torch.cat([nope_part.squeeze(1), rope_part.squeeze(1)], dim=1)
++    scale = None
++    if not scale_ue8m0:
++        # Triton's fp32 division on ROCm is not correctly rounded: the raw scale
++        # may be one ulp off max|x| / 448, and the bytes then follow that scale
++        scale = got[:, 512:528].contiguous().view(torch.float32)
++        exact = k_nope.float().view(-1, 4, 128).abs().amax(dim=-1) / 448.0
++        ulps = (scale.view(torch.int32) - exact.view(torch.int32)).abs()
++        assert ulps.max() <= 1
++    expected = _fp8_ds_mla_reference_rows(k_nope, k_rope, scale_ue8m0, scale)
++    assert torch.equal(got, expected)
++    pool = torch.zeros(CACHE_SIZE, 1, 656, dtype=torch.uint8, device=DEVICE)
++    loc = torch.arange(1, rows + 1, dtype=torch.int64, device=DEVICE)
++    set_mla_kv_buffer_fp8_ds_mla_triton(
++        pool,
++        loc,
++        k_nope,
++        k_rope,
++        scale_ue8m0=scale_ue8m0,
++        dcp_world_size=1,
++        dcp_rank=0,
++    )
++    assert torch.equal(pool[1 : rows + 1, 0], expected)
++    if scale_ue8m0:
++        scales = expected[:, 512:528].view(torch.float32)
++        assert scales[1, 0] == 2.0**-3 and scales[2, 0] == 2.0**-2
++        assert scales[3, 0] == 2.0**-3 and scales[4, 2] == 2.0**-13
++
++
+ @pytest.mark.skipif(
+     torch.version.hip is None, reason="pins the ROCm fp8 cast-on-write bytes"
+ )
+@@ -451,5 +584,90 @@ def test_can_use_set_mla_kv_buffer():
+     assert not can_use_set_mla_kv_buffer(13, 8)  # not multiple of 4
+ 
+ 
++def test_fp8_ds_mla_negative_strided_loc_and_coverage_guards():
++    if not torch.cuda.is_available():
++        pytest.skip("CUDA/HIP required")
++    kv_raw = torch.full((16 * 656 + 4,), 0x5A, dtype=torch.uint8, device="cuda")
++    kv = kv_raw[: 16 * 656].view(16, 1, 656)
++    k_nope = torch.randn((4, 512), dtype=torch.bfloat16, device="cuda")
++    k_rope = torch.randn((4, 64), dtype=torch.bfloat16, device="cuda")
++    # Unaligned storage offset and zero nope width must be declined.
++    unaligned = kv_raw[1 : 1 + 16 * 656].view(16, 1, 656)
++    assert not set_mla_kv_buffer_fp8_ds_mla_covered(unaligned, k_nope, k_rope)
++    zero_nope = torch.empty((4, 0), dtype=torch.bfloat16, device="cuda")
++    zero_kv = torch.empty((16, 1, 128), dtype=torch.uint8, device="cuda")
++    assert not set_mla_kv_buffer_fp8_ds_mla_covered(zero_kv, zero_nope, k_rope)
++
++    # Only [T, D] and [T, 1, D] rows are token rows; a head axis wider than one would
++    # be flattened into extra tokens.
++    assert set_mla_kv_buffer_fp8_ds_mla_covered(
++        kv, k_nope.unsqueeze(1), k_rope.unsqueeze(1)
++    )
++    # A [S, 2, W] pool would be indexed with a W-byte row stride: half its rows.
++    wide_kv = torch.zeros((8, 2, 656), dtype=torch.uint8, device="cuda")
++    assert not set_mla_kv_buffer_fp8_ds_mla_covered(wide_kv, k_nope, k_rope)
++    assert set_mla_kv_buffer_fp8_ds_mla_covered(wide_kv.view(16, 656), k_nope, k_rope)
++    with pytest.raises(ValueError, match="not covered"):
++        set_mla_kv_buffer_fp8_ds_mla_triton(
++            wide_kv,
++            torch.arange(1, 5, dtype=torch.int64, device="cuda"),
++            k_nope,
++            k_rope,
++            scale_ue8m0=False,
++            dcp_world_size=1,
++            dcp_rank=0,
++        )
++    wide_nope = torch.randn((4, 2, 512), dtype=torch.bfloat16, device="cuda")
++    wide_rope = torch.randn((4, 2, 64), dtype=torch.bfloat16, device="cuda")
++    assert not set_mla_kv_buffer_fp8_ds_mla_covered(kv, wide_nope, wide_rope)
++    assert not set_mla_kv_buffer_fp8_ds_mla_covered(kv, wide_nope, k_rope)
++    with pytest.raises(ValueError, match="not covered"):
++        set_mla_kv_buffer_fp8_ds_mla_triton(
++            kv,
++            torch.arange(1, 5, dtype=torch.int64, device="cuda"),
++            wide_nope,
++            wide_rope,
++            scale_ue8m0=False,
++            dcp_world_size=1,
++            dcp_rank=0,
++        )
++
++    # Negative locs are skipped safely and strided loc[::2] reads the strided entries.
++    backing = torch.tensor(
++        [-5, 99, 2, 99, 0, 99, 7, 99], dtype=torch.int64, device="cuda"
++    )
++    loc = backing[::2]
++    set_mla_kv_buffer_fp8_ds_mla_triton(
++        kv,
++        loc,
++        k_nope,
++        k_rope,
++        scale_ue8m0=False,
++        dcp_world_size=1,
++        dcp_rank=0,
++        reserved_skip_index=0,
++    )
++    # Slots 0 and 1 untouched (0 skipped by reserved_skip_index, -5 skipped as negative).
++    assert (kv[0] == 0x5A).all() and (kv[1] == 0x5A).all()
++    assert not (kv[2] == 0x5A).all() and not (kv[7] == 0x5A).all()
++
++
++def test_fp8_ds_mla_rejects_mismatched_nope_and_rope_rows():
++    if not torch.cuda.is_available():
++        pytest.skip("CUDA/HIP required")
++    kv = torch.zeros((4, 1, 656), dtype=torch.uint8, device="cuda")
++    loc = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
++    with pytest.raises(ValueError, match="must match and cover"):
++        set_mla_kv_buffer_fp8_ds_mla_triton(
++            kv,
++            loc,
++            torch.zeros((2, 512), dtype=torch.bfloat16, device="cuda"),
++            torch.zeros((1, 64), dtype=torch.bfloat16, device="cuda"),
++            scale_ue8m0=False,
++            dcp_world_size=1,
++            dcp_rank=0,
++        )
++
++
+ if __name__ == "__main__":
+     sys.exit(pytest.main([__file__, "-v", "-s"]))
+diff --git a/test/registered/unit/layers/attention/test_dsa_fp4_index_front_gates.py b/test/registered/unit/layers/attention/test_dsa_fp4_index_front_gates.py
+new file mode 100644
+index 00000000..0f4c22ab
+--- /dev/null
++++ b/test/registered/unit/layers/attention/test_dsa_fp4_index_front_gates.py
+@@ -0,0 +1,424 @@
++"""CPU unit tests for the gates of the gfx950 FP4 DSA indexer front and its fused MLA KV store."""
++
++import unittest
++from types import SimpleNamespace
++from unittest.mock import Mock, patch
++
++import torch
++
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase, published_topology
++
++register_cpu_ci(est_time=10, suite="base-a-test-cpu")
++
++
++class TestFuseFp4IndexFrontGate(CustomTestCase):
++    @staticmethod
++    def _pool(pool_type):
++        from sglang.srt.mem_cache import memory_pool
++
++        with published_topology():
++            legacy = (
++                memory_pool._is_hip
++                and not memory_pool.aiter_can_use_preshuffle_paged_mqa()
++            )
++            return pool_type(
++                size=64,
++                page_size=1 if legacy else 64,
++                kv_lora_rank=512,
++                dtype=torch.float8_e4m3fn,
++                qk_rope_head_dim=64,
++                layer_num=1,
++                device="cpu",
++                index_head_dim=128,
++                enable_memory_saver=False,
++                kv_cache_dim=656,
++                kv_scale_ue8m0=True,
++            )
++
++    def test_dcp_mla_store_uses_pool_ownership_and_layout(self):
++        """MLA fusion preserves pool ownership, bounds checks and device fallback."""
++        from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
++        from sglang.srt.layers.attention.dsa.dsa_indexer_hip import (
++            _fp8_ds_mla_layer_buffer,
++        )
++        from sglang.srt.mem_cache import memory_pool
++        from sglang.srt.mem_cache.memory_pool import (
++            DSATokenToKVPool,
++            HybridLinearKVPool,
++        )
++        from sglang.srt.runtime_context import get_parallel
++
++        inner = self._pool(DSATokenToKVPool)
++        inner.size, inner.page_size = 7, 1
++        pool = Mock(spec=HybridLinearKVPool, full_kv_pool=inner)
++        route = SimpleNamespace(owner=True, view=inner)
++        pool.layer_router = SimpleNamespace(layer=lambda layer_id: route)
++        buffer = torch.zeros(8, 1, 656, dtype=torch.uint8)
++        pool.get_key_buffer = lambda layer_id: buffer
++        rows = Fp8DsMlaRows(
++            k_nope=torch.empty(2, 512).bfloat16(), k_rope=torch.empty(2, 64).bfloat16()
++        )
++        loc = torch.tensor([3, 70])
++        checks = []
++        with (
++            get_parallel().override(attn_dcp_size=8, attn_dcp_rank=3),
++            patch.object(
++                memory_pool,
++                "maybe_detect_oob",
++                lambda idx, low, high, msg: checks.append((idx, low, high)),
++            ),
++        ):
++
++            def plan(where=loc):
++                return _fp8_ds_mla_layer_buffer(pool, 0, rows, where)
++
++            self.assertEqual(plan()[1:], (True, 8, 3))
++            self.assertEqual(checks, [(loc, 0, 64)])
++            self.assertIsNone(plan(loc.to("meta")))
++            self.assertEqual(len(checks), 1)
++            inner.dcp_replicated = True
++            self.assertEqual(plan()[1:], (True, 1, 0))
++            self.assertEqual(checks[-1][1:], (0, 8))
++            inner.write_loc_is_dcp_resolved = True
++            self.assertIsNone(plan())
++            inner.write_loc_is_dcp_resolved = False
++            route.owner = False
++            self.assertIsNone(plan())
++            route.owner = True
++            buffer = torch.zeros(2, 5, 1, 656, dtype=torch.uint8)[:, :4]
++            self.assertIsNone(plan())
++
++        from sglang.srt.environ import envs
++
++        buffer = torch.zeros(8, 1, 656, dtype=torch.uint8)
++        with (
++            get_parallel().override(attn_dcp_size=8, attn_dcp_rank=3),
++            envs.SGLANG_ENABLE_ASYNC_ASSERT.override(True),
++        ):
++            for replicated, upper_bound in ((False, 64), (True, 8)):
++                inner.dcp_replicated = replicated
++                with self.assertRaisesRegex(RuntimeError, f"index >= {upper_bound}"):
++                    plan(torch.tensor([3, upper_bound]))
++
++    def test_dcp_attention_stores_exactly_once(self):
++        """ASM and the FP4 front may replace the backend write, never each other."""
++        from sglang.srt.model_executor.forward_mode import ForwardMode
++        from sglang.srt.models.deepseek_common.attention_forward_methods import (
++            forward_mla_rocm as rocm,
++        )
++
++        class ReachedDcpAttention(Exception):
++            pass
++
++        class DcpLayer:
++            is_cross_attention = False
++
++            def __call__(self, *args, save_kv_cache, **kwargs):
++                raise ReachedDcpAttention(save_kv_cache)
++
++        layer = DcpLayer()
++        from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
++
++        fp4_indexer = Mock(spec=Indexer, fp4_index_k=True)
++        attn = SimpleNamespace(
++            attn_mqa_for_dcp_decode=layer,
++            indexer=fp4_indexer,
++            kv_lora_rank=512,
++            rotary_emb=None,
++            save_kv_cache=True,
++            current_attention_backend="dsa",
++            is_dcp_mla_decode_phase=lambda batch: True,
++            _skip_rope_for_dsa_tilelang_fused=lambda: False,
++            _fuse_rope_for_trtllm_mla=lambda batch: False,
++        )
++        batch = SimpleNamespace(
++            forward_mode=ForwardMode.TARGET_VERIFY,
++            out_cache_loc=torch.arange(2),
++            encoder_out_cache_loc=torch.arange(2) + 8,
++            out_cache_loc_is_physical=False,
++        )
++        latent = torch.zeros(2, 576).bfloat16()
++
++        def offer(asm):
++            return rocm._indexer_front_mla_rows(
++                attn, batch, latent[:, :512], latent, pack_q8_for_asm=asm
++            )
++
++        with patch.object(rocm, "_use_aiter_gfx95", True):
++            layer.is_cross_attention = True
++            self.assertIsNone(offer(False))
++            layer.is_cross_attention = False
++            translated = rocm.KVWriteLoc.for_batch(
++                batch, full_loc=batch.out_cache_loc + 8
++            )
++            with patch.object(rocm.KVWriteLoc, "for_layer", return_value=translated):
++                self.assertIsNone(offer(False))
++            for asm, stored, expect_backend_store in (
++                (True, False, False),
++                (False, True, False),
++                (False, False, True),
++            ):
++                rows = offer(asm)
++                if asm:
++                    self.assertIsNone(rows)
++                else:
++                    self.assertFalse(rows.stored)
++                    rows.stored = stored
++                with self.assertRaises(ReachedDcpAttention) as caught:
++                    rocm.DeepseekMLARocmForwardMixin.forward_absorb_rocm_core(
++                        attn,
++                        None,
++                        None,
++                        None,
++                        None,
++                        batch,
++                        None,
++                        None,
++                        None,
++                        None,
++                        asm_q8=asm,
++                        mla_rows=rows,
++                    )
++                self.assertEqual(caught.exception.args, (expect_backend_store,))
++
++    def test_unfused_index_k_store_never_localizes_the_reserved_padding_slot(self):
++        """Padding never writes row 0; a positive slot owned by rank 1 still does."""
++        from sglang.kernels.ops.attention.dsa import fp4_index_hip
++        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
++
++        pool = SimpleNamespace(get_index_k_fp4_buffers=lambda layer_id: ("p", "s"))
++        batch = SimpleNamespace(
++            out_cache_loc=torch.tensor([0, 0, 5, 8, 4, 1], dtype=torch.int64)
++        )
++        for dcp_size, dcp_rank, expected in (
++            (1, 0, ([0, 0, 5, 8, 4, 1], True)),
++            (4, 0, ([-1, -1, -1, 2, 1, -1], False)),
++            (4, 1, ([-1, -1, 1, -1, -1, 0], False)),
++        ):
++            stored = []
++            with (
++                patch.object(
++                    dsa_indexer_hip,
++                    "_dcp_local_store_loc",
++                    dsa_indexer_hip._PerForwardMemo(),
++                ),
++                patch.object(
++                    fp4_index_hip,
++                    "store_fp4_index_k",
++                    lambda key, payload, scale, loc, skip_reserved: stored.append(
++                        (loc.tolist(), skip_reserved)
++                    ),
++                ),
++            ):
++                dsa_indexer_hip.store_fp4_index_k(
++                    batch, pool, 0, None, dcp_size, dcp_rank
++                )
++            self.assertEqual(stored, [expected], (dcp_size, dcp_rank))
++
++    def test_excludes_layer_split_pool_direct_and_wrapped(self):
++        """fuse_fp4_index_front rejects LayerSplitDSATokenToKVPool directly or inside
++        HybridLinearKVPool, plain LayerNorm (requires Fp32LayerNormHip), and head
++        counts outside the front's 16-head groups of at most 64."""
++        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
++        from sglang.srt.layers.layernorm import LayerNorm
++        from sglang.srt.mem_cache.dsa_cache_layer_split import (
++            LayerSplitDSATokenToKVPool,
++        )
++        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
++        from sglang.srt.model_executor.forward_mode import ForwardMode
++
++        kn = dsa_indexer_hip.Fp32LayerNormHip(128, dtype=torch.float32, eps=1e-6)
++        indexer = SimpleNamespace(
++            fp4_index_k=True,
++            skip_rope=True,
++            bf16_head_gate=True,
++            head_dim=128,
++            block_size=128,
++            n_heads=32,
++            k_norm=kn,
++        )
++        fb = SimpleNamespace(forward_mode=ForwardMode.DECODE)
++
++        direct_split = Mock(spec=LayerSplitDSATokenToKVPool, index_page_size=64)
++        wrapped_split = Mock(
++            spec=HybridLinearKVPool, full_kv_pool=direct_split, index_page_size=64
++        )
++
++        plain_pool = SimpleNamespace(index_page_size=64)
++
++        with (
++            patch(
++                "sglang.srt.layers.attention.dsa.dsa_indexer._index_k_dcp",
++                return_value=(1, 0),
++            ),
++            patch("sglang.srt.layers.cp.utils.is_cp_active", return_value=False),
++        ):
++            with patch(
++                "sglang.srt.model_executor.forward_context.get_token_to_kv_pool",
++                return_value=plain_pool,
++            ):
++                self.assertTrue(dsa_indexer_hip.fuse_fp4_index_front(indexer, fb))
++                indexer_plain_ln = SimpleNamespace(
++                    **{
++                        **indexer.__dict__,
++                        "k_norm": LayerNorm(128, dtype=torch.float32),
++                    }
++                )
++                self.assertFalse(
++                    dsa_indexer_hip.fuse_fp4_index_front(indexer_plain_ln, fb)
++                )
++                for heads, taken in ((16, True), (64, True), (24, False), (80, False)):
++                    other = SimpleNamespace(**{**indexer.__dict__, "n_heads": heads})
++                    self.assertEqual(
++                        dsa_indexer_hip.fuse_fp4_index_front(other, fb), taken, heads
++                    )
++            with patch(
++                "sglang.srt.model_executor.forward_context.get_token_to_kv_pool",
++                return_value=direct_split,
++            ):
++                self.assertFalse(dsa_indexer_hip.fuse_fp4_index_front(indexer, fb))
++            with patch(
++                "sglang.srt.model_executor.forward_context.get_token_to_kv_pool",
++                return_value=wrapped_split,
++            ):
++                self.assertFalse(dsa_indexer_hip.fuse_fp4_index_front(indexer, fb))
++            with (
++                patch(
++                    "sglang.srt.model_executor.forward_context.get_token_to_kv_pool",
++                    return_value=plain_pool,
++                ),
++                patch(
++                    "sglang.kernels.ops.attention.fla.layernorm_gated.calc_rows_per_block",
++                    side_effect=lambda m, _dev: 1 if m <= 512 else 2,
++                ),
++            ):
++                self.assertTrue(
++                    dsa_indexer_hip.fuse_fp4_index_front(
++                        indexer, fb, num_rows=512, device=torch.device("cuda", 0)
++                    )
++                )
++                self.assertFalse(
++                    dsa_indexer_hip.fuse_fp4_index_front(
++                        indexer, fb, num_rows=576, device=torch.device("cuda", 0)
++                    )
++                )
++
++    def test_fused_mla_store_rejects_mismatched_rows_and_external_write_opt_out(self):
++        """Mismatched NoPE/RoPE rows raise ValueError in the front args and HiSparse-like pools opt out of external write."""
++        from sglang.kernels.ops.attention.dsa import fp4_index_hip
++        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
++        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
++        from sglang.srt.runtime_context import get_parallel
++
++        kv_buf = torch.zeros(4, 656, dtype=torch.uint8)
++        with self.assertRaisesRegex(ValueError, "indexer device"):
++            fp4_index_hip._front_mla_args(
++                torch.zeros(2, 128, dtype=torch.bfloat16),
++                2,
++                fp4_index_hip.Fp8DsMlaRows(
++                    k_nope=torch.zeros(2, 512, dtype=torch.bfloat16),
++                    k_rope=torch.zeros(2, 64, dtype=torch.bfloat16),
++                ),
++                torch.zeros(4, 656, dtype=torch.uint8, device="meta"),
++            )
++        with patch.object(
++            fp4_index_hip, "set_mla_kv_buffer_fp8_ds_mla_covered", return_value=True
++        ):
++            with self.assertRaisesRegex(ValueError, "equal row counts"):
++                fp4_index_hip._front_mla_args(
++                    torch.zeros(2, 128, dtype=torch.bfloat16),
++                    2,
++                    fp4_index_hip.Fp8DsMlaRows(
++                        k_nope=torch.zeros(2, 512, dtype=torch.bfloat16),
++                        k_rope=torch.zeros(1, 64, dtype=torch.bfloat16),
++                    ),
++                    kv_buf,
++                )
++
++        class _NoExternalWritePool(DSATokenToKVPool):
++            supports_external_mla_kv_write = False
++
++        pool = self._pool(_NoExternalWritePool)
++        pool.kv_scale_ue8m0 = False
++        pool.get_key_buffer = lambda lid: kv_buf
++        rows = fp4_index_hip.Fp8DsMlaRows(
++            k_nope=torch.zeros(2, 512, dtype=torch.bfloat16),
++            k_rope=torch.zeros(2, 64, dtype=torch.bfloat16),
++        )
++        with get_parallel().override(attn_dcp_size=1):
++            self.assertIsNone(
++                dsa_indexer_hip._fp8_ds_mla_layer_buffer(pool, 0, rows, torch.arange(2))
++            )
++
++        # When key rows < loc rows, MLA fusion must be declined so mla_rows.stored stays False.
++        from unittest.mock import MagicMock
++
++        short_mla = fp4_index_hip.Fp8DsMlaRows(
++            k_nope=torch.zeros(2, 512, dtype=torch.bfloat16),
++            k_rope=torch.zeros(2, 64, dtype=torch.bfloat16),
++        )
++        with (
++            patch.object(fp4_index_hip, "front_operands_covered", lambda **k: True),
++            patch.object(
++                fp4_index_hip, "_fp4_k_norm_store_and_q_head_gate_kernel", MagicMock()
++            ),
++        ):
++            fp4_index_hip.indexer_fp4_front_prenorm(
++                key=torch.zeros(1, 128, dtype=torch.bfloat16),
++                norm_weight=torch.ones(128, dtype=torch.float32),
++                norm_bias=torch.zeros(128, dtype=torch.float32),
++                norm_eps=1e-6,
++                k_payload=torch.zeros(1, 4096, dtype=torch.uint8),
++                k_scale=torch.zeros(1, 256, dtype=torch.uint8),
++                loc=torch.tensor([0, 1], dtype=torch.int64),
++                query=torch.zeros(1, 64, 128, dtype=torch.bfloat16),
++                gate=torch.zeros(1, 64, dtype=torch.bfloat16),
++                softmax_scale=0.1,
++                mla_rows=short_mla,
++                mla_kv_buffer=kv_buf,
++            )
++        self.assertFalse(short_mla.stored)
++        # Mismatched payload/scale page counts must fail before launch.
++        with self.assertRaisesRegex(ValueError, "pages"):
++            fp4_index_hip.indexer_fp4_front_prenorm(
++                key=torch.zeros(1, 128, dtype=torch.bfloat16),
++                norm_weight=torch.ones(128, dtype=torch.float32),
++                norm_bias=torch.zeros(128, dtype=torch.float32),
++                norm_eps=1e-6,
++                k_payload=torch.zeros(2, 4096, dtype=torch.uint8),
++                k_scale=torch.zeros(1, 256, dtype=torch.uint8),
++                loc=torch.tensor([0], dtype=torch.int64),
++                query=torch.zeros(1, 64, 128, dtype=torch.bfloat16),
++                gate=torch.zeros(1, 64, dtype=torch.bfloat16),
++                softmax_scale=0.1,
++            )
++
++
++class TestIndexerFrontMlaRowsGate(CustomTestCase):
++    def test_declines_rows_unless_indexer_is_fp4_index_k(self):
++        """IndexerKPool.forward_cuda takes no mla_rows, so only the FP4 Indexer may be offered rows."""
++        from types import SimpleNamespace
++
++        from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
++        from sglang.srt.models.deepseek_common.attention_forward_methods import (
++            forward_mla_rocm as rocm,
++        )
++
++        forward_batch = SimpleNamespace(forward_mode=SimpleNamespace())
++        args = (torch.zeros(1, 512), torch.zeros(1, 576), False)
++        with patch.object(rocm, "_use_aiter_gfx95", True):
++            kpool_attn = SimpleNamespace(indexer=object())
++            self.assertIsNone(
++                rocm._indexer_front_mla_rows(kpool_attn, forward_batch, *args)
++            )
++            plain_attn = SimpleNamespace(
++                indexer=Mock(spec=Indexer, fp4_index_k=False), save_kv_cache=True
++            )
++            self.assertIsNone(
++                rocm._indexer_front_mla_rows(plain_attn, forward_batch, *args)
++            )
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/layers/attention/test_dsa_fp4_indexer_dcp1.py b/test/registered/unit/layers/attention/test_dsa_fp4_indexer_dcp1.py
+index 0f0e4502..6088f9e0 100644
+--- a/test/registered/unit/layers/attention/test_dsa_fp4_indexer_dcp1.py
++++ b/test/registered/unit/layers/attention/test_dsa_fp4_indexer_dcp1.py
+@@ -382,9 +382,10 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
+     ):
+         observed = {}
+ 
+-        def fake_store_fp4(key, pay, sc, loc):
++        def fake_store_fp4(key, pay, sc, loc, skip_reserved=False):
+             observed["stored_key"] = key.clone()
+             observed["stored_loc"] = loc.clone()
++            observed["skip_reserved"] = skip_reserved
+ 
+         def fake_q_fp4(q, gate, scale):
+             observed["q_fp4_input_shape"] = tuple(q.shape)
+@@ -483,6 +484,7 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
+         self.assertTrue(torch.all(out == 11))
+         self.assertEqual(tuple(observed["stored_key"].shape), (rows, 128))
+         self.assertTrue(torch.equal(observed["stored_loc"], out_cache_loc))
++        self.assertTrue(observed["skip_reserved"])
+         self.assertEqual(observed["q_fp4_input_shape"], (rows, 32, 128))
+         self.assertEqual(observed["logits_query_type"], "Fp4IndexQuery")
+         self.assertEqual(observed["logits_row_ends"], [253, 254, 255, 256])
+diff --git a/test/registered/unit/models/test_rocm_mla_absorb_fusion_gate.py b/test/registered/unit/models/test_rocm_mla_absorb_fusion_gate.py
+index c9258356..c669886a 100644
+--- a/test/registered/unit/models/test_rocm_mla_absorb_fusion_gate.py
++++ b/test/registered/unit/models/test_rocm_mla_absorb_fusion_gate.py
+@@ -16,6 +16,7 @@ attention TP cuts ``w_vc`` to a rank's heads for a decode step, and the kept
+ tensor with it.
+ """
+ 
++import contextlib
+ import unittest
+ from contextlib import ExitStack, contextmanager
+ from types import SimpleNamespace
+@@ -132,6 +133,227 @@ def _batch(mode=ForwardMode.DECODE, **fields):
+     return SimpleNamespace(forward_mode=mode, **fields)
+ 
+ 
++class _AbsorbedMqa(_Mqa):
++    def __call__(self, q, k, v, forward_batch, *, save_kv_cache, **kwargs):
++        super().__call__(q, k, v, forward_batch, save_kv_cache=save_kv_cache)
++
++
++class TestIndexerFrontMlaRows(CustomTestCase):
++    """The KV rows the FP4 indexer front may store in place of the DSA backend."""
++
++    def test_offered_only_where_the_backend_stores_them_unchanged(self):
++        """Rows with RoPE still due or from prefill must stay with the backend."""
++        latent = torch.randn(4, 576).bfloat16()
++        k_nope = torch.randn(4, 512).bfloat16()
++
++        from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
++
++        fp4_indexer = mock.Mock(spec=Indexer, fp4_index_k=True)
++
++        def offered(mode=ForwardMode.TARGET_VERIFY, **overrides):
++            attn = _attn(
++                attn_mqa=SimpleNamespace(is_cross_attention=False),
++                is_dcp_mla_decode_phase=lambda batch: False,
++                **{
++                    "indexer": fp4_indexer,
++                    "rotary_emb": None,
++                    "kv_lora_rank": 512,
++                    "save_kv_cache": True,
++                    **overrides,
++                },
++            )
++            batch = _batch(
++                mode, out_cache_loc=torch.arange(4), out_cache_loc_is_physical=False
++            )
++            with mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", True):
++                return forward_mla_rocm._indexer_front_mla_rows(
++                    attn, batch, k_nope, latent, pack_q8_for_asm=False
++                )
++
++        rows = offered()
++        self.assertIs(rows.k_nope, k_nope)
++        self.assertTrue(torch.equal(rows.k_rope, latent[:, 512:]))
++        self.assertFalse(rows.stored)
++        self.assertIsNone(offered(rotary_emb=object()))
++        self.assertIsNone(offered(mode=ForwardMode.EXTEND))
++        # a layer that reads another layer's KV must not store any
++        self.assertIsNone(offered(save_kv_cache=False))
++
++    def test_core_stores_the_rows_unless_the_front_did(self):
++        """A front that fell back leaves the store to the backend; a stored row
++        is not written twice."""
++        from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
++
++        for stored in (False, True):
++            attn = _RocmAttn(
++                current_attention_backend="dsa",
++                rotary_emb=None,
++                attn_mqa=_AbsorbedMqa(),
++                _skip_rope_for_dsa_tilelang_fused=lambda: False,
++                is_dcp_mla_decode_phase=lambda forward_batch: False,
++            )
++            rows = Fp8DsMlaRows(
++                k_nope=torch.empty(2, 512), k_rope=torch.empty(2, 64), stored=stored
++            )
++            # the gfx950 value projection reads the published exec config
++            with (
++                mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", False),
++                self.assertRaises(_CoreDone),
++            ):
++                attn.forward_absorb_rocm_core(
++                    torch.empty(2, 1, 64),
++                    torch.empty(2, 1, 64),
++                    torch.empty(2, 1, 512),
++                    torch.empty(2, 1, 512),
++                    _batch(ForwardMode.TARGET_VERIFY),
++                    None,
++                    torch.zeros(2, dtype=torch.int64),
++                    None,
++                    None,
++                    None,
++                    mla_rows=rows,
++                )
++            self.assertEqual(attn.attn_mqa.save_kv_cache, not stored)
++
++
++class TestPrepareHandsTheRowsToTheFrontAndCore(CustomTestCase):
++    """Each prepare branch that runs the indexer offers it the KV rows and returns
++    them, so core stores the KV exactly when the front did not."""
++
++    T, H = 2, 4
++
++    def _attn(self, calls, front_stores, **overrides):
++        def indexer(**kwargs):
++            calls.append(kwargs)
++            if front_stores and "mla_rows" in kwargs:
++                kwargs["mla_rows"].stored = True
++            return "topk"
++
++        fields = dict(
++            current_attention_backend="dsa",
++            rotary_emb=None,
++            attn_mqa=_AbsorbedMqa(),
++            _skip_rope_for_dsa_tilelang_fused=lambda: False,
++            is_dcp_mla_decode_phase=lambda forward_batch: False,
++            is_dcp_q_replicate_phase=lambda forward_batch: False,
++            should_run_indexer=lambda prev_topk_indices: True,
++            _split_q_nope_pe=lambda q, latent: (
++                q[..., :128],
++                q[..., 128:],
++                latent[..., 512:].unsqueeze(1),
++            ),
++            indexer=indexer,
++            layer_id=_LAYER_ID,
++            q_lora_rank=16,
++            kv_lora_rank=512,
++            qk_rope_head_dim=64,
++            qk_head_dim=192,
++            num_local_heads=self.H,
++            use_dsa=True,
++            use_deep_gemm_bmm=False,
++            alt_stream=None,
++            q_a_layernorm=lambda x: x,
++            kv_a_layernorm=lambda x: x,
++            q_b_proj=SimpleNamespace(weight=torch.empty(1)),
++            q_b_proj_forward=lambda q: torch.zeros(self.T, self.H, 192),
++            w_kc_qrep=None,
++            q_b_proj_qrep_weight=None,
++        )
++        fields.update(overrides)
++        return _RocmAttn(**fields)
++
++    def _prepare(self, attn, mode):
++        T, H = self.T, self.H
++        qkv = torch.zeros(T, 16 + 576)
++        with (
++            mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", False),
++            mock.patch.object(forward_mla_rocm, "_use_aiter", False),
++            mock.patch.object(
++                forward_mla_rocm,
++                "get_attn_tp_context",
++                return_value=SimpleNamespace(fetch_qkv_latent=lambda: qkv),
++            ),
++            mock.patch.object(
++                forward_mla_rocm,
++                "rocm_absorb_q_bmm",
++                side_effect=lambda attn, q_nope, **kw: torch.zeros(H, T, 512),
++            ),
++        ):
++            return attn.forward_absorb_rocm_prepare(
++                torch.zeros(T, dtype=torch.int64),
++                torch.zeros(T, 8),
++                _batch(mode),
++                None,
++            )
++
++    def test_every_indexer_branch_hands_the_rows_on(self):
++        from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
++
++        T, H = self.T, self.H
++        pre = {
++            "q": torch.zeros(T, H * 192),
++            "latent": torch.zeros(T, 576),
++            "k_nope": torch.zeros(T, 512),
++            "q_lora": torch.zeros(T, 16),
++            "q_nope_out": torch.zeros(T, H, 512),
++        }
++        stream = mock.MagicMock()
++        # name, prepare's operands, forward mode, patches that pick the branch
++        branches = (
++            ("monokernel front", dict(_mono_pre=pre), ForwardMode.TARGET_VERIFY, ()),
++            ("q_lora", {}, ForwardMode.TARGET_VERIFY, ()),
++            (
++                "alt-stream decode capture",
++                dict(alt_stream=stream),
++                ForwardMode.DECODE,
++                (
++                    mock.patch(
++                        "sglang.srt.model_executor.runner.get_is_capture_mode",
++                        return_value=True,
++                    ),
++                    mock.patch.object(
++                        torch.cuda, "current_stream", return_value=stream
++                    ),
++                    mock.patch.object(
++                        torch.cuda, "stream", return_value=mock.MagicMock()
++                    ),
++                ),
++            ),
++        )
++        for name, operands, mode, patches in branches:
++            for offered, front_stores in ((False, False), (True, False), (True, True)):
++                with self.subTest(name, offered=offered, front_stores=front_stores):
++                    calls = []
++                    attn = self._attn(calls, front_stores, **operands)
++                    rows = (
++                        Fp8DsMlaRows(
++                            k_nope=torch.empty(T, 512), k_rope=torch.empty(T, 64)
++                        )
++                        if offered
++                        else None
++                    )
++                    with contextlib.ExitStack() as stack:
++                        for patch in patches:
++                            stack.enter_context(patch)
++                        stack.enter_context(
++                            mock.patch.object(
++                                forward_mla_rocm,
++                                "_indexer_front_mla_rows",
++                                return_value=rows,
++                            )
++                        )
++                        state = self._prepare(attn, mode)
++                    self.assertEqual(len(calls), 1)
++                    self.assertIs(calls[0].get("mla_rows"), rows)
++                    self.assertIs(state[-1], rows)
++                    with (
++                        mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", False),
++                        self.assertRaises(_CoreDone),
++                    ):
++                        attn.forward_absorb_rocm_core(*state)
++                    self.assertEqual(attn.attn_mqa.save_kv_cache, not front_stores)
++
++
+ class _Gfx1250Case(CustomTestCase):
+     def setUp(self):
+         # The first term is the platform and short-circuits everything else;

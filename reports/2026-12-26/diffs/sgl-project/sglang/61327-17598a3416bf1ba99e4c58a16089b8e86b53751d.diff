@@ -1,0 +1,633 @@
+diff --git a/python/sglang/srt/managers/load_snapshot.py b/python/sglang/srt/managers/load_snapshot.py
+index 5b35132b0652..7c7b6181ae74 100644
+--- a/python/sglang/srt/managers/load_snapshot.py
++++ b/python/sglang/srt/managers/load_snapshot.py
+@@ -255,6 +255,11 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
+     utilization: float = 0.0
+     # cumulative counters
+     total_prefill_uncached_tokens: int = 0
++    # Causal query-key pairs those prefill tokens attended: per chunk,
++    # extend * prefix + extend * (extend + 1) / 2, summed over requests.
++    # Every layer is priced as full attention, so a model with sliding-window
++    # layers (which attend at most their window) is overstated.
++    total_prefill_attention_pairs: int = 0
+     total_prefill_busy_us: int = 0
+     # Generation requests, and their input tokens, the scheduler has taken in
+     # from its frontend (see ``IntakeCounter``)
+@@ -281,6 +286,16 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
+     total_prefetch_reqs: int = 0
+     # Decode step-time moment sums
+     decode_moments: Optional[list[float]] = None
++    # The same sums [n, ΣB, Σt_us, ΣB², ΣB·t] for the attention-DP ranks,
++    # which step in lockstep; attention-DP rank 0 (DP gather slot 0) only. A
++    # sample is a step that rank launches (its own decode, or the idle batch
++    # it runs while the others decode) in which every rank decodes, idles or
++    # runs a prebuilt batch: B the requests summed over the ranks (> 0), t the
++    # interval since its previous launch. The two launches before it must be
++    # such steps too: the interval times the step one launch back, two under
++    # the overlap schedule (so t and B are up to two steps apart, as in
++    # decode_moments). Not reported under PP.
++    decode_moments_gang: Optional[list[float]] = None
+ 
+     memory: Optional[MemoryMetrics] = None
+     speculative: Optional[SpeculativeMetrics] = None
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index d8df29666e67..1a78b6d17e01 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -481,6 +481,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+     # The step every attention-DP rank launches together (see DPStepCounter);
+     # None when no MLP-sync gather numbered this step.
+     dp_step_id: Optional[int] = None
++    # Requests every attention-DP rank runs in this step when each decodes,
++    # idles or runs a prebuilt batch (the gang's batch), from the MLP-sync
++    # gather, on the rank in gather slot 0; None when a rank runs another
++    # mode, with one DP rank or PP, and on every other rank.
++    dp_gang_decode_reqs: Optional[int] = None
+ 
+     # === GPU tensors crossing to ForwardBatch (clone targets for stream isolation) ===
+     # Batched arguments to model runner
+@@ -1586,6 +1591,7 @@ def copy(self):
+             launch_ts=self.launch_ts,
+             after_idle_gap=self.after_idle_gap,
+             dp_step_id=self.dp_step_id,
++            dp_gang_decode_reqs=self.dp_gang_decode_reqs,
+             extend_num_tokens=self.extend_num_tokens,
+         )
+ 
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index b4502d020ca1..a447bb84ef34 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -342,6 +342,7 @@
+     RECORD_STEP_TIME,
+     PrefillStats,
+     SchedulerMetricsReporter,
++    _prefill_attention_pairs,
+ )
+ from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
+     NewTokenRatioTracker,
+@@ -566,19 +567,20 @@ def _accumulate_decode_moment(
+     totals: list[float],
+     batch_size: int,
+     step_us: int,
+-    generated: int,
++    generated: Optional[int] = None,
+ ) -> None:
++    """Add one step to [n, Σb, Σt, Σb², Σb·t] and, with ``generated``, Σg."""
+     if batch_size <= 0 or step_us <= 0:
+         return
+     b = float(batch_size)
+     t = float(step_us)
+-    g = float(generated)
+     totals[0] += 1.0
+     totals[1] += b
+     totals[2] += t
+     totals[3] += b * b
+     totals[4] += b * t
+-    totals[5] += g
++    if generated is not None:
++        totals[5] += float(generated)
+ 
+ 
+ _is_npu = is_npu()
+@@ -599,6 +601,9 @@ class Scheduler(
+     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
+     # class-level default, so it reads as None before __init__ gets that far.
+     rust_server: Optional[RustServer] = None
++    # The gang's decode moments, set in init_load_inquirer; a scheduler built
++    # without it (a test double) records no gang step.
++    decode_moment_gang_totals: Optional[list[float]] = None
+     # The alignment a truncated prefill chunk is cut to; None leaves it free.
+     truncation_align_size: Optional[int] = None
+ 
+@@ -3446,9 +3451,16 @@ def init_load_publisher(self) -> None:
+ 
+     def init_load_inquirer(self) -> None:
+         self.total_prefill_uncached_tokens = 0
++        self.total_prefill_attention_pairs = 0
+         self.total_prefill_busy_us = 0
+         self.total_prefill_steps = 0
+         self.decode_moment_totals: list[float] = [0.0] * 6
++        # The gang's decode moments [n, ΣB, Σt, ΣB², ΣB·t] (_record_gang_step);
++        # they stay zero on every rank but DP gather slot 0.
++        self.decode_moment_gang_totals: list[float] = [0.0] * 5
++        self._prev_gang_launch: Optional[Tuple[int, float]] = None
++        # Launches in a row whose batch carried a gang batch.
++        self._gang_decode_run = 0
+         self._prev_step: Optional[Tuple[int, float, bool]] = None
+         self._prev_prefill_end_ts: Optional[float] = None
+         self._sched_idled = False
+@@ -3489,9 +3501,13 @@ def init_load_inquirer(self) -> None:
+             get_total_prefill_uncached_tokens=lambda: (
+                 self.total_prefill_uncached_tokens
+             ),
++            get_total_prefill_attention_pairs=lambda: (
++                self.total_prefill_attention_pairs
++            ),
+             get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
+             get_total_prefill_steps=lambda: self.total_prefill_steps,
+             get_decode_moment_totals=lambda: self.decode_moment_totals,
++            get_decode_moment_gang_totals=lambda: self.decode_moment_gang_totals,
+             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
+             # The embedded Rust listener counts its generations as it drains
+             # them; the receiver counts a TokenizerManager's.
+@@ -7191,6 +7207,7 @@ def process_batch_result(
+         # Submit this batch's queued host backups before the next scheduler step.
+         self.tree_cache.flush_pending_backups()
+ 
++        self._record_gang_step(batch)
+         self._record_step_counters(batch, result)
+ 
+         self.metrics_reporter.log_batch_result_stats(batch, result)
+@@ -7250,6 +7267,7 @@ def _record_step_counters(
+         if is_prefill:
+             self.total_prefill_busy_us += step_us
+             self.total_prefill_uncached_tokens += batch.extend_num_tokens
++            self.total_prefill_attention_pairs += _prefill_attention_pairs(batch)
+             self.total_prefill_steps += 1
+         else:
+             batch_size = len(batch.reqs)
+@@ -7260,6 +7278,35 @@ def _record_step_counters(
+                 result.get_num_generated_tokens(batch_size),
+             )
+ 
++    def _record_gang_step(self, batch: ScheduleBatch) -> None:
++        """Add a step to the gang's decode moments. Only DP gather slot 0's
++        batches carry the gang's batch (dp_gang_decode_reqs), and that rank
++        launches every gang step in lockstep, an idle batch when it has no
++        requests of its own: its launch cadence is the gang's step time in
++        every mode, so this runs before any mode or health-check filter."""
++        gang = self.decode_moment_gang_totals
++        if gang is None:
++            return
++        prev = self._prev_gang_launch
++        self._prev_gang_launch = (batch.forward_iter, batch.launch_ts)
++        reqs = batch.dp_gang_decode_reqs
++        if not reqs:
++            self._gang_decode_run = 0
++            return
++        contiguous = (
++            prev is not None
++            and not batch.after_idle_gap
++            and prev[0] + 1 == batch.forward_iter
++        )
++        self._gang_decode_run = self._gang_decode_run + 1 if contiguous else 1
++        # The cadence times the step one launch back, two under the overlap
++        # schedule: sample once both of those carried a gang batch too.
++        if self._gang_decode_run < 3:
++            return
++        step_us = int((batch.launch_ts - prev[1]) * 1e6)
++        if step_us < STEP_MAX_US:
++            _accumulate_decode_moment(gang, reqs, step_us)
++
+     def _ack_waiting_health_checks(self) -> None:
+         probes = [r for r in self.waiting_queue if is_health_check_generate_req(r)]
+         # A lone probe runs: its forward pass is the check. Behind a prompt or a
+diff --git a/python/sglang/srt/managers/scheduler_components/dp_attn.py b/python/sglang/srt/managers/scheduler_components/dp_attn.py
+index 56b5e9f0474d..9b74db8ed926 100644
+--- a/python/sglang/srt/managers/scheduler_components/dp_attn.py
++++ b/python/sglang/srt/managers/scheduler_components/dp_attn.py
+@@ -12,6 +12,7 @@
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.cp.utils import get_cp_strategy
+ from sglang.srt.layers.dp_attention import (
++    dp_gather_slot,
+     dp_gather_width,
+     require_mlp_tp_gather,
+     world_dp_gather_enabled,
+@@ -374,6 +375,25 @@ def all_gather(
+             )
+ 
+ 
++# Rank modes whose gathered num_tokens is a request count (decode) or 0.
++_GANG_DECODE_MODES = frozenset(
++    (ForwardMode.DECODE.value, ForwardMode.IDLE.value, ForwardMode.PREBUILT.value)
++)
++
++
++def _gang_decode_reqs(mlp_sync_info: MLPSyncBatchInfo) -> Optional[int]:
++    """Requests the attention-DP ranks run together in an all-decode step,
++    from the rows already gathered: a decode rank sends its request count
++    (also under speculative decoding, whose scheduler batch stays in DECODE
++    mode), an idle or prebuilt rank 0. None when any rank runs another mode,
++    whose count is tokens."""
++    if not all(
++        mode in _GANG_DECODE_MODES for mode in mlp_sync_info.tp0_info_cpu[:, 5].tolist()
++    ):
++        return None
++    return int(sum(mlp_sync_info.global_num_tokens))
++
++
+ def _update_gather_batch(
+     batch: ScheduleBatch,
+     mlp_sync_info: MLPSyncBatchInfo,
+@@ -941,6 +961,17 @@ def prepare_mlp_sync_batch_raw(
+     # gather: a running batch object outlives its step.
+     if local_batch is not None:
+         local_batch.dp_step_id = dp_step_id
++        # Rebound at every gather too. Only the rank in gather slot 0 keeps the
++        # gang's moments; one DP rank has no gang to sum. Under PP a launch's
++        # result arrives several launches later, past the cadence's warm-up.
++        local_batch.dp_gang_decode_reqs = (
++            _gang_decode_reqs(mlp_sync_info)
++            if metadata_ready
++            and num_dp_ranks > 1
++            and parallel.pp_size == 1
++            and dp_gather_slot() == 0
++            else None
++        )
+ 
+     if extension_word is not None:
+         extension_word.batch = batch_to_gather
+diff --git a/python/sglang/srt/managers/scheduler_components/load_inquirer.py b/python/sglang/srt/managers/scheduler_components/load_inquirer.py
+index cf8edb4077c7..5bd44123ff27 100644
+--- a/python/sglang/srt/managers/scheduler_components/load_inquirer.py
++++ b/python/sglang/srt/managers/scheduler_components/load_inquirer.py
+@@ -64,6 +64,9 @@ class SchedulerLoadInquirer:
+     get_total_prefill_busy_us: Callable
+     get_decode_moment_totals: Callable
+     get_total_prefill_steps: Callable[[], int] | None = None
++    get_total_prefill_attention_pairs: Callable[[], int] | None = None
++    # The gang's decode moments; None except on attention-DP rank 0.
++    get_decode_moment_gang_totals: Callable[[], list[float] | None] | None = None
+     get_waiting_storage_span: (
+         Callable[[CacheRequestHandle], tuple[int, int] | None] | None
+     ) = None
+@@ -277,6 +280,12 @@ def get_loads(self) -> LoadSnapshot:
+ 
+         totals = self.get_decode_moment_totals()
+         decode_moments = list(totals) if totals[0] > 0 else None
++        gang = (
++            self.get_decode_moment_gang_totals()
++            if self.get_decode_moment_gang_totals is not None
++            else None
++        )
++        decode_moments_gang = list(gang) if gang is not None and gang[0] > 0 else None
+         received = (
+             self.get_received() if self.get_received is not None else _NOTHING_RECEIVED
+         )
+@@ -329,6 +338,9 @@ def get_loads(self) -> LoadSnapshot:
+             disaggregation=disaggregation,
+             queues=queues,
+             total_prefill_uncached_tokens=self.get_total_prefill_uncached_tokens(),
++            total_prefill_attention_pairs=self.get_total_prefill_attention_pairs()
++            if self.get_total_prefill_attention_pairs
++            else 0,
+             total_prefill_busy_us=self.get_total_prefill_busy_us(),
+             total_received_reqs=received.reqs,
+             total_received_tokens=received.tokens,
+@@ -349,4 +361,5 @@ def get_loads(self) -> LoadSnapshot:
+             total_prefetch_busy_us=pf.total_prefetch_busy_us,
+             total_prefetch_reqs=pf.total_prefetch_reqs,
+             decode_moments=decode_moments,
++            decode_moments_gang=decode_moments_gang,
+         )
+diff --git a/rust/sglang-server/src/api_server/http/loads.rs b/rust/sglang-server/src/api_server/http/loads.rs
+index 33ba079cfa4d..741de9542eda 100644
+--- a/rust/sglang-server/src/api_server/http/loads.rs
++++ b/rust/sglang-server/src/api_server/http/loads.rs
+@@ -81,6 +81,7 @@ const CORE: &[(&str, Zero)] = &[
+     ("recent_cache_hit_rate", Zero::Float),
+     ("utilization", Zero::Float),
+     ("total_prefill_uncached_tokens", Zero::Int),
++    ("total_prefill_attention_pairs", Zero::Int),
+     ("total_prefill_busy_us", Zero::Int),
+     ("total_received_reqs", Zero::Int),
+     ("total_received_tokens", Zero::Int),
+@@ -95,6 +96,7 @@ const CORE: &[(&str, Zero)] = &[
+     ("total_prefetch_busy_us", Zero::Int),
+     ("total_prefetch_reqs", Zero::Int),
+     ("decode_moments", Zero::Null),
++    ("decode_moments_gang", Zero::Null),
+ ];
+ 
+ /// One optional sub-struct of `LoadSnapshot`, encoded as a positional array.
+diff --git a/rust/sglang-server/testdata/load_snapshot.json b/rust/sglang-server/testdata/load_snapshot.json
+index 5963e0c83f29..77baa66f9c2d 100644
+--- a/rust/sglang-server/testdata/load_snapshot.json
++++ b/rust/sglang-server/testdata/load_snapshot.json
+@@ -1,6 +1,6 @@
+ {
+   "payloads": [
+-    "de001ea974696d657374616d70cb3ff4000000000000b06e756d5f72756e6e696e675f7265717307b06e756d5f77616974696e675f7265717303bb6e756d5f77616974696e675f756e6361636865645f746f6b656e73cd1000af6e756d5f757365645f746f6b656e73ce00014000b06e756d5f746f74616c5f746f6b656e73ce00016000b16e756d5f6163746976655f746f6b656e73ce000157c0b96e756d5f707265616c6c6f635f72656164795f746f6b656e73cd0200b46d61785f746f74616c5f6e756d5f746f6b656e73ce00100000b46d61785f72756e6e696e675f7265717565737473cd0100ab746f6b656e5f7573616765cb3fb4000000000000ae67656e5f7468726f756768707574cb40934a0000000000ae63616368655f6869745f72617465cb3fe4000000000000b5726563656e745f63616368655f6869745f72617465cb3fec000000000000ab7574696c697a6174696f6ecb3fe0000000000000bd746f74616c5f70726566696c6c5f756e6361636865645f746f6b656e73ce3ade68b1b5746f74616c5f70726566696c6c5f627573795f7573ce075bcd15b3746f74616c5f72656365697665645f7265717313b5746f74616c5f72656365697665645f746f6b656e73cd6000d921746f74616c5f73746f726167655f70726566657463685f6869745f746f6b656e73cdd903d929746f74616c5f73746f726167655f70726566657463685f756e66756c66696c6c65645f746f6b656e7382b073746f726167655f7472616e73666572cd014dae6465766963655f636f76657265642cb5746f74616c5f6261636b757065645f746f6b656e73ce00012fd1bb746f74616c5f6261636b75705f64726f707065645f746f6b656e73cd1a0ab86770755f63616368655f6576696374696f6e5f6167655f73cb4045400000000000ae6465636f64655f6d6f6d656e747393cb4059000000000000cb4004000000000000cb3fc0000000000000a66d656d6f727994cb404e400000000000cb405e100000000000cb4000000000000000ce00100000ab73706563756c617469766592cb400c000000000000cb3fe8000000000000a46c6f7261930108cb3fc0000000000000ae6469736167677265676174696f6e9ba66465636f64650000020000cb4029000000000000cb000000000000000001060da6717565756573950301000204",
++    "de0020a974696d657374616d70cb3ff4000000000000b06e756d5f72756e6e696e675f7265717307b06e756d5f77616974696e675f7265717303bb6e756d5f77616974696e675f756e6361636865645f746f6b656e73cd1000af6e756d5f757365645f746f6b656e73ce00014000b06e756d5f746f74616c5f746f6b656e73ce00016000b16e756d5f6163746976655f746f6b656e73ce000157c0b96e756d5f707265616c6c6f635f72656164795f746f6b656e73cd0200b46d61785f746f74616c5f6e756d5f746f6b656e73ce00100000b46d61785f72756e6e696e675f7265717565737473cd0100ab746f6b656e5f7573616765cb3fb4000000000000ae67656e5f7468726f756768707574cb40934a0000000000ae63616368655f6869745f72617465cb3fe4000000000000b5726563656e745f63616368655f6869745f72617465cb3fec000000000000ab7574696c697a6174696f6ecb3fe0000000000000bd746f74616c5f70726566696c6c5f756e6361636865645f746f6b656e73ce3ade68b1bd746f74616c5f70726566696c6c5f617474656e74696f6e5f7061697273cf00001c92972436d9b5746f74616c5f70726566696c6c5f627573795f7573ce075bcd15b3746f74616c5f72656365697665645f7265717313b5746f74616c5f72656365697665645f746f6b656e73cd6000d921746f74616c5f73746f726167655f70726566657463685f6869745f746f6b656e73cdd903d929746f74616c5f73746f726167655f70726566657463685f756e66756c66696c6c65645f746f6b656e7382b073746f726167655f7472616e73666572cd014dae6465766963655f636f76657265642cb5746f74616c5f6261636b757065645f746f6b656e73ce00012fd1bb746f74616c5f6261636b75705f64726f707065645f746f6b656e73cd1a0ab86770755f63616368655f6576696374696f6e5f6167655f73cb4045400000000000ae6465636f64655f6d6f6d656e747393cb4059000000000000cb4004000000000000cb3fc0000000000000b36465636f64655f6d6f6d656e74735f67616e6793cb4044000000000000cb400e000000000000cb3fb0000000000000a66d656d6f727994cb404e400000000000cb405e100000000000cb4000000000000000ce00100000ab73706563756c617469766592cb400c000000000000cb3fe8000000000000a46c6f7261930108cb3fc0000000000000ae6469736167677265676174696f6e9ba66465636f64650000020000cb4029000000000000cb000000000000000001060da6717565756573950301000204",
+     "de0001a764705f72616e6b01"
+   ],
+   "to_dict": {
+@@ -25,6 +25,7 @@
+         "recent_cache_hit_rate": 0.875,
+         "utilization": 0.5,
+         "total_prefill_uncached_tokens": 987654321,
++        "total_prefill_attention_pairs": 31415926535897,
+         "total_prefill_busy_us": 123456789,
+         "total_received_reqs": 19,
+         "total_received_tokens": 24576,
+@@ -46,6 +47,11 @@
+           2.5,
+           0.125
+         ],
++        "decode_moments_gang": [
++          40.0,
++          3.75,
++          0.0625
++        ],
+         "memory": {
+           "weight_gb": 60.5,
+           "kv_cache_gb": 120.25,
+@@ -102,6 +108,7 @@
+         "recent_cache_hit_rate": 0.0,
+         "utilization": 0.0,
+         "total_prefill_uncached_tokens": 0,
++        "total_prefill_attention_pairs": 0,
+         "total_prefill_busy_us": 0,
+         "total_received_reqs": 0,
+         "total_received_tokens": 0,
+@@ -115,7 +122,8 @@
+         "total_prefetch_tokens": 0,
+         "total_prefetch_busy_us": 0,
+         "total_prefetch_reqs": 0,
+-        "decode_moments": null
++        "decode_moments": null,
++        "decode_moments_gang": null
+       }
+     ],
+     "core": [
+@@ -139,6 +147,7 @@
+         "recent_cache_hit_rate": 0.875,
+         "utilization": 0.5,
+         "total_prefill_uncached_tokens": 987654321,
++        "total_prefill_attention_pairs": 31415926535897,
+         "total_prefill_busy_us": 123456789,
+         "total_received_reqs": 19,
+         "total_received_tokens": 24576,
+@@ -159,6 +168,11 @@
+           100.0,
+           2.5,
+           0.125
++        ],
++        "decode_moments_gang": [
++          40.0,
++          3.75,
++          0.0625
+         ]
+       },
+       {
+@@ -181,6 +195,7 @@
+         "recent_cache_hit_rate": 0.0,
+         "utilization": 0.0,
+         "total_prefill_uncached_tokens": 0,
++        "total_prefill_attention_pairs": 0,
+         "total_prefill_busy_us": 0,
+         "total_received_reqs": 0,
+         "total_received_tokens": 0,
+@@ -194,7 +209,8 @@
+         "total_prefetch_tokens": 0,
+         "total_prefetch_busy_us": 0,
+         "total_prefetch_reqs": 0,
+-        "decode_moments": null
++        "decode_moments": null,
++        "decode_moments_gang": null
+       }
+     ],
+     "core,queues": [
+@@ -218,6 +234,7 @@
+         "recent_cache_hit_rate": 0.875,
+         "utilization": 0.5,
+         "total_prefill_uncached_tokens": 987654321,
++        "total_prefill_attention_pairs": 31415926535897,
+         "total_prefill_busy_us": 123456789,
+         "total_received_reqs": 19,
+         "total_received_tokens": 24576,
+@@ -239,6 +256,11 @@
+           2.5,
+           0.125
+         ],
++        "decode_moments_gang": [
++          40.0,
++          3.75,
++          0.0625
++        ],
+         "queues": {
+           "waiting": 3,
+           "grammar": 1,
+@@ -267,6 +289,7 @@
+         "recent_cache_hit_rate": 0.0,
+         "utilization": 0.0,
+         "total_prefill_uncached_tokens": 0,
++        "total_prefill_attention_pairs": 0,
+         "total_prefill_busy_us": 0,
+         "total_received_reqs": 0,
+         "total_received_tokens": 0,
+@@ -280,13 +303,14 @@
+         "total_prefetch_tokens": 0,
+         "total_prefetch_busy_us": 0,
+         "total_prefetch_reqs": 0,
+-        "decode_moments": null
++        "decode_moments": null,
++        "decode_moments_gang": null
+       }
+     ]
+   },
+   "prometheus": {
+-    "all": "# TYPE sglang_timestamp gauge\nsglang_timestamp{dp_rank=\"0\"} 1.25\nsglang_timestamp{dp_rank=\"1\"} 0.0\n# TYPE sglang_num_running_reqs gauge\nsglang_num_running_reqs{dp_rank=\"0\"} 7\nsglang_num_running_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_reqs gauge\nsglang_num_waiting_reqs{dp_rank=\"0\"} 3\nsglang_num_waiting_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_uncached_tokens gauge\nsglang_num_waiting_uncached_tokens{dp_rank=\"0\"} 4096\nsglang_num_waiting_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_unreceived_reqs gauge\nsglang_num_unreceived_reqs{dp_rank=\"0\"} 0\nsglang_num_unreceived_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_unreceived_uncached_tokens gauge\nsglang_num_unreceived_uncached_tokens{dp_rank=\"0\"} 0\nsglang_num_unreceived_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_used_tokens gauge\nsglang_num_used_tokens{dp_rank=\"0\"} 81920\nsglang_num_used_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_total_tokens gauge\nsglang_num_total_tokens{dp_rank=\"0\"} 90112\nsglang_num_total_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_active_tokens gauge\nsglang_num_active_tokens{dp_rank=\"0\"} 88000\nsglang_num_active_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_prealloc_ready_tokens gauge\nsglang_num_prealloc_ready_tokens{dp_rank=\"0\"} 512\nsglang_num_prealloc_ready_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_max_total_num_tokens gauge\nsglang_max_total_num_tokens{dp_rank=\"0\"} 1048576\nsglang_max_total_num_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_max_running_requests gauge\nsglang_max_running_requests{dp_rank=\"0\"} 256\nsglang_max_running_requests{dp_rank=\"1\"} 0\n# TYPE sglang_token_usage gauge\nsglang_token_usage{dp_rank=\"0\"} 0.078125\nsglang_token_usage{dp_rank=\"1\"} 0.0\n# TYPE sglang_gen_throughput gauge\nsglang_gen_throughput{dp_rank=\"0\"} 1234.5\nsglang_gen_throughput{dp_rank=\"1\"} 0.0\n# TYPE sglang_cache_hit_rate gauge\nsglang_cache_hit_rate{dp_rank=\"0\"} 0.625\nsglang_cache_hit_rate{dp_rank=\"1\"} 0.0\n# TYPE sglang_recent_cache_hit_rate gauge\nsglang_recent_cache_hit_rate{dp_rank=\"0\"} 0.875\nsglang_recent_cache_hit_rate{dp_rank=\"1\"} 0.0\n# TYPE sglang_utilization gauge\nsglang_utilization{dp_rank=\"0\"} 0.5\nsglang_utilization{dp_rank=\"1\"} 0.0\n# TYPE sglang_total_prefill_uncached_tokens gauge\nsglang_total_prefill_uncached_tokens{dp_rank=\"0\"} 987654321\nsglang_total_prefill_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefill_busy_us gauge\nsglang_total_prefill_busy_us{dp_rank=\"0\"} 123456789\nsglang_total_prefill_busy_us{dp_rank=\"1\"} 0\n# TYPE sglang_total_received_reqs gauge\nsglang_total_received_reqs{dp_rank=\"0\"} 19\nsglang_total_received_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_total_received_tokens gauge\nsglang_total_received_tokens{dp_rank=\"0\"} 24576\nsglang_total_received_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_storage_prefetch_hit_tokens gauge\nsglang_total_storage_prefetch_hit_tokens{dp_rank=\"0\"} 55555\n# TYPE sglang_total_storage_prefetch_unfulfilled_tokens_storage_transfer gauge\nsglang_total_storage_prefetch_unfulfilled_tokens_storage_transfer{dp_rank=\"0\"} 333\n# TYPE sglang_total_storage_prefetch_unfulfilled_tokens_device_covered gauge\nsglang_total_storage_prefetch_unfulfilled_tokens_device_covered{dp_rank=\"0\"} 44\n# TYPE sglang_total_backuped_tokens gauge\nsglang_total_backuped_tokens{dp_rank=\"0\"} 77777\n# TYPE sglang_total_backup_dropped_tokens gauge\nsglang_total_backup_dropped_tokens{dp_rank=\"0\"} 6666\n# TYPE sglang_gpu_cache_eviction_age_s gauge\nsglang_gpu_cache_eviction_age_s{dp_rank=\"0\"} 42.5\n# TYPE sglang_total_prefill_steps gauge\nsglang_total_prefill_steps{dp_rank=\"0\"} 0\nsglang_total_prefill_steps{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_prefetch_tokens gauge\nsglang_num_waiting_prefetch_tokens{dp_rank=\"0\"} 0\nsglang_num_waiting_prefetch_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_tokens gauge\nsglang_total_prefetch_tokens{dp_rank=\"0\"} 0\nsglang_total_prefetch_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_busy_us gauge\nsglang_total_prefetch_busy_us{dp_rank=\"0\"} 0\nsglang_total_prefetch_busy_us{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_reqs gauge\nsglang_total_prefetch_reqs{dp_rank=\"0\"} 0\nsglang_total_prefetch_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_memory_weight_gb gauge\nsglang_memory_weight_gb{dp_rank=\"0\"} 60.5\n# TYPE sglang_memory_kv_cache_gb gauge\nsglang_memory_kv_cache_gb{dp_rank=\"0\"} 120.25\n# TYPE sglang_memory_graph_gb gauge\nsglang_memory_graph_gb{dp_rank=\"0\"} 2.0\n# TYPE sglang_memory_token_capacity gauge\nsglang_memory_token_capacity{dp_rank=\"0\"} 1048576\n# TYPE sglang_spec_accept_length gauge\nsglang_spec_accept_length{dp_rank=\"0\"} 3.5\n# TYPE sglang_spec_accept_rate gauge\nsglang_spec_accept_rate{dp_rank=\"0\"} 0.75\n# TYPE sglang_lora_slots_used gauge\nsglang_lora_slots_used{dp_rank=\"0\"} 1\n# TYPE sglang_lora_slots_total gauge\nsglang_lora_slots_total{dp_rank=\"0\"} 8\n# TYPE sglang_lora_utilization gauge\nsglang_lora_utilization{dp_rank=\"0\"} 0.125\n# TYPE sglang_disagg_prefill_bootstrap_queue_reqs gauge\nsglang_disagg_prefill_bootstrap_queue_reqs{dp_rank=\"0\"} 0\n# TYPE sglang_disagg_prefill_inflight_queue_reqs gauge\nsglang_disagg_prefill_inflight_queue_reqs{dp_rank=\"0\"} 0\n# TYPE sglang_disagg_decode_prealloc_queue_reqs gauge\nsglang_disagg_decode_prealloc_queue_reqs{dp_rank=\"0\"} 2\n# TYPE sglang_disagg_decode_transfer_queue_reqs gauge\nsglang_disagg_decode_transfer_queue_reqs{dp_rank=\"0\"} 0\n# TYPE sglang_disagg_decode_retracted_queue_reqs gauge\nsglang_disagg_decode_retracted_queue_reqs{dp_rank=\"0\"} 0\n# TYPE sglang_disagg_kv_transfer_speed_gb_s gauge\nsglang_disagg_kv_transfer_speed_gb_s{dp_rank=\"0\"} 12.5\n# TYPE sglang_disagg_kv_transfer_latency_ms gauge\nsglang_disagg_kv_transfer_latency_ms{dp_rank=\"0\"} 0.0\n# TYPE sglang_disagg_decode_host_pool_blocked gauge\nsglang_disagg_decode_host_pool_blocked{dp_rank=\"0\"} 1\n# TYPE sglang_disagg_decode_host_staged_landed_reqs gauge\nsglang_disagg_decode_host_staged_landed_reqs{dp_rank=\"0\"} 6\n# TYPE sglang_disagg_prefill_bootstrap_reserved_reqs gauge\nsglang_disagg_prefill_bootstrap_reserved_reqs{dp_rank=\"0\"} 13\n# TYPE sglang_queues_waiting gauge\nsglang_queues_waiting{dp_rank=\"0\"} 3\n# TYPE sglang_queues_grammar gauge\nsglang_queues_grammar{dp_rank=\"0\"} 1\n# TYPE sglang_queues_paused gauge\nsglang_queues_paused{dp_rank=\"0\"} 0\n# TYPE sglang_queues_retracted gauge\nsglang_queues_retracted{dp_rank=\"0\"} 2\n# TYPE sglang_queues_prealloc_ready gauge\nsglang_queues_prealloc_ready{dp_rank=\"0\"} 4\n",
+-    "core": "# TYPE sglang_timestamp gauge\nsglang_timestamp{dp_rank=\"0\"} 1.25\nsglang_timestamp{dp_rank=\"1\"} 0.0\n# TYPE sglang_num_running_reqs gauge\nsglang_num_running_reqs{dp_rank=\"0\"} 7\nsglang_num_running_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_reqs gauge\nsglang_num_waiting_reqs{dp_rank=\"0\"} 3\nsglang_num_waiting_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_uncached_tokens gauge\nsglang_num_waiting_uncached_tokens{dp_rank=\"0\"} 4096\nsglang_num_waiting_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_unreceived_reqs gauge\nsglang_num_unreceived_reqs{dp_rank=\"0\"} 0\nsglang_num_unreceived_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_unreceived_uncached_tokens gauge\nsglang_num_unreceived_uncached_tokens{dp_rank=\"0\"} 0\nsglang_num_unreceived_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_used_tokens gauge\nsglang_num_used_tokens{dp_rank=\"0\"} 81920\nsglang_num_used_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_total_tokens gauge\nsglang_num_total_tokens{dp_rank=\"0\"} 90112\nsglang_num_total_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_active_tokens gauge\nsglang_num_active_tokens{dp_rank=\"0\"} 88000\nsglang_num_active_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_prealloc_ready_tokens gauge\nsglang_num_prealloc_ready_tokens{dp_rank=\"0\"} 512\nsglang_num_prealloc_ready_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_max_total_num_tokens gauge\nsglang_max_total_num_tokens{dp_rank=\"0\"} 1048576\nsglang_max_total_num_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_max_running_requests gauge\nsglang_max_running_requests{dp_rank=\"0\"} 256\nsglang_max_running_requests{dp_rank=\"1\"} 0\n# TYPE sglang_token_usage gauge\nsglang_token_usage{dp_rank=\"0\"} 0.078125\nsglang_token_usage{dp_rank=\"1\"} 0.0\n# TYPE sglang_gen_throughput gauge\nsglang_gen_throughput{dp_rank=\"0\"} 1234.5\nsglang_gen_throughput{dp_rank=\"1\"} 0.0\n# TYPE sglang_cache_hit_rate gauge\nsglang_cache_hit_rate{dp_rank=\"0\"} 0.625\nsglang_cache_hit_rate{dp_rank=\"1\"} 0.0\n# TYPE sglang_recent_cache_hit_rate gauge\nsglang_recent_cache_hit_rate{dp_rank=\"0\"} 0.875\nsglang_recent_cache_hit_rate{dp_rank=\"1\"} 0.0\n# TYPE sglang_utilization gauge\nsglang_utilization{dp_rank=\"0\"} 0.5\nsglang_utilization{dp_rank=\"1\"} 0.0\n# TYPE sglang_total_prefill_uncached_tokens gauge\nsglang_total_prefill_uncached_tokens{dp_rank=\"0\"} 987654321\nsglang_total_prefill_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefill_busy_us gauge\nsglang_total_prefill_busy_us{dp_rank=\"0\"} 123456789\nsglang_total_prefill_busy_us{dp_rank=\"1\"} 0\n# TYPE sglang_total_received_reqs gauge\nsglang_total_received_reqs{dp_rank=\"0\"} 19\nsglang_total_received_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_total_received_tokens gauge\nsglang_total_received_tokens{dp_rank=\"0\"} 24576\nsglang_total_received_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_storage_prefetch_hit_tokens gauge\nsglang_total_storage_prefetch_hit_tokens{dp_rank=\"0\"} 55555\n# TYPE sglang_total_storage_prefetch_unfulfilled_tokens_storage_transfer gauge\nsglang_total_storage_prefetch_unfulfilled_tokens_storage_transfer{dp_rank=\"0\"} 333\n# TYPE sglang_total_storage_prefetch_unfulfilled_tokens_device_covered gauge\nsglang_total_storage_prefetch_unfulfilled_tokens_device_covered{dp_rank=\"0\"} 44\n# TYPE sglang_total_backuped_tokens gauge\nsglang_total_backuped_tokens{dp_rank=\"0\"} 77777\n# TYPE sglang_total_backup_dropped_tokens gauge\nsglang_total_backup_dropped_tokens{dp_rank=\"0\"} 6666\n# TYPE sglang_gpu_cache_eviction_age_s gauge\nsglang_gpu_cache_eviction_age_s{dp_rank=\"0\"} 42.5\n# TYPE sglang_total_prefill_steps gauge\nsglang_total_prefill_steps{dp_rank=\"0\"} 0\nsglang_total_prefill_steps{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_prefetch_tokens gauge\nsglang_num_waiting_prefetch_tokens{dp_rank=\"0\"} 0\nsglang_num_waiting_prefetch_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_tokens gauge\nsglang_total_prefetch_tokens{dp_rank=\"0\"} 0\nsglang_total_prefetch_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_busy_us gauge\nsglang_total_prefetch_busy_us{dp_rank=\"0\"} 0\nsglang_total_prefetch_busy_us{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_reqs gauge\nsglang_total_prefetch_reqs{dp_rank=\"0\"} 0\nsglang_total_prefetch_reqs{dp_rank=\"1\"} 0\n",
+-    "core,queues": "# TYPE sglang_timestamp gauge\nsglang_timestamp{dp_rank=\"0\"} 1.25\nsglang_timestamp{dp_rank=\"1\"} 0.0\n# TYPE sglang_num_running_reqs gauge\nsglang_num_running_reqs{dp_rank=\"0\"} 7\nsglang_num_running_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_reqs gauge\nsglang_num_waiting_reqs{dp_rank=\"0\"} 3\nsglang_num_waiting_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_uncached_tokens gauge\nsglang_num_waiting_uncached_tokens{dp_rank=\"0\"} 4096\nsglang_num_waiting_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_unreceived_reqs gauge\nsglang_num_unreceived_reqs{dp_rank=\"0\"} 0\nsglang_num_unreceived_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_unreceived_uncached_tokens gauge\nsglang_num_unreceived_uncached_tokens{dp_rank=\"0\"} 0\nsglang_num_unreceived_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_used_tokens gauge\nsglang_num_used_tokens{dp_rank=\"0\"} 81920\nsglang_num_used_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_total_tokens gauge\nsglang_num_total_tokens{dp_rank=\"0\"} 90112\nsglang_num_total_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_active_tokens gauge\nsglang_num_active_tokens{dp_rank=\"0\"} 88000\nsglang_num_active_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_prealloc_ready_tokens gauge\nsglang_num_prealloc_ready_tokens{dp_rank=\"0\"} 512\nsglang_num_prealloc_ready_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_max_total_num_tokens gauge\nsglang_max_total_num_tokens{dp_rank=\"0\"} 1048576\nsglang_max_total_num_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_max_running_requests gauge\nsglang_max_running_requests{dp_rank=\"0\"} 256\nsglang_max_running_requests{dp_rank=\"1\"} 0\n# TYPE sglang_token_usage gauge\nsglang_token_usage{dp_rank=\"0\"} 0.078125\nsglang_token_usage{dp_rank=\"1\"} 0.0\n# TYPE sglang_gen_throughput gauge\nsglang_gen_throughput{dp_rank=\"0\"} 1234.5\nsglang_gen_throughput{dp_rank=\"1\"} 0.0\n# TYPE sglang_cache_hit_rate gauge\nsglang_cache_hit_rate{dp_rank=\"0\"} 0.625\nsglang_cache_hit_rate{dp_rank=\"1\"} 0.0\n# TYPE sglang_recent_cache_hit_rate gauge\nsglang_recent_cache_hit_rate{dp_rank=\"0\"} 0.875\nsglang_recent_cache_hit_rate{dp_rank=\"1\"} 0.0\n# TYPE sglang_utilization gauge\nsglang_utilization{dp_rank=\"0\"} 0.5\nsglang_utilization{dp_rank=\"1\"} 0.0\n# TYPE sglang_total_prefill_uncached_tokens gauge\nsglang_total_prefill_uncached_tokens{dp_rank=\"0\"} 987654321\nsglang_total_prefill_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefill_busy_us gauge\nsglang_total_prefill_busy_us{dp_rank=\"0\"} 123456789\nsglang_total_prefill_busy_us{dp_rank=\"1\"} 0\n# TYPE sglang_total_received_reqs gauge\nsglang_total_received_reqs{dp_rank=\"0\"} 19\nsglang_total_received_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_total_received_tokens gauge\nsglang_total_received_tokens{dp_rank=\"0\"} 24576\nsglang_total_received_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_storage_prefetch_hit_tokens gauge\nsglang_total_storage_prefetch_hit_tokens{dp_rank=\"0\"} 55555\n# TYPE sglang_total_storage_prefetch_unfulfilled_tokens_storage_transfer gauge\nsglang_total_storage_prefetch_unfulfilled_tokens_storage_transfer{dp_rank=\"0\"} 333\n# TYPE sglang_total_storage_prefetch_unfulfilled_tokens_device_covered gauge\nsglang_total_storage_prefetch_unfulfilled_tokens_device_covered{dp_rank=\"0\"} 44\n# TYPE sglang_total_backuped_tokens gauge\nsglang_total_backuped_tokens{dp_rank=\"0\"} 77777\n# TYPE sglang_total_backup_dropped_tokens gauge\nsglang_total_backup_dropped_tokens{dp_rank=\"0\"} 6666\n# TYPE sglang_gpu_cache_eviction_age_s gauge\nsglang_gpu_cache_eviction_age_s{dp_rank=\"0\"} 42.5\n# TYPE sglang_total_prefill_steps gauge\nsglang_total_prefill_steps{dp_rank=\"0\"} 0\nsglang_total_prefill_steps{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_prefetch_tokens gauge\nsglang_num_waiting_prefetch_tokens{dp_rank=\"0\"} 0\nsglang_num_waiting_prefetch_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_tokens gauge\nsglang_total_prefetch_tokens{dp_rank=\"0\"} 0\nsglang_total_prefetch_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_busy_us gauge\nsglang_total_prefetch_busy_us{dp_rank=\"0\"} 0\nsglang_total_prefetch_busy_us{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_reqs gauge\nsglang_total_prefetch_reqs{dp_rank=\"0\"} 0\nsglang_total_prefetch_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_queues_waiting gauge\nsglang_queues_waiting{dp_rank=\"0\"} 3\n# TYPE sglang_queues_grammar gauge\nsglang_queues_grammar{dp_rank=\"0\"} 1\n# TYPE sglang_queues_paused gauge\nsglang_queues_paused{dp_rank=\"0\"} 0\n# TYPE sglang_queues_retracted gauge\nsglang_queues_retracted{dp_rank=\"0\"} 2\n# TYPE sglang_queues_prealloc_ready gauge\nsglang_queues_prealloc_ready{dp_rank=\"0\"} 4\n"
++    "all": "# TYPE sglang_timestamp gauge\nsglang_timestamp{dp_rank=\"0\"} 1.25\nsglang_timestamp{dp_rank=\"1\"} 0.0\n# TYPE sglang_num_running_reqs gauge\nsglang_num_running_reqs{dp_rank=\"0\"} 7\nsglang_num_running_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_reqs gauge\nsglang_num_waiting_reqs{dp_rank=\"0\"} 3\nsglang_num_waiting_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_uncached_tokens gauge\nsglang_num_waiting_uncached_tokens{dp_rank=\"0\"} 4096\nsglang_num_waiting_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_unreceived_reqs gauge\nsglang_num_unreceived_reqs{dp_rank=\"0\"} 0\nsglang_num_unreceived_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_unreceived_uncached_tokens gauge\nsglang_num_unreceived_uncached_tokens{dp_rank=\"0\"} 0\nsglang_num_unreceived_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_used_tokens gauge\nsglang_num_used_tokens{dp_rank=\"0\"} 81920\nsglang_num_used_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_total_tokens gauge\nsglang_num_total_tokens{dp_rank=\"0\"} 90112\nsglang_num_total_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_active_tokens gauge\nsglang_num_active_tokens{dp_rank=\"0\"} 88000\nsglang_num_active_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_prealloc_ready_tokens gauge\nsglang_num_prealloc_ready_tokens{dp_rank=\"0\"} 512\nsglang_num_prealloc_ready_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_max_total_num_tokens gauge\nsglang_max_total_num_tokens{dp_rank=\"0\"} 1048576\nsglang_max_total_num_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_max_running_requests gauge\nsglang_max_running_requests{dp_rank=\"0\"} 256\nsglang_max_running_requests{dp_rank=\"1\"} 0\n# TYPE sglang_token_usage gauge\nsglang_token_usage{dp_rank=\"0\"} 0.078125\nsglang_token_usage{dp_rank=\"1\"} 0.0\n# TYPE sglang_gen_throughput gauge\nsglang_gen_throughput{dp_rank=\"0\"} 1234.5\nsglang_gen_throughput{dp_rank=\"1\"} 0.0\n# TYPE sglang_cache_hit_rate gauge\nsglang_cache_hit_rate{dp_rank=\"0\"} 0.625\nsglang_cache_hit_rate{dp_rank=\"1\"} 0.0\n# TYPE sglang_recent_cache_hit_rate gauge\nsglang_recent_cache_hit_rate{dp_rank=\"0\"} 0.875\nsglang_recent_cache_hit_rate{dp_rank=\"1\"} 0.0\n# TYPE sglang_utilization gauge\nsglang_utilization{dp_rank=\"0\"} 0.5\nsglang_utilization{dp_rank=\"1\"} 0.0\n# TYPE sglang_total_prefill_uncached_tokens gauge\nsglang_total_prefill_uncached_tokens{dp_rank=\"0\"} 987654321\nsglang_total_prefill_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefill_attention_pairs gauge\nsglang_total_prefill_attention_pairs{dp_rank=\"0\"} 31415926535897\nsglang_total_prefill_attention_pairs{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefill_busy_us gauge\nsglang_total_prefill_busy_us{dp_rank=\"0\"} 123456789\nsglang_total_prefill_busy_us{dp_rank=\"1\"} 0\n# TYPE sglang_total_received_reqs gauge\nsglang_total_received_reqs{dp_rank=\"0\"} 19\nsglang_total_received_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_total_received_tokens gauge\nsglang_total_received_tokens{dp_rank=\"0\"} 24576\nsglang_total_received_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_storage_prefetch_hit_tokens gauge\nsglang_total_storage_prefetch_hit_tokens{dp_rank=\"0\"} 55555\n# TYPE sglang_total_storage_prefetch_unfulfilled_tokens_storage_transfer gauge\nsglang_total_storage_prefetch_unfulfilled_tokens_storage_transfer{dp_rank=\"0\"} 333\n# TYPE sglang_total_storage_prefetch_unfulfilled_tokens_device_covered gauge\nsglang_total_storage_prefetch_unfulfilled_tokens_device_covered{dp_rank=\"0\"} 44\n# TYPE sglang_total_backuped_tokens gauge\nsglang_total_backuped_tokens{dp_rank=\"0\"} 77777\n# TYPE sglang_total_backup_dropped_tokens gauge\nsglang_total_backup_dropped_tokens{dp_rank=\"0\"} 6666\n# TYPE sglang_gpu_cache_eviction_age_s gauge\nsglang_gpu_cache_eviction_age_s{dp_rank=\"0\"} 42.5\n# TYPE sglang_total_prefill_steps gauge\nsglang_total_prefill_steps{dp_rank=\"0\"} 0\nsglang_total_prefill_steps{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_prefetch_tokens gauge\nsglang_num_waiting_prefetch_tokens{dp_rank=\"0\"} 0\nsglang_num_waiting_prefetch_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_tokens gauge\nsglang_total_prefetch_tokens{dp_rank=\"0\"} 0\nsglang_total_prefetch_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_busy_us gauge\nsglang_total_prefetch_busy_us{dp_rank=\"0\"} 0\nsglang_total_prefetch_busy_us{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_reqs gauge\nsglang_total_prefetch_reqs{dp_rank=\"0\"} 0\nsglang_total_prefetch_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_memory_weight_gb gauge\nsglang_memory_weight_gb{dp_rank=\"0\"} 60.5\n# TYPE sglang_memory_kv_cache_gb gauge\nsglang_memory_kv_cache_gb{dp_rank=\"0\"} 120.25\n# TYPE sglang_memory_graph_gb gauge\nsglang_memory_graph_gb{dp_rank=\"0\"} 2.0\n# TYPE sglang_memory_token_capacity gauge\nsglang_memory_token_capacity{dp_rank=\"0\"} 1048576\n# TYPE sglang_spec_accept_length gauge\nsglang_spec_accept_length{dp_rank=\"0\"} 3.5\n# TYPE sglang_spec_accept_rate gauge\nsglang_spec_accept_rate{dp_rank=\"0\"} 0.75\n# TYPE sglang_lora_slots_used gauge\nsglang_lora_slots_used{dp_rank=\"0\"} 1\n# TYPE sglang_lora_slots_total gauge\nsglang_lora_slots_total{dp_rank=\"0\"} 8\n# TYPE sglang_lora_utilization gauge\nsglang_lora_utilization{dp_rank=\"0\"} 0.125\n# TYPE sglang_disagg_prefill_bootstrap_queue_reqs gauge\nsglang_disagg_prefill_bootstrap_queue_reqs{dp_rank=\"0\"} 0\n# TYPE sglang_disagg_prefill_inflight_queue_reqs gauge\nsglang_disagg_prefill_inflight_queue_reqs{dp_rank=\"0\"} 0\n# TYPE sglang_disagg_decode_prealloc_queue_reqs gauge\nsglang_disagg_decode_prealloc_queue_reqs{dp_rank=\"0\"} 2\n# TYPE sglang_disagg_decode_transfer_queue_reqs gauge\nsglang_disagg_decode_transfer_queue_reqs{dp_rank=\"0\"} 0\n# TYPE sglang_disagg_decode_retracted_queue_reqs gauge\nsglang_disagg_decode_retracted_queue_reqs{dp_rank=\"0\"} 0\n# TYPE sglang_disagg_kv_transfer_speed_gb_s gauge\nsglang_disagg_kv_transfer_speed_gb_s{dp_rank=\"0\"} 12.5\n# TYPE sglang_disagg_kv_transfer_latency_ms gauge\nsglang_disagg_kv_transfer_latency_ms{dp_rank=\"0\"} 0.0\n# TYPE sglang_disagg_decode_host_pool_blocked gauge\nsglang_disagg_decode_host_pool_blocked{dp_rank=\"0\"} 1\n# TYPE sglang_disagg_decode_host_staged_landed_reqs gauge\nsglang_disagg_decode_host_staged_landed_reqs{dp_rank=\"0\"} 6\n# TYPE sglang_disagg_prefill_bootstrap_reserved_reqs gauge\nsglang_disagg_prefill_bootstrap_reserved_reqs{dp_rank=\"0\"} 13\n# TYPE sglang_queues_waiting gauge\nsglang_queues_waiting{dp_rank=\"0\"} 3\n# TYPE sglang_queues_grammar gauge\nsglang_queues_grammar{dp_rank=\"0\"} 1\n# TYPE sglang_queues_paused gauge\nsglang_queues_paused{dp_rank=\"0\"} 0\n# TYPE sglang_queues_retracted gauge\nsglang_queues_retracted{dp_rank=\"0\"} 2\n# TYPE sglang_queues_prealloc_ready gauge\nsglang_queues_prealloc_ready{dp_rank=\"0\"} 4\n",
++    "core": "# TYPE sglang_timestamp gauge\nsglang_timestamp{dp_rank=\"0\"} 1.25\nsglang_timestamp{dp_rank=\"1\"} 0.0\n# TYPE sglang_num_running_reqs gauge\nsglang_num_running_reqs{dp_rank=\"0\"} 7\nsglang_num_running_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_reqs gauge\nsglang_num_waiting_reqs{dp_rank=\"0\"} 3\nsglang_num_waiting_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_uncached_tokens gauge\nsglang_num_waiting_uncached_tokens{dp_rank=\"0\"} 4096\nsglang_num_waiting_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_unreceived_reqs gauge\nsglang_num_unreceived_reqs{dp_rank=\"0\"} 0\nsglang_num_unreceived_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_unreceived_uncached_tokens gauge\nsglang_num_unreceived_uncached_tokens{dp_rank=\"0\"} 0\nsglang_num_unreceived_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_used_tokens gauge\nsglang_num_used_tokens{dp_rank=\"0\"} 81920\nsglang_num_used_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_total_tokens gauge\nsglang_num_total_tokens{dp_rank=\"0\"} 90112\nsglang_num_total_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_active_tokens gauge\nsglang_num_active_tokens{dp_rank=\"0\"} 88000\nsglang_num_active_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_prealloc_ready_tokens gauge\nsglang_num_prealloc_ready_tokens{dp_rank=\"0\"} 512\nsglang_num_prealloc_ready_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_max_total_num_tokens gauge\nsglang_max_total_num_tokens{dp_rank=\"0\"} 1048576\nsglang_max_total_num_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_max_running_requests gauge\nsglang_max_running_requests{dp_rank=\"0\"} 256\nsglang_max_running_requests{dp_rank=\"1\"} 0\n# TYPE sglang_token_usage gauge\nsglang_token_usage{dp_rank=\"0\"} 0.078125\nsglang_token_usage{dp_rank=\"1\"} 0.0\n# TYPE sglang_gen_throughput gauge\nsglang_gen_throughput{dp_rank=\"0\"} 1234.5\nsglang_gen_throughput{dp_rank=\"1\"} 0.0\n# TYPE sglang_cache_hit_rate gauge\nsglang_cache_hit_rate{dp_rank=\"0\"} 0.625\nsglang_cache_hit_rate{dp_rank=\"1\"} 0.0\n# TYPE sglang_recent_cache_hit_rate gauge\nsglang_recent_cache_hit_rate{dp_rank=\"0\"} 0.875\nsglang_recent_cache_hit_rate{dp_rank=\"1\"} 0.0\n# TYPE sglang_utilization gauge\nsglang_utilization{dp_rank=\"0\"} 0.5\nsglang_utilization{dp_rank=\"1\"} 0.0\n# TYPE sglang_total_prefill_uncached_tokens gauge\nsglang_total_prefill_uncached_tokens{dp_rank=\"0\"} 987654321\nsglang_total_prefill_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefill_attention_pairs gauge\nsglang_total_prefill_attention_pairs{dp_rank=\"0\"} 31415926535897\nsglang_total_prefill_attention_pairs{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefill_busy_us gauge\nsglang_total_prefill_busy_us{dp_rank=\"0\"} 123456789\nsglang_total_prefill_busy_us{dp_rank=\"1\"} 0\n# TYPE sglang_total_received_reqs gauge\nsglang_total_received_reqs{dp_rank=\"0\"} 19\nsglang_total_received_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_total_received_tokens gauge\nsglang_total_received_tokens{dp_rank=\"0\"} 24576\nsglang_total_received_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_storage_prefetch_hit_tokens gauge\nsglang_total_storage_prefetch_hit_tokens{dp_rank=\"0\"} 55555\n# TYPE sglang_total_storage_prefetch_unfulfilled_tokens_storage_transfer gauge\nsglang_total_storage_prefetch_unfulfilled_tokens_storage_transfer{dp_rank=\"0\"} 333\n# TYPE sglang_total_storage_prefetch_unfulfilled_tokens_device_covered gauge\nsglang_total_storage_prefetch_unfulfilled_tokens_device_covered{dp_rank=\"0\"} 44\n# TYPE sglang_total_backuped_tokens gauge\nsglang_total_backuped_tokens{dp_rank=\"0\"} 77777\n# TYPE sglang_total_backup_dropped_tokens gauge\nsglang_total_backup_dropped_tokens{dp_rank=\"0\"} 6666\n# TYPE sglang_gpu_cache_eviction_age_s gauge\nsglang_gpu_cache_eviction_age_s{dp_rank=\"0\"} 42.5\n# TYPE sglang_total_prefill_steps gauge\nsglang_total_prefill_steps{dp_rank=\"0\"} 0\nsglang_total_prefill_steps{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_prefetch_tokens gauge\nsglang_num_waiting_prefetch_tokens{dp_rank=\"0\"} 0\nsglang_num_waiting_prefetch_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_tokens gauge\nsglang_total_prefetch_tokens{dp_rank=\"0\"} 0\nsglang_total_prefetch_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_busy_us gauge\nsglang_total_prefetch_busy_us{dp_rank=\"0\"} 0\nsglang_total_prefetch_busy_us{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_reqs gauge\nsglang_total_prefetch_reqs{dp_rank=\"0\"} 0\nsglang_total_prefetch_reqs{dp_rank=\"1\"} 0\n",
++    "core,queues": "# TYPE sglang_timestamp gauge\nsglang_timestamp{dp_rank=\"0\"} 1.25\nsglang_timestamp{dp_rank=\"1\"} 0.0\n# TYPE sglang_num_running_reqs gauge\nsglang_num_running_reqs{dp_rank=\"0\"} 7\nsglang_num_running_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_reqs gauge\nsglang_num_waiting_reqs{dp_rank=\"0\"} 3\nsglang_num_waiting_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_uncached_tokens gauge\nsglang_num_waiting_uncached_tokens{dp_rank=\"0\"} 4096\nsglang_num_waiting_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_unreceived_reqs gauge\nsglang_num_unreceived_reqs{dp_rank=\"0\"} 0\nsglang_num_unreceived_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_num_unreceived_uncached_tokens gauge\nsglang_num_unreceived_uncached_tokens{dp_rank=\"0\"} 0\nsglang_num_unreceived_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_used_tokens gauge\nsglang_num_used_tokens{dp_rank=\"0\"} 81920\nsglang_num_used_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_total_tokens gauge\nsglang_num_total_tokens{dp_rank=\"0\"} 90112\nsglang_num_total_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_active_tokens gauge\nsglang_num_active_tokens{dp_rank=\"0\"} 88000\nsglang_num_active_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_num_prealloc_ready_tokens gauge\nsglang_num_prealloc_ready_tokens{dp_rank=\"0\"} 512\nsglang_num_prealloc_ready_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_max_total_num_tokens gauge\nsglang_max_total_num_tokens{dp_rank=\"0\"} 1048576\nsglang_max_total_num_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_max_running_requests gauge\nsglang_max_running_requests{dp_rank=\"0\"} 256\nsglang_max_running_requests{dp_rank=\"1\"} 0\n# TYPE sglang_token_usage gauge\nsglang_token_usage{dp_rank=\"0\"} 0.078125\nsglang_token_usage{dp_rank=\"1\"} 0.0\n# TYPE sglang_gen_throughput gauge\nsglang_gen_throughput{dp_rank=\"0\"} 1234.5\nsglang_gen_throughput{dp_rank=\"1\"} 0.0\n# TYPE sglang_cache_hit_rate gauge\nsglang_cache_hit_rate{dp_rank=\"0\"} 0.625\nsglang_cache_hit_rate{dp_rank=\"1\"} 0.0\n# TYPE sglang_recent_cache_hit_rate gauge\nsglang_recent_cache_hit_rate{dp_rank=\"0\"} 0.875\nsglang_recent_cache_hit_rate{dp_rank=\"1\"} 0.0\n# TYPE sglang_utilization gauge\nsglang_utilization{dp_rank=\"0\"} 0.5\nsglang_utilization{dp_rank=\"1\"} 0.0\n# TYPE sglang_total_prefill_uncached_tokens gauge\nsglang_total_prefill_uncached_tokens{dp_rank=\"0\"} 987654321\nsglang_total_prefill_uncached_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefill_attention_pairs gauge\nsglang_total_prefill_attention_pairs{dp_rank=\"0\"} 31415926535897\nsglang_total_prefill_attention_pairs{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefill_busy_us gauge\nsglang_total_prefill_busy_us{dp_rank=\"0\"} 123456789\nsglang_total_prefill_busy_us{dp_rank=\"1\"} 0\n# TYPE sglang_total_received_reqs gauge\nsglang_total_received_reqs{dp_rank=\"0\"} 19\nsglang_total_received_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_total_received_tokens gauge\nsglang_total_received_tokens{dp_rank=\"0\"} 24576\nsglang_total_received_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_storage_prefetch_hit_tokens gauge\nsglang_total_storage_prefetch_hit_tokens{dp_rank=\"0\"} 55555\n# TYPE sglang_total_storage_prefetch_unfulfilled_tokens_storage_transfer gauge\nsglang_total_storage_prefetch_unfulfilled_tokens_storage_transfer{dp_rank=\"0\"} 333\n# TYPE sglang_total_storage_prefetch_unfulfilled_tokens_device_covered gauge\nsglang_total_storage_prefetch_unfulfilled_tokens_device_covered{dp_rank=\"0\"} 44\n# TYPE sglang_total_backuped_tokens gauge\nsglang_total_backuped_tokens{dp_rank=\"0\"} 77777\n# TYPE sglang_total_backup_dropped_tokens gauge\nsglang_total_backup_dropped_tokens{dp_rank=\"0\"} 6666\n# TYPE sglang_gpu_cache_eviction_age_s gauge\nsglang_gpu_cache_eviction_age_s{dp_rank=\"0\"} 42.5\n# TYPE sglang_total_prefill_steps gauge\nsglang_total_prefill_steps{dp_rank=\"0\"} 0\nsglang_total_prefill_steps{dp_rank=\"1\"} 0\n# TYPE sglang_num_waiting_prefetch_tokens gauge\nsglang_num_waiting_prefetch_tokens{dp_rank=\"0\"} 0\nsglang_num_waiting_prefetch_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_tokens gauge\nsglang_total_prefetch_tokens{dp_rank=\"0\"} 0\nsglang_total_prefetch_tokens{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_busy_us gauge\nsglang_total_prefetch_busy_us{dp_rank=\"0\"} 0\nsglang_total_prefetch_busy_us{dp_rank=\"1\"} 0\n# TYPE sglang_total_prefetch_reqs gauge\nsglang_total_prefetch_reqs{dp_rank=\"0\"} 0\nsglang_total_prefetch_reqs{dp_rank=\"1\"} 0\n# TYPE sglang_queues_waiting gauge\nsglang_queues_waiting{dp_rank=\"0\"} 3\n# TYPE sglang_queues_grammar gauge\nsglang_queues_grammar{dp_rank=\"0\"} 1\n# TYPE sglang_queues_paused gauge\nsglang_queues_paused{dp_rank=\"0\"} 0\n# TYPE sglang_queues_retracted gauge\nsglang_queues_retracted{dp_rank=\"0\"} 2\n# TYPE sglang_queues_prealloc_ready gauge\nsglang_queues_prealloc_ready{dp_rank=\"0\"} 4\n"
+   }
+ }
+diff --git a/test/registered/unit/disaggregation/test_prefill_result_polling.py b/test/registered/unit/disaggregation/test_prefill_result_polling.py
+index 86da13d49e41..9114fa8ac982 100644
+--- a/test/registered/unit/disaggregation/test_prefill_result_polling.py
++++ b/test/registered/unit/disaggregation/test_prefill_result_polling.py
+@@ -240,6 +240,7 @@ def __init__(
+         self.load_publisher = Mock(spec=["publish_load_stat"])
+         self.load_inquirer = SimpleNamespace(get_loads=Mock())
+         self.enable_fpm = False
++        self._record_gang_step = Mock()
+         self._record_step_counters = Mock()
+         self._maybe_clear_mm_inputs = Mock()
+         self.maybe_send_health_check_signal = Mock()
+diff --git a/test/registered/unit/managers/scheduler_components/test_dp_attn.py b/test/registered/unit/managers/scheduler_components/test_dp_attn.py
+index a7ca4de417fc..0fe50eb30697 100644
+--- a/test/registered/unit/managers/scheduler_components/test_dp_attn.py
++++ b/test/registered/unit/managers/scheduler_components/test_dp_attn.py
+@@ -157,12 +157,14 @@ def fake_all_gather_single(output, local, group, **_):
+             patch.object(dp_attn, "_ENABLE_METRICS_DP_ATTENTION", True),
+             patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
+             patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
++            patch.object(dp_attn, "dp_gather_slot", return_value=0),
+             patch.object(
+                 dp_attn,
+                 "get_parallel",
+                 return_value=SimpleNamespace(
+                     num_dp_ranks=2,
+                     attn_dp_rank=0,
++                    pp_size=1,
+                     attn_tp_size=1,
+                     attn_cp_size=1,
+                     tp_group=SimpleNamespace(
+@@ -579,6 +581,8 @@ def _gather(
+         pp_size: int = 1,
+         skip_gather: bool = False,
+         world_gather: bool = False,
++        peer_mode: ForwardMode = ForwardMode.DECODE,
++        slot: int = 0,
+     ):
+         """One rank's gather against a peer row built from its own row."""
+         tbo_preparer = Mock()
+@@ -588,6 +592,7 @@ def _gather(
+         def peer_row(local):
+             peer = local.clone()
+             peer[0] = peer[1] = peer_tokens
++            peer[5] = peer_mode.value
+             peer[13] = peer_last_step_id
+             return peer
+ 
+@@ -608,6 +613,7 @@ def fake_all_reduce(tensor, op, group):
+             envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(skip_gather),
+             patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
+             patch.object(dp_attn, "world_dp_gather_enabled", return_value=world_gather),
++            patch.object(dp_attn, "dp_gather_slot", return_value=slot),
+             patch.object(
+                 dp_attn, "_resolve_elastic_world_num_dp_ranks", return_value=2
+             ),
+@@ -714,6 +720,41 @@ def test_no_id_without_a_gather_across_attention_dp_ranks(self):
+                 self.assertIsNone(batch.dp_step_id)
+                 self.assertEqual(adapter.step_counter.last, 4)
+ 
++    def test_gang_batch_sums_request_counts_only_when_every_rank_decodes(self):
++        # The gathered column is a request count for a decode rank and 0 for
++        # an idle or prebuilt one, but tokens for an extending rank. The batch
++        # object outlives its step, so each gather rebinds the sum; only the
++        # rank in gather slot 0 (an elastic joiner's local rank 0 is not), only
++        # with several DP ranks and not under PP.
++        adapter = self._adapter()
++        batch = self._batch(ForwardMode.DECODE, num_reqs=3)
++        for peer_mode, peer_tokens, expected in (
++            (ForwardMode.DECODE, 5, 8),
++            (ForwardMode.PREBUILT, 0, 3),
++            (ForwardMode.EXTEND, 512, None),
++            (ForwardMode.IDLE, 0, 3),
++        ):
++            with self.subTest(peer_mode.name):
++                self._gather(
++                    adapter,
++                    batch,
++                    peer_tokens=peer_tokens,
++                    peer_last_step_id=0,
++                    peer_mode=peer_mode,
++                )
++                self.assertEqual(batch.dp_gang_decode_reqs, expected)
++        for kwargs in (
++            dict(num_dp_ranks=1, attn_dp_size=1),
++            dict(slot=1),
++            dict(pp_size=2),
++        ):
++            with self.subTest(**kwargs):
++                batch.dp_gang_decode_reqs = 8
++                self._gather(
++                    adapter, batch, peer_tokens=5, peer_last_step_id=0, **kwargs
++                )
++                self.assertIsNone(batch.dp_gang_decode_reqs)
++
+ 
+ class TestDPAlignedProfilerDecodeWindow(CustomTestCase):
+     @staticmethod
+diff --git a/test/registered/unit/managers/test_disagg_idle_step_counters.py b/test/registered/unit/managers/test_disagg_idle_step_counters.py
+index fd32630f3cd3..bd4aee66f1d3 100644
+--- a/test/registered/unit/managers/test_disagg_idle_step_counters.py
++++ b/test/registered/unit/managers/test_disagg_idle_step_counters.py
+@@ -86,5 +86,45 @@ def test_no_new_selection_without_a_vote_to_send(self):
+         self.assertEqual(self._selections_after_shutdown(vote_pending=False), 0)
+ 
+ 
++class TestDecodeGangMoments(CustomTestCase):
++    """DP gather slot 0 adds the gang's batch at its launch cadence on every
++    step it launches (its own decode, or the idle batch it runs while the
++    others decode), from the third launch in a row that carried a gang batch:
++    the cadence times the step one or two launches back. A launch without
++    one, or after an idle gap, restarts the run."""
++
++    def test_gang_steps_are_sampled_from_the_third_in_a_row(self):
++        scheduler = SimpleNamespace(
++            decode_moment_gang_totals=[0.0] * 5,
++            _prev_gang_launch=None,
++            _gang_decode_run=0,
++        )
++        # Launches 31,250 us apart: (gang batch, after an idle gap).
++        steps = (
++            (12, False),
++            (12, False),
++            (12, False),
++            (16, False),
++            (None, False),
++            (20, False),
++            (20, False),
++            (24, False),
++            (24, True),
++        )
++        for i, (gang_reqs, after_idle_gap) in enumerate(steps):
++            batch = SimpleNamespace(
++                forward_iter=i + 1,
++                launch_ts=10.0 + i * 0.03125,
++                after_idle_gap=after_idle_gap,
++                dp_gang_decode_reqs=gang_reqs,
++            )
++            Scheduler._record_gang_step(scheduler, batch)
++        # Launches 3, 4 and 8 (gang batches 12, 16 and 24) are sampled.
++        self.assertEqual(
++            scheduler.decode_moment_gang_totals,
++            [3.0, 52.0, 93_750.0, 976.0, 1_625_000.0],
++        )
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/registered/unit/managers/test_load_inquirer.py b/test/registered/unit/managers/test_load_inquirer.py
+index 9a7080607691..916914f7b170 100644
+--- a/test/registered/unit/managers/test_load_inquirer.py
++++ b/test/registered/unit/managers/test_load_inquirer.py
+@@ -215,6 +215,20 @@ def test_decode_loads_report_a_full_host_pool_holding_a_ready_request(self):
+         loads = self.decode_loads(host_pool_blocked=True)
+         self.assertEqual(loads.disaggregation.decode_host_pool_blocked, 1)
+ 
++    def test_gang_moments_are_reported_by_the_gang_leader_once_it_stepped(self):
++        """Only attention-DP rank 0 keeps gang moments, and like the rank's
++        own moments they are absent until the first counted step."""
++        for gang, expected in (
++            ([2.0, 32.0, 62500.0, 544.0, 1e6], [2.0, 32.0, 62500.0, 544.0, 1e6]),
++            ([0.0] * 5, None),
++            (None, None),
++        ):
++            with self.subTest(gang=gang):
++                loads = self.get_full_loads(
++                    get_decode_moment_gang_totals=lambda gang=gang: gang
++                )
++                self.assertEqual(loads.decode_moments_gang, expected)
++
+     def get_loads_with_used_tokens(self, inquirer, num_used_tokens):
+         inquirer = replace(
+             inquirer,
+diff --git a/test/registered/unit/managers/test_load_snapshot_backends.py b/test/registered/unit/managers/test_load_snapshot_backends.py
+index 6822cce47036..4acb335cffd3 100644
+--- a/test/registered/unit/managers/test_load_snapshot_backends.py
++++ b/test/registered/unit/managers/test_load_snapshot_backends.py
+@@ -366,6 +366,7 @@ def build_rust_loads_fixture() -> dict:
+         recent_cache_hit_rate=0.875,
+         utilization=0.5,
+         total_prefill_uncached_tokens=987654321,
++        total_prefill_attention_pairs=31415926535897,
+         total_prefill_busy_us=123456789,
+         total_received_reqs=19,
+         total_received_tokens=24576,
+@@ -378,6 +379,7 @@ def build_rust_loads_fixture() -> dict:
+         total_backup_dropped_tokens=6666,
+         gpu_cache_eviction_age_s=42.5,
+         decode_moments=[100.0, 2.5, 0.125],
++        decode_moments_gang=[40.0, 3.75, 0.0625],
+         memory=MemoryMetrics(
+             weight_gb=60.5, kv_cache_gb=120.25, graph_gb=2.0, token_capacity=1048576
+         ),

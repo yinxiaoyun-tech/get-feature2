@@ -1,0 +1,2127 @@
+diff --git a/python/sglang/kernels/ops/attention/__init__.py b/python/sglang/kernels/ops/attention/__init__.py
+index 893f96f21055..8090e5eb5df1 100644
+--- a/python/sglang/kernels/ops/attention/__init__.py
++++ b/python/sglang/kernels/ops/attention/__init__.py
+@@ -228,6 +228,12 @@ def qwen38_qsa_sm121_varlen(
+ ]:
+     register_op(f"attention.{_fn}", _backend, _caps, module=_mod)
+ del _mod, _fn, _backend, _caps
++register_op(
++    "attention.fill_dspark_ring_window_buffer_hip",
++    KernelBackend.TRITON,
++    spec.HIP_ONLY,
++    module="dspark_ring_window_hip",
++)
+ # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
+ register_op(
+     "attention.kda_decode_gfx950",
+diff --git a/python/sglang/kernels/ops/attention/dspark_ring_window_hip.py b/python/sglang/kernels/ops/attention/dspark_ring_window_hip.py
+new file mode 100644
+index 000000000000..84863b785dbe
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/dspark_ring_window_hip.py
+@@ -0,0 +1,307 @@
++"""ROCm Triton kernel populating sliding-window KV indices from a per-request ring."""
++
++from __future__ import annotations
++
++from typing import Optional, Tuple
++
++import torch
++import triton
++import triton.language as tl
++
++_TRITON_MAX_META_BS = 1024
++
++
++@triton.jit
++def _dspark_ring_window_meta_kernel(
++    req_pool_indices_ptr,
++    seq_lens_ptr,
++    min_pos_ptr,
++    min_pos_stride,
++    indptr_ptr,
++    kv_lens_ptr,
++    starts_ptr,
++    bs,
++    sliding_window_size,
++    BLOCK_BS: tl.constexpr,
++):
++    offs = tl.arange(0, BLOCK_BS)
++    mask = offs < bs
++    lens = tl.maximum(tl.load(seq_lens_ptr + offs, mask=mask, other=0).to(tl.int64), 0)
++    slots = tl.load(req_pool_indices_ptr + offs, mask=mask, other=0).to(tl.int64)
++    floors = tl.load(min_pos_ptr + slots * min_pos_stride, mask=mask, other=0).to(
++        tl.int64
++    )
++    window = tl.full([1], sliding_window_size, dtype=tl.int64)
++    starts = tl.maximum(tl.maximum(floors, lens - window), 0)
++    kv_lens = tl.maximum(lens - starts, 0)
++    tl.store(starts_ptr + offs, starts, mask=mask)
++    tl.store(kv_lens_ptr + offs, kv_lens, mask=mask)
++    prefix = tl.cumsum(tl.where(mask, kv_lens, 0).to(tl.int32), axis=0)
++    tl.store(indptr_ptr + offs, tl.zeros([BLOCK_BS], dtype=tl.int32), mask=offs == 0)
++    tl.store(indptr_ptr + 1 + offs, prefix, mask=mask)
++
++
++@triton.jit
++def _dspark_ring_window_kv_indices_kernel(
++    req_pool_indices_ptr,
++    starts_ptr,
++    kv_lens_ptr,
++    kv_indptr_ptr,
++    out_indices_ptr,
++    ROWS_PER_REQ: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++):
++    req_idx = tl.program_id(0)
++    tile_idx = tl.program_id(1)
++    kv_len = tl.load(kv_lens_ptr + req_idx)
++    offs = tile_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
++    mask = offs < kv_len
++    slot = tl.load(req_pool_indices_ptr + req_idx).to(tl.int64)
++    start = tl.load(starts_ptr + req_idx).to(tl.int64)
++    out_base = tl.load(kv_indptr_ptr + req_idx).to(tl.int64)
++    pos = start + offs.to(tl.int64)
++    ring_loc = 1 + slot * ROWS_PER_REQ + (pos % ROWS_PER_REQ)
++    tl.store(out_indices_ptr + out_base + offs, ring_loc, mask=mask)
++
++
++def _share_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
++    if a.device != b.device or a.numel() == 0 or b.numel() == 0:
++        return False
++    spans = []
++    for t in (a, b):
++        extent = 1 + sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
++        spans.append((t.data_ptr(), t.data_ptr() + extent * t.element_size()))
++    (a_start, a_end), (b_start, b_end) = spans
++    return a_start < b_end and b_start < a_end
++
++
++def _validate_ring_window_args(
++    *,
++    min_pos: torch.Tensor,
++    rows_per_req: int,
++    dcp_size: int,
++    window_kv_indptr: torch.Tensor,
++    req_pool_indices: torch.Tensor,
++    seq_lens: torch.Tensor,
++    bs: int,
++    sliding_window_size: int,
++    window_kv_indices: Optional[torch.Tensor],
++) -> None:
++    if dcp_size != 1:
++        raise ValueError(
++            f"fill_dspark_ring_window_buffer_hip requires dcp_size == 1, got {dcp_size}"
++        )
++    if bs < 0:
++        raise ValueError(f"fill_dspark_ring_window_buffer_hip needs bs >= 0, got {bs}")
++    if sliding_window_size <= 0 or rows_per_req < sliding_window_size:
++        raise ValueError(
++            "fill_dspark_ring_window_buffer_hip needs a positive window and at least "
++            f"as many ring rows, got {sliding_window_size} and {rows_per_req}"
++        )
++    # The wrapper and its kernel read these as dense 1-D arrays of this many entries.
++    for name, t, need in (
++        ("req_pool_indices", req_pool_indices, bs),
++        ("seq_lens", seq_lens, bs),
++        ("window_kv_indptr", window_kv_indptr, bs + 1),
++    ):
++        if t.dim() != 1 or not t.is_contiguous() or t.numel() < need:
++            raise ValueError(
++                f"{name} must be a contiguous 1-D tensor of at least {need} entries, "
++                f"got shape {tuple(t.shape)}, stride {t.stride()}"
++            )
++    for name, t in (
++        ("req_pool_indices", req_pool_indices),
++        ("seq_lens", seq_lens),
++        ("min_pos", min_pos),
++    ):
++        if t.dtype not in (torch.int32, torch.int64):
++            raise ValueError(f"{name} must be int32 or int64, got {t.dtype}")
++    if min_pos.dim() != 1:
++        raise ValueError(f"min_pos must be 1-D, got shape {tuple(min_pos.shape)}")
++    tensors = [req_pool_indices, seq_lens, min_pos, window_kv_indptr]
++    if window_kv_indices is not None:
++        tensors.append(window_kv_indices)
++    if len({t.device for t in tensors}) != 1:
++        raise ValueError(
++            f"fill_dspark_ring_window_buffer_hip needs one device, got "
++            f"{sorted({str(t.device) for t in tensors})}"
++        )
++    # A window is at most sliding_window_size keys, so this bounds every int32 offset.
++    if bs * int(sliding_window_size) > torch.iinfo(torch.int32).max:
++        raise ValueError(
++            f"{bs} requests x a {sliding_window_size}-key window overflow int32 offsets"
++        )
++    if window_kv_indptr.dtype != torch.int32:
++        raise ValueError(
++            f"window_kv_indptr must be int32, got {window_kv_indptr.dtype}"
++        )
++    if window_kv_indices is not None:
++        _validate_graph_indices_buffer(
++            window_kv_indices=window_kv_indices,
++            bs=bs,
++            sliding_window_size=sliding_window_size,
++        )
++
++
++def _validate_graph_indices_buffer(
++    *, window_kv_indices: torch.Tensor, bs: int, sliding_window_size: int
++) -> None:
++    # Shapes only, so this holds under CUDA graph capture.
++    # The kernel stores unchecked; a window holds at most sliding_window_size keys.
++    if (
++        window_kv_indices.dim() != 1
++        or not window_kv_indices.is_contiguous()
++        or window_kv_indices.dtype != torch.int64
++    ):
++        raise ValueError(
++            "window_kv_indices must be a contiguous 1-D int64 tensor, got "
++            f"shape {tuple(window_kv_indices.shape)}, stride "
++            f"{window_kv_indices.stride()}, {window_kv_indices.dtype}"
++        )
++    if window_kv_indices.numel() < bs * int(sliding_window_size):
++        raise ValueError(
++            f"window_kv_indices holds {window_kv_indices.numel()} indices, fewer than "
++            f"{bs} requests x a {sliding_window_size}-key window"
++        )
++
++
++def _reject_aliased_outputs(
++    *,
++    min_pos: torch.Tensor,
++    window_kv_indptr: torch.Tensor,
++    req_pool_indices: torch.Tensor,
++    seq_lens: torch.Tensor,
++    bs: int,
++    window_kv_indices: Optional[torch.Tensor],
++) -> None:
++    # Pointer ranges only, so this check also holds under CUDA graph capture.
++    outputs = [("window_kv_indptr", window_kv_indptr[: bs + 1])]
++    if window_kv_indices is not None:
++        outputs.append(("window_kv_indices", window_kv_indices))
++    reads = outputs[1:] + [
++        ("req_pool_indices", req_pool_indices[:bs]),
++        ("seq_lens", seq_lens[:bs]),
++        ("min_pos", min_pos),
++    ]
++    for out_name, out in outputs:
++        for read_name, read in reads:
++            if read_name != out_name and _share_storage(out, read):
++                raise ValueError(f"{out_name} and {read_name} share storage")
++
++
++def _fill_ring_window_meta(
++    *,
++    min_pos: torch.Tensor,
++    window_kv_indptr: torch.Tensor,
++    req_slots: torch.Tensor,
++    seq_lens: torch.Tensor,
++    bs: int,
++    window: int,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """Writes ``window_kv_indptr[: bs + 1]`` and returns ``(kv_lens, starts)``."""
++    if seq_lens.is_cuda and 0 < bs <= _TRITON_MAX_META_BS:
++        starts = torch.empty((bs,), dtype=torch.int64, device=seq_lens.device)
++        kv_lens = torch.empty((bs,), dtype=torch.int64, device=seq_lens.device)
++        block_bs = max(16, triton.next_power_of_2(bs))
++        _dspark_ring_window_meta_kernel[(1,)](
++            req_slots,
++            seq_lens,
++            min_pos,
++            min_pos.stride(0),
++            window_kv_indptr,
++            kv_lens,
++            starts,
++            bs,
++            window,
++            BLOCK_BS=block_bs,
++        )
++        return kv_lens, starts
++    # Nonnegative int64, so each kv_len stays within [0, window] and offsets in bound.
++    lens = seq_lens[:bs].to(torch.int64).clamp_min(0)
++    floors = min_pos.index_select(0, req_slots.to(torch.int64)).to(torch.int64)
++    starts = torch.maximum(floors, lens - window).clamp_min(0)
++    kv_lens = (lens - starts).clamp_min(0)
++    # Avoid window_kv_indptr[0] = 0: pageable host-to-device copy stalls HIP streams.
++    window_kv_indptr[:1].zero_()
++    if bs > 0:
++        torch.cumsum(
++            kv_lens, dim=0, dtype=torch.int32, out=window_kv_indptr[1 : bs + 1]
++        )
++    return kv_lens, starts
++
++
++def fill_dspark_ring_window_buffer_hip(
++    *,
++    min_pos: torch.Tensor,
++    rows_per_req: int,
++    dcp_size: int,
++    window_kv_indptr: torch.Tensor,
++    req_pool_indices: torch.Tensor,
++    seq_lens: torch.Tensor,
++    bs: int,
++    sliding_window_size: int,
++    window_kv_indices: Optional[torch.Tensor] = None,
++) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Fill sliding-window rail indices from a per-request draft ring.
++
++    Coverage: ROCm (Triton), ``dcp_size == 1``, a non-paged ring (one sink row)
++    with at least ``sliding_window_size`` rows per request. All tensors 1-D on one
++    device; ``req_pool_indices``, ``seq_lens`` and ``min_pos`` (indexed by request
++    slot) int32 or int64, every slot in ``[0, min_pos.numel())`` and inside the
++    ring's ``req_to_token`` rows; ``window_kv_indptr`` int32, ``window_kv_indices``
++    int64.
++    Request ``b`` reads keys ``[start_b, seq_lens[b])`` with ``start_b =
++    max(min_pos[slot_b], seq_lens[b] - sliding_window_size, 0)``, from ring row
++    ``1 + slot_b * rows_per_req + pos % rows_per_req``. Returns ``(kv_indptr``
++    int32 ``[bs + 1]``, ``kv_indices`` int64, ``kv_lens``, ``starts)``. A given
++    ``window_kv_indices`` (the CUDA graph buffer) is filled in place without a
++    host sync; otherwise it is sized with one ``.item()``. An output
++    (``window_kv_indptr``, ``window_kv_indices``) sharing storage with an input or
++    the other output is rejected: it is written while the inputs are still read."""
++    _validate_ring_window_args(
++        min_pos=min_pos,
++        rows_per_req=rows_per_req,
++        dcp_size=dcp_size,
++        window_kv_indptr=window_kv_indptr,
++        req_pool_indices=req_pool_indices,
++        seq_lens=seq_lens,
++        bs=bs,
++        sliding_window_size=sliding_window_size,
++        window_kv_indices=window_kv_indices,
++    )
++    _reject_aliased_outputs(
++        min_pos=min_pos,
++        window_kv_indptr=window_kv_indptr,
++        req_pool_indices=req_pool_indices,
++        seq_lens=seq_lens,
++        bs=bs,
++        window_kv_indices=window_kv_indices,
++    )
++    req_slots = req_pool_indices[:bs]
++    kv_lens, starts = _fill_ring_window_meta(
++        min_pos=min_pos,
++        window_kv_indptr=window_kv_indptr,
++        req_slots=req_slots,
++        seq_lens=seq_lens,
++        bs=bs,
++        window=int(sliding_window_size),
++    )
++    indptr = window_kv_indptr[: bs + 1]
++    if window_kv_indices is None:
++        total = int(indptr[-1].item()) if bs > 0 else 0
++        window_kv_indices = torch.empty(
++            total, dtype=torch.int64, device=seq_lens.device
++        )
++    if bs > 0 and window_kv_indices.numel() > 0:
++        block_size = 256
++        num_tiles = triton.cdiv(int(sliding_window_size), block_size)
++        _dspark_ring_window_kv_indices_kernel[(bs, num_tiles)](
++            req_slots,
++            starts,
++            kv_lens,
++            indptr,
++            window_kv_indices,
++            ROWS_PER_REQ=rows_per_req,
++            BLOCK_SIZE=block_size,
++        )
++    return indptr, window_kv_indices, kv_lens, starts
+diff --git a/python/sglang/srt/arg_groups/speculative_hook.py b/python/sglang/srt/arg_groups/speculative_hook.py
+index 5bfc29d9f508..852183ce9a18 100644
+--- a/python/sglang/srt/arg_groups/speculative_hook.py
++++ b/python/sglang/srt/arg_groups/speculative_hook.py
+@@ -1136,6 +1136,14 @@ def _handle_dspark(server_args: ServerArgs) -> None:
+             "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
+         )
+ 
++    from sglang.srt.speculative.dspark_components.dspark_draft_ring_hip import (
++        resolve_rocm_dspark_draft_kv_ring,
++    )
++
++    resolve_rocm_dspark_draft_kv_ring(
++        server_args=server_args, load_draft_hf_config=_load_draft_hf_config
++    )
++
+     from sglang.srt.speculative.ragged_verify import (
+         RaggedVerifyMode,
+         read_ragged_verify_mode,
+@@ -1159,7 +1167,8 @@ def _handle_dspark(server_args: ServerArgs) -> None:
+             "will be a no-op."
+         )
+ 
+-    _resolve_dspark_draft_kv_ring(server_args)
++    if not cfg.speculative_dflash_draft_kv_ring:
++        _resolve_dspark_draft_kv_ring(server_args)
+ 
+ 
+ def _load_draft_hf_config(cfg):
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 9e4b1772539a..24e9348ccd95 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -2142,6 +2142,9 @@ class Envs:
+     # startup to off where it does not fit, unless set explicitly (also on for
+     # Mistral Large 4 DSpark on SM100 trtllm_mha outside PD).
+     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(True)
++    # The same ring for a GQA DSpark draft on ROCm's Triton draft backend
++    # (dspark_components/dspark_draft_ring_hip.py); startup fails where it does not fit.
++    SGLANG_ENABLE_DSPARK_DRAFT_KV_RING = EnvBool(False)
+     # DFLASH sampled verify on each row's top-k support, all-gathered from the
+     # target's vocab shards instead of the full logits; batches the support
+     # cannot reproduce (max top_k > 64, top-p, penalties, ...) keep the dense path.
+diff --git a/python/sglang/srt/layers/attention/triton_backend.py b/python/sglang/srt/layers/attention/triton_backend.py
+index 1a4d8ddd6c9c..06598574174b 100644
+--- a/python/sglang/srt/layers/attention/triton_backend.py
++++ b/python/sglang/srt/layers/attention/triton_backend.py
+@@ -78,6 +78,7 @@
+     from sgl_kernel.utils import is_arch_support_pdl
+ if _is_hip:
+     from sglang.srt.layers.attention import triton_backend_hip as _hip
++    from sglang.srt.layers.attention import triton_draft_hip as _draft_hip
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.layers.attention.triton_draft_hip import MlaDcpWindowVerify
+@@ -210,6 +211,8 @@ class TritonAttnBackend(AttentionBackend):
+     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
+     runs_decode: bool = True
+     mla_dcp_window_verify: Optional[MlaDcpWindowVerify] = None
++    # A ROCm GQA DSpark draft's KV ring; None reads the window from pool slots.
++    gqa_draft_kv_ring_hip: Optional[DFlashDraftKVRing] = None
+     # Every window rail this backend builds: the sub-pool the window layers
+     # read, with the window they attend over; set per instance in __init__.
+     window_lengths: Mapping[str, int] = MappingProxyType({})
+@@ -722,6 +725,21 @@ def _window_rails(
+     ) -> Dict[str, WindowRail]:
+         """Every window rail over the last ``lens`` tokens of each request, in the
+         CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail."""
++        ring_rails = (
++            _draft_hip.ring_window_rails(
++                self,
++                req_pool_indices,
++                lens,
++                bs,
++                with_offsets=with_offsets,
++                graph=graph,
++                aligned=aligned,
++            )
++            if _is_hip
++            else None
++        )
++        if ring_rails is not None:
++            return ring_rails
+         rails = {}
+         for name, window in self.window_lengths.items():
+             kv_indptr, kv_indices, kv_lens, kv_offsets = update_sliding_window_buffer(
+@@ -1143,8 +1161,12 @@ def _spec_step_window_rails(
+         return rails
+ 
+     def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
+-        """Read a DFLASH MLA draft's window keys from its per-request KV ring; only
+-        ROCm's DCP window verify admits the ring on this backend."""
++        """Read the draft's window keys from its per-request KV ring, on ROCm only;
++        a GQA DSpark draft reads it in window rails, a DFLASH MLA draft in DCP verify."""
++        if _is_hip and not self.use_mla:
++            self.gqa_draft_kv_ring_hip = ring
++            self.verify_reads_window_kv_only = True
++            return
+         assert self.mla_dcp_window_verify is not None, "no reader for the draft KV ring"
+         self.mla_dcp_window_verify.draft_kv_ring = ring
+ 
+diff --git a/python/sglang/srt/layers/attention/triton_draft_hip.py b/python/sglang/srt/layers/attention/triton_draft_hip.py
+index b7751bf2585b..9f8470d9aedd 100644
+--- a/python/sglang/srt/layers/attention/triton_draft_hip.py
++++ b/python/sglang/srt/layers/attention/triton_draft_hip.py
+@@ -3,7 +3,7 @@
+ from __future__ import annotations
+ 
+ import math
+-from typing import TYPE_CHECKING, Optional
++from typing import TYPE_CHECKING, Dict, Optional
+ 
+ import torch
+ 
+@@ -13,7 +13,10 @@
+ from sglang.srt.utils.aiter import use_aiter
+ 
+ if TYPE_CHECKING:
+-    from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
++    from sglang.srt.layers.attention.triton_backend import (
++        TritonAttnBackend,
++        WindowRail,
++    )
+     from sglang.srt.layers.radix_attention import RadixAttention
+     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+     from sglang.srt.model_executor.model_runner import ModelRunner
+@@ -29,9 +32,9 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
+     # --speculative-draft-kv-cache-dtype says otherwise; keep q and the attention
+     # math in BF16 over it instead of casting q and the probabilities to FP8.
+     backend.draft_bf16_dot = algorithm.is_dflash_family()
+-    # A DFLASH draft never runs forward_decode, so its graphs skip the split-KV
+-    # decode partials (all heads under DCP: ~14.5 GiB a rank for K3.1's MLA5 draft).
+-    backend.runs_decode = not algorithm.is_dflash()
++    # DFLASH and DSPARK drafts never run forward_decode, so they skip decode partials;
++    # under DCP those hold all heads, ~14.5 GiB a rank for K3.1's MLA5 draft.
++    backend.runs_decode = not algorithm.is_dflash_family()
+     # The monokernel's DFLASH MLA draft verifies on its own tuning of the
+     # grouped-head kernel (a sliding window, two heads a tile); nothing else does.
+     if (
+@@ -165,3 +168,55 @@ def forward(
+         # The kernel's LSE is natural log and the merge of Triton partials is base 2
+         # (is_mla_dcp_lse_base_on_e); -inf rows (no owned key) stay -inf.
+         return out.squeeze(0).flatten(1), lse * math.log2(math.e)
++
++
++def ring_window_rails(
++    backend: TritonAttnBackend,
++    req_pool_indices: torch.Tensor,
++    lens: torch.Tensor,
++    bs: int,
++    *,
++    with_offsets: bool,
++    graph: bool,
++    aligned: bool,
++) -> Optional[Dict[str, WindowRail]]:
++    # None without a GQA ring, so _window_rails builds its pool-slot rails.
++    ring = backend.gqa_draft_kv_ring_hip
++    if ring is None or backend.use_mla:
++        return None
++    from sglang.kernels.ops.attention.dspark_ring_window_hip import (
++        fill_dspark_ring_window_buffer_hip,
++    )
++    from sglang.srt.layers.attention.triton_backend import WindowRail
++
++    rails = {}
++    for name, window in backend.window_lengths.items():
++        kv_indptr, kv_indices, kv_lens, kv_offsets = fill_dspark_ring_window_buffer_hip(
++            min_pos=ring.min_pos,
++            rows_per_req=ring.rows_per_req,
++            dcp_size=ring.dcp_size,
++            window_kv_indptr=backend.window_kv_indptr[name],
++            req_pool_indices=req_pool_indices,
++            seq_lens=lens,
++            bs=bs,
++            sliding_window_size=window,
++            window_kv_indices=(
++                backend.cuda_graph_window_kv_indices[name] if graph else None
++            ),
++        )
++        if not with_offsets:
++            kv_offsets = None
++        elif graph:
++            backend.cuda_graph_window_kv_offsets[name][:bs] = kv_offsets
++            kv_offsets = backend.cuda_graph_window_kv_offsets[name]
++        rail = WindowRail(
++            kv_indptr=kv_indptr, kv_indices=kv_indices, kv_offsets=kv_offsets
++        )
++        if aligned:
++            rail.aligned_kv_indptr, rail.aligned_kv_indices = (
++                backend.align_window_kv_to_tiles(
++                    kv_indptr, kv_indices, lens[:bs] - kv_lens, bs
++                )
++            )
++        rails[name] = rail
++    return rails
+diff --git a/python/sglang/srt/mem_cache/kv_cache_configurator.py b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+index 8de42e4392c9..0d98086c2871 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_configurator.py
++++ b/python/sglang/srt/mem_cache/kv_cache_configurator.py
+@@ -781,6 +781,8 @@ def draft_mla_rows_are_physical(self) -> bool:
+     def loc_space_scale(self) -> int:
+         if not self.is_draft_worker:
+             return 1
++        if get_spec().speculative_dflash_draft_kv_ring and not self.use_mla_backend:
++            return 1
+         return draft_loc_space_scale(
+             hf_config=self.model_config.hf_config,
+             use_mla_backend=self.use_mla_backend,
+@@ -3417,7 +3419,14 @@ def _dflash_draft_kv_ring_bytes(self) -> int:
+         )
+ 
+         max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
+-        page_size = get_schedule().page_size * self.dflash_draft_loc_space_scale
++        draft_is_mla = (
++            self.spec_aux_config.draft_model_config.attention_arch == AttentionArch.MLA
++        )
++        page_size = (
++            get_schedule().page_size * self.dflash_draft_loc_space_scale
++            if draft_is_mla
++            else get_schedule().page_size
++        )
+         rows = draft_kv_ring_pool_rows_from_config(
+             self.spec_aux_config.draft_model_config.hf_config,
+             # Request rows, PD pre-alloc rows and the padding row.
+@@ -3429,7 +3438,7 @@ def _dflash_draft_kv_ring_bytes(self) -> int:
+         # The pool adds one padding page.
+         ring_bytes = (rows + page_size) * int(self.dflash_draft_cell_size_per_token)
+         logger.info(
+-            "DFLASH draft KV ring: %d rows, %.2f GB charged to the KV budget.",
++            "Draft KV ring: %d rows, %.2f GB charged to the KV budget.",
+             rows,
+             ring_bytes / (1 << 30),
+         )
+diff --git a/python/sglang/srt/speculative/draft_worker_common.py b/python/sglang/srt/speculative/draft_worker_common.py
+index 43c8ec85cbc9..bb677c2a3266 100644
+--- a/python/sglang/srt/speculative/draft_worker_common.py
++++ b/python/sglang/srt/speculative/draft_worker_common.py
+@@ -35,6 +35,35 @@ class DraftWorkerBundle(msgspec.Struct, frozen=True):
+     resolved_attention_backend: str
+ 
+ 
++def select_draft_worker_attention_backend(
++    *,
++    draft_backend: Optional[str],
++    fallback_backend: Optional[str],
++    algo_label: Optional[str] = None,
++    is_xpu: bool,
++    is_hip: bool,
++) -> str:
++    # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
++    platform_fallback = "triton" if (is_xpu or is_hip) else "flashinfer"
++    selected = draft_backend if draft_backend is not None else fallback_backend
++    if selected is None:
++        return platform_fallback
++    if algo_label == "DFLASH" and selected in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
++        return selected
++    if selected not in DRAFT_ATTENTION_BACKEND_CHOICES:
++        if algo_label is not None:
++            logger.warning(
++                "%s draft worker only supports attention_backend in %s for now, "
++                "but got %r. Falling back to '%s'.",
++                algo_label,
++                DRAFT_ATTENTION_BACKEND_CHOICES,
++                selected,
++                platform_fallback,
++            )
++        return platform_fallback
++    return selected
++
++
+ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) -> str:
+     """The attention backend `build_draft_tp_worker` gives a draft worker when
+     the caller names none, from the published leaves.
+@@ -45,30 +74,17 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None)
+     back to the platform default, with a warning when ``algo_label`` names the
+     caller.
+     """
+-    # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
+-    platform_fallback = (
+-        "triton" if (get_platform().is_xpu or torch.version.hip) else "flashinfer"
+-    )
+     draft_backend = get_spec().speculative_draft_attention_backend
++    prefill_backend = None
+     if draft_backend is None:
+-        draft_backend, _ = attention_backends()
+-    if draft_backend is None:
+-        return platform_fallback
+-    if algo_label == "DFLASH" and draft_backend in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
+-        return draft_backend
+-    if draft_backend not in DRAFT_ATTENTION_BACKEND_CHOICES:
+-        fallback = platform_fallback
+-        if algo_label is not None:
+-            logger.warning(
+-                "%s draft worker only supports attention_backend in %s for now, "
+-                "but got %r. Falling back to '%s'.",
+-                algo_label,
+-                DRAFT_ATTENTION_BACKEND_CHOICES,
+-                draft_backend,
+-                fallback,
+-            )
+-        return fallback
+-    return draft_backend
++        prefill_backend, _ = attention_backends()
++    return select_draft_worker_attention_backend(
++        draft_backend=draft_backend,
++        fallback_backend=prefill_backend,
++        algo_label=algo_label,
++        is_xpu=get_platform().is_xpu,
++        is_hip=bool(torch.version.hip),
++    )
+ 
+ 
+ def build_draft_tp_worker(
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_draft_ring_hip.py b/python/sglang/srt/speculative/dspark_components/dspark_draft_ring_hip.py
+new file mode 100644
+index 000000000000..87f5956af4d3
+--- /dev/null
++++ b/python/sglang/srt/speculative/dspark_components/dspark_draft_ring_hip.py
+@@ -0,0 +1,143 @@
++"""ROCm per-request sliding-window KV ring wiring for GQA DSpark drafts."""
++
++from __future__ import annotations
++
++import logging
++from typing import TYPE_CHECKING, Any, Callable, Optional
++
++from sglang.srt.environ import envs
++from sglang.srt.platforms import current_platform
++from sglang.srt.runtime_context import get_spec
++from sglang.srt.speculative.dflash_draft_ring import (
++    DFlashDraftKVRing,
++    draft_kv_ring_rows_per_req_from_config,
++)
++from sglang.srt.speculative.dflash_utils import (
++    get_dflash_attention_sliding_window_size,
++    get_dflash_layer_types,
++    parse_dflash_draft_config,
++)
++
++if TYPE_CHECKING:
++    import torch
++    from transformers import PretrainedConfig
++
++    from sglang.srt.mem_cache.memory_pool import KVCache
++    from sglang.srt.server_args import ServerArgs
++
++logger = logging.getLogger(__name__)
++
++
++def resolve_rocm_dspark_draft_kv_ring(
++    *, server_args: ServerArgs, load_draft_hf_config: Callable[[Any], Any]
++) -> None:
++    # The switch turns the ring on or fails the launch with the reason.
++    # Runs after the draft backend is final; the draft config loads only if allowed.
++    if (
++        not current_platform.is_rocm()
++        or not envs.SGLANG_ENABLE_DSPARK_DRAFT_KV_RING.get()
++    ):
++        return
++    from sglang.srt.arg_groups.model_override_base import resolving_view
++    from sglang.srt.arg_groups.overrides import declare_resolution
++    from sglang.srt.speculative.draft_worker_common import (
++        select_draft_worker_attention_backend,
++    )
++
++    cfg = resolving_view(server_args)
++    effective_draft_backend = select_draft_worker_attention_backend(
++        draft_backend=cfg.speculative_draft_attention_backend,
++        fallback_backend=cfg.prefill_attention_backend or cfg.attention_backend,
++        algo_label=None,
++        is_xpu=current_platform.is_xpu(),
++        is_hip=current_platform.is_rocm(),
++    )
++    reason = rocm_dspark_gqa_ring_unsupported_reason(
++        lambda: load_draft_hf_config(cfg),
++        draft_backend=effective_draft_backend,
++        disaggregation_mode=cfg.disaggregation_mode,
++        draft_window_size=cfg.speculative_draft_window_size,
++        enable_unified_memory=cfg.enable_unified_memory,
++    )
++    if reason is not None:
++        raise ValueError(f"SGLANG_ENABLE_DSPARK_DRAFT_KV_RING=1, but {reason}.")
++    logger.info("DSpark draft KV ring: on.")
++    declare_resolution(
++        server_args,
++        "resolve_rocm_dspark_draft_kv_ring",
++        speculative_dflash_draft_kv_ring=True,
++    )
++
++
++def rocm_dspark_gqa_ring_unsupported_reason(
++    load_draft_hf_config: Callable[[], Any],
++    *,
++    draft_backend: Optional[str],
++    disaggregation_mode: str,
++    draft_window_size: Optional[int],
++    enable_unified_memory: bool = False,
++) -> Optional[str]:
++    from sglang.srt.speculative.ragged_verify import (
++        RaggedVerifyMode,
++        read_ragged_verify_mode,
++    )
++
++    if draft_backend != "triton":
++        return "the DSpark draft KV ring runs only on ROCm's Triton draft backend"
++    if enable_unified_memory:
++        return "--enable-unified-memory places the draft KV in the target's pool"
++
++    # Only static verify is validated on the ROCm ring.
++    if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
++        return "the DSpark draft KV ring needs SGLANG_RAGGED_VERIFY_MODE=static"
++    if disaggregation_mode != "null":
++        return "ROCm GQA DSpark draft KV ring does not support PD disaggregation"
++    if draft_window_size is not None:
++        return "--speculative-draft-window-size keeps the compact draft table"
++    draft_hf_config = load_draft_hf_config()
++    architectures = draft_hf_config.architectures
++    if architectures and architectures[0] == "DSparkMiniMaxDraftModel":
++        from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark
++
++        draft_hf_config = configure_minimax_m3_dspark(draft_hf_config)
++    if parse_dflash_draft_config(draft_hf_config=draft_hf_config).is_mla:
++        return "ROCm GQA DSpark ring does not serve MLA drafts"
++    layer_types = get_dflash_layer_types(draft_hf_config)
++    if not layer_types or any(t != "sliding_attention" for t in layer_types):
++        return f"not every draft layer is sliding_attention ({layer_types})"
++    window_size = get_dflash_attention_sliding_window_size(draft_hf_config)
++    if window_size is None or int(window_size) <= 0:
++        return "the draft has no positive sliding_window"
++    return None
++
++
++def maybe_build_dspark_draft_kv_ring(
++    *,
++    draft_hf_config: PretrainedConfig,
++    draft_pool: KVCache,
++    req_to_token_rows: int,
++    device: torch.device,
++    log_rank_zero: bool,
++) -> Optional[DFlashDraftKVRing]:
++    if not get_spec().speculative_dflash_draft_kv_ring:
++        return None
++    # The resolver admits only GQA drafts, which run unsharded (dcp_size 1).
++    ring = DFlashDraftKVRing(
++        rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
++        dcp_size=1,
++        req_to_token_rows=req_to_token_rows,
++        device=device,
++        window_left=get_dflash_attention_sliding_window_size(draft_hf_config),
++        dcp_rank=0,
++        pool=draft_pool,
++    )
++    if log_rank_zero:
++        logger.info(
++            "DSpark draft KV ring: %d rows per request (%d positions), "
++            "%d req_to_token rows, draft pool %d rows.",
++            ring.rows_per_req,
++            ring.span,
++            req_to_token_rows,
++            draft_pool.size,
++        )
++    return ring
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_kv_inject.py b/python/sglang/srt/speculative/dspark_components/dspark_kv_inject.py
+index 41615cb5528b..16d7fb4fe037 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_kv_inject.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_kv_inject.py
+@@ -106,6 +106,15 @@ def place_prefill(self, batch: ScheduleBatch) -> PrefillPlacement:
+             ctx_lens,
+             int(sum(batch.extend_lens)),
+         )
++        mrope_positions = None
++        if getattr(self.draft_model, "is_mrope_enabled", False):
++            # The target extend's own host positions, staged for one async copy.
++            host = ForwardBatch.extend_mrope_positions_cpu(
++                batch, batch.seq_lens_cpu
++            ).to(torch.int64)
++            if pin_memory:
++                host = host.pin_memory()
++            mrope_positions = host.to(device, non_blocking=pin_memory)
+         if self.draft_kv_ring is not None:
+             self.draft_kv_ring.record_floors(
+                 batch.reqs,
+@@ -118,7 +127,9 @@ def place_prefill(self, batch: ScheduleBatch) -> PrefillPlacement:
+                 extend_lens=ctx_lens,
+                 seq_ends=draft_seq_lens + ctx_lens,
+             )
+-            return PrefillPlacement(cache_loc, positions, None, None, None)
++            return PrefillPlacement(
++                cache_loc, positions, None, None, None, mrope_positions
++            )
+         # A SWA ring is keyed by (draft req slot, position); thread the per-token
+         # state_slot + the req's final position so the injector keeps only the
+         # last SWA window (older prefill tokens share a ring slot and would race).
+@@ -155,15 +166,6 @@ def place_prefill(self, batch: ScheduleBatch) -> PrefillPlacement:
+             swa_loc = iteration_ids.write_ids(
+                 self.draft_model_runner.runner_ids, kind=IdSpaceKind.SLIDING_WINDOW
+             )
+-        mrope_positions = None
+-        if getattr(self.draft_model, "is_mrope_enabled", False):
+-            # The target extend's own host positions, staged for one async copy.
+-            host = ForwardBatch.extend_mrope_positions_cpu(
+-                batch, batch.seq_lens_cpu
+-            ).to(torch.int64)
+-            if pin_memory:
+-                host = host.pin_memory()
+-            mrope_positions = host.to(device, non_blocking=pin_memory)
+         return PrefillPlacement(
+             cache_loc, positions, state_slot, final_pos, swa_loc, mrope_positions
+         )
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_verify.py b/python/sglang/srt/speculative/dspark_components/dspark_verify.py
+index 426a071cc5d9..0bb9aa270870 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_verify.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_verify.py
+@@ -543,8 +543,11 @@ def commit_hidden(
+                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
+             )
+         cache_loc = getattr(verify_window, "draft_ring_locs", None)
++        # Ring rows are addressed by position; the plan's window ids are pool slots.
++        inject_iteration_ids = None
+         if cache_loc is None:
+             cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
++            inject_iteration_ids = verify_window.iteration_ids
+         extra = {}
+         pending, self._pending_commit_kv = self._pending_commit_kv, None
+         if pending is not None:
+@@ -560,7 +563,7 @@ def commit_hidden(
+             positions=verify_window.positions_2d.reshape(-1),
+             commit_lens=commit_lens,
+             state_slot=state_slot,
+-            iteration_ids=verify_window.iteration_ids,
++            iteration_ids=inject_iteration_ids,
+             batch=batch,
+             **extra,
+         )
+diff --git a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+index 56914db5d3a9..1562da848294 100644
+--- a/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
++++ b/python/sglang/srt/speculative/dspark_components/dspark_worker_v2.py
+@@ -65,6 +65,9 @@
+     DraftBlockProposer,
+     make_next_draft_input,
+ )
++from sglang.srt.speculative.dspark_components.dspark_draft_ring_hip import (
++    maybe_build_dspark_draft_kv_ring,
++)
+ from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
+     maybe_build_draft_sampler,
+ )
+@@ -769,7 +772,17 @@ def alloc_memory_pool(
+             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+             sampling_params_pool=sampling_params_pool,
+         )
+-        if get_spec().speculative_dflash_draft_kv_ring:
++        if is_hip():
++            self.draft_kv_ring = maybe_build_dspark_draft_kv_ring(
++                draft_hf_config=self.draft_model_runner.model_config.hf_config,
++                draft_pool=self.draft_model_runner.token_to_kv_pool,
++                req_to_token_rows=(
++                    self.model_runner.req_to_token_pool.req_to_token.shape[0]
++                ),
++                device=self.device,
++                log_rank_zero=self._target_tp_rank == 0,
++            )
++        elif get_spec().speculative_dflash_draft_kv_ring:
+             self.draft_kv_ring = build_draft_kv_ring(
+                 pool=self.draft_model_runner.token_to_kv_pool,
+                 draft_hf_config=self.draft_model_runner.model_config.hf_config,
+@@ -779,7 +792,7 @@ def alloc_memory_pool(
+                 block_size=self.verify_num_draft_tokens,
+                 device=self.device,
+             )
+-            self._kv_injector.draft_kv_ring = self.draft_kv_ring
++        self._kv_injector.draft_kv_ring = self.draft_kv_ring
+         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(
+             draft_model=self.draft_model, kv_injector=self._kv_injector
+         ):
+diff --git a/test/registered/kernels/ops/attention/test_dspark_ring_window_hip.py b/test/registered/kernels/ops/attention/test_dspark_ring_window_hip.py
+new file mode 100644
+index 000000000000..8052d4300dc7
+--- /dev/null
++++ b/test/registered/kernels/ops/attention/test_dspark_ring_window_hip.py
+@@ -0,0 +1,517 @@
++"""ROCm Triton ring-window index kernel parity and validation tests."""
++
++import unittest
++from types import SimpleNamespace
++from unittest.mock import MagicMock, patch
++
++import torch
++
++from sglang.kernels.ops.attention.dspark_ring_window_hip import (
++    fill_dspark_ring_window_buffer_hip,
++)
++from sglang.srt.speculative.dflash_draft_ring import (
++    DFlashDraftKVRing,
++    draft_kv_ring_rows_per_req,
++)
++from sglang.srt.utils import is_hip
++from sglang.test.ci.ci_register import register_amd_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
++
++POOL = 16
++
++
++def _reference(min_pos, rows_per_req, req_pool_indices, seq_lens, window):
++    """Per request: keys [start, len) with start = max(min_pos[slot], len - window, 0),
++    each read from ring row 1 + slot * rows_per_req + pos % rows_per_req."""
++    indptr, indices, kv_lens, starts = [0], [], [], []
++    for slot, length in zip(req_pool_indices.tolist(), seq_lens.tolist()):
++        start = max(int(min_pos[slot]), length - window, 0)
++        kv_len = max(length - start, 0)
++        indices += [
++            1 + slot * rows_per_req + pos % rows_per_req
++            for pos in range(start, start + kv_len)
++        ]
++        indptr.append(indptr[-1] + kv_len)
++        kv_lens.append(kv_len)
++        starts.append(start)
++    return indptr, indices, kv_lens, starts
++
++
++@unittest.skipUnless(is_hip(), "ROCm-only kernel")
++class TestDSparkRingWindowHip(CustomTestCase):
++    def test_ring_window_indices_match_reference(self):
++        for window in (64, 600):
++            for extra_rows in (0, 37):
++                with self.subTest(window=window, extra_rows=extra_rows):
++                    rows_per_req = window + extra_rows
++                    seq_lens = torch.tensor(
++                        [window // 2, window + 5, 3 * window, 10, 5 * window + 3],
++                        dtype=torch.int64,
++                    )
++                    req_pool_indices = torch.tensor(
++                        [3, 0, 7, 12, 15], dtype=torch.int64
++                    )
++                    min_pos = torch.zeros(POOL, dtype=torch.int32)
++                    min_pos[7] = 3 * window - window // 3
++                    min_pos[12] = 50
++                    bs = seq_lens.numel()
++                    indptr_buf = torch.full(
++                        (bs + 4,), -7, dtype=torch.int32, device="cuda"
++                    )
++                    indptr, indices, kv_lens, starts = (
++                        fill_dspark_ring_window_buffer_hip(
++                            min_pos=min_pos.cuda(),
++                            rows_per_req=rows_per_req,
++                            dcp_size=1,
++                            window_kv_indptr=indptr_buf,
++                            req_pool_indices=req_pool_indices.cuda(),
++                            seq_lens=seq_lens.cuda(),
++                            bs=bs,
++                            sliding_window_size=window,
++                        )
++                    )
++                    ref_indptr, ref_indices, ref_kv_lens, ref_starts = _reference(
++                        min_pos, rows_per_req, req_pool_indices, seq_lens, window
++                    )
++                    self.assertEqual(indptr.cpu().tolist(), ref_indptr)
++                    self.assertEqual(indices.cpu().tolist(), ref_indices)
++                    self.assertEqual(kv_lens.cpu().tolist(), ref_kv_lens)
++                    self.assertEqual(starts.cpu().tolist(), ref_starts)
++
++    def test_preallocated_graph_buffer_is_filled_in_place(self):
++        window, rows_per_req = 64, 64
++        seq_lens = torch.tensor([10, 200], dtype=torch.int64)
++        req_pool_indices = torch.tensor([1, 2], dtype=torch.int64)
++        min_pos = torch.zeros(POOL, dtype=torch.int32)
++        buf = torch.full((2 * window + 7,), -1, dtype=torch.int64, device="cuda")
++        indptr, indices, _, _ = fill_dspark_ring_window_buffer_hip(
++            min_pos=min_pos.cuda(),
++            rows_per_req=rows_per_req,
++            dcp_size=1,
++            window_kv_indptr=torch.zeros(4, dtype=torch.int32, device="cuda"),
++            req_pool_indices=req_pool_indices.cuda(),
++            seq_lens=seq_lens.cuda(),
++            bs=2,
++            sliding_window_size=window,
++            window_kv_indices=buf,
++        )
++        ref_indptr, ref_indices, _, _ = _reference(
++            min_pos, rows_per_req, req_pool_indices, seq_lens, window
++        )
++        self.assertEqual(indices.data_ptr(), buf.data_ptr())
++        self.assertEqual(indptr.cpu().tolist(), ref_indptr)
++        self.assertEqual(buf[: ref_indptr[-1]].cpu().tolist(), ref_indices)
++        self.assertTrue((buf[ref_indptr[-1] :] == -1).all())
++
++    def test_empty_batch_writes_only_indptr(self):
++        indptr, indices, kv_lens, _ = fill_dspark_ring_window_buffer_hip(
++            min_pos=torch.zeros(POOL, dtype=torch.int32, device="cuda"),
++            rows_per_req=64,
++            dcp_size=1,
++            window_kv_indptr=torch.full((3,), 9, dtype=torch.int32, device="cuda"),
++            req_pool_indices=torch.zeros(2, dtype=torch.int64, device="cuda"),
++            seq_lens=torch.ones(2, dtype=torch.int64, device="cuda"),
++            bs=0,
++            sliding_window_size=64,
++        )
++        self.assertEqual(indptr.cpu().tolist(), [0])
++        self.assertEqual(indices.numel(), 0)
++        self.assertEqual(kv_lens.numel(), 0)
++
++    def test_window_longer_than_the_ring_is_rejected(self):
++        """A ring shorter than the window would map distinct live keys to one row."""
++        for window, rows_per_req in ((0, 64), (64, 63)):
++            with self.subTest(window=window, rows_per_req=rows_per_req):
++                with self.assertRaisesRegex(ValueError, "at least"):
++                    fill_dspark_ring_window_buffer_hip(
++                        min_pos=torch.zeros(POOL, dtype=torch.int32, device="cuda"),
++                        rows_per_req=rows_per_req,
++                        dcp_size=1,
++                        window_kv_indptr=torch.zeros(
++                            2, dtype=torch.int32, device="cuda"
++                        ),
++                        req_pool_indices=torch.zeros(
++                            1, dtype=torch.int64, device="cuda"
++                        ),
++                        seq_lens=torch.ones(1, dtype=torch.int64, device="cuda"),
++                        bs=1,
++                        sliding_window_size=window,
++                    )
++
++    def test_short_and_non_contiguous_graph_buffers_and_dcp_rejected(self):
++        """Buffers shorter than bs x window, non-contiguous buffers, and dcp_size > 1 fail before launch."""
++        with self.assertRaisesRegex(ValueError, "fewer than"):
++            fill_dspark_ring_window_buffer_hip(
++                min_pos=torch.zeros(POOL, dtype=torch.int32, device="cuda"),
++                rows_per_req=64,
++                dcp_size=1,
++                window_kv_indptr=torch.zeros(3, dtype=torch.int32, device="cuda"),
++                req_pool_indices=torch.zeros(2, dtype=torch.int64, device="cuda"),
++                seq_lens=torch.ones(2, dtype=torch.int64, device="cuda"),
++                bs=2,
++                sliding_window_size=64,
++                window_kv_indices=torch.empty(127, dtype=torch.int64, device="cuda"),
++            )
++        expanded = torch.empty(1, dtype=torch.int64, device="cuda").expand(256)
++        with self.assertRaisesRegex(ValueError, "contiguous 1-D int64"):
++            fill_dspark_ring_window_buffer_hip(
++                min_pos=torch.zeros(POOL, dtype=torch.int32, device="cuda"),
++                rows_per_req=64,
++                dcp_size=1,
++                window_kv_indptr=torch.zeros(3, dtype=torch.int32, device="cuda"),
++                req_pool_indices=torch.zeros(2, dtype=torch.int64, device="cuda"),
++                seq_lens=torch.ones(2, dtype=torch.int64, device="cuda"),
++                bs=2,
++                sliding_window_size=64,
++                window_kv_indices=expanded,
++            )
++        with self.assertRaisesRegex(ValueError, "dcp_size == 1"):
++            fill_dspark_ring_window_buffer_hip(
++                min_pos=torch.zeros(POOL, dtype=torch.int32, device="cuda"),
++                rows_per_req=64,
++                dcp_size=2,
++                window_kv_indptr=torch.zeros(2, dtype=torch.int32, device="cuda"),
++                req_pool_indices=torch.zeros(1, dtype=torch.int64, device="cuda"),
++                seq_lens=torch.ones(1, dtype=torch.int64, device="cuda"),
++                bs=1,
++                sliding_window_size=64,
++            )
++
++    def test_window_reads_the_rows_the_ring_wrote(self):
++        """Prefill and partially accepted verify writes must be what the window reads back across the ring seam."""
++        window, block = 64, 6
++        rows = draft_kv_ring_rows_per_req(
++            window_left=window, block_size=block, dcp_size=1
++        )
++        ring = DFlashDraftKVRing(
++            rows_per_req=rows,
++            dcp_size=1,
++            req_to_token_rows=POOL,
++            device=torch.device("cuda"),
++            window_left=window,
++            dcp_rank=0,
++            pool=SimpleNamespace(maybe_get_custom_mem_pool=lambda: None),
++        )
++        kv = torch.full((1 + POOL * rows,), -1, dtype=torch.int64, device="cuda")
++
++        def tag(slots, positions):
++            return slots.to(torch.int64) * 100_000 + positions.to(torch.int64)
++
++        slots = torch.tensor([3, 9], dtype=torch.int64, device="cuda")
++        seq_lens = torch.tensor([2 * rows + 17, 40], dtype=torch.int64, device="cuda")
++        # Prefill one chunk per request; the first is longer than the ring and wraps.
++        token_slots = torch.repeat_interleave(slots, seq_lens)
++        positions = torch.cat([torch.arange(int(n), device="cuda") for n in seq_lens])
++        prefill_locs = ring.extend_locs(
++            req_pool_indices=slots,
++            positions=positions,
++            extend_lens=seq_lens,
++            seq_ends=seq_lens,
++        )
++        kept = prefill_locs != 0
++        kv[prefill_locs[kept]] = tag(token_slots, positions)[kept]
++        # A verify block where only the first two tokens are accepted.
++        block_pos = (seq_lens[:, None] + torch.arange(block, device="cuda")).reshape(-1)
++        block_locs = ring.block_locs(slots, block_pos, block_size=block).view(2, block)
++        block_tags = tag(slots[:, None].expand(2, block), block_pos.view(2, block))
++        kv[block_locs[:, :2].reshape(-1)] = block_tags[:, :2].reshape(-1)
++        seq_lens = seq_lens + 2
++
++        indptr, indices, _, starts = fill_dspark_ring_window_buffer_hip(
++            min_pos=ring.min_pos,
++            rows_per_req=ring.rows_per_req,
++            dcp_size=1,
++            window_kv_indptr=torch.zeros(3, dtype=torch.int32, device="cuda"),
++            req_pool_indices=slots,
++            seq_lens=seq_lens,
++            bs=2,
++            sliding_window_size=window,
++        )
++        for b in range(2):
++            read = indices[indptr[b] : indptr[b + 1]]
++            positions = torch.arange(int(starts[b]), int(seq_lens[b]), device="cuda")
++            self.assertEqual(positions.numel(), min(window, int(seq_lens[b])))
++            written = ring.locs(slots[b].repeat(positions.numel()), positions)
++            self.assertTrue(torch.equal(read, written))
++            self.assertEqual(read.unique().numel(), read.numel())
++            self.assertTrue(torch.equal(read[-2:], block_locs[b, :2]))
++            self.assertTrue(
++                torch.equal(kv[read], tag(slots[b].expand_as(positions), positions))
++            )
++
++    def test_ring_window_fill_rejects_malformed_inputs(self):
++        """Strided, short, wrong-dtype, mismatched-device, or int32-overflow inputs must fail before launch."""
++        ok = torch.zeros(4, dtype=torch.int32)
++        for name, bad in (
++            ("req_pool_indices", torch.zeros(8, dtype=torch.int32)[::2]),
++            ("window_kv_indptr", torch.zeros(8, dtype=torch.int32)[::2]),
++            ("req_pool_indices", torch.zeros(2, dtype=torch.int32)),
++            ("seq_lens", torch.zeros(2, dtype=torch.int32)),
++            ("window_kv_indptr", torch.zeros(3, dtype=torch.int32)),
++            ("seq_lens", torch.zeros(2, 2, dtype=torch.int32)),
++            ("window_kv_indptr", torch.zeros(4, dtype=torch.int8)),
++        ):
++            with self.subTest(name=name, shape=tuple(bad.shape), dtype=bad.dtype):
++                kwargs = dict(
++                    req_pool_indices=torch.zeros(4, dtype=torch.int32),
++                    seq_lens=torch.zeros(4, dtype=torch.int32),
++                    window_kv_indptr=torch.zeros(4, dtype=torch.int32),
++                )
++                kwargs[name] = bad
++                with self.assertRaisesRegex(ValueError, name):
++                    fill_dspark_ring_window_buffer_hip(
++                        min_pos=ok,
++                        rows_per_req=64,
++                        dcp_size=1,
++                        bs=3,
++                        sliding_window_size=64,
++                        **kwargs,
++                    )
++        for name, changes in (
++            ("seq_lens", dict(seq_lens=torch.zeros(4))),
++            (
++                "req_pool_indices",
++                dict(req_pool_indices=torch.zeros(4, dtype=torch.uint8)),
++            ),
++            ("min_pos", dict(min_pos=torch.zeros(4, 4, dtype=torch.int32))),
++            (
++                "one device",
++                dict(seq_lens=torch.zeros(4, dtype=torch.int32, device="meta")),
++            ),
++        ):
++            with self.subTest(case=name):
++                args = dict(
++                    min_pos=ok,
++                    rows_per_req=64,
++                    dcp_size=1,
++                    req_pool_indices=torch.zeros(4, dtype=torch.int32),
++                    seq_lens=torch.zeros(4, dtype=torch.int32),
++                    window_kv_indptr=torch.zeros(4, dtype=torch.int32),
++                    bs=3,
++                    sliding_window_size=64,
++                )
++                args.update(changes)
++                with self.assertRaisesRegex(ValueError, name):
++                    fill_dspark_ring_window_buffer_hip(**args)
++        with self.assertRaisesRegex(ValueError, "bs >= 0"):
++            fill_dspark_ring_window_buffer_hip(
++                min_pos=ok,
++                rows_per_req=64,
++                dcp_size=1,
++                req_pool_indices=torch.zeros(4, dtype=torch.int32),
++                seq_lens=torch.zeros(4, dtype=torch.int32),
++                window_kv_indptr=torch.zeros(4, dtype=torch.int32),
++                bs=-1,
++                sliding_window_size=64,
++            )
++        with self.assertRaisesRegex(ValueError, "overflow int32"):
++            fill_dspark_ring_window_buffer_hip(
++                min_pos=ok,
++                rows_per_req=1 << 30,
++                dcp_size=1,
++                req_pool_indices=torch.zeros(4, dtype=torch.int32),
++                seq_lens=torch.zeros(4, dtype=torch.int32),
++                window_kv_indptr=torch.zeros(4, dtype=torch.int32),
++                bs=3,
++                sliding_window_size=1 << 30,
++            )
++
++    def test_ring_window_offsets_stay_in_bound_for_any_seq_len(self):
++        """Lengths past int32 or negative lengths must not wrap the stored offsets."""
++        min_pos = torch.zeros(4, dtype=torch.int32)
++        min_pos[1] = (1 << 31) - 1
++        indptr = torch.zeros(3, dtype=torch.int32)
++        with patch(
++            "sglang.kernels.ops.attention.dspark_ring_window_hip."
++            "_dspark_ring_window_kv_indices_kernel",
++            MagicMock(),
++        ):
++            _, _, kv_lens, _ = fill_dspark_ring_window_buffer_hip(
++                min_pos=min_pos,
++                rows_per_req=64,
++                dcp_size=1,
++                window_kv_indptr=indptr,
++                req_pool_indices=torch.tensor([1, 2], dtype=torch.int64),
++                seq_lens=torch.tensor([(1 << 32) - 2, 64], dtype=torch.int64),
++                bs=2,
++                sliding_window_size=64,
++                window_kv_indices=torch.empty(128, dtype=torch.int64),
++            )
++        self.assertEqual(kv_lens.tolist(), [64, 64])
++        self.assertEqual(indptr.tolist(), [0, 64, 128])
++        with patch(
++            "sglang.kernels.ops.attention.dspark_ring_window_hip."
++            "_dspark_ring_window_kv_indices_kernel",
++            MagicMock(),
++        ):
++            _, _, kv_lens, _ = fill_dspark_ring_window_buffer_hip(
++                min_pos=torch.full((4,), 128, dtype=torch.int32),
++                rows_per_req=64,
++                dcp_size=1,
++                window_kv_indptr=indptr,
++                req_pool_indices=torch.tensor([1], dtype=torch.int64),
++                seq_lens=torch.tensor([-(1 << 63) + 64], dtype=torch.int64),
++                bs=1,
++                sliding_window_size=64,
++                window_kv_indices=torch.empty(64, dtype=torch.int64),
++            )
++        self.assertEqual(kv_lens.tolist(), [0])
++        self.assertEqual(indptr[:2].tolist(), [0, 0])
++
++    def test_overlapping_inputs_and_outputs_are_rejected(self):
++        """Outputs sharing storage with any input tensor must be rejected before launch."""
++        buf = torch.zeros(64, dtype=torch.int64)
++        indptr = torch.zeros(4, dtype=torch.int32)
++        for pair, kwargs in (
++            (
++                "window_kv_indptr and window_kv_indices",
++                dict(window_kv_indptr=buf.view(torch.int32)[:4]),
++            ),
++            ("window_kv_indices and req_pool_indices", dict(req_pool_indices=buf[:4])),
++            ("window_kv_indices and seq_lens", dict(seq_lens=buf[4:8])),
++            (
++                "window_kv_indptr and req_pool_indices",
++                dict(req_pool_indices=indptr.view(torch.int64)[:2], bs=1),
++            ),
++            ("window_kv_indptr and min_pos", dict(min_pos=indptr)),
++            ("window_kv_indices and min_pos", dict(min_pos=buf)),
++        ):
++            with self.subTest(pair=pair):
++                args = dict(
++                    min_pos=torch.zeros(4, dtype=torch.int32),
++                    rows_per_req=8,
++                    dcp_size=1,
++                    window_kv_indptr=indptr,
++                    req_pool_indices=torch.zeros(4, dtype=torch.int64),
++                    seq_lens=torch.zeros(4, dtype=torch.int64),
++                    bs=3,
++                    sliding_window_size=8,
++                    window_kv_indices=buf,
++                )
++                args.update(kwargs)
++                with self.assertRaisesRegex(ValueError, f"{pair} share storage"):
++                    fill_dspark_ring_window_buffer_hip(**args)
++
++    def test_graph_capture_and_zero_host_sync(self):
++        """Preallocated ring-window fill must capture in a HIP graph without host-to-device syncs."""
++        window = 512
++        rows_per_req = 528
++        bs = 2
++        device = torch.device("cuda")
++        min_pos = torch.zeros(POOL, dtype=torch.int32, device=device)
++        min_pos[3] = 200
++        req_pool_indices = torch.tensor([1, 3], dtype=torch.int64, device=device)
++        seq_lens = torch.tensor([128, 900], dtype=torch.int64, device=device)
++        indptr_buf = torch.full((bs + 1,), -1, dtype=torch.int32, device=device)
++        indices_buf = torch.full((bs * window,), -1, dtype=torch.int64, device=device)
++
++        # Warmup Triton compilation before graph capture.
++        fill_dspark_ring_window_buffer_hip(
++            min_pos=min_pos,
++            rows_per_req=rows_per_req,
++            dcp_size=1,
++            window_kv_indptr=indptr_buf,
++            req_pool_indices=req_pool_indices,
++            seq_lens=seq_lens,
++            bs=bs,
++            sliding_window_size=window,
++            window_kv_indices=indices_buf,
++        )
++        torch.cuda.synchronize()
++
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            indptr, indices, kv_lens, starts = fill_dspark_ring_window_buffer_hip(
++                min_pos=min_pos,
++                rows_per_req=rows_per_req,
++                dcp_size=1,
++                window_kv_indptr=indptr_buf,
++                req_pool_indices=req_pool_indices,
++                seq_lens=seq_lens,
++                bs=bs,
++                sliding_window_size=window,
++                window_kv_indices=indices_buf,
++            )
++
++        seq_lens.copy_(torch.tensor([700, 1200], dtype=torch.int64, device=device))
++        graph.replay()
++        torch.cuda.synchronize()
++
++        ref_indptr, ref_indices, ref_kv_lens, ref_starts = _reference(
++            min_pos.cpu(),
++            rows_per_req,
++            req_pool_indices.cpu(),
++            seq_lens.cpu(),
++            window,
++        )
++        self.assertEqual(indptr.cpu().tolist(), ref_indptr)
++        self.assertEqual(indices[: ref_indptr[-1]].cpu().tolist(), ref_indices)
++        self.assertEqual(kv_lens.cpu().tolist(), ref_kv_lens)
++        self.assertEqual(starts.cpu().tolist(), ref_starts)
++
++        with torch.profiler.profile(
++            activities=[
++                torch.profiler.ProfilerActivity.CPU,
++                torch.profiler.ProfilerActivity.CUDA,
++            ]
++        ) as prof:
++            fill_dspark_ring_window_buffer_hip(
++                min_pos=min_pos,
++                rows_per_req=rows_per_req,
++                dcp_size=1,
++                window_kv_indptr=indptr_buf,
++                req_pool_indices=req_pool_indices,
++                seq_lens=seq_lens,
++                bs=bs,
++                sliding_window_size=window,
++                window_kv_indices=indices_buf,
++            )
++            torch.cuda.synchronize()
++        runtime_names = {
++            ev.key
++            for ev in prof.key_averages()
++            if "Memcpy" in ev.key or "memcpy" in ev.key
++        }
++        self.assertEqual(runtime_names, set())
++
++    def test_strided_min_pos_matches_reference(self):
++        """1-D strided min_pos must index by stride(0), not contiguous slot offset."""
++        device = torch.device("cuda")
++        base = torch.tensor([0, 900, 20, 900], dtype=torch.int32, device=device)
++        min_pos = base[::2]
++        req_pool_indices = torch.tensor([1, 0], dtype=torch.int64, device=device)
++        seq_lens = torch.tensor([50, 40], dtype=torch.int64, device=device)
++        window = 64
++        rows_per_req = 64
++        indptr_buf = torch.full((3,), -1, dtype=torch.int32, device=device)
++        indices_buf = torch.full((2 * window,), -1, dtype=torch.int64, device=device)
++
++        indptr, indices, kv_lens, starts = fill_dspark_ring_window_buffer_hip(
++            min_pos=min_pos,
++            rows_per_req=rows_per_req,
++            dcp_size=1,
++            window_kv_indptr=indptr_buf,
++            req_pool_indices=req_pool_indices,
++            seq_lens=seq_lens,
++            bs=2,
++            sliding_window_size=window,
++            window_kv_indices=indices_buf,
++        )
++        ref_indptr, ref_indices, ref_kv_lens, ref_starts = _reference(
++            min_pos.cpu(),
++            rows_per_req,
++            req_pool_indices.cpu(),
++            seq_lens.cpu(),
++            window,
++        )
++        self.assertEqual(starts.cpu().tolist(), [20, 0])
++        self.assertEqual(starts.cpu().tolist(), ref_starts)
++        self.assertEqual(kv_lens.cpu().tolist(), ref_kv_lens)
++        self.assertEqual(indptr.cpu().tolist(), ref_indptr)
++        self.assertEqual(indices[: ref_indptr[-1]].cpu().tolist(), ref_indices)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/kernels/ops/attention/test_triton_mla_window_dcp.py b/test/registered/kernels/ops/attention/test_triton_mla_window_dcp.py
+index 4f386a7205e6..2286b2fb52f7 100644
+--- a/test/registered/kernels/ops/attention/test_triton_mla_window_dcp.py
++++ b/test/registered/kernels/ops/attention/test_triton_mla_window_dcp.py
+@@ -65,6 +65,7 @@ def _layer():
+ 
+ def _backend(rank, req_to_token, kv_shard, ring):
+     backend = TritonAttnBackend.__new__(TritonAttnBackend)
++    backend.use_mla = True
+     backend.forward_metadata = SimpleNamespace(custom_mask=None)
+     backend.mla_dcp_window_verify = MlaDcpWindowVerify(
+         SimpleNamespace(
+diff --git a/test/registered/unit/npu/attention/test_npu_flash_mla.py b/test/registered/unit/npu/attention/test_npu_flash_mla.py
+index f9a550a7cf3c..ebc566f2659f 100644
+--- a/test/registered/unit/npu/attention/test_npu_flash_mla.py
++++ b/test/registered/unit/npu/attention/test_npu_flash_mla.py
+@@ -693,7 +693,10 @@ def test_pool_configurator_only_merges_dspark_target_cache(
+         patch.object(
+             config_mod,
+             "get_spec",
+-            return_value=SimpleNamespace(speculative_algorithm="DSPARK"),
++            return_value=SimpleNamespace(
++                speculative_algorithm="DSPARK",
++                speculative_dflash_draft_kv_ring=False,
++            ),
+         ),
+     ):
+         if hybrid:
+diff --git a/test/registered/unit/spec/test_dspark_draft_kv_ring_hip.py b/test/registered/unit/spec/test_dspark_draft_kv_ring_hip.py
+new file mode 100644
+index 000000000000..c59d8175a6ba
+--- /dev/null
++++ b/test/registered/unit/spec/test_dspark_draft_kv_ring_hip.py
+@@ -0,0 +1,652 @@
++"""ROCm GQA DSpark draft KV ring sizing, backend binding, HiCache plan, and startup resolution."""
++
++import tempfile
++import unittest
++from contextlib import contextmanager, nullcontext
++from types import SimpleNamespace
++from unittest.mock import MagicMock, patch
++
++import torch
++from transformers import PretrainedConfig, Qwen3Config
++
++from sglang.srt.arg_groups import speculative_hook
++from sglang.srt.arg_groups.overrides import resolution_result
++from sglang.srt.configs.model_config import AttentionArch
++from sglang.srt.environ import envs
++from sglang.srt.layers.attention import triton_backend, triton_draft_hip
++from sglang.srt.mem_cache.kv.router import PlainPoolRouter
++from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
++from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
++from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
++    SpecAuxHiddenStateConfig,
++)
++from sglang.srt.platforms import current_platform
++from sglang.srt.runtime_context import get_context, get_parallel
++from sglang.srt.server_args import ServerArgs
++from sglang.srt.speculative.base_spec_worker import (
++    BaseSpecWorker,
++    HiCacheDraftPlan,
++)
++from sglang.srt.speculative.dspark_components import (
++    dspark_kv_inject,
++    dspark_worker_v2,
++)
++from sglang.srt.speculative.dspark_components.dspark_draft_ring_hip import (
++    rocm_dspark_gqa_ring_unsupported_reason,
++)
++from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
++    TargetHiddenKvInjector,
++)
++from sglang.srt.speculative.dspark_components.dspark_verify import (
++    TargetVerifyExecutor,
++)
++from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase, published_topology
++
++register_cpu_ci(est_time=10, suite="base-a-test-cpu")
++
++POOL, WINDOW = 16, 64
++# Pool ids a reverted writer would use instead of ring rows.
++POOL_ID = 9999
++GQA_DRAFT = SimpleNamespace(
++    architectures=["DSparkDraftModel"],
++    layer_types=["sliding_attention"] * 5,
++    sliding_window=2048,
++    num_hidden_layers=5,
++    dflash_config={
++        "mask_token_id": 163839,
++        "target_layer_ids": [75, 79, 83, 87, 91],
++        "aux_hidden_stream": "prefix",
++    },
++)
++
++
++def _make_triton_backend(*, window):
++    pool = SimpleNamespace(
++        start_layer=0,
++        layer_num=1,
++        get_value_buffer=lambda layer: torch.empty(8, 2, 4),
++    )
++    pool.layer_router = PlainPoolRouter(pool, "full")
++    config = SimpleNamespace(
++        hf_config=SimpleNamespace(architectures=["DSparkDraftModel"]),
++        attention_arch=AttentionArch.MHA,
++        get_max_num_attention_heads=lambda: 4,
++        get_num_kv_heads=lambda tp, dcp: 2,
++        head_dim=4,
++        v_head_dim=4,
++        swa_v_head_dim=4,
++        is_encoder_decoder=False,
++    )
++    runner = SimpleNamespace(
++        model_config=config,
++        device="cpu",
++        gpu_id=0,
++        page_size=1,
++        is_draft_worker=False,
++        spec_algorithm=SpeculativeAlgorithm.NONE,
++        sliding_window_size=window,
++        token_to_kv_pool=pool,
++        token_to_kv_pool_allocator=None,
++        req_to_token_pool=SimpleNamespace(size=4, row_width=128, req_to_token=None),
++        runner_ids=SimpleNamespace(
++            window_sub_pools=(), is_translating=False, window_storage="full"
++        ),
++        decode_num_tokens_per_req=lambda: 2,
++    )
++    with (
++        published_topology(speculative_eagle_topk=1),
++        patch.object(triton_backend, "get_device_core_count", return_value=1),
++        patch.object(triton_backend, "mambaish_config", return_value=None),
++    ):
++        return triton_backend.TritonAttnBackend(model_runner=runner)
++
++
++class _RecordingRing:
++    """Ring rows are 1000 + position for prefill."""
++
++    def __init__(self):
++        self.calls = []
++
++    def extend_locs(self, *, req_pool_indices, positions, extend_lens, seq_ends):
++        self.calls.append(("extend", req_pool_indices, extend_lens, seq_ends))
++        return 1000 + positions.to(torch.int64)
++
++    def record_floors(self, reqs, prefix_lens, req_generation):
++        self.calls.append(("floors", prefix_lens))
++
++
++class _PoolPlan:
++    def write_ids(self, runner_ids, *, cols=None, kind=None):
++        return torch.full((32,), POOL_ID, dtype=torch.int64)
++
++
++def _ring_injector(*, block):
++    """A real injector whose draft model records each KV write."""
++    writes = []
++    plan = _PoolPlan()
++    injector = TargetHiddenKvInjector(
++        draft_model=SimpleNamespace(
++            is_mrope_enabled=False,
++            write_target_hidden_kv=lambda **kw: writes.append(kw),
++        ),
++        draft_model_runner=SimpleNamespace(token_to_kv_pool=object(), runner_ids=None),
++        model_runner=SimpleNamespace(
++            device="cpu",
++            prefill_attention_backend_str="torch_native",
++            runner_ids=SimpleNamespace(own_plan=lambda batch: plan),
++            req_to_token_pool=SimpleNamespace(req_generation=None),
++        ),
++        device="cpu",
++        verify_num_draft_tokens=block,
++        block_pos_offsets=torch.arange(block),
++    )
++    injector.draft_kv_ring = _RecordingRing()
++    return injector, plan, writes
++
++
++def _reason(draft=GQA_DRAFT, verify_mode="static", **overrides):
++    kwargs = dict(
++        draft_backend="triton", disaggregation_mode="null", draft_window_size=None
++    )
++    kwargs.update(overrides)
++    with envs.SGLANG_RAGGED_VERIFY_MODE.override(verify_mode):
++        return rocm_dspark_gqa_ring_unsupported_reason(lambda: draft, **kwargs)
++
++
++def _launch(
++    *,
++    dspark,
++    dflash=False,
++    draft=GQA_DRAFT,
++    draft_backend="triton",
++    attention_backend=None,
++    is_rocm=True,
++    target_architecture="KimiK3ForConditionalGeneration",
++):
++    with tempfile.TemporaryDirectory() as draft_path:
++        extra = {}
++        if draft_backend is not None:
++            extra["speculative_draft_attention_backend"] = draft_backend
++        if attention_backend is not None:
++            extra["attention_backend"] = attention_backend
++        args = ServerArgs(
++            model_path="dummy",
++            device="cuda",
++            tp_size=8,
++            speculative_algorithm="DSPARK",
++            speculative_draft_model_path=draft_path,
++            speculative_num_draft_tokens=8,
++            dcp_size=8,
++            **extra,
++        )
++        with (
++            patch.object(type(current_platform), "is_rocm", lambda self: is_rocm),
++            envs.SGLANG_ENABLE_DSPARK_DRAFT_KV_RING.override(dspark),
++            envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.override(dflash),
++            envs.SGLANG_RAGGED_VERIFY_MODE.override("static"),
++            patch.object(speculative_hook, "_load_draft_hf_config", lambda cfg: draft),
++            patch.object(
++                speculative_hook,
++                "model_config_of",
++                lambda args: SimpleNamespace(
++                    hf_config=PretrainedConfig(architectures=[target_architecture])
++                ),
++            ),
++        ):
++            speculative_hook._handle_dspark(args)
++    return resolution_result(args, "speculative_dflash_draft_kv_ring")
++
++
++def _configurator(*, server_args, is_draft_worker, draft_arch=AttentionArch.MHA):
++    draft = SimpleNamespace(hf_config=GQA_DRAFT, attention_arch=draft_arch)
++    return KVCacheConfigurator(
++        device="cpu",
++        gpu_id=0,
++        attn_dp_size=1,
++        pp_size=1,
++        pp_group=None,
++        model=None,
++        model_config=SimpleNamespace(
++            hf_config=PretrainedConfig(), linear_attn_registry_result=None
++        ),
++        server_args=server_args,
++        kv_cache_dtype=torch.bfloat16,
++        model_dtype=torch.bfloat16,
++        page_size=16,
++        sliding_window_size=None,
++        spec_algorithm=SpeculativeAlgorithm.DSPARK,
++        is_draft_worker=is_draft_worker,
++        post_capture_kv_active=False,
++        spec_aux_config=SpecAuxHiddenStateConfig(draft_model_config=draft),
++        is_hybrid_swa=False,
++        is_hybrid_swa_compress=False,
++        use_mla_backend=False,
++        layer_info=SimpleNamespace(draft_owns_its_depth=False),
++        forward_stream=None,
++        req_to_token_pool=None,
++        sampling_params_pool=None,
++        token_to_kv_pool_allocator=None,
++        memory_pool_config=None,
++    )
++
++
++@contextmanager
++def _draft_worker(*, backend=None):
++    target_config = Qwen3Config(vocab_size=32)
++    target_runner = SimpleNamespace(
++        model_config=SimpleNamespace(
++            hf_config=target_config,
++            hf_text_config=target_config,
++            vocab_size=32,
++            linear_attn_registry_result=None,
++        ),
++        model=object(),
++        spec_aux_config=SpecAuxHiddenStateConfig(),
++        spec_algorithm=SpeculativeAlgorithm.DSPARK,
++    )
++    draft_config = Qwen3Config(
++        hidden_size=8,
++        num_hidden_layers=1,
++        block_size=3,
++        mask_token_id=31,
++        target_layer_ids=[0],
++        markov_rank=4,
++        markov_head_type="vanilla",
++    )
++    draft = SimpleNamespace(
++        sample_from_anchor=True,
++        uses_own_vocab_modules=True,
++        supports_pre_gather_target_hidden_projection=False,
++        markov_head=None,
++        confidence_head=None,
++    )
++    bundle = SimpleNamespace(
++        draft_worker=SimpleNamespace(init_attention_backends=lambda: None),
++        draft_model_runner=SimpleNamespace(
++            model_config=SimpleNamespace(hf_config=draft_config),
++            device="cpu",
++            attn_backend=backend,
++            model=draft,
++        ),
++        draft_model=draft,
++        resolved_attention_backend="triton",
++    )
++    group = SimpleNamespace(world_size=1, rank_in_group=0, is_last_rank=True)
++    with (
++        get_context().override_server_args(
++            device="cpu",
++            speculative_algorithm="DSPARK",
++            speculative_num_draft_tokens=4,
++            page_size=1,
++            max_running_requests=4,
++            cuda_graph_config=CudaGraphConfig(
++                decode=PhaseConfig(), prefill=PhaseConfig()
++            ),
++        ) as args,
++        get_parallel().override(
++            tp_group=group,
++            attn_tp_group=group,
++            pp_group=group,
++            tp_rank=0,
++            attn_tp_rank=0,
++        ),
++        envs.SGLANG_RAGGED_VERIFY_MODE.override("static"),
++        patch.object(
++            dspark_worker_v2, "draft_uses_compressed_kv_attention", return_value=False
++        ),
++        patch.object(dspark_worker_v2, "draft_pp_context", nullcontext),
++        patch.object(
++            dspark_worker_v2, "draft_tp_context", lambda layout: nullcontext()
++        ),
++        patch.object(dspark_worker_v2, "get_pp_stage_load_group", return_value=group),
++        patch.object(dspark_worker_v2, "get_dp_tp_group", return_value=group),
++        patch.object(dspark_worker_v2, "build_draft_tp_worker", return_value=bundle),
++    ):
++        yield dspark_worker_v2.DSparkWorkerV2(
++            server_args=args,
++            gpu_id=0,
++            nccl_port=0,
++            target_worker=SimpleNamespace(
++                model_runner=target_runner, device="cpu", random_seed=0
++            ),
++        )
++
++
++class TestDSparkDraftKVRingHipUnit(CustomTestCase):
++    def test_gqa_ring_pool_page_size_is_not_widened_by_target_dcp(self):
++        """A private GQA ring must use the page width charged by its target."""
++        for ring_enabled, expected_scale in ((False, 8), (True, 1)):
++            with (
++                self.subTest(ring_enabled=ring_enabled),
++                get_context().override_server_args(
++                    tp_size=8,
++                    dcp_size=8,
++                    page_size=16,
++                    speculative_dflash_draft_kv_ring=ring_enabled,
++                ) as args,
++                get_parallel().override(attn_dcp_size=8),
++            ):
++                configurator = _configurator(server_args=args, is_draft_worker=True)
++                self.assertEqual(configurator.loc_space_scale, expected_scale)
++                self.assertEqual(configurator.pool_page_size, 16 * expected_scale)
++
++    def test_target_charges_a_gqa_ring_at_its_own_page_width(self):
++        """The target charges a GQA ring at its own page size, not the DCP-widened MLA width."""
++        charged = []
++
++        def pool_rows(hf_config, *, req_to_token_rows, page_size):
++            charged.append(page_size)
++            return 1000
++
++        for arch, page_size in ((AttentionArch.MHA, 16), (AttentionArch.MLA, 128)):
++            with self.subTest(arch=arch):
++                with (
++                    get_context().override_server_args(
++                        tp_size=8,
++                        dcp_size=8,
++                        page_size=16,
++                        max_running_requests=4,
++                        speculative_dflash_draft_kv_ring=True,
++                    ) as args,
++                    patch(
++                        "sglang.srt.speculative.dflash_draft_ring."
++                        "draft_kv_ring_pool_rows_from_config",
++                        pool_rows,
++                    ),
++                ):
++                    configurator = _configurator(
++                        server_args=args, is_draft_worker=False, draft_arch=arch
++                    )
++                    configurator.dflash_draft_loc_space_scale = 8
++                    configurator.dflash_draft_cell_size_per_token = 1
++                    ring_bytes = configurator._dflash_draft_kv_ring_bytes()
++                self.assertEqual(charged[-1], page_size)
++                self.assertEqual(ring_bytes, 1000 + page_size)
++
++    def test_worker_ring_reaches_the_backend_window_rails(self):
++        """Worker backend init binds the ring so window rails read from the ring instead of pool slots."""
++        backend = _make_triton_backend(window=WINDOW)
++        backend.window_lengths = {"swa": WINDOW}
++        backend.window_kv_indptr = {"swa": torch.zeros(3, dtype=torch.int32)}
++        ring = SimpleNamespace(
++            min_pos=torch.zeros(POOL, dtype=torch.int32),
++            rows_per_req=WINDOW,
++            dcp_size=1,
++        )
++        lens = torch.tensor([3, 5], dtype=torch.int64)
++        slots = torch.tensor([1, 2], dtype=torch.int64)
++        with (
++            patch.object(triton_backend, "_is_hip", True),
++            patch.object(triton_backend, "_draft_hip", triton_draft_hip, create=True),
++            patch(
++                "sglang.kernels.ops.attention.dspark_ring_window_hip."
++                "_dspark_ring_window_kv_indices_kernel",
++                MagicMock(),
++            ),
++            _draft_worker(backend=backend) as worker,
++        ):
++            worker.draft_kv_ring = ring
++            worker.init_attention_backends()
++            rails = backend._window_rails(None, 2, lens, slots, with_offsets=False)
++        self.assertIs(backend.gqa_draft_kv_ring_hip, ring)
++        self.assertTrue(backend.verify_reads_window_kv_only)
++        self.assertEqual(rails["swa"].kv_indptr.tolist(), [0, 3, 8])
++
++    def test_prefill_and_verify_writers_address_the_ring(self):
++        """Prefill and verify commit must write draft KV to ring rows, not pool ids, keeping partial acceptance."""
++        block = 4
++        injector, plan, writes = _ring_injector(block=block)
++        slots = torch.tensor([1, 2], dtype=torch.int64)
++        placement = injector.place_prefill(
++            SimpleNamespace(
++                reqs=[],
++                extend_lens=[3, 2],
++                prefix_lens=[0, 4],
++                out_cache_loc=torch.zeros(5, dtype=torch.int64),
++                req_pool_indices=slots,
++            )
++        )
++        self.assertEqual(placement.cache_loc.tolist(), [1000, 1001, 1002, 1004, 1005])
++        # Floors first: the window reader starts each request at its floor.
++        self.assertEqual(injector.draft_kv_ring.calls[0], ("floors", [0, 4]))
++        kind, _, extend_lens, seq_ends = injector.draft_kv_ring.calls[1]
++        self.assertEqual(kind, "extend")
++        self.assertEqual(extend_lens.tolist(), [3, 2])
++        self.assertEqual(seq_ends.tolist(), [3, 6])
++
++        executor = TargetVerifyExecutor(
++            target_worker=SimpleNamespace(
++                model_runner=SimpleNamespace(
++                    model_config=SimpleNamespace(hf_text_config=SimpleNamespace())
++                ),
++                random_seed=0,
++            ),
++            gamma=block - 1,
++            verify_num_draft_tokens=block,
++            model_runner=None,
++            kv_injector=injector,
++            tp_sync=None,
++        )
++        positions_2d = torch.tensor([[3, 4, 5, 6], [6, 7, 8, 9]])
++        commit_lens = torch.tensor([2, 1], dtype=torch.int32)
++        executor.commit_hidden(
++            batch=SimpleNamespace(req_pool_indices=slots),
++            layout=None,
++            hidden_strided=None,
++            verify_window=SimpleNamespace(
++                positions_2d=positions_2d,
++                verify_cache_loc_2d=torch.empty(2, block),
++                iteration_ids=plan,
++                draft_ring_locs=2000 + positions_2d.reshape(-1),
++            ),
++            logits_output=SimpleNamespace(hidden_states=torch.zeros(2 * block, 8)),
++            commit_lens=commit_lens,
++            bs=2,
++            run_compact=False,
++        )
++        (write,) = writes
++        self.assertTrue(
++            torch.equal(write["cache_loc"], 2000 + positions_2d.reshape(-1))
++        )
++        self.assertTrue(torch.equal(write["cache_loc_2d"], 2000 + positions_2d))
++        self.assertEqual(write["commit_lens"].tolist(), [2, 1])
++        # iteration_ids=None leaves no pool-addressed SWA write beside the ring rows.
++        self.assertIsNone(write["swa_loc"])
++
++    def test_prefill_ring_keeps_mrope_positions(self):
++        """An mrope draft (MiniMax M3) on the ring still rotates by the target's mrope positions."""
++        injector, _, _ = _ring_injector(block=4)
++        injector.draft_model.is_mrope_enabled = True
++        mrope = torch.arange(9).view(3, 3)
++        with patch.object(
++            dspark_kv_inject.ForwardBatch,
++            "extend_mrope_positions_cpu",
++            lambda batch, seq_lens_cpu: mrope,
++        ):
++            placement = injector.place_prefill(
++                SimpleNamespace(
++                    reqs=[],
++                    extend_lens=[3],
++                    prefix_lens=[0],
++                    seq_lens_cpu=torch.tensor([3]),
++                    out_cache_loc=torch.zeros(3, dtype=torch.int64),
++                    req_pool_indices=torch.tensor([1]),
++                )
++            )
++        self.assertEqual(placement.cache_loc.tolist(), [1000, 1001, 1002])
++        self.assertTrue(torch.equal(placement.mrope_positions, mrope))
++
++    def test_alloc_memory_pool_hands_the_rocm_ring_to_the_injector(self):
++        """On ROCm the worker builds the unpaged GQA ring and the KV injector writes through it."""
++        ring = object()
++        with (
++            _draft_worker() as worker,
++            patch.object(dspark_worker_v2, "is_hip", return_value=True),
++            patch.object(
++                dspark_worker_v2,
++                "maybe_build_dspark_draft_kv_ring",
++                lambda **kwargs: ring,
++            ),
++        ):
++            worker._draft_worker.alloc_memory_pool = lambda **kwargs: None
++            worker.model_runner.req_to_token_pool = SimpleNamespace(
++                req_to_token=torch.zeros(4, 1)
++            )
++            worker.draft_model_runner.token_to_kv_pool = None
++            worker.alloc_memory_pool()
++        self.assertIs(worker.draft_kv_ring, ring)
++        self.assertIs(worker._kv_injector.draft_kv_ring, ring)
++
++    def test_ring_hicache_plan_and_non_last_pp_rank_init(self):
++        """A ring worker plans no HiCache host copy, and non-last PP ranks initialize draft_kv_ring=None."""
++        base_plan = object()
++        with (
++            _draft_worker() as worker,
++            patch.object(
++                BaseSpecWorker, "_build_hicache_draft_plan", lambda self: base_plan
++            ),
++        ):
++            worker.draft_kv_ring = object()
++            self.assertEqual(worker._build_hicache_draft_plan(), HiCacheDraftPlan())
++            worker.draft_kv_ring = None
++            self.assertIs(worker._build_hicache_draft_plan(), base_plan)
++
++        # Non-last PP ranks return early in __init__ and still serve _build_hicache_draft_plan().
++        draft_config = SimpleNamespace(hf_config=SimpleNamespace(architectures=[]))
++        target_worker = SimpleNamespace(
++            device="cpu",
++            model_runner=SimpleNamespace(
++                model_config=SimpleNamespace(),
++                spec_aux_config=SimpleNamespace(draft_model_config=draft_config),
++            ),
++            random_seed=0,
++        )
++        fake_pp = SimpleNamespace(
++            is_last_rank=False, world_size=2, broadcast_object=lambda value, src: value
++        )
++        with (
++            get_context().override_server_args(model_path="dummy"),
++            get_parallel().override(pp_size=2, pp_group=fake_pp),
++            patch.object(
++                BaseSpecWorker, "_build_hicache_draft_plan", lambda self: base_plan
++            ),
++        ):
++            non_last = dspark_worker_v2.DSparkWorkerV2(
++                server_args=SimpleNamespace(),
++                gpu_id=0,
++                nccl_port=0,
++                target_worker=target_worker,
++            )
++            self.assertIsNone(non_last.draft_kv_ring)
++            self.assertIs(non_last._build_hicache_draft_plan(), base_plan)
++
++    def test_ring_window_rails_is_none_without_a_ring(self):
++        """A Triton backend without a bound GQA ring falls through to pool-slot rails."""
++        backend = _make_triton_backend(window=WINDOW)
++        self.assertIsNone(backend.gqa_draft_kv_ring_hip)
++        lens = torch.ones(1, dtype=torch.int32)
++        self.assertIsNone(
++            triton_draft_hip.ring_window_rails(
++                backend, lens, lens, 1, with_offsets=False, graph=False, aligned=False
++            )
++        )
++
++    def test_ring_is_rejected_where_it_has_no_reader_or_writer(self):
++        """Non-Triton backends, PD disaggregation, unified memory, and draft_window_size are rejected."""
++        for overrides in (
++            dict(draft_backend="aiter"),
++            dict(draft_backend="flashinfer"),
++            dict(disaggregation_mode="prefill"),
++            dict(enable_unified_memory=True),
++            dict(draft_window_size=2048),
++        ):
++            with self.subTest(overrides=overrides):
++                self.assertIsNotNone(_reason(**overrides))
++
++    def test_ring_rejects_drafts_it_cannot_hold_and_normalizes_minimax(self):
++        """MLA drafts, full layers, and missing windows fail; MiniMax M3.1 dflash_config normalizes cleanly."""
++        base = vars(GQA_DRAFT)
++        for name, changes in (
++            (
++                "mla",
++                dict(dflash_config={**base["dflash_config"], "attention_mode": "mla"}),
++            ),
++            (
++                "full layer",
++                dict(layer_types=["sliding_attention"] * 4 + ["full_attention"]),
++            ),
++            ("no window", dict(sliding_window=1)),
++        ):
++            with self.subTest(case=name):
++                self.assertIsNotNone(_reason(SimpleNamespace(**{**base, **changes})))
++
++        # MiniMax M3.1 DSpark stores draft layer_types inside text_config.dflash_config.
++        for archs in (
++            ["DSparkMiniMaxDraftModel"],
++            ["DSparkMiniMaxDraftModel", "DSparkDraftModel"],
++        ):
++            with self.subTest(architectures=archs):
++                minimax = PretrainedConfig(
++                    architectures=archs,
++                    model_type="minimax_m3_vl",
++                    dspark_use_dense_ffn=True,
++                    dspark_ffn_hidden_size=4096,
++                    dspark_block_size=8,
++                    dspark_markov_rank=1,
++                    dspark_noise_token_id=1,
++                    text_config={
++                        "model_type": "minimax_m3",
++                        "sliding_window": 2048,
++                        "num_hidden_layers": 5,
++                        "layer_types": ["full_attention"] * 5,
++                        "dflash_config": {
++                            "num_target_layers": 64,
++                            "num_hidden_layers": 5,
++                            "target_layer_ids": [0, 1, 2, 3, 4],
++                            "layer_types": ["sliding_attention"] * 5,
++                            "sliding_window": 2048,
++                        },
++                    },
++                )
++                self.assertIsNone(_reason(minimax))
++
++    def test_ring_needs_static_ragged_verify(self):
++        """Compact and cap-accept verify are not supported on the ROCm ring, so the launch refuses them."""
++        for mode in ("compact", "cap-accept"):
++            with self.subTest(mode=mode):
++                self.assertIn("SGLANG_RAGGED_VERIFY_MODE", _reason(verify_mode=mode))
++
++    def test_switch_on_an_unsupported_draft_fails_the_launch(self):
++        """On ROCm an unsupported draft stops launch with the reason; off ROCm the switch is ignored."""
++        mla = SimpleNamespace(
++            **{
++                **vars(GQA_DRAFT),
++                "dflash_config": {**GQA_DRAFT.dflash_config, "attention_mode": "mla"},
++            }
++        )
++        with self.assertRaisesRegex(ValueError, "does not serve MLA drafts"):
++            _launch(dspark=True, draft=mla, is_rocm=True)
++        self.assertFalse(_launch(dspark=True, draft=mla, is_rocm=False))
++
++    def test_dspark_launch_turns_the_ring_on_with_explicit_or_inherited_triton(self):
++        """DSpark turns the ring on with explicit or inherited Triton, and ignores the DFLASH switch."""
++        self.assertIs(_launch(dspark=True, draft_backend="triton"), True)
++        self.assertIs(
++            _launch(dspark=True, draft_backend=None, attention_backend="triton"), True
++        )
++        self.assertFalse(_launch(dspark=False, dflash=True))
++
++    def test_rocm_ring_is_final_for_a_mistral_large_4_target(self):
++        """Mistral Large 4's SM100-only ring resolver must not refuse a ring ROCm already resolved."""
++        self.assertIs(
++            _launch(
++                dspark=True, dflash=True, target_architecture="MistralLarge4ForCausalLM"
++            ),
++            True,
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/spec/test_dspark_quarot_embedding_dispatch.py b/test/registered/unit/spec/test_dspark_quarot_embedding_dispatch.py
+index 0c3d52c3f98b..64f7f67ea50c 100644
+--- a/test/registered/unit/spec/test_dspark_quarot_embedding_dispatch.py
++++ b/test/registered/unit/spec/test_dspark_quarot_embedding_dispatch.py
+@@ -141,6 +141,7 @@ def forward(batch):
+                 proposer._draft_sampler = None
+                 proposer._dp_moe_sync = False
+                 proposer._num_token_non_padded = None
++                proposer.draft_kv_ring = None
+                 target = SimpleNamespace(
+                     get_input_embeddings=Mock(
+                         side_effect=AssertionError("target embedding must not be used")

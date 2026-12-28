@@ -1,0 +1,1616 @@
+diff --git a/docs/docs/advanced_features/paged_experts.mdx b/docs/docs/advanced_features/paged_experts.mdx
+index 0b33ab5a0d85..5eff80d4d5f6 100644
+--- a/docs/docs/advanced_features/paged_experts.mdx
++++ b/docs/docs/advanced_features/paged_experts.mdx
+@@ -105,6 +105,26 @@ Breakable prefill graphs run the paged MoE layers as eager breaks.
+   the host must be able to pin that much memory, or the disk tier holds the rest. Under WSL2,
+   pinned memory is capped at about half of system RAM: set `--paged-experts-host-memory-gb`
+   below that.
++- **Intel XPU** (measured on an Arc Pro B60): the residency kernels run as Triton ports of the
++  CUDA ones, and the copy kernel reads the pinned host store through its unified address. For
++  example, Qwen3-30B-A3B in bf16 (a 55 GiB host store) serves on one 24 GB B60 with
++  `--mem-fraction-static 0.8 --max-total-tokens 8192`, where `auto` keeps K = 24 of 128 experts
++  per layer.
++  - MoE runners: XPU's default fused-MoE kernel (sgl-kernel-xpu) for unquantized experts, block
++    FP8 (`weight_block_size` `[128, 128]`) and MXFP4 (gpt-oss, no runner flag), and
++    `--moe-runner-backend triton` for unquantized experts. The default kernel needs K to be a
++    multiple of 8 or E: `auto` rounds K down to one, and an explicit K that is not one fails at
++    startup, naming the K to pass. It is refused for models that apply the router weight to the
++    MoE input.
++  - Decode graphs are off by default on XPU; `--cuda-graph-backend-decode full` captures paged
++    decode as described [below](#captured-decode), and `--cuda-graph-backend-prefill breakable`
++    keeps the paged layers as eager breaks of prefill graphs. There is no pre-copy: in an XPU
++    graph a side stream's kernels run after the main stream's, so a copy ahead sits on the
++    critical path (decode was 10-14% slower with it on Qwen3-30B-A3B).
++  - The disk tier is CUDA-only. The [expert cache](#the-expert-cache) works; its reads go through
++    a bounce buffer, as direct I/O cannot read into XPU's pinned memory.
++  - The host store is pinned at its own size; torch's XPU host allocator would round each pinned
++    block up to a power of two.
+ - **Disk tier** ([below](#disk-tier); R is the experts per layer in host memory): x86-64 hosts
+   only for now. The first start writes every layer's file once, about the size of the expert
+   weights, and keeps 8 GiB of the disk free; the space is checked at startup. The checkpoint must
+@@ -411,6 +431,10 @@ Prompt and greedy decode logprobs are compared with the unpaged server under
+ `--enable-deterministic-inference --attention-backend triton`, eager and with decode captured:
+ 
+ - **triton runner (unquantized, FP8, INT8):** bit-identical;
++- **Intel XPU (Arc Pro B60, `--attention-backend intel_xpu`):** bit-identical per request, eager
++  and with decode captured, on XPU's default kernel for Qwen3-30B-A3B (bf16, first 8 layers),
++  Qwen3-30B-A3B-FP8 (first 8 layers) and gpt-oss-20b (MXFP4, 16 of 32 experts resident), and on
++  the triton runner for the bf16 model;
+ - **Marlin runner (GPTQ, AWQ, compressed-tensors, MXFP4, NVFP4):** Marlin's reduction depends on
+   the batch shape, so a paged step (which runs the kernel on a different number of experts)
+   differs from the unpaged one within Marlin's own batch-to-batch noise. On SM90 and newer the
+diff --git a/python/sglang/kernels/ops/moe/paged_experts.py b/python/sglang/kernels/ops/moe/paged_experts.py
+index 860a07852c2f..f394f3b18a5b 100644
+--- a/python/sglang/kernels/ops/moe/paged_experts.py
++++ b/python/sglang/kernels/ops/moe/paged_experts.py
+@@ -2,6 +2,12 @@
+ 
+ Used by ``sglang.srt.layers.moe.paged_experts`` so a decode step pages experts without a host
+ sync and can be captured in a CUDA graph. All index tensors are int32 on the GPU.
++
++``_backend`` picks the implementation by device type: the JIT CUDA kernels
++(``moe/paged_experts.cuh``, CUDA and ROCm), the Ascend ones (``paged_experts_npu``), and on
++Intel XPU, the only path there, Triton ports of decide and gather (``paged_experts_triton``).
++The pre-copy plan and the disk tier's kernels (rows_to_slots, tiered_plan, await_rows) exist
++for CUDA only: pre-copy and the tier are off or refused elsewhere.
+ """
+ 
+ from __future__ import annotations
+@@ -34,8 +40,12 @@ def _backend(device_type: str):
+         from sglang.kernels.ops.moe import paged_experts_npu
+ 
+         return paged_experts_npu
++    if device_type == "xpu":
++        from sglang.kernels.ops.moe import paged_experts_triton
++
++        return paged_experts_triton
+     raise NotImplementedError(
+-        f"Paged-experts kernels support 'cuda' and 'npu', got {device_type!r}"
++        f"Paged-experts kernels support 'cuda', 'npu' and 'xpu', got {device_type!r}"
+     )
+ 
+ 
+diff --git a/python/sglang/kernels/ops/moe/paged_experts_triton.py b/python/sglang/kernels/ops/moe/paged_experts_triton.py
+new file mode 100644
+index 000000000000..8e52057b08c4
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/paged_experts_triton.py
+@@ -0,0 +1,261 @@
++"""Triton implementations of the paged-experts decide and gather kernels, for devices without the
++JIT CUDA build (Intel XPU). Same contract as ``moe/paged_experts.cuh``, plan for plan;
++``paged_experts.py`` dispatches XPU tensors here, so the module also carries the rest of that
++backend contract: the pinned host pointer, and errors for the pre-copy plan (pre-copy runs on
++CUDA-like devices only), the disk tier's kernels and the fused host copy.
++
++The decide is one program over the layer's residency state, run in phases separated by work-group
++barriers instead of the CUDA kernel's serial eviction loop: the victims are the candidate slots in
++(last use, slot) order and the page-ins the distinct missing experts in entry order, so the k-th
++page-in takes the k-th victim, which is the plan the serial loop makes. ``tl.debug_barrier`` fences
++global memory on XPU (OpenCL ``barrier(3)``) and on CUDA (``bar.sync``), so a phase reads what the
++one before wrote.
++"""
++
++from __future__ import annotations
++
++from functools import partial
++
++import torch
++import triton
++import triton.language as tl
++
++_INT_MAX = tl.constexpr(2**31 - 1)
++# Below every slot index (>= 0) and the -1 of a missing expert, for T < 2**30 entries.
++_MARK = tl.constexpr(1 << 30)
++# Last uses a victim key holds exactly: 21 bits beside the 10 of the slot (K <= 1024), in int32
++# because int64 keys sort 10-20x slower on a B60 (tl.sort, Triton 3.7).
++_SPAN = tl.constexpr((1 << 21) - 1)
++
++
++@triton.jit
++def _decide_kernel(
++    topk,
++    weights,
++    T,
++    E,
++    K,
++    step,
++    slot_expert,
++    expert_slot,
++    slot_lastuse,
++    src,
++    dst,
++    count,
++    run_ids,
++    run_w,
++    KB: tl.constexpr,
++    TB: tl.constexpr,
++):
++    t = tl.arange(0, TB)
++    tmask = t < T
++    e_t = tl.load(topk + t, mask=tmask, other=-1)
++    valid = tmask & (e_t >= 0) & (e_t < E)
++    s_t = tl.load(expert_slot + e_t, mask=valid, other=-1)
++    now = tl.load(step) + 1
++    missing = valid & (s_t < 0)
++    # Stamp the slots of the resident experts the step uses; mark each missing expert with its
++    # first entry (its expert_slot is rewritten below, as every missing expert is paged in).
++    tl.store(slot_lastuse + s_t, tl.zeros_like(s_t) + now, mask=valid & (s_t >= 0))
++    tl.atomic_min(expert_slot + e_t, t - _MARK, mask=missing)
++    tl.debug_barrier()
++
++    mark = tl.load(expert_slot + e_t, mask=missing, other=0)
++    first = missing & (mark == t - _MARK)
++    n = tl.sum(first.to(tl.int32), axis=0)
++    if n > 0:  # most decode steps page nothing
++        # The page-ins: the first entries of the missing experts, in entry order.
++        entry = tl.sort(tl.where(first, t, TB))
++        tl.store(src + t, tl.load(topk + entry, mask=t < n, other=0), mask=t < n)
++        # The victims: the n candidate slots first in (last use, slot) order.
++        k = tl.arange(0, KB)
++        lastuse = tl.load(slot_lastuse + k, mask=k < K, other=0)
++        cand = (k < K) & (lastuse != now)
++        lo = tl.min(tl.where(cand, lastuse, _INT_MAX), axis=0)
++        hi = tl.max(tl.where(cand, lastuse, 0), axis=0)
++        if hi - lo < _SPAN:
++            key = tl.where(cand, ((lastuse - lo) << 10) | k, _INT_MAX)
++            victim_slot = tl.sort(key) & 1023
++        else:  # last uses millions of steps apart: n picks of the oldest
++            victim_slot = tl.zeros([KB], dtype=tl.int32)
++            left = cand
++            for j in range(n):
++                oldest = tl.min(tl.where(left, lastuse, _INT_MAX), axis=0)
++                pick = tl.min(tl.where(left & (lastuse == oldest), k, KB), axis=0)
++                victim_slot = tl.where(k == j, pick, victim_slot)
++                left = left & (k != pick)
++        planned = k < n
++        old = tl.load(slot_expert + victim_slot, mask=planned, other=-1)
++        tl.debug_barrier()
++        tl.store(dst + k, victim_slot, mask=planned)
++        tl.store(slot_lastuse + victim_slot, tl.zeros_like(k) + now, mask=planned)
++        tl.store(
++            expert_slot + old, tl.full([KB], -1, tl.int32), mask=planned & (old >= 0)
++        )
++        tl.debug_barrier()
++        # The page-ins take their slots (no evicted expert is paged in).
++        paged = tl.load(src + k, mask=planned, other=0)
++        tl.store(slot_expert + victim_slot, paged, mask=planned)
++        tl.store(expert_slot + paged, victim_slot, mask=planned)
++    tl.store(count, n)
++    tl.store(step, now)
++    tl.debug_barrier()
++
++    # The runner inputs; padding gets slot 0 and weight 0.
++    slot = tl.load(expert_slot + e_t, mask=valid, other=-1)
++    w = tl.load(weights + t, mask=tmask, other=0.0)
++    tl.store(run_ids + t, tl.where(slot >= 0, slot, 0), mask=tmask)
++    tl.store(run_w + t, tl.where(slot >= 0, w, 0.0), mask=tmask)
++
++
++def paged_experts_decide(
++    topk: torch.Tensor,
++    topk_weights: torch.Tensor,
++    step: torch.Tensor,
++    slot_expert: torch.Tensor,
++    expert_slot: torch.Tensor,
++    slot_lastuse: torch.Tensor,
++    src: torch.Tensor,
++    dst: torch.Tensor,
++    count: torch.Tensor,
++    run_ids: torch.Tensor,
++    run_w: torch.Tensor,
++    host_ids: int = 0,
++) -> None:
++    """Up to 1024 slots and K routed entries (int32 ids, fp32 weights), as the CUDA kernel."""
++    if host_ids:
++        raise NotImplementedError(
++            "paged_experts_decide with host_ids (fused host copy) is not implemented for 'xpu'"
++        )
++    num_entries, num_slots = topk.numel(), slot_expert.numel()
++    if num_entries > num_slots:
++        raise ValueError(
++            f"paged_experts_decide needs at most K={num_slots} routed entries, got "
++            f"{num_entries}"
++        )
++    if num_slots > 1024:
++        raise ValueError(f"paged_experts_decide: at most 1024 slots, got {num_slots}")
++    # Arbitrary floor of 32 lanes; warps measured on a B60: 4 best up to 256 slots, 16 above.
++    kb = max(triton.next_power_of_2(num_slots), 32)
++    tb = max(triton.next_power_of_2(max(num_entries, 1)), 32)
++    _decide_kernel[(1,)](
++        topk,
++        topk_weights,
++        num_entries,
++        expert_slot.numel(),
++        num_slots,
++        step,
++        slot_expert,
++        expert_slot,
++        slot_lastuse,
++        src,
++        dst,
++        count,
++        run_ids,
++        run_w,
++        KB=kb,
++        TB=tb,
++        num_warps=4 if kb <= 256 else 16,
++    )
++
++
++@triton.jit
++def _copy_rows(host, gpu, row, src, dst, n, pid, nprog, BLOCK: tl.constexpr):
++    """Rows ``src[i]`` of ``host`` into rows ``dst[i]`` of ``gpu`` for ``i < n``, ``row``
++    elements each, split into units of ``BLOCK`` elements over the grid."""
++    chunks = tl.cdiv(row, BLOCK)
++    offs = tl.arange(0, BLOCK)
++    for u in range(pid, n * chunks, nprog):
++        i = u // chunks
++        col = (u % chunks) * BLOCK + offs
++        mask = col < row
++        s = tl.load(src + i).to(tl.int64)
++        d = tl.load(dst + i).to(tl.int64)
++        v = tl.load(host + s * row + col, mask=mask)
++        tl.store(gpu + d * row + col, v, mask=mask)
++
++
++@triton.jit
++def _gather_kernel(hosts, gpus, row_bytes, P, src, dst, count, BLOCK: tl.constexpr):
++    n = tl.load(count)
++    if n > 0:  # most decode steps page nothing
++        pid = tl.program_id(0)
++        nprog = tl.num_programs(0)
++        for p in range(P):
++            host_addr = tl.load(hosts + p)
++            gpu_addr = tl.load(gpus + p)
++            nbytes = tl.load(row_bytes + p)
++            # Each row in the widest unit its size allows, as the CUDA kernel: 8 bytes read the
++            # host link at 24 GB/s on a B60, 4 bytes at 20 (16 bytes: no faster than 8).
++            if nbytes % 8 == 0:
++                _copy_rows(
++                    host_addr.to(tl.pointer_type(tl.int64)),
++                    gpu_addr.to(tl.pointer_type(tl.int64)),
++                    nbytes // 8,
++                    src,
++                    dst,
++                    n,
++                    pid,
++                    nprog,
++                    BLOCK,
++                )
++            elif nbytes % 4 == 0:
++                _copy_rows(
++                    host_addr.to(tl.pointer_type(tl.int32)),
++                    gpu_addr.to(tl.pointer_type(tl.int32)),
++                    nbytes // 4,
++                    src,
++                    dst,
++                    n,
++                    pid,
++                    nprog,
++                    BLOCK,
++                )
++            else:
++                _copy_rows(
++                    host_addr.to(tl.pointer_type(tl.int16)),
++                    gpu_addr.to(tl.pointer_type(tl.int16)),
++                    nbytes // 2,
++                    src,
++                    dst,
++                    n,
++                    pid,
++                    nprog,
++                    BLOCK,
++                )
++
++
++def paged_experts_gather(
++    hosts: torch.Tensor,
++    gpus: torch.Tensor,
++    row_bytes: torch.Tensor,
++    src: torch.Tensor,
++    dst: torch.Tensor,
++    count: torch.Tensor,
++    blocks: int = 256,
++) -> None:
++    if not 1 <= blocks <= 4096:
++        raise ValueError(f"paged_experts_gather: blocks out of range: {blocks}")
++    # 1024 units per step; block size, warps and grid (16 to 1024) measured alike on a B60.
++    _gather_kernel[(blocks,)](
++        hosts, gpus, row_bytes, hosts.numel(), src, dst, count, BLOCK=1024, num_warps=4
++    )
++
++
++def paged_experts_host_device_pointer(pinned: torch.Tensor) -> int:
++    """torch's pinned memory on XPU is a USM host allocation, which the device reads at its host
++    address."""
++    if not pinned.is_pinned():
++        raise ValueError("paged_experts_host_device_pointer needs pinned memory")
++    return pinned.data_ptr()
++
++
++def _not_implemented(op_name: str, /, *args, **kwargs) -> None:
++    raise NotImplementedError(f"{op_name} is not implemented for 'xpu'")
++
++
++# Pre-copy is off and the disk tier refused on XPU.
++paged_experts_precopy_plan = partial(_not_implemented, "paged_experts_precopy_plan")
++paged_experts_rows_to_slots = partial(_not_implemented, "paged_experts_rows_to_slots")
++paged_experts_tiered_plan = partial(_not_implemented, "paged_experts_tiered_plan")
++paged_experts_await_rows = partial(_not_implemented, "paged_experts_await_rows")
+diff --git a/python/sglang/srt/layers/moe/paged_experts/executor.py b/python/sglang/srt/layers/moe/paged_experts/executor.py
+index 30e23d1ea123..a5b58075a905 100644
+--- a/python/sglang/srt/layers/moe/paged_experts/executor.py
++++ b/python/sglang/srt/layers/moe/paged_experts/executor.py
+@@ -102,6 +102,7 @@ def _run(self, layer, dispatch_output):
+                 merged=merged,
+                 hidden_states=dispatch_output.hidden_states,
+                 routed_scaling_factor=self.routed_scaling_factor,
++                topk_output=topk_output,
+             )
+         )
+ 
+@@ -216,5 +217,6 @@ def run(self, layer, dispatch_output):
+                 merged=partial,
+                 hidden_states=dispatch_output.hidden_states,
+                 routed_scaling_factor=self.routed_scaling_factor,
++                topk_output=topk_output,
+             )
+         )
+diff --git a/python/sglang/srt/layers/moe/paged_experts/expert_cache.py b/python/sglang/srt/layers/moe/paged_experts/expert_cache.py
+index 594e4a5095fa..8256198258f9 100644
+--- a/python/sglang/srt/layers/moe/paged_experts/expert_cache.py
++++ b/python/sglang/srt/layers/moe/paged_experts/expert_cache.py
+@@ -34,7 +34,11 @@
+ import torch
+ 
+ from sglang.srt.layers.moe.paged_experts.formats import build_store
+-from sglang.srt.layers.moe.paged_experts.store import HostExpertStore, same_bytes
++from sglang.srt.layers.moe.paged_experts.store import (
++    HostExpertStore,
++    pinned_rows_take_direct_io,
++    same_rows,
++)
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -190,9 +194,10 @@ def write_experts(fd: int, layout: ObjectLayout, host: Dict[str, torch.Tensor])
+ def read_experts(fd: int, layout: ObjectLayout, host: Dict[str, torch.Tensor]) -> None:
+     """Read every expert into ``host`` (``[E, ...]`` per tensor): straight into rows that are
+     whole, aligned blocks of direct I/O (a pinned store's large rows; the alignment is 4 KiB,
+-    not the page size, which is 64 KiB on some kernels), through a page-aligned bounce buffer
+-    otherwise; several batches at once."""
++    not the page size, which is 64 KiB on some kernels) in memory it can pin, through a
++    page-aligned bounce buffer otherwise; several batches at once."""
+     num_experts = next(iter(host.values())).shape[0]
++    straight = pinned_rows_take_direct_io()
+     width = len(layout.tensors) + 1
+     per_batch = max(
+         1,
+@@ -208,7 +213,7 @@ def read(first: int, n: int) -> None:
+                     continue
+                 padded = -(-nbytes // _ROW_ALIGN) * _ROW_ALIGN
+                 row = host[name][e]
+-                if row.data_ptr() % _ROW_ALIGN == 0 and nbytes == padded:
++                if straight and row.data_ptr() % _ROW_ALIGN == 0 and nbytes == padded:
+                     segments.append((row.data_ptr(), nbytes))
+                 else:
+                     segments.append((None, padded))
+@@ -808,9 +813,7 @@ def check_groups(step, store: HostExpertStore, groups, first) -> Optional[List[i
+     the first group's rows, run already), or None."""
+     for i, group in enumerate(groups):
+         rows = first if i == 0 else step.run(group)
+-        stale = any(
+-            not same_bytes(r.cpu(), store.host[n][group]) for n, r in rows.items()
+-        )
++        stale = any(not same_rows(r, store.host[n], group) for n, r in rows.items())
+         rows = None  # the next group's run builds another K-slot table
+         if stale:
+             return group
+diff --git a/python/sglang/srt/layers/moe/paged_experts/formats.py b/python/sglang/srt/layers/moe/paged_experts/formats.py
+index 61f7e0734a4a..b0fd18ebb9d1 100644
+--- a/python/sglang/srt/layers/moe/paged_experts/formats.py
++++ b/python/sglang/srt/layers/moe/paged_experts/formats.py
+@@ -29,7 +29,7 @@
+     HostExpertStore,
+     accelerator_type,
+     rows_like,
+-    same_bytes,
++    same_rows,
+ )
+ from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
+ 
+@@ -189,7 +189,7 @@ def check_mixing(self, store: HostExpertStore) -> None:
+         if not experts:
+             return
+         for name, rows in self.run(experts).items():
+-            if not same_bytes(rows.cpu(), store.host[name][experts]):
++            if not same_rows(rows, store.host[name], experts):
+                 raise RuntimeError(
+                     f"Paged experts: {type(self.base_method).__name__}'s post-load step "
+                     f"does not treat each expert on its own ({name}), so it cannot run K "
+diff --git a/python/sglang/srt/layers/moe/paged_experts/method.py b/python/sglang/srt/layers/moe/paged_experts/method.py
+index 36c3c1b4978c..34b833a0e96c 100644
+--- a/python/sglang/srt/layers/moe/paged_experts/method.py
++++ b/python/sglang/srt/layers/moe/paged_experts/method.py
+@@ -27,7 +27,6 @@
+ )
+ from sglang.srt.layers.moe.paged_experts.residency import DeviceResidency, LRUPolicy
+ from sglang.srt.layers.moe.paged_experts.runners import (
+-    check_runs_its_runner,
+     contract_for,
+     runner_config,
+     runner_of,
+@@ -134,6 +133,10 @@ def create_weights(
+         self.checkpoint_params = expert_params(layer, self.num_resident)
+         for name in self.checkpoint_params:
+             param = getattr(layer, name)
++            if not param.data.is_contiguous():
++                # The gather copies whole rows; XPU pads some weights' row stride (an L3
++                # aliasing fix), which auto K's slot slab drops as well.
++                param.data = param.data.contiguous()
+             loader = self._make_host_loader(layer=layer, name=name)
+             if isinstance(param, BasevLLMParameter):
+                 param._weight_loader = loader  # behind a read-only property
+@@ -193,10 +196,19 @@ def create_moe_runner(self, layer, moe_runner_config):
+         # contract needs its own (e.g. a combining runner that rejects ``no_combine``).
+         self.contract = None
+         self._create_runner(layer)
+-        self.contract = contract_for(self.runner)
++        self.contract = contract_for(self.runner, self.base_method)
+         self.contract.check_layer(layer, self.format)
+-        check_runs_its_runner(self.base_method)
+         self.contract.validate(get_exec())
++        if not self.auto_size:  # auto K rounds the K it sizes
++            served = self.contract.round_slots(
++                self.num_resident, self.num_experts, _router_top_k(layer)
++            )
++            if served != self.num_resident:
++                raise RuntimeError(
++                    f"Paged experts: this MoE runner serves K={served}, not "
++                    f"K={self.num_resident}, of the layer's {self.num_experts} experts; "
++                    f"pass --paged-experts-num-resident {served} or leave it to auto"
++                )
+         if (
+             self.contract.runner_config(moe_runner_config, self.num_resident)
+             is not None
+@@ -613,7 +625,7 @@ def _slot_table_bytes(method, num_resident: int) -> int:
+ 
+ 
+ def pooled_empty(nbytes: int, device: torch.device):
+-    """``(uint8 tensor, pool)``: on a device whose module provides ``MemPool`` (CUDA, NPU),
++    """``(uint8 tensor, pool)``: on a device whose module provides ``MemPool`` (CUDA, XPU, NPU),
+     the tensor lives in a memory pool of its own, whose segments go back to the driver once
+     both are dropped (``None`` pool elsewhere)."""
+     if device.type != "cpu":
+diff --git a/python/sglang/srt/layers/moe/paged_experts/precopy.py b/python/sglang/srt/layers/moe/paged_experts/precopy.py
+index ae9562652b9a..2cd48ec95922 100644
+--- a/python/sglang/srt/layers/moe/paged_experts/precopy.py
++++ b/python/sglang/srt/layers/moe/paged_experts/precopy.py
+@@ -13,7 +13,8 @@
+ Installed for every pair of consecutive paged MoE layers whose second one routes by plain softmax
+ top-k (the routers it was measured on: Qwen3-Next, Qwen3-30B); other layers are skipped and logged.
+ Runs in full CUDA-graph decode captures and eager steps; not inside breakable (prefill) graphs, whose
+-segments could split the fork from its join.
++segments could split the fork from its join. Only on CUDA-like devices, whose graphs run a side
++stream's kernels beside the main stream's.
+ """
+ 
+ from __future__ import annotations
+@@ -28,6 +29,7 @@
+     create_device_stream,
+     device_stream_context,
+     get_device_core_count,
++    is_cuda_alike,
+     is_device_stream_capturing,
+ )
+ 
+@@ -228,6 +230,11 @@ def install(model) -> int:
+     del precopies[:]
+     if len(moes) < 2:
+         return 0
++    if not is_cuda_alike():
++        # Measured on a B60: in an XPU graph a side stream's kernels run after the main
++        # stream's, so a copy ahead is a copy on the critical path (decode 10-14 % slower).
++        logger.info("Paged experts: no pre-copy (it runs on CUDA-like devices only)")
++        return 0
+     stream = None
+     skipped = {}
+     for (_, method), (nxt, nxt_method) in zip(moes, moes[1:]):
+@@ -248,6 +255,8 @@ def install(model) -> int:
+             why = f"top-{top_k} routing (1 to 32)"
+         if why is None and nxt_method.num_resident <= top_k:
+             why = "no slot beyond the routed ones"
++        if why is None and nxt_method.num_resident >= experts:
++            why = "every expert resident"
+         if why is not None:
+             skipped[why] = skipped.get(why, 0) + 1
+             continue
+diff --git a/python/sglang/srt/layers/moe/paged_experts/runners.py b/python/sglang/srt/layers/moe/paged_experts/runners.py
+index 82529d4d12bf..ba513cf20334 100644
+--- a/python/sglang/srt/layers/moe/paged_experts/runners.py
++++ b/python/sglang/srt/layers/moe/paged_experts/runners.py
+@@ -14,6 +14,9 @@
+   plans) is exact; in a multi-wave step each wave's output is rounded to the runner's output
+   dtype before the FP32 sum, so it can differ from the unpaged layer by one rounding per wave.
+ 
++On XPU the unquantized, FP8 and MXFP4 methods call sgl-kernel's fused MoE in place of their
++runner; ``SglKernelXpuContract`` serves it, exactly in one wave and in several.
++
+ The contract follows from the runner the base method builds (``contract_for``); supporting a
+ new backend means adding a contract here, or registering one from the backend's own module
+ (``register_runner_contract``).
+@@ -92,6 +95,11 @@ def resize(self, layer, num_slots: int) -> None:
+         """Rebuild what the runner keeps per local expert outside the paged tensors, for
+         ``num_slots`` slots: the layer had another K when its weights were processed."""
+ 
++    def round_slots(self, num_slots: int, num_experts: int, minimum: int) -> int:
++        """The slot count to build for ``num_slots`` of ``num_experts`` (at least
++        ``minimum``): the nearest the runner serves, ``num_slots`` for one that serves any."""
++        return num_slots
++
+     def run_wave(
+         self, base_method, layer, dispatch_output, slots, merged, num_entries=None
+     ):
+@@ -102,9 +110,10 @@ def run_wave(
+         (``merged`` is always None); the executor accumulates."""
+         raise NotImplementedError
+ 
+-    def finish(self, merged, hidden_states, routed_scaling_factor: float):
++    def finish(self, merged, hidden_states, routed_scaling_factor: float, topk_output):
+         """The layer output: the top-k sum of the merged entries, trimmed to the input's width
+-        (a runner may pad the hidden dimension, e.g. MXFP4 Marlin)."""
++        (a runner may pad the hidden dimension, e.g. MXFP4 Marlin). ``topk_output``: the
++        step's routing, as the layer got it."""
+         out = hidden_states.new_empty(merged.shape[0], merged.shape[-1])
+         self._sum_top_k(merged, out, routed_scaling_factor)
+         return out[..., : hidden_states.shape[-1]]
+@@ -184,7 +193,7 @@ def run_wave(
+         outside = layer.num_local_experts if self.drops_outside else 0
+         return run_on_slots(base_method, layer, dispatch_output, slots, outside=outside)
+ 
+-    def finish(self, merged, hidden_states, routed_scaling_factor: float):
++    def finish(self, merged, hidden_states, routed_scaling_factor: float, topk_output):
+         """The layer output: the summed waves (FP32 when there were several) in the input's
+         dtype, trimmed to its width."""
+         return merged[..., : hidden_states.shape[-1]].to(hidden_states.dtype)
+@@ -240,6 +249,121 @@ def resize(self, layer, num_slots: int) -> None:
+         )
+ 
+ 
++class SglKernelXpuContract(RunnerContract):
++    """sgl-kernel-xpu's fused MoE (``fused_experts``), which the unquantized, FP8 and MXFP4
++    methods call on XPU in place of their runner. It sums the top-k outputs itself and computes
++    every id it is given.
++
++    A step in one wave (every step the device plans) is one call over the K slots, other
++    entries at slot 0 with weight 0 (``run_on_slots``): the unpaged call with remapped ids, so
++    exact. A multi-wave step computes each wave's entries as rows of top-k 1 with weight 1 and
++    no routed scaling factor, which are the kernel's per-entry outputs; ``finish`` sums them
++    with the step's weights and the factor through the kernel's own weighted sum, so it is
++    exact too. The post-load step runs K experts at a time (MXFP4 promotes the biases)."""
++
++    repacks = True
++
++    def runner_config(self, moe_runner_config, num_slots: int):
++        # Combining, with the K slots as all its experts: the FP8 method calls the kernel only
++        # without no_combine and expert parallelism (can_use_xpu_fp8_moe).
++        return replace(
++            moe_runner_config,
++            num_experts=num_slots,
++            num_local_experts=num_slots,
++            inplace=False,
++            no_combine=False,
++            no_combine_keep_router_weight=False,
++        )
++
++    def round_slots(self, num_slots: int, num_experts: int, minimum: int) -> int:
++        # Its grouped GEMMs take a multiple of 8 experts (moe_grouped_mm_nt asserts it).
++        if num_slots >= num_experts:
++            return num_experts
++        floor = -(-minimum // 8) * 8
++        return min(num_experts, max(floor, num_slots // 8 * 8))
++
++    def check_layer(self, layer, expert_format) -> None:
++        if layer.moe_runner_config.apply_router_weight_on_input:
++            raise RuntimeError(
++                "Paged experts: this model applies the router weight to the MoE input, and "
++                "on XPU the paged sgl-kernel path weights each expert's output instead; use "
++                "--moe-runner-backend triton"
++            )
++
++    def run_wave(
++        self, base_method, layer, dispatch_output, slots, merged, num_entries=None
++    ):
++        topk = dispatch_output.topk_output
++        unit = dispatch_output._replace(
++            topk_output=topk._replace(topk_weights=torch.ones_like(topk.topk_weights))
++        )
++        with _without_routed_scaling(base_method):
++            for entries in _compact_calls(slots, num_entries):
++                merged = _run_compacted(
++                    base_method, layer, unit, slots, entries, merged
++                )
++        return merged
++
++    def finish(self, merged, hidden_states, routed_scaling_factor: float, topk_output):
++        width = hidden_states.shape[-1]
++        if merged.dim() == 2:  # one wave: the kernel's own sum
++            return merged[..., :width]
++        from sgl_kernel import apply_shuffle_mul_sum
++
++        tokens, top_k, hidden = merged.shape
++        # The weights fused_experts sums with: padding (-1) at weight 0.
++        weights = topk_output.topk_weights.masked_fill(topk_output.topk_ids < 0, 0)
++        out = hidden_states.new_empty(tokens, hidden)
++        apply_shuffle_mul_sum(
++            merged.view(tokens * top_k, hidden),
++            out,
++            torch.arange(tokens * top_k, dtype=torch.int32, device=merged.device),
++            weights,
++            routed_scaling_factor,
++        )
++        return out[..., :width]
++
++
++@contextlib.contextmanager
++def _without_routed_scaling(base_method):
++    """The base method's calls inside run without the routed scaling factor, which the XPU
++    methods read from their config at every call."""
++    config = base_method.moe_runner_config
++    base_method.moe_runner_config = replace(config, routed_scaling_factor=None)
++    try:
++        yield
++    finally:
++        base_method.moe_runner_config = config
++
++
++def _runs_sgl_kernel_xpu(base_method) -> bool:
++    """Whether the base method's ``apply`` calls sgl-kernel's fused MoE instead of its runner,
++    under ``SglKernelXpuContract``'s config: as each method decides it on XPU."""
++    from sglang.srt.layers.moe.paged_experts.store import accelerator_type
++
++    if accelerator_type() != "xpu":
++        return False
++    from sglang.srt.layers.moe.utils import get_moe_runner_backend
++    from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
++    from sglang.srt.layers.quantization.fp8_utils import can_use_xpu_fp8_moe
++    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
++    from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
++
++    if isinstance(base_method, Mxfp4MoEMethod):
++        return True
++    if get_moe_runner_backend().is_triton():
++        return False
++    if isinstance(base_method, UnquantizedFusedMoEMethod):
++        return True
++    if isinstance(base_method, Fp8MoEMethod):
++        config = base_method.moe_runner_config
++        config = SGL_KERNEL_XPU.runner_config(config, config.num_local_experts)
++        return base_method.is_fp4_expert or can_use_xpu_fp8_moe(
++            config, base_method.weight_block_size, use_mxfp8=base_method.use_mxfp8
++        )
++    return False
++
++
+ def _padded_hidden(hidden: int) -> int:
+     """The widest hidden dimension a runner may pad its outputs to (MXFP4 Marlin: 256)."""
+     return -(-hidden // 256) * 256
+@@ -432,6 +556,7 @@ def _sum_top_k(self, entries, out, routed_scaling_factor: float) -> None:
+ TRITON = TritonContract()
+ MARLIN = MarlinContract()
+ FLASHINFER_CUTLASS = FlashInferCutlassContract()
++SGL_KERNEL_XPU = SglKernelXpuContract()
+ 
+ # Contracts of backends whose runner lives elsewhere (e.g. a hardware backend's own module):
+ # registered when that module is imported, so the shared code carries none of their imports.
+@@ -457,39 +582,11 @@ def runner_of(base_method, layer):
+     return None
+ 
+ 
+-def check_runs_its_runner(base_method) -> None:
+-    """Raise if the base method's ``apply`` would not run its runner: on XPU some methods call
+-    sgl-kernel's fused MoE instead, which sums the top-k outputs over all experts (paged
+-    experts cannot split it into waves yet). The other methods always run their runner."""
+-    from sglang.srt.layers.moe.paged_experts.store import accelerator_type
+-
+-    if accelerator_type() != "xpu":
+-        return
+-    from sglang.srt.layers.moe.utils import get_moe_runner_backend
+-    from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+-    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+-    from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+-
+-    fused = (
+-        "sgl-kernel's fused MoE, which sums the top-k outputs (paged experts cannot split "
+-        "it into waves yet)"
+-    )
+-    if isinstance(base_method, Mxfp4MoEMethod):
+-        raise RuntimeError(
+-            f"Paged experts: on XPU, the MXFP4 MoE method always runs {fused}"
+-        )
+-    if (
+-        isinstance(base_method, (UnquantizedFusedMoEMethod, Fp8MoEMethod))
+-        and not get_moe_runner_backend().is_triton()
+-    ):
+-        raise RuntimeError(
+-            f"Paged experts: on XPU, {type(base_method).__name__} runs {fused} unless the "
+-            "triton MoE runner is selected: pass --moe-runner-backend triton"
+-        )
+-
+-
+-def contract_for(runner) -> RunnerContract:
+-    """The contract of the runner the base method built for paged experts."""
++def contract_for(runner, base_method) -> RunnerContract:
++    """The contract of the runner the base method built for paged experts, or of the kernel
++    it calls in its place."""
++    if _runs_sgl_kernel_xpu(base_method):
++        return SGL_KERNEL_XPU
+     backend = getattr(runner, "runner_backend", None)
+     if backend is not None and backend.is_triton():
+         return TRITON
+diff --git a/python/sglang/srt/layers/moe/paged_experts/sizing.py b/python/sglang/srt/layers/moe/paged_experts/sizing.py
+index 2edd82c95c07..2b1e0723e731 100644
+--- a/python/sglang/srt/layers/moe/paged_experts/sizing.py
++++ b/python/sglang/srt/layers/moe/paged_experts/sizing.py
+@@ -240,7 +240,11 @@ def size(self, kv_tokens: int) -> List[int]:
+                 "--mem-fraction-static"
+             )
+         methods = [layer.quant_method for layer in self.layers]
+-        base = [m.num_resident for m in methods]
++        # The smallest K each runner serves (top-k, or above it): the budget starts there.
++        base = [
++            m.contract.round_slots(m.num_resident, m.max_resident, m.num_resident)
++            for m in methods
++        ]
+         num_experts = [m.num_experts for m in methods]
+         row = [_bytes_per_slot(m) for m in methods]
+         for layer, m in zip(self.layers, methods):
+@@ -263,16 +267,20 @@ def size(self, kv_tokens: int) -> List[int]:
+         spare -= reserve
+         if spare < 0:
+             logger.warning(
+-                "Paged experts: the smallest expert slots (K = top-k) leave %.2f GiB less "
+-                "than a %d-token prefill step needs (%.2f GiB); long prompts may run out of "
+-                "GPU memory. Lower --chunked-prefill-size or --max-total-tokens, or raise "
+-                "--mem-fraction-static",
++                "Paged experts: the smallest expert slots the MoE runner serves (K = top-k "
++                "or above) leave %.2f GiB less than a %d-token prefill step needs "
++                "(%.2f GiB); long prompts may run out of GPU memory. Lower "
++                "--chunked-prefill-size or --max-total-tokens, or raise --mem-fraction-static",
+                 -spare / _GIB,
+                 tokens,
+                 reserve / _GIB,
+             )
+         # On the disk tier a layer grows to its host rows at most.
+         ks = self._grow(base, [m.max_resident for m in methods], row, spare)
++        ks = [
++            m.contract.round_slots(k, m.max_resident, b)
++            for m, k, b in zip(methods, ks, base)
++        ]
+         slab = self._allocate(ks, methods)
+         offset = 0
+         for layer, m, k in zip(self.layers, methods, ks):
+diff --git a/python/sglang/srt/layers/moe/paged_experts/store.py b/python/sglang/srt/layers/moe/paged_experts/store.py
+index 95e6fe793e86..97a0bcdaee75 100644
+--- a/python/sglang/srt/layers/moe/paged_experts/store.py
++++ b/python/sglang/srt/layers/moe/paged_experts/store.py
+@@ -12,6 +12,7 @@
+ import math
+ import mmap
+ import os
++import re
+ import sys
+ import threading
+ import weakref
+@@ -88,15 +89,62 @@ def _unregister(data_ptr: int) -> None:
+ def pinned_host(shape, dtype: torch.dtype) -> torch.Tensor:
+     """Page-locked host memory for the current accelerator: exact-size registered shared
+     memory (``_pin_until_freed``) on CUDA and ROCm; elsewhere the host allocator sglang's
+-    host KV pools use for that device (``ALLOC_MEMORY_FUNCS``)."""
++    host KV pools use for that device (``ALLOC_MEMORY_FUNCS``), exact-size on XPU."""
+     device = accelerator_type()
+     if device in ("cuda", "hip"):
+         return _pin_until_freed(shape, dtype)
+     from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
+ 
+-    return ALLOC_MEMORY_FUNCS[device](
+-        dims=tuple(shape), dtype=dtype, device="cpu", pin_memory=True, allocator=None
++    alloc = functools.partial(
++        ALLOC_MEMORY_FUNCS[device],
++        dims=tuple(shape),
++        dtype=dtype,
++        device="cpu",
++        pin_memory=True,
++        allocator=None,
+     )
++    if device == "xpu":
++        with _unrounded_pinned_blocks():
++            return alloc()
++    return alloc()
++
++
++# torch's host allocator setting that rounds a pinned block up to a power of two below it (a
++# 300 MiB store takes 512 MiB), and its default: every size, in MiB.
++_ROUND_KEY = "pinned_max_round_threshold_mb"
++_ROUND_DEFAULT_MB = (2**64 - 1) >> 20
++_ROUND_LOCK = threading.Lock()
++
++
++@contextlib.contextmanager
++def _unrounded_pinned_blocks():
++    """Pinned blocks of their exact size while inside. A freed one stays safe to cache: torch
++    hands a cached block only to a request it holds (the free list scans sizes)."""
++    with _ROUND_LOCK:
++        set_settings = torch._C._accelerator_setAllocatorSettings
++        previous = torch._C._accelerator_getAllocatorSettings()
++        found = re.search(rf"{_ROUND_KEY}:(\d+)", previous)
++        # Each set reparses the whole configuration and resets the device allocator's keys it
++        # does not name (max_split_size_mb, garbage_collection_threshold), so carry them along.
++        others = [
++            part
++            for part in previous.split(",")
++            if part.strip() and not part.strip().startswith(f"{_ROUND_KEY}:")
++        ]
++        set_settings(",".join([*others, f"{_ROUND_KEY}:0"]))
++        try:
++            yield
++        finally:
++            # Named: a set that leaves this key out keeps its last value.
++            restore = found.group(1) if found else _ROUND_DEFAULT_MB
++            set_settings(",".join([*others, f"{_ROUND_KEY}:{restore}"]))
++
++
++def pinned_rows_take_direct_io() -> bool:
++    """Whether direct I/O reads into ``pinned_host`` memory: CUDA's and ROCm's is shared memory
++    the driver registers; XPU's USM host memory maps the device file, whose pages direct I/O
++    cannot pin (EFAULT)."""
++    return accelerator_type() in ("cuda", "hip")
+ 
+ 
+ def accelerator_type() -> str:
+@@ -106,6 +154,12 @@ def accelerator_type() -> str:
+     return current.type if current is not None else "cuda"
+ 
+ 
++def _as_int64(address: int) -> int:
++    """An address as the int64 the gather kernels read: XPU device memory sits in the upper
++    half of the address space (0xffff8...), past a signed int64."""
++    return address - (1 << 64) if address >= 1 << 63 else address
++
++
+ RowsLike = Dict[str, Tuple[Tuple[int, ...], torch.dtype]]
+ 
+ 
+@@ -172,8 +226,8 @@ def bind_device_gather(self, layer) -> None:
+                     f"size; {name} has {row_bytes} bytes per expert, "
+                     f"contiguous={gpu.is_contiguous()}"
+                 )
+-            hosts.append(paged_experts_host_device_pointer(host))
+-            gpus.append(gpu.data_ptr())
++            hosts.append(_as_int64(paged_experts_host_device_pointer(host)))
++            gpus.append(_as_int64(gpu.data_ptr()))
+             sizes.append(row_bytes)
+         self._gather_args = [
+             torch.tensor(v, dtype=torch.int64, device=gpu.device)
+@@ -289,8 +343,10 @@ def rows(
+                 }
+             out = {name: b[: len(experts)] for name, b in self._buffer.items()}
+         if self._table is not None:
++            # index_select: 8x the bandwidth of indexing with a list on one CPU thread.
++            index = torch.tensor(experts, dtype=torch.long)
+             for name, r in out.items():
+-                r.copy_(self._table[name][list(experts)])
++                torch.index_select(self._table[name], 0, index, out=r)
+             return out
+         first = {}
+         for i, expert in enumerate(experts):
+@@ -391,3 +447,19 @@ def same_bytes(a: torch.Tensor, b: torch.Tensor) -> bool:
+             a.reshape(-1).view(torch.uint8), b.reshape(-1).view(torch.uint8)
+         )
+     )
++
++
++def same_rows(given: torch.Tensor, host: torch.Tensor, experts: Sequence[int]) -> bool:
++    """Whether row ``i`` of ``given`` (on any device) has the bytes of ``host``'s row
++    ``experts[i]``. A row at a time through one buffer, against views of ``host``: fresh
++    pageable memory faults in at 0.7 GB/s on one thread, and indexing with a list copies."""
++    if given.shape != (len(experts), *host.shape[1:]) or given.dtype != host.dtype:
++        return False
++    row = torch.empty(host.shape[1:], dtype=host.dtype)
++    for i, e in enumerate(experts):
++        src = given[i]
++        if src.device.type != "cpu":
++            src = row.copy_(src)
++        if not same_bytes(src, host[e]):
++            return False
++    return True
+diff --git a/test/registered/kernels/ops/moe/test_paged_experts_kernels.py b/test/registered/kernels/ops/moe/test_paged_experts_kernels.py
+index 32a2c4b44f08..c3e26c0f8716 100644
+--- a/test/registered/kernels/ops/moe/test_paged_experts_kernels.py
++++ b/test/registered/kernels/ops/moe/test_paged_experts_kernels.py
+@@ -978,7 +978,7 @@ def apply(self, layer, dispatch_output):
+ 
+ class _Identity:
+     @staticmethod
+-    def finish(merged, hidden_states, routed_scaling_factor):
++    def finish(merged, hidden_states, routed_scaling_factor, topk_output):
+         return merged
+ 
+ 
+diff --git a/test/registered/kernels/ops/moe/test_paged_experts_triton.py b/test/registered/kernels/ops/moe/test_paged_experts_triton.py
+new file mode 100644
+index 000000000000..9bc5b434c0ec
+--- /dev/null
++++ b/test/registered/kernels/ops/moe/test_paged_experts_triton.py
+@@ -0,0 +1,363 @@
++"""The Triton paged-experts kernels (the only ones on XPU) against the Python references of the
++CUDA kernels' contract (``test_paged_experts_kernels``), through the dispatching wrappers: the
++decide's plan and residency step by step, the gather byte for byte from the pinned store, both in
++a replayed device graph; and the store's XPU memory: its exact-size pinned allocation, the expert
++cache's reads into it, and pooled slot tables."""
++
++import math
++import os
++import unittest
++
++import test_paged_experts_kernels as reference
++import torch
++
++from sglang.kernels.ops.moe.paged_experts import paged_experts_decide
++from sglang.srt.utils import is_xpu
++from sglang.test.ci.ci_register import register_xpu_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_xpu_ci(est_time=60, suite="extra-test-1-gpu-xpu")
++
++DEVICE = "xpu"
++
++
++class _State:
++    """Residency state on the device, slots starting with experts 0..K-1."""
++
++    def __init__(self, num_experts, num_slots):
++        self.num_experts, self.num_slots = num_experts, num_slots
++        i32 = dict(dtype=torch.int32, device=DEVICE)
++        self.step = torch.zeros(1, **i32)
++        self.slot_expert = torch.arange(num_slots, **i32)
++        self.expert_slot = torch.full((num_experts,), -1, **i32)
++        self.expert_slot[:num_slots] = self.slot_expert
++        self.slot_lastuse = torch.zeros(num_slots, **i32)
++        self.src = torch.zeros(num_slots, **i32)
++        self.dst = torch.zeros(num_slots, **i32)
++        self.count = torch.zeros(1, **i32)
++
++    def decide(self, topk, weights):
++        run_ids, run_w = torch.empty_like(topk), torch.empty_like(weights)
++        paged_experts_decide(
++            topk,
++            weights,
++            self.step,
++            self.slot_expert,
++            self.expert_slot,
++            self.slot_lastuse,
++            self.src,
++            self.dst,
++            self.count,
++            run_ids,
++            run_w,
++        )
++        return run_ids, run_w
++
++
++def _store_with_tables(rows, num_experts, num_slots):
++    """A host store of ``rows`` (name: (row shape, dtype)) bound to device tables of K rows."""
++    from types import SimpleNamespace
++
++    from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
++
++    store = HostExpertStore(rows, num_experts)
++    generator = torch.Generator().manual_seed(0)
++    for host in store.host.values():
++        bits = torch.randint(
++            0, 256, (host.numel() * host.element_size(),), generator=generator
++        )
++        host.view(-1).view(torch.uint8).copy_(bits.to(torch.uint8))
++    layer = SimpleNamespace(
++        **{
++            name: torch.zeros((num_slots, *shape), dtype=dtype, device=DEVICE)
++            for name, (shape, dtype) in rows.items()
++        }
++    )
++    store.bind_device_gather(layer)
++    return store, layer
++
++
++@unittest.skipUnless(is_xpu(), "the Triton paged-experts kernels serve XPU")
++class TestDecide(CustomTestCase):
++    def _run(self, num_experts, num_slots, num_entries, steps, seed, base=0):
++        generator = torch.Generator().manual_seed(seed)
++        state = _State(num_experts, num_slots)
++        ref = reference._Reference(num_slots)
++        if base:  # last uses `base` steps back and more, with ties
++            lastuse = torch.randperm(base, generator=generator)[:num_slots]
++            lastuse[: num_slots // 3] //= 1000
++            lastuse[num_slots // 3 : num_slots // 2] = 7
++            state.slot_lastuse.copy_(lastuse)
++            state.step.fill_(base)
++            ref.slot_lastuse, ref.step = lastuse.tolist(), base
++        for t in range(steps):
++            topk = reference._random_topk(generator, num_entries, num_experts)
++            if num_entries and t % 7 == 3:
++                topk[0] = num_experts + 5  # outside the experts: padding as well
++            weights = torch.rand(num_entries, generator=generator)
++            ids = [e if 0 <= e < num_experts else -1 for e in topk.tolist()]
++            plan = ref.decide(ids)
++            run_ids, run_w = state.decide(topk.to(DEVICE), weights.to(DEVICE))
++            n = state.count.item()
++            got = list(zip(state.src[:n].tolist(), state.dst[:n].tolist()))
++            self.assertEqual(got, plan, (t, num_experts, num_slots))
++            self.assertEqual(state.slot_expert.tolist(), ref.slot_expert)
++            self.assertEqual(state.slot_lastuse.tolist(), ref.slot_lastuse)
++            self.assertEqual(state.step.item(), ref.step)
++            expert_slot = [-1] * num_experts
++            for s, e in enumerate(ref.slot_expert):
++                expert_slot[e] = s
++            self.assertEqual(state.expert_slot.tolist(), expert_slot)
++            slots = [ref.slot_expert.index(e) if e >= 0 else 0 for e in ids]
++            self.assertEqual(run_ids.tolist(), slots)
++            kept = [w if e >= 0 else 0.0 for e, w in zip(ids, weights.tolist())]
++            self.assertEqual(run_w.cpu().tolist(), kept)
++
++    def test_matches_the_serial_lru_plan(self):
++        """The phased decide makes the CUDA kernel's serial plan: page-ins in entry order take
++        the victims in (last use, slot) order; padding gets slot 0 and weight 0."""
++        for num_experts, num_slots, num_entries in (
++            (64, 16, 16),
++            (64, 16, 1),
++            (64, 16, 0),
++            (8, 8, 8),
++            (128, 48, 40),
++            (512, 400, 80),
++            (1024, 1000, 1000),
++        ):
++            with self.subTest(e=num_experts, k=num_slots, t=num_entries):
++                self._run(num_experts, num_slots, num_entries, steps=30, seed=1)
++
++    def test_last_uses_millions_of_steps_apart(self):
++        """Last uses farther apart than the sort key holds (2**21 steps) take the exact
++        pick-the-oldest path; closer ones the sort."""
++        for num_experts, num_slots, num_entries, base in (
++            (64, 16, 8, 50_000_000),
++            (512, 400, 80, 50_000_000),
++            (128, 64, 8, 1_000_000),
++        ):
++            with self.subTest(e=num_experts, k=num_slots, base=base):
++                self._run(num_experts, num_slots, num_entries, 20, seed=2, base=base)
++
++    def test_rejects_more_entries_than_slots(self):
++        state = _State(64, 16)
++        topk = torch.zeros(17, dtype=torch.int32, device=DEVICE)
++        with self.assertRaises(ValueError):
++            state.decide(topk, torch.ones(17, device=DEVICE))
++
++
++@unittest.skipUnless(is_xpu(), "the Triton paged-experts kernels serve XPU")
++class TestGather(CustomTestCase):
++    # Row sizes in each unit the kernel copies with: 8, 4 and 2 bytes.
++    ROWS = {
++        "w13": ((96, 64), torch.bfloat16),
++        "scale": ((5,), torch.float32),
++        "packed": ((33, 130), torch.uint8),
++    }
++
++    def test_copies_the_plan_byte_for_byte(self):
++        """Through the store's address table: XPU device addresses sit above 2**63."""
++        store, layer = _store_with_tables(self.ROWS, num_experts=20, num_slots=8)
++        before = {name: getattr(layer, name).clone() for name in self.ROWS}
++        plan = [(4, 0), (19, 7), (2, 3)]
++        i32 = dict(dtype=torch.int32, device=DEVICE)
++        src = torch.tensor([e for e, _ in plan] + [0] * 5, **i32)
++        dst = torch.tensor([s for _, s in plan] + [0] * 5, **i32)
++        store.gather(
++            src=src, dst=dst, count=torch.tensor([len(plan)], **i32), blocks=32
++        )
++        into = dict((s, e) for e, s in plan)
++        for name, host in store.host.items():
++            gpu = getattr(layer, name).cpu()
++            for slot in range(8):
++                want = host[into[slot]] if slot in into else before[name][slot].cpu()
++                self.assertTrue(
++                    torch.equal(gpu[slot].view(torch.uint8), want.view(torch.uint8)),
++                    (name, slot),
++                )
++
++    def test_an_empty_plan_touches_nothing(self):
++        store, layer = _store_with_tables(self.ROWS, num_experts=20, num_slots=8)
++        before = {name: getattr(layer, name).clone() for name in self.ROWS}
++        i32 = dict(dtype=torch.int32, device=DEVICE)
++        src = torch.arange(8, **i32)
++        store.gather(src=src, dst=src, count=torch.zeros(1, **i32))
++        for name in self.ROWS:
++            self.assertTrue(torch.equal(getattr(layer, name), before[name]), name)
++
++
++@unittest.skipUnless(is_xpu(), "the Triton paged-experts kernels serve XPU")
++class TestDecideAndGatherReplayed(CustomTestCase):
++    def test_a_replayed_graph_pages_like_the_reference(self):
++        """The decide and its gather in one replayed XPU graph, over chained random routings:
++        plan, residency and slot rows against the reference, as captured decode runs them."""
++        E, K, top_k = reference.E, reference.K, 4
++        store, layer = _store_with_tables(
++            {"w": ((64,), torch.float32)}, num_experts=E, num_slots=K
++        )
++        state, ref = _State(E, K), reference._Reference(K)
++        topk = torch.zeros(top_k, dtype=torch.int32, device=DEVICE)
++        ones = torch.ones(top_k, device=DEVICE)
++
++        def step():
++            state.decide(topk, ones)
++            store.gather(src=state.src, dst=state.dst, count=state.count)
++
++        step()  # compile outside the capture, then start over
++        torch.xpu.synchronize()
++        fresh = _State(E, K)
++        for name in vars(fresh):
++            if isinstance(getattr(fresh, name), torch.Tensor):
++                getattr(state, name).copy_(getattr(fresh, name))
++        layer.w.copy_(store.host["w"][:K])
++        graph = torch.xpu.XPUGraph()
++        with torch.xpu.graph(graph):
++            step()
++        generator = torch.Generator().manual_seed(2)
++        paged = 0
++        for t in range(30):
++            routing = torch.randperm(E, generator=generator)[:top_k].tolist()
++            topk.copy_(torch.tensor(routing, dtype=torch.int32))
++            plan = ref.decide(routing)
++            paged += len(plan)
++            graph.replay()
++            torch.xpu.synchronize()
++            n = state.count.item()
++            got = list(zip(state.src[:n].tolist(), state.dst[:n].tolist()))
++            self.assertEqual(got, plan, t)
++            self.assertEqual(state.slot_expert.tolist(), ref.slot_expert, t)
++            self.assertEqual(state.slot_lastuse.tolist(), ref.slot_lastuse, t)
++            rows = layer.w.cpu().view(torch.uint8)  # random bits: some rows hold NaN
++            host = store.host["w"].view(torch.uint8)
++            for s, e in enumerate(ref.slot_expert):
++                self.assertTrue(torch.equal(rows[s], host[e]), (t, s, e))
++        self.assertGreater(paged, 0)
++
++
++def _mapped_bytes(address: int) -> int:
++    """The size of the mapping that holds ``address`` (a USM host block is one mapping)."""
++    with open("/proc/self/maps") as maps:
++        for line in maps:
++            start, end = (int(x, 16) for x in line.split()[0].split("-"))
++            if start <= address < end:
++                return end - start
++    raise AssertionError(f"no mapping holds {address:#x}")
++
++
++@unittest.skipUnless(is_xpu(), "torch's XPU host allocator rounds pinned blocks")
++class TestExactPinnedStore(CustomTestCase):
++    NBYTES = 300 * 2**20 + 4096  # rounds up to 512 MiB in torch's host allocator
++
++    def test_store_rows_take_their_size_not_the_next_power_of_two(self):
++        from sglang.srt.layers.moe.paged_experts.store import pinned_host
++
++        rounded = torch.empty(self.NBYTES, dtype=torch.uint8, pin_memory=True)
++        self.assertGreaterEqual(
++            _mapped_bytes(rounded.data_ptr()), 512 * 2**20
++        )  # control
++        exact = pinned_host((self.NBYTES,), torch.uint8)
++        self.assertTrue(exact.is_pinned())
++        # The driver maps in 2 MiB pages.
++        self.assertLessEqual(_mapped_bytes(exact.data_ptr()), self.NBYTES + 2 * 2**20)
++
++    def test_the_allocator_settings_are_restored(self):
++        """The rounding setting comes back, and the device allocator's other settings (a set
++        resets every one it does not name) survive the store's allocation."""
++        from sglang.srt.layers.moe.paged_experts.store import pinned_host
++
++        set_settings = torch._C._accelerator_setAllocatorSettings
++        set_settings(
++            "max_split_size_mb:256,garbage_collection_threshold:0.6,"
++            "pinned_max_round_threshold_mb:4096"
++        )
++        try:
++            pinned_host((4096,), torch.uint8)
++            settings = torch._C._accelerator_getAllocatorSettings().split(",")
++            for setting in (
++                "max_split_size_mb:256",
++                "garbage_collection_threshold:0.6",
++                "pinned_max_round_threshold_mb:4096",
++            ):
++                self.assertIn(setting, settings)
++            after = torch.empty(self.NBYTES, dtype=torch.uint8, pin_memory=True)
++            self.assertGreaterEqual(_mapped_bytes(after.data_ptr()), 512 * 2**20)
++        finally:
++            set_settings(f"pinned_max_round_threshold_mb:{(2**64 - 1) >> 20}")
++
++
++@unittest.skipUnless(is_xpu(), "XPU's pinned host memory")
++class TestExpertCacheReadsIntoPinnedStore(CustomTestCase):
++    def test_a_direct_read_fills_the_pinned_store(self):
++        """Direct I/O cannot read into XPU's pinned memory (EFAULT on a disk filesystem, not on
++        tmpfs): the cache file's experts must still reach the store, byte for byte."""
++        import tempfile
++
++        from sglang.srt.layers.moe.paged_experts.expert_cache import (
++            ObjectLayout,
++            _open_direct,
++            _read_header,
++            cache_root,
++            read_experts,
++            write_experts,
++        )
++        from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
++
++        # Rows of whole 4 KiB blocks, which a read takes straight, and one it bounces.
++        rows = {"w13": ((64, 64), torch.bfloat16), "scale": ((16,), torch.float32)}
++        generator = torch.Generator().manual_seed(0)
++        source = {
++            name: torch.randint(
++                0,
++                256,
++                (12 * math.prod(shape) * dtype.itemsize,),
++                dtype=torch.uint8,
++                generator=generator,
++            )
++            .view(dtype)
++            .view(12, *shape)
++            for name, (shape, dtype) in rows.items()
++        }
++        layout = ObjectLayout.of_host(source)
++        os.makedirs(cache_root(), exist_ok=True)
++        with tempfile.TemporaryDirectory(dir=cache_root()) as directory:
++            path = os.path.join(directory, "layer.experts")
++            fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
++            try:
++                write_experts(fd, layout, source)
++            finally:
++                os.close(fd)
++            fd, direct, _ = _open_direct(path, os.O_RDONLY, _read_header)
++            try:
++                if not direct:
++                    self.skipTest("the filesystem refuses O_DIRECT")
++                store = HostExpertStore(rows, 12)
++                read_experts(fd, layout, store.host)
++            finally:
++                os.close(fd)
++        for name in rows:
++            self.assertTrue(
++                torch.equal(
++                    store.host[name].view(torch.uint8), source[name].view(torch.uint8)
++                ),
++                name,
++            )
++
++
++@unittest.skipUnless(is_xpu(), "XPU memory pools")
++class TestPooledSlotTablesXpu(CustomTestCase):
++    def test_a_pooled_table_returns_its_memory_once_dropped(self):
++        from sglang.srt.layers.moe.paged_experts.method import pooled_empty
++
++        torch.xpu.empty_cache()
++        before = torch.xpu.memory_reserved()
++        table, pool = pooled_empty(256 * 2**20, torch.device(DEVICE))
++        self.assertIsNotNone(pool)
++        self.assertGreaterEqual(torch.xpu.memory_reserved() - before, 256 * 2**20)
++        del table, pool
++        torch.xpu.empty_cache()
++        self.assertLess(torch.xpu.memory_reserved() - before, 2**20)
++
++
++if __name__ == "__main__":
++    os.environ.setdefault("SGLANG_IS_IN_CI", "false")
++    unittest.main()
+diff --git a/test/registered/unit/layers/moe/paged_experts/test_paged_experts.py b/test/registered/unit/layers/moe/paged_experts/test_paged_experts.py
+index 552ff1ade9dc..c73b58070756 100644
+--- a/test/registered/unit/layers/moe/paged_experts/test_paged_experts.py
++++ b/test/registered/unit/layers/moe/paged_experts/test_paged_experts.py
+@@ -38,6 +38,8 @@
+ from sglang.srt.layers.moe.paged_experts.runners import (
+     CombiningContract,
+     MarlinContract,
++    RunnerContract,
++    SglKernelXpuContract,
+     TritonContract,
+ )
+ from sglang.srt.layers.moe.paged_experts.store import (
+@@ -171,8 +173,12 @@ def _step(num_tokens, padded=False):
+ def _create(method, layer, contract):
+     """Create the base method's expert tensors and runner as FusedMoE does, with
+     ``contract`` for the runner and loads that wait (a mapped safetensors checkpoint)."""
++    model_config = SimpleNamespace(
++        hf_text_config=SimpleNamespace(num_experts_per_tok=K)
++    )
+     with (
+         patch(_METHOD + "_loads_mapped_files", return_value=True),
++        patch(_METHOD + "process_model_config", return_value=model_config),
+         patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
+         patch(_METHOD + "contract_for", return_value=contract),
+         patch(_METHOD + "host_rows", side_effect=lambda rows, e, *a, **k: e),
+@@ -346,9 +352,11 @@ def test_several_waves_add_in_fp32_and_one_wave_is_left_as_is(self):
+         seen = []
+ 
+         class _Spy(_FakeCombining):
+-            def finish(self, merged, hidden_states, routed_scaling_factor):
++            def finish(self, merged, hidden_states, routed_scaling_factor, topk_output):
+                 seen.append(merged.dtype)
+-                return super().finish(merged, hidden_states, routed_scaling_factor)
++                return super().finish(
++                    merged, hidden_states, routed_scaling_factor, topk_output
++                )
+ 
+         method, layer, full, calls = _combining_layer(
+             _Spy(), partial_dtype=torch.bfloat16
+@@ -588,6 +596,24 @@ def test_device_state_round_trips_through_the_policy(self):
+         self.assertEqual(state.expert_slot[[9, 11, 7, 5, 2]].tolist(), [0, 1, 2, 3, -1])
+ 
+ 
++class TestSglKernelXpuSlots(CustomTestCase):
++    def test_slots_are_a_multiple_of_8_or_every_expert(self):
++        """XPU's grouped GEMMs take a multiple of 8 experts: a K sized to 29 crashed the first
++        decode. K rounds down, never below top_k rounded up, and K >= E serves every expert."""
++        round_slots = SglKernelXpuContract().round_slots
++        for (num_slots, num_experts, top_k), served in {
++            (29, 128, 8): 24,
++            (24, 128, 8): 24,
++            (7, 128, 4): 8,
++            (9, 128, 10): 16,
++            (5, 6, 4): 6,
++            (130, 128, 8): 128,
++            (60, 60, 4): 60,
++        }.items():
++            with self.subTest(k=num_slots, e=num_experts, top_k=top_k):
++                self.assertEqual(round_slots(num_slots, num_experts, top_k), served)
++
++
+ class TestNextnCompat(CustomTestCase):
+     def _check(
+         self,
+@@ -753,6 +779,42 @@ def _schedule(self, **over):
+             }
+         )
+ 
++    def _sized(self, budget_slots, kv_tokens=10240):
++        """K per layer for two layers built with K = top_k, sized through ``ExpertSlotSizing``
++        against a static budget of ``budget_slots`` slots per layer (each layer's slot bytes)."""
++        built = [
++            _paged_layer(seed=seed, num_resident=TOP_K, top_k=TOP_K, auto_size=True)
++            for seed in range(2)
++        ]
++        layers = [layer for _, layer, _ in built]
++        row = sizing._bytes_per_slot(built[0][0])
++        kvc = SimpleNamespace(
++            mambaish_config=None,
++            post_capture_kv_active=False,
++            model_config=SimpleNamespace(context_len=4096),
++        )
++        at = "sglang.srt.layers.moe.paged_experts.sizing."
++        with (
++            patch(at + "get_schedule", return_value=self._schedule()),
++            patch(at + "get_model", return_value=SimpleNamespace(context_length=None)),
++            patch(
++                at + "get_context",
++                return_value=SimpleNamespace(override=lambda source, **f: None),
++            ),
++            patch(
++                at + "static_budget_bytes",
++                return_value=budget_slots * row * len(layers),
++            ),
++            patch(
++                _METHOD + "runner_config", side_effect=lambda config, num_slots: config
++            ),
++            patch(_METHOD + "runner_of", return_value=_LinearMoE.runner),
++            patch(_METHOD + "_cap_decode_capture_batch_sizes"),
++            patch.object(RunnerContract, "prefill_bytes", return_value=0),
++        ):
++            model = torch.nn.ModuleList(layers)
++            return sizing.ExpertSlotSizing.for_model(model, kvc, 0).size(kv_tokens)
++
+     def _sglang_mamba(self, rest_bytes, per_slot, **schedule):
+         """SGLang's own Mamba accounting (``KVCacheConfigurator._handle_max_mamba_cache``) on
+         a configurator of one GPU without speculative decoding: the bytes it deducts and the
+@@ -835,6 +897,20 @@ def test_mamba_charge_and_share_match_sglang(self):
+             )
+             self.assertEqual(size, sizing._mamba_share(budget, ratio, per_slot))
+ 
++    def test_the_budget_starts_at_the_smallest_k_the_runner_serves(self):
++        """A runner that serves no fewer than 8 slots (sgl-kernel-xpu) at top-2: a budget of 5
++        slots per layer warns that the 8 built do not fit, rather than silently overrunning
++        it."""
++        with patch.object(
++            RunnerContract, "round_slots", SglKernelXpuContract.round_slots
++        ):
++            with self.assertLogs(sizing.logger, "WARNING") as logs:
++                ks = self._sized(budget_slots=5)
++            self.assertEqual(ks, [8, 8])
++            self.assertIn("smallest expert slots the MoE runner serves", logs.output[0])
++            ks = self._sized(budget_slots=16)  # grows from 8 to every expert
++            self.assertEqual(ks, [16, 16])
++
+     def test_spec_budget_prices_the_max_draft_width(self):
+         """With spec decode on, the pool builds intermediate_ssm over
+         ``max_speculative_num_draft_tokens()`` (adaptive EAGLE publishes a width
+diff --git a/test/registered/xpu/test_paged_experts_xpu.py b/test/registered/xpu/test_paged_experts_xpu.py
+new file mode 100644
+index 000000000000..6245158e09e9
+--- /dev/null
++++ b/test/registered/xpu/test_paged_experts_xpu.py
+@@ -0,0 +1,118 @@
++"""Paged experts on XPU match the unpaged model: prompt and greedy decode logprobs of each prompt.
++Per commit, block-FP8 experts on XPU's default MoE kernel, on a model the XPU runners keep cached,
++every step planned on the host; bf16 (also on triton) and MXFP4, with decode captured, run nightly
++(``test_paged_experts_xpu_nightly``).
++
++Prompts go one at a time: XPU has no batch-invariant mode here, so a batch's logprobs depend on
++how the scheduler groups its prefills, paged or not."""
++
++import json
++import unittest
++
++import requests
++
++from sglang.srt.utils import is_xpu
++from sglang.test.ci.ci_register import register_xpu_ci
++from sglang.test.test_utils import (
++    DEFAULT_MODEL_NAME_FOR_TEST_FP8_WITH_MOE,
++    DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
++    DEFAULT_URL_FOR_TEST,
++    CustomTestCase,
++    popen_launch_server,
++    terminate_and_kill_process_tree,
++)
++
++register_xpu_ci(est_time=150, suite="extra-test-1-gpu-xpu")
++
++PROMPTS = [
++    "Natalia sold clips to 48 of her friends in April, and then she sold half as many "
++    "clips in May. How many clips did Natalia sell altogether in April and May?",
++    "def fibonacci(n):\n    if n < 2:\n        return n\n",
++    "The ocean's waves crash against the shore in an endless rhythm,",
++]
++SERVER_ARGS = [
++    "--attention-backend",
++    "intel_xpu",
++    "--disable-prefill-cuda-graph",
++    "--skip-server-warmup",
++    "--max-total-tokens",
++    "4096",
++    # The nightly gpt-oss-20b's unpaged weights take 0.6 of a 24 GB B60; the token cap bounds
++    # the KV pool.
++    "--mem-fraction-static",
++    "0.7",
++    "--disable-radix-cache",
++]
++# 16 slots: a multiple of 8, as XPU's default MoE kernel needs, and fewer than the experts.
++PAGED_ARGS = ["--enable-paged-experts", "--paged-experts-num-resident", "16"]
++_FOUR_LAYERS = ["--json-model-override-args", json.dumps({"num_hidden_layers": 4})]
++# Decode on the device-planned path, in a full XPU decode graph (off by default on XPU).
++DECODE_GRAPH = [
++    "--cuda-graph-backend-decode",
++    "full",
++    "--cuda-graph-max-bs-decode",
++    "1",
++]
++
++
++class _PagedMatchesUnpaged:
++    model: str
++    server_args = ()
++
++    @classmethod
++    def setUpClass(cls):
++        # One after the other: the two servers do not both fit one card.
++        cls.reference = _serve_and_score(cls.model, [*cls.server_args])
++        cls.paged = _serve_and_score(cls.model, [*cls.server_args, *PAGED_ARGS])
++
++    def test_matches_unpaged(self):
++        for prompt, ref, got in zip(PROMPTS, self.reference, self.paged):
++            with self.subTest(prompt=prompt[:30]):
++                self.assertEqual(got, ref)
++
++
++@unittest.skipUnless(is_xpu(), "paged experts on XPU")
++class TestPagedExpertsXpuFp8Block(_PagedMatchesUnpaged, CustomTestCase):
++    """Block-FP8 experts (128x128 scales, 16 of 64 resident) on XPU's default kernel. Decode is
++    eager: the intel_xpu backend allocates its MLA decode workspace only outside a graph capture."""
++
++    model = DEFAULT_MODEL_NAME_FOR_TEST_FP8_WITH_MOE
++    server_args = [*_FOUR_LAYERS, "--disable-shared-experts-fusion"]
++
++
++def _serve_and_score(model, other_args):
++    process = popen_launch_server(
++        model,
++        DEFAULT_URL_FOR_TEST,
++        timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
++        other_args=SERVER_ARGS + other_args,
++    )
++    try:
++        return [_generate(prompt) for prompt in PROMPTS]
++    finally:
++        terminate_and_kill_process_tree(process)
++
++
++def _generate(prompt):
++    """Prompt logprobs and greedy decode (token, logprob) pairs."""
++    meta = requests.post(
++        DEFAULT_URL_FOR_TEST + "/generate",
++        json={
++            "text": prompt,
++            "sampling_params": {
++                "temperature": 0,
++                "max_new_tokens": 16,
++                "ignore_eos": True,
++            },
++            "return_logprob": True,
++            "logprob_start_len": 0,
++        },
++    ).json()["meta_info"]
++    return (
++        [lp for lp, _, _ in meta["input_token_logprobs"]],
++        [(tok, lp) for lp, tok, _ in meta["output_token_logprobs"]],
++    )
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=3)
+diff --git a/test/registered/xpu/test_paged_experts_xpu_nightly.py b/test/registered/xpu/test_paged_experts_xpu_nightly.py
+new file mode 100644
+index 000000000000..adb060f4e567
+--- /dev/null
++++ b/test/registered/xpu/test_paged_experts_xpu_nightly.py
+@@ -0,0 +1,48 @@
++"""Paged experts on XPU match the unpaged model (``test_paged_experts_xpu``), with decode captured,
++on the models the per-commit runners do not cache: bf16 experts on XPU's default MoE kernel and on
++triton, and MXFP4 experts loaded from one tensor per layer and repacked."""
++
++import unittest
++
++import test_paged_experts_xpu as base
++
++from sglang.srt.utils import is_xpu
++from sglang.test.ci.ci_register import register_xpu_ci
++from sglang.test.test_utils import (
++    DEFAULT_MODEL_NAME_FOR_TEST_MXFP4_WITH_MOE,
++    CustomTestCase,
++)
++
++register_xpu_ci(est_time=420, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
++register_xpu_ci(est_time=420, suite="nightly-kernel-wheel-test-1-gpu-xpu", nightly=True)
++
++
++@unittest.skipUnless(is_xpu(), "paged experts on XPU")
++class TestPagedExpertsXpuBf16(base._PagedMatchesUnpaged, CustomTestCase):
++    """Unquantized experts on XPU's default kernel (sgl-kernel-xpu)."""
++
++    model = "Qwen/Qwen3-30B-A3B"
++    server_args = [*base._FOUR_LAYERS, *base.DECODE_GRAPH]
++
++
++@unittest.skipUnless(is_xpu(), "paged experts on XPU")
++class TestPagedExpertsXpuBf16Triton(base._PagedMatchesUnpaged, CustomTestCase):
++    model = "Qwen/Qwen3-30B-A3B"
++    server_args = [
++        *base._FOUR_LAYERS,
++        *base.DECODE_GRAPH,
++        "--moe-runner-backend",
++        "triton",
++    ]
++
++
++@unittest.skipUnless(is_xpu(), "paged experts on XPU")
++class TestPagedExpertsXpuMxfp4(base._PagedMatchesUnpaged, CustomTestCase):
++    """MXFP4 experts (16 of 32 resident), loaded from one tensor per layer and repacked."""
++
++    model = DEFAULT_MODEL_NAME_FOR_TEST_MXFP4_WITH_MOE
++    server_args = base.DECODE_GRAPH
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=3)

@@ -1,0 +1,1504 @@
+diff --git a/python/sglang/kernels/jit/csrc/diffusion/moss_image_fusions.cuh b/python/sglang/kernels/jit/csrc/diffusion/moss_image_fusions.cuh
+new file mode 100644
+index 000000000000..70f5c03bbc81
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/diffusion/moss_image_fusions.cuh
+@@ -0,0 +1,455 @@
++// Bit-exact MOSSImage CUDA fusions:
++//   1. Gated residual + ATen-ordered RMSNorm (BF16 cast before weight) + adaLN modulation (D=3072)
++//   2. Standalone ATen-ordered RMSNorm + adaLN modulation (D=3072)
++//   3. Single-launch per-token Q/K ATen-ordered RMSNorm + rotate-half RoPE (head_dim=128)
++//
++// All kernels replicate ATen Reduce.cuh's 32-lane x 4-accumulator FP32 mean-square
++// reduction and exact BF16 rounding boundaries, with zero Triton recompilation across
++// dynamic prompt lengths.
++
++#pragma once
++
++#include <sgl_kernel/tensor.h>
++
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <cstdint>
++
++namespace sglang {
++
++namespace moss_image_fusions {
++
++constexpr int kResnormWarps = 4;
++constexpr int kResnormThreads = kResnormWarps * device::kWarpThreads;  // 128
++constexpr int kQKWarps = 8;
++constexpr int kQKThreads = kQKWarps * device::kWarpThreads;  // 256
++constexpr int kVecElems = 4;
++
++struct ResnormModParams {
++  void* output;
++  void* residual_out;
++  const void* residual;
++  const void* update;
++  const void* gate;
++  const void* weight;
++  const void* scale;
++  const void* shift;
++  int64_t seq_len;
++  int64_t gate_row_stride;
++  int64_t scale_row_stride;
++  int64_t shift_row_stride;
++  float eps;
++};
++
++template <int kHidden, bool kHasResidual>
++__global__ void resnorm_modulate_kernel(const ResnormModParams __grid_constant__ params) {
++  // 1 block (128 threads = 4 warps) per row using 16-byte (8x bf16) vectorized
++  // global loads/stores. Each thread keeps its 3 Vec8 chunks (24 bf16 = 12 regs)
++  // in registers across Pass 2 (zero global reload of residual_out), while a 6 KiB
++  // shared-memory staging buffer feeds exact ATen Reduce.cuh order (32 lanes x 4 accs).
++  static_assert(kHidden % (kResnormThreads * 8) == 0);
++  constexpr int kVec8 = 8;
++  constexpr int kIters = kHidden / (kResnormThreads * kVec8);  // 3 for D=3072
++  constexpr int kChunks = kHidden / kResnormThreads;           // 24 for D=3072
++  using namespace device;
++  using Vec8 = AlignedVector<bf16_t, kVec8>;
++
++  const int tid = threadIdx.x;
++  const int64_t s_idx = int64_t(blockIdx.x);
++  const int64_t batch_idx = int64_t(blockIdx.y);
++  const int64_t row_offset = (batch_idx * params.seq_len + s_idx) * kHidden;
++
++  const bf16_t* residual_ptr = static_cast<const bf16_t*>(params.residual) + row_offset;
++  const bf16_t* update_ptr = kHasResidual ? (static_cast<const bf16_t*>(params.update) + row_offset) : nullptr;
++  const bf16_t* gate_row =
++      kHasResidual ? (static_cast<const bf16_t*>(params.gate) + batch_idx * params.gate_row_stride) : nullptr;
++  bf16_t* residual_out_ptr = kHasResidual ? (static_cast<bf16_t*>(params.residual_out) + row_offset) : nullptr;
++  const bf16_t* weight_ptr = static_cast<const bf16_t*>(params.weight);
++  const bf16_t* scale_row = static_cast<const bf16_t*>(params.scale) + batch_idx * params.scale_row_stride;
++  const bf16_t* shift_row = static_cast<const bf16_t*>(params.shift) + batch_idx * params.shift_row_stride;
++  bf16_t* output_ptr = static_cast<bf16_t*>(params.output) + row_offset;
++
++  __shared__ bf16_t smem_row[kHidden];
++  __shared__ float lane_sums[32];
++  __shared__ float shared_rstd;
++
++  Vec8 cached[kIters];
++
++#pragma unroll
++  for (int it = 0; it < kIters; ++it) {
++    const int col = it * (kResnormThreads * kVec8) + tid * kVec8;
++    Vec8 val;
++    if constexpr (kHasResidual) {
++      Vec8 res;
++      Vec8 upd;
++      Vec8 gate;
++      res.load(residual_ptr + col);
++      upd.load(update_ptr + col);
++      gate.load(gate_row + col);
++#pragma unroll
++      for (int e = 0; e < kVec8; ++e) {
++        const bf16_t prod = static_cast<bf16_t>(__fmul_rn(static_cast<float>(upd[e]), static_cast<float>(gate[e])));
++        val[e] = static_cast<bf16_t>(__fadd_rn(static_cast<float>(res[e]), static_cast<float>(prod)));
++      }
++      val.store(residual_out_ptr + col);
++    } else {
++      val.load(residual_ptr + col);
++    }
++    cached[it] = val;
++    val.store(smem_row + col);
++  }
++  __syncthreads();
++
++  // Exact ATen Reduce.cuh order: thread tid owns (lane = tid >> 2, part = tid & 3).
++  float acc = 0.0f;
++#pragma unroll
++  for (int chunk = 0; chunk < kChunks; ++chunk) {
++    const float fv = static_cast<float>(smem_row[chunk * kResnormThreads + tid]);
++    acc = __fadd_rn(acc, __fmul_rn(fv, fv));
++  }
++
++  const float a0 = acc;
++  const float a1 = __shfl_down_sync(0xffffffffu, acc, 1);
++  const float a2 = __shfl_down_sync(0xffffffffu, acc, 2);
++  const float a3 = __shfl_down_sync(0xffffffffu, acc, 3);
++  const float lane_sum = __fadd_rn(__fadd_rn(__fadd_rn(a0, a1), a2), a3);
++
++  if ((tid & 3) == 0) {
++    lane_sums[tid >> 2] = lane_sum;
++  }
++  __syncthreads();
++  if (tid < 32) {
++    float total = lane_sums[tid];
++#pragma unroll
++    for (int offset = 16; offset > 0; offset >>= 1) {
++      total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, offset));
++    }
++    if (tid == 0) {
++      shared_rstd = rsqrtf(__fadd_rn(__fmul_rn(total, 1.0f / float(kHidden)), params.eps));
++    }
++  }
++  __syncthreads();
++  const float rstd = shared_rstd;
++
++#pragma unroll
++  for (int it = 0; it < kIters; ++it) {
++    const int col = it * (kResnormThreads * kVec8) + tid * kVec8;
++    Vec8 weight;
++    Vec8 scale;
++    Vec8 shift;
++    Vec8 out;
++    weight.load(weight_ptr + col);
++    scale.load(scale_row + col);
++    shift.load(shift_row + col);
++    const Vec8& val = cached[it];
++#pragma unroll
++    for (int e = 0; e < kVec8; ++e) {
++      const bf16_t normed = static_cast<bf16_t>(__fmul_rn(static_cast<float>(val[e]), rstd));
++      const bf16_t weighted = static_cast<bf16_t>(__fmul_rn(static_cast<float>(normed), static_cast<float>(weight[e])));
++      const bf16_t factor = static_cast<bf16_t>(__fadd_rn(1.0f, static_cast<float>(scale[e])));
++      const bf16_t scaled = static_cast<bf16_t>(__fmul_rn(static_cast<float>(weighted), static_cast<float>(factor)));
++      out[e] = static_cast<bf16_t>(__fadd_rn(static_cast<float>(scaled), static_cast<float>(shift[e])));
++    }
++    out.store(output_ptr + col);
++  }
++}
++
++struct QKRmsnormRopeParams {
++  void* q_out;
++  void* k_out;
++  const void* q_in;
++  const void* k_in;
++  const void* q_weight;
++  const void* k_weight;
++  const void* cos_ptr;
++  const void* sin_ptr;
++  int64_t heads;
++  int64_t seq_len;
++  int64_t q_batch_stride;
++  int64_t q_tok_stride;
++  int64_t k_batch_stride;
++  int64_t k_tok_stride;
++  float eps;
++};
++
++__global__ void qk_rmsnorm_rope_128_kernel(const QKRmsnormRopeParams __grid_constant__ params) {
++  // 1 block per (batch, token): loads cos, sin, q_weight, k_weight once into registers
++  // and applies bit-exact RMSNorm + warp-shuffle rotate-half RoPE across all Q and K heads.
++  constexpr int kHeadDim = 128;
++  using namespace device;
++  using Vec = AlignedVector<bf16_t, kVecElems>;
++
++  const int warp = threadIdx.x >> 5;
++  const int lane = threadIdx.x & int(kWarpThreads - 1);
++  const int64_t s_idx = int64_t(blockIdx.x);
++  const int64_t b_idx = int64_t(blockIdx.y);
++  const int64_t tok_idx = b_idx * params.seq_len + s_idx;
++  const int col = lane * kVecElems;
++
++  Vec cos_v;
++  Vec sin_v;
++  Vec q_w;
++  Vec k_w;
++  cos_v.load(static_cast<const bf16_t*>(params.cos_ptr) + tok_idx * kHeadDim + col);
++  sin_v.load(static_cast<const bf16_t*>(params.sin_ptr) + tok_idx * kHeadDim + col);
++  q_w.load(static_cast<const bf16_t*>(params.q_weight) + col);
++  k_w.load(static_cast<const bf16_t*>(params.k_weight) + col);
++
++  const bf16_t* q_tok_in =
++      static_cast<const bf16_t*>(params.q_in) + b_idx * params.q_batch_stride + s_idx * params.q_tok_stride;
++  const bf16_t* k_tok_in =
++      static_cast<const bf16_t*>(params.k_in) + b_idx * params.k_batch_stride + s_idx * params.k_tok_stride;
++  bf16_t* q_tok_out = static_cast<bf16_t*>(params.q_out) + tok_idx * params.heads * kHeadDim;
++  bf16_t* k_tok_out = static_cast<bf16_t*>(params.k_out) + tok_idx * params.heads * kHeadDim;
++
++  const float sign = (lane < 16) ? -1.0f : 1.0f;
++
++  auto process_head = [&](const bf16_t* in_ptr, bf16_t* out_ptr, const Vec& w) {
++    Vec x;
++    x.load(in_ptr + col);
++    const float f0 = static_cast<float>(x[0]);
++    const float f1 = static_cast<float>(x[1]);
++    const float f2 = static_cast<float>(x[2]);
++    const float f3 = static_cast<float>(x[3]);
++    float total =
++        __fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(f0, f0), __fmul_rn(f1, f1)), __fmul_rn(f2, f2)), __fmul_rn(f3, f3));
++#pragma unroll
++    for (int offset = 16; offset > 0; offset >>= 1) {
++      total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, offset));
++    }
++    const float mean = __fmul_rn(total, 1.0f / float(kHeadDim));
++    const float rstd = __shfl_sync(0xffffffffu, rsqrtf(__fadd_rn(mean, params.eps)), 0);
++    Vec out;
++#pragma unroll
++    for (int e = 0; e < kVecElems; ++e) {
++      const bf16_t normed = static_cast<bf16_t>(__fmul_rn(static_cast<float>(x[e]), rstd));
++      const bf16_t weighted = static_cast<bf16_t>(__fmul_rn(static_cast<float>(normed), static_cast<float>(w[e])));
++      const float val = static_cast<float>(weighted);
++      const float partner = __shfl_xor_sync(0xffffffffu, val, 16);
++      const bf16_t p1 = static_cast<bf16_t>(__fmul_rn(val, static_cast<float>(cos_v[e])));
++      const bf16_t p2 = static_cast<bf16_t>(__fmul_rn(__fmul_rn(sign, partner), static_cast<float>(sin_v[e])));
++      out[e] = static_cast<bf16_t>(__fadd_rn(static_cast<float>(p1), static_cast<float>(p2)));
++    }
++    out.store(out_ptr + col);
++  };
++
++  for (int64_t h = warp; h < params.heads; h += kQKWarps) {
++    const int64_t h_off = h * kHeadDim;
++    process_head(q_tok_in + h_off, q_tok_out + h_off, q_w);
++    process_head(k_tok_in + h_off, k_tok_out + h_off, k_w);
++  }
++}
++
++template <int kHidden>
++struct ResnormKernel {
++  static void run_gated_resnorm(
++      tvm::ffi::TensorView output,
++      tvm::ffi::TensorView residual_out,
++      tvm::ffi::TensorView residual,
++      tvm::ffi::TensorView update,
++      tvm::ffi::TensorView gate,
++      tvm::ffi::TensorView weight,
++      tvm::ffi::TensorView scale,
++      tvm::ffi::TensorView shift,
++      double eps) {
++    using namespace host;
++    auto batch = SymbolicSize{"batch"};
++    auto seq = SymbolicSize{"seq"};
++    auto gate_stride = SymbolicSize{"gate_stride"};
++    auto scale_stride = SymbolicSize{"scale_stride"};
++    auto shift_stride = SymbolicSize{"shift_stride"};
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++
++    TensorMatcher({batch, seq, kHidden})
++        .with_dtype<bf16_t>()
++        .with_device(device)
++        .ensure_alignment(16)
++        .verify(output)
++        .verify(residual_out)
++        .verify(residual)
++        .verify(update);
++    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(weight);
++    TensorMatcher({batch, kHidden})
++        .with_strides({gate_stride, 1})
++        .with_dtype<bf16_t>()
++        .with_device(device)
++        .ensure_alignment(16)
++        .verify(gate);
++    TensorMatcher({batch, kHidden})
++        .with_strides({scale_stride, 1})
++        .with_dtype<bf16_t>()
++        .with_device(device)
++        .ensure_alignment(16)
++        .verify(scale);
++    TensorMatcher({batch, kHidden})
++        .with_strides({shift_stride, 1})
++        .with_dtype<bf16_t>()
++        .with_device(device)
++        .ensure_alignment(16)
++        .verify(shift);
++
++    const int64_t b = batch.unwrap();
++    const int64_t s = seq.unwrap();
++    RuntimeCheck(b > 0 && b <= 65535 && s > 0, "invalid shape");
++    const uint32_t blocks_x = static_cast<uint32_t>(s);
++    const auto params = ResnormModParams{
++        .output = output.data_ptr(),
++        .residual_out = residual_out.data_ptr(),
++        .residual = residual.data_ptr(),
++        .update = update.data_ptr(),
++        .gate = gate.data_ptr(),
++        .weight = weight.data_ptr(),
++        .scale = scale.data_ptr(),
++        .shift = shift.data_ptr(),
++        .seq_len = s,
++        .gate_row_stride = b > 1 ? gate.stride(0) : 0,
++        .scale_row_stride = b > 1 ? scale.stride(0) : 0,
++        .shift_row_stride = b > 1 ? shift.stride(0) : 0,
++        .eps = static_cast<float>(eps),
++    };
++    LaunchKernel(dim3(blocks_x, static_cast<uint32_t>(b)), kResnormThreads, device.unwrap())(
++        resnorm_modulate_kernel<kHidden, true>, params);
++  }
++
++  static void run_norm_modulate(
++      tvm::ffi::TensorView output,
++      tvm::ffi::TensorView x,
++      tvm::ffi::TensorView weight,
++      tvm::ffi::TensorView scale,
++      tvm::ffi::TensorView shift,
++      double eps) {
++    using namespace host;
++    auto batch = SymbolicSize{"batch"};
++    auto seq = SymbolicSize{"seq"};
++    auto scale_stride = SymbolicSize{"scale_stride"};
++    auto shift_stride = SymbolicSize{"shift_stride"};
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++
++    TensorMatcher({batch, seq, kHidden})
++        .with_dtype<bf16_t>()
++        .with_device(device)
++        .ensure_alignment(16)
++        .verify(output)
++        .verify(x);
++    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(weight);
++    TensorMatcher({batch, kHidden})
++        .with_strides({scale_stride, 1})
++        .with_dtype<bf16_t>()
++        .with_device(device)
++        .ensure_alignment(16)
++        .verify(scale);
++    TensorMatcher({batch, kHidden})
++        .with_strides({shift_stride, 1})
++        .with_dtype<bf16_t>()
++        .with_device(device)
++        .ensure_alignment(16)
++        .verify(shift);
++
++    const int64_t b = batch.unwrap();
++    const int64_t s = seq.unwrap();
++    RuntimeCheck(b > 0 && b <= 65535 && s > 0, "invalid shape");
++    const uint32_t blocks_x = static_cast<uint32_t>(s);
++    const auto params = ResnormModParams{
++        .output = output.data_ptr(),
++        .residual_out = nullptr,
++        .residual = x.data_ptr(),
++        .update = nullptr,
++        .gate = nullptr,
++        .weight = weight.data_ptr(),
++        .scale = scale.data_ptr(),
++        .shift = shift.data_ptr(),
++        .seq_len = s,
++        .gate_row_stride = 0,
++        .scale_row_stride = b > 1 ? scale.stride(0) : 0,
++        .shift_row_stride = b > 1 ? shift.stride(0) : 0,
++        .eps = static_cast<float>(eps),
++    };
++    LaunchKernel(dim3(blocks_x, static_cast<uint32_t>(b)), kResnormThreads, device.unwrap())(
++        resnorm_modulate_kernel<kHidden, false>, params);
++  }
++};
++
++struct QKRopeKernel {
++  static void run_qk_rmsnorm_rope(
++      tvm::ffi::TensorView q_out,
++      tvm::ffi::TensorView k_out,
++      tvm::ffi::TensorView q_in,
++      tvm::ffi::TensorView k_in,
++      tvm::ffi::TensorView q_weight,
++      tvm::ffi::TensorView k_weight,
++      tvm::ffi::TensorView cos_t,
++      tvm::ffi::TensorView sin_t,
++      double eps) {
++    using namespace host;
++    auto batch = SymbolicSize{"batch"};
++    auto seq = SymbolicSize{"seq"};
++    auto heads = SymbolicSize{"heads"};
++    auto q_b_stride = SymbolicSize{"q_b_stride"};
++    auto q_t_stride = SymbolicSize{"q_t_stride"};
++    auto k_b_stride = SymbolicSize{"k_b_stride"};
++    auto k_t_stride = SymbolicSize{"k_t_stride"};
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++
++    TensorMatcher({batch, seq, heads, 128})
++        .with_dtype<bf16_t>()
++        .with_device(device)
++        .ensure_alignment(8)
++        .verify(q_out)
++        .verify(k_out);
++    TensorMatcher({batch, seq, heads, 128})
++        .with_strides({q_b_stride, q_t_stride, 128, 1})
++        .with_dtype<bf16_t>()
++        .with_device(device)
++        .ensure_alignment(8)
++        .verify(q_in);
++    TensorMatcher({batch, seq, heads, 128})
++        .with_strides({k_b_stride, k_t_stride, 128, 1})
++        .with_dtype<bf16_t>()
++        .with_device(device)
++        .ensure_alignment(8)
++        .verify(k_in);
++    TensorMatcher({128}).with_dtype<bf16_t>().with_device(device).ensure_alignment(8).verify(q_weight).verify(k_weight);
++
++    const int64_t b = batch.unwrap();
++    const int64_t s = seq.unwrap();
++    const int64_t h = heads.unwrap();
++    const int64_t total_tokens = b * s;
++    RuntimeCheck(b > 0 && b <= 65535 && s > 0 && h > 0, "invalid Q/K shape");
++
++    TensorMatcher({total_tokens, 128})
++        .with_dtype<bf16_t>()
++        .with_device(device)
++        .ensure_alignment(8)
++        .verify(cos_t)
++        .verify(sin_t);
++
++    const auto params = QKRmsnormRopeParams{
++        .q_out = q_out.data_ptr(),
++        .k_out = k_out.data_ptr(),
++        .q_in = q_in.data_ptr(),
++        .k_in = k_in.data_ptr(),
++        .q_weight = q_weight.data_ptr(),
++        .k_weight = k_weight.data_ptr(),
++        .cos_ptr = cos_t.data_ptr(),
++        .sin_ptr = sin_t.data_ptr(),
++        .heads = h,
++        .seq_len = s,
++        .q_batch_stride = b > 1 ? q_in.stride(0) : 0,
++        .q_tok_stride = q_in.stride(1),
++        .k_batch_stride = b > 1 ? k_in.stride(0) : 0,
++        .k_tok_stride = k_in.stride(1),
++        .eps = static_cast<float>(eps),
++    };
++    LaunchKernel(dim3(static_cast<uint32_t>(s), static_cast<uint32_t>(b)), kQKThreads, device.unwrap())(
++        qk_rmsnorm_rope_128_kernel, params);
++  }
++};
++
++}  // namespace moss_image_fusions
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/ops/diffusion/__init__.py b/python/sglang/kernels/ops/diffusion/__init__.py
+index 335425f1fa1c..bfc8210b1a34 100644
+--- a/python/sglang/kernels/ops/diffusion/__init__.py
++++ b/python/sglang/kernels/ops/diffusion/__init__.py
+@@ -58,6 +58,13 @@
+     "flux2_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
+     "qwen21_gated_resnorm_output_only_raw": "norm.flux2_gated_resnorm_jit",
+     "qwen21_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
++    "can_defer_moss_gated_residual": "norm.moss_image_fusions_jit",
++    "can_use_moss_gated_resnorm": "norm.moss_image_fusions_jit",
++    "can_use_moss_norm_modulate": "norm.moss_image_fusions_jit",
++    "can_use_moss_qk_rmsnorm_rope": "norm.moss_image_fusions_jit",
++    "moss_gated_resnorm_modulate_raw": "norm.moss_image_fusions_jit",
++    "moss_norm_modulate_raw": "norm.moss_image_fusions_jit",
++    "moss_qk_rmsnorm_rope_raw": "norm.moss_image_fusions_jit",
+     "can_use_fused_scale_residual_norm_scale_shift_sycl": "norm.scale_residual_norm_scale_shift_sycl",
+     "can_use_fused_scale_residual_norm_scale_shift_triton": "norm.scale_residual_norm_scale_shift_triton",
+     "flydsl_norm_supports": "norm.fused_residual_norm_flydsl",
+@@ -574,6 +581,13 @@ def _register(
+     KernelBackend.JIT,
+     op="qwen21_gated_resnorm_output_only",
+ )
++_register(
++    "moss_gated_resnorm_modulate_raw",
++    KernelBackend.JIT,
++    op="moss_gated_resnorm_modulate",
++)
++_register("moss_norm_modulate_raw", KernelBackend.JIT, op="moss_norm_modulate")
++_register("moss_qk_rmsnorm_rope_raw", KernelBackend.JIT, op="moss_qk_rmsnorm_rope")
+ _register("pixel_norm_silu", KernelBackend.TRITON)
+ _register("vdn_delta_factors", KernelBackend.JIT)
+ for _symbol in (
+diff --git a/python/sglang/kernels/ops/diffusion/norm/moss_image_fusions_jit.py b/python/sglang/kernels/ops/diffusion/norm/moss_image_fusions_jit.py
+new file mode 100644
+index 000000000000..61fcc1f69671
+--- /dev/null
++++ b/python/sglang/kernels/ops/diffusion/norm/moss_image_fusions_jit.py
+@@ -0,0 +1,254 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Bit-exact CUDA JIT fusions for MOSSImage (D=3072 gated resnorm + head_dim=128 QK-RoPE)."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++import torch
++
++from sglang.kernels.jit.utils import cache_once, load_jit
++from sglang.kernels.ops.diffusion.common.platform import is_cuda
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++_HIDDEN = 3072
++_HEAD_DIM = 128
++_ALIGN = 16
++
++
++def _aligned_2d(
++    tensor: torch.Tensor, batch: int, hidden: int, device: torch.device
++) -> bool:
++    return (
++        isinstance(tensor, torch.Tensor)
++        and tensor.is_cuda
++        and tensor.device == device
++        and tensor.dtype == torch.bfloat16
++        and tensor.shape == (batch, hidden)
++        and tensor.stride(-1) == 1
++        and tensor.data_ptr() % _ALIGN == 0
++        and (batch == 1 or (tensor.stride(0) * 2) % _ALIGN == 0)
++    )
++
++
++def can_defer_moss_gated_residual(
++    residual: torch.Tensor,
++    update: torch.Tensor,
++    gate: torch.Tensor,
++) -> bool:
++    return (
++        is_cuda()
++        and not torch.compiler.is_compiling()
++        and isinstance(residual, torch.Tensor)
++        and isinstance(update, torch.Tensor)
++        and residual.is_cuda
++        and residual.dtype == torch.bfloat16
++        and residual.ndim == 3
++        and residual.shape[-1] == _HIDDEN
++        and residual.numel() > 0
++        and residual.is_contiguous()
++        and residual.data_ptr() % _ALIGN == 0
++        and update.dtype == residual.dtype
++        and update.device == residual.device
++        and update.shape == residual.shape
++        and update.is_contiguous()
++        and update.data_ptr() % _ALIGN == 0
++        and _aligned_2d(gate, residual.shape[0], _HIDDEN, residual.device)
++    )
++
++
++def can_use_moss_gated_resnorm(
++    residual: torch.Tensor,
++    update: torch.Tensor,
++    gate: torch.Tensor,
++    weight: torch.Tensor,
++    scale: torch.Tensor,
++    shift: torch.Tensor,
++) -> bool:
++    return (
++        can_defer_moss_gated_residual(residual, update, gate)
++        and isinstance(weight, torch.Tensor)
++        and weight.is_cuda
++        and weight.device == residual.device
++        and weight.dtype == torch.bfloat16
++        and weight.shape == (_HIDDEN,)
++        and weight.is_contiguous()
++        and weight.data_ptr() % _ALIGN == 0
++        and _aligned_2d(scale, residual.shape[0], _HIDDEN, residual.device)
++        and _aligned_2d(shift, residual.shape[0], _HIDDEN, residual.device)
++    )
++
++
++def can_use_moss_norm_modulate(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    scale: torch.Tensor,
++    shift: torch.Tensor,
++) -> bool:
++    return (
++        is_cuda()
++        and not torch.compiler.is_compiling()
++        and isinstance(x, torch.Tensor)
++        and x.is_cuda
++        and x.dtype == torch.bfloat16
++        and x.ndim == 3
++        and x.shape[-1] == _HIDDEN
++        and x.numel() > 0
++        and x.is_contiguous()
++        and x.data_ptr() % _ALIGN == 0
++        and isinstance(weight, torch.Tensor)
++        and weight.is_cuda
++        and weight.device == x.device
++        and weight.dtype == torch.bfloat16
++        and weight.shape == (_HIDDEN,)
++        and weight.is_contiguous()
++        and weight.data_ptr() % _ALIGN == 0
++        and _aligned_2d(scale, x.shape[0], _HIDDEN, x.device)
++        and _aligned_2d(shift, x.shape[0], _HIDDEN, x.device)
++    )
++
++
++def can_use_moss_qk_rmsnorm_rope(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    q_weight: torch.Tensor,
++    k_weight: torch.Tensor,
++    cos: torch.Tensor,
++    sin: torch.Tensor,
++) -> bool:
++    if not (
++        is_cuda()
++        and not torch.compiler.is_compiling()
++        and q.is_cuda
++        and k.is_cuda
++        and q.device
++        == k.device
++        == q_weight.device
++        == k_weight.device
++        == cos.device
++        == sin.device
++        and q.dtype
++        == k.dtype
++        == q_weight.dtype
++        == k_weight.dtype
++        == cos.dtype
++        == sin.dtype
++        == torch.bfloat16
++        and q.ndim == 4
++        and k.ndim == 4
++        and q.shape == k.shape
++        and q.shape[-1] == _HEAD_DIM
++        and q.numel() > 0
++        and q_weight.shape == (_HEAD_DIM,)
++        and k_weight.shape == (_HEAD_DIM,)
++        and q_weight.is_contiguous()
++        and k_weight.is_contiguous()
++        and q_weight.data_ptr() % _ALIGN == 0
++        and k_weight.data_ptr() % _ALIGN == 0
++        and cos.shape == sin.shape == (q.shape[0] * q.shape[1], _HEAD_DIM)
++        and cos.is_contiguous()
++        and sin.is_contiguous()
++        and cos.data_ptr() % _ALIGN == 0
++        and sin.data_ptr() % _ALIGN == 0
++    ):
++        return False
++    for tensor in (q, k):
++        if not (
++            tensor.stride(-1) == 1
++            and tensor.stride(-2) == _HEAD_DIM
++            and tensor.stride(1) >= tensor.shape[2] * _HEAD_DIM
++            and tensor.data_ptr() % _ALIGN == 0
++            and (tensor.stride(1) * 2) % _ALIGN == 0
++            and (tensor.shape[0] == 1 or (tensor.stride(0) * 2) % _ALIGN == 0)
++        ):
++            return False
++    return True
++
++
++@cache_once
++def _module() -> Module:
++    return load_jit(
++        "moss_image_fusions_3072",
++        cuda_files=["diffusion/moss_image_fusions.cuh"],
++        cuda_wrappers=[
++            (
++                "run_gated_resnorm",
++                f"moss_image_fusions::ResnormKernel<{_HIDDEN}>::run_gated_resnorm",
++            ),
++            (
++                "run_norm_modulate",
++                f"moss_image_fusions::ResnormKernel<{_HIDDEN}>::run_norm_modulate",
++            ),
++            (
++                "run_qk_rmsnorm_rope",
++                "moss_image_fusions::QKRopeKernel::run_qk_rmsnorm_rope",
++            ),
++        ],
++    )
++
++
++def moss_gated_resnorm_modulate_raw(
++    residual: torch.Tensor,
++    update: torch.Tensor,
++    gate: torch.Tensor,
++    weight: torch.Tensor,
++    scale: torch.Tensor,
++    shift: torch.Tensor,
++    eps: float = 1e-6,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    output = torch.empty_like(residual)
++    residual_out = torch.empty_like(residual)
++    _module().run_gated_resnorm(
++        output,
++        residual_out,
++        residual,
++        update,
++        gate,
++        weight,
++        scale,
++        shift,
++        float(eps),
++    )
++    return output, residual_out
++
++
++def moss_norm_modulate_raw(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    scale: torch.Tensor,
++    shift: torch.Tensor,
++    eps: float = 1e-6,
++) -> torch.Tensor:
++    output = torch.empty_like(x)
++    _module().run_norm_modulate(output, x, weight, scale, shift, float(eps))
++    return output
++
++
++def moss_qk_rmsnorm_rope_raw(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    q_weight: torch.Tensor,
++    k_weight: torch.Tensor,
++    cos: torch.Tensor,
++    sin: torch.Tensor,
++    eps: float = 1e-6,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    q_out = torch.empty_like(q, memory_format=torch.contiguous_format)
++    k_out = torch.empty_like(k, memory_format=torch.contiguous_format)
++    _module().run_qk_rmsnorm_rope(
++        q_out, k_out, q, k, q_weight, k_weight, cos, sin, float(eps)
++    )
++    return q_out, k_out
++
++
++__all__ = [
++    "can_defer_moss_gated_residual",
++    "can_use_moss_gated_resnorm",
++    "can_use_moss_norm_modulate",
++    "can_use_moss_qk_rmsnorm_rope",
++    "moss_gated_resnorm_modulate_raw",
++    "moss_norm_modulate_raw",
++    "moss_qk_rmsnorm_rope_raw",
++]
+diff --git a/python/sglang/multimodal_gen/runtime/models/dits/moss_image.py b/python/sglang/multimodal_gen/runtime/models/dits/moss_image.py
+index c805e309caf1..901bcd7a678f 100644
+--- a/python/sglang/multimodal_gen/runtime/models/dits/moss_image.py
++++ b/python/sglang/multimodal_gen/runtime/models/dits/moss_image.py
+@@ -39,17 +39,25 @@
+ 
+ from sglang.kernels.ops.diffusion import (
+     BitExactFusionGate,
++    can_defer_moss_gated_residual,
+     can_use_fused_situ_softcap_mul,
++    can_use_moss_gated_resnorm,
++    can_use_moss_norm_modulate,
++    can_use_moss_qk_rmsnorm_rope,
+     can_use_rmsnorm_cast_before_weight,
+     can_use_rmsnorm_cast_before_weight_modulate,
+     can_use_rmsnorm_cast_before_weight_rope,
+     fused_rope_rotate_half_bitexact,
+     fused_situ_softcap_mul_bitexact,
+     modulate_scale_shift,
++    moss_gated_resnorm_modulate_raw,
++    moss_norm_modulate_raw,
++    moss_qk_rmsnorm_rope_raw,
+     residual_gate_add,
+     rmsnorm_cast_before_weight_bitexact,
+     rmsnorm_cast_before_weight_modulate_bitexact,
+     rmsnorm_cast_before_weight_rope_bitexact,
++    tensors_equal,
+ )
+ from sglang.multimodal_gen.configs.models.dits.moss_image import MOSSImageDiTConfig
+ from sglang.multimodal_gen.configs.models.fsdp import is_layer
+@@ -78,6 +86,11 @@
+ _RMSNORM_FUSION = BitExactFusionGate("MOSSImage RMSNorm", per_signature=True)
+ _NORM_MOD_FUSION = BitExactFusionGate("MOSSImage RMSNorm + modulation")
+ _NORM_ROPE_FUSION = BitExactFusionGate("MOSSImage RMSNorm + RoPE")
++_CUDA_GATED_RESNORM_FUSION = BitExactFusionGate(
++    "MOSSImage CUDA gated residual + RMSNorm + modulation"
++)
++_CUDA_NORM_MOD_FUSION = BitExactFusionGate("MOSSImage CUDA RMSNorm + modulation")
++_CUDA_QK_ROPE_FUSION = BitExactFusionGate("MOSSImage CUDA Q/K RMSNorm + RoPE")
+ 
+ 
+ def validate_skip_layers(skip_layers, num_layers):
+@@ -202,6 +215,18 @@ def _attention(q, k, v, rope, heads, attention, attn_mask_meta=None):
+ 
+ 
+ def _norm_modulate(norm, x, scale, shift):
++    if (
++        type(norm) is _RMSNorm
++        and not norm._forward_pre_hooks
++        and not norm._forward_hooks
++        and can_use_moss_norm_modulate(x, norm.weight, scale, shift)
++        and _CUDA_NORM_MOD_FUSION.can_attempt_once()
++    ):
++        return _CUDA_NORM_MOD_FUSION.run(
++            lambda: moss_norm_modulate_raw(x, norm.weight, scale, shift),
++            lambda: modulate_scale_shift(norm(x), scale, shift),
++            logger=logger,
++        )
+     if not can_use_rmsnorm_cast_before_weight_modulate(
+         device=x.device,
+         dtype=x.dtype,
+@@ -219,6 +244,33 @@ def _norm_modulate(norm, x, scale, shift):
+     )
+ 
+ 
++def _gated_resnorm_modulate(residual, update, gate, norm, scale, shift):
++    if (
++        type(norm) is _RMSNorm
++        and not norm._forward_pre_hooks
++        and not norm._forward_hooks
++        and can_use_moss_gated_resnorm(
++            residual, update, gate, norm.weight, scale, shift
++        )
++        and _CUDA_GATED_RESNORM_FUSION.can_attempt_once()
++    ):
++
++        def _reference():
++            updated = residual_gate_add(residual, update, gate[:, None])
++            return _norm_modulate(norm, updated, scale, shift), updated
++
++        return _CUDA_GATED_RESNORM_FUSION.run(
++            lambda: moss_gated_resnorm_modulate_raw(
++                residual, update, gate, norm.weight, scale, shift
++            ),
++            _reference,
++            equal=tensors_equal,
++            logger=logger,
++        )
++    updated = residual_gate_add(residual, update, gate[:, None])
++    return _norm_modulate(norm, updated, scale, shift), updated
++
++
+ def _norm_rope(norm, x, rope, heads):
+     x = x.unflatten(-1, (heads, -1))
+     sin, cos = (part.flatten(0, 1) for part in rope)
+@@ -237,6 +289,38 @@ def _norm_rope(norm, x, rope, heads):
+     ).flatten(2)
+ 
+ 
++def _qk_norm_rope(q_norm, k_norm, q, k, rope, heads):
++    q4 = q.unflatten(-1, (heads, -1))
++    k4 = k.unflatten(-1, (heads, -1))
++    sin, cos = (part.flatten(0, 1) for part in rope)
++    if (
++        type(q_norm) is _RMSNorm
++        and type(k_norm) is _RMSNorm
++        and not q_norm._forward_pre_hooks
++        and not q_norm._forward_hooks
++        and not k_norm._forward_pre_hooks
++        and not k_norm._forward_hooks
++        and can_use_moss_qk_rmsnorm_rope(q4, k4, q_norm.weight, k_norm.weight, cos, sin)
++        and _CUDA_QK_ROPE_FUSION.can_attempt_once()
++    ):
++        q_out, k_out = _CUDA_QK_ROPE_FUSION.run(
++            lambda: moss_qk_rmsnorm_rope_raw(
++                q4, k4, q_norm.weight, k_norm.weight, cos, sin
++            ),
++            lambda: (
++                _norm_rope(q_norm, q, rope, heads).unflatten(-1, (heads, -1)),
++                _norm_rope(k_norm, k, rope, heads).unflatten(-1, (heads, -1)),
++            ),
++            equal=tensors_equal,
++            logger=logger,
++        )
++        return q_out, k_out
++    return (
++        _norm_rope(q_norm, q, rope, heads).unflatten(-1, (heads, -1)),
++        _norm_rope(k_norm, k, rope, heads).unflatten(-1, (heads, -1)),
++    )
++
++
+ class _TextBlock(nn.Module):
+     def __init__(self, dim, ffn_dim, heads):
+         super().__init__()
+@@ -310,58 +394,129 @@ def __init__(self, dim, ffn_dim, heads):
+         self.proj["ffn_up_gate"] = nn.Linear(dim, 2 * ffn_dim, bias=False)
+         self.proj["ffn_down"] = nn.Linear(ffn_dim, dim, bias=False)
+ 
+-    def _attention_block(self, x, rope, params, attn_mask_meta=None, fuse_qkv=False):
+-        shift_a, scale_a, gate_a = params
+-        y = _norm_modulate(self.norm1, x, scale_a, shift_a)
++    def _project_qkv(self, y, fuse_qkv):
+         dtype = self.proj["qkv"].weight.dtype
+         y = y.to(dtype)
+         if fuse_qkv:
+-            q, k, v = self.proj["qkv"](y).chunk(3, -1)
+-        else:
+-            q, k, v = (
+-                nn.functional.linear(y, weight)
+-                for weight in self.proj["qkv"].weight.chunk(3)
+-            )
+-        q = _norm_rope(self.q_norm, q, rope, self.heads)
+-        k = _norm_rope(self.k_norm, k, rope, self.heads)
+-        return residual_gate_add(
+-            x,
+-            self.proj["o"](
+-                _attention(
+-                    q,
+-                    k,
+-                    v,
+-                    None,
+-                    self.heads,
+-                    self.attention,
+-                    attn_mask_meta,
+-                )
+-            ),
+-            gate_a[:, None],
++            return self.proj["qkv"](y).chunk(3, -1)
++        return tuple(
++            nn.functional.linear(y, weight)
++            for weight in self.proj["qkv"].weight.chunk(3)
++        )
++
++    def _attend_heads(self, q4, k4, v, attn_mask_meta=None):
++        v4 = v.unflatten(-1, (self.heads, -1))
++        kwargs = (
++            {"attn_mask_meta": attn_mask_meta} if attn_mask_meta is not None else {}
+         )
++        return self.attention(q4.to(v4.dtype), k4.to(v4.dtype), v4, **kwargs).flatten(2)
++
++    def _attention_proj(self, x, rope, params, attn_mask_meta=None, fuse_qkv=False):
++        shift_a, scale_a, _gate_a = params
++        if isinstance(x, tuple):
++            y, x = _gated_resnorm_modulate(*x, self.norm1, scale_a, shift_a)
++        else:
++            y = _norm_modulate(self.norm1, x, scale_a, shift_a)
++        q, k, v = self._project_qkv(y, fuse_qkv)
++        q4, k4 = _qk_norm_rope(self.q_norm, self.k_norm, q, k, rope, self.heads)
++        return x, self.proj["o"](self._attend_heads(q4, k4, v, attn_mask_meta))
++
++    def _attention_block(self, x, rope, params, attn_mask_meta=None, fuse_qkv=False):
++        x, attn_out = self._attention_proj(x, rope, params, attn_mask_meta, fuse_qkv)
++        return residual_gate_add(x, attn_out, params[2][:, None])
+ 
+     def _ffn(self, y):
+         hidden, gate = self.proj["ffn_up_gate"](y).chunk(2, -1)
+         return self.proj["ffn_down"](_situ(hidden, gate))
+ 
++    def _forward_paired_concat(
++        self,
++        x_pair,
++        pair_rope,
++        n_pos,
++        modulation,
++        *,
++        fuse_qkv=False,
++        defer_output_residual=False,
++    ):
++        shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
++        if isinstance(x_pair, tuple):
++            y_pair, x_pair = _gated_resnorm_modulate(
++                *x_pair, self.norm1, scale_a, shift_a
++            )
++        else:
++            y_pair = _norm_modulate(self.norm1, x_pair, scale_a, shift_a)
++        q_pair, k_pair, v_pair = self._project_qkv(y_pair, fuse_qkv)
++        q4_pair, k4_pair = _qk_norm_rope(
++            self.q_norm, self.k_norm, q_pair, k_pair, pair_rope, self.heads
++        )
++        out_pos = self._attend_heads(
++            q4_pair[:, :n_pos], k4_pair[:, :n_pos], v_pair[:, :n_pos]
++        )
++        out_neg = self._attend_heads(
++            q4_pair[:, n_pos:], k4_pair[:, n_pos:], v_pair[:, n_pos:]
++        )
++        o_pair = self.proj["o"](torch.cat((out_pos, out_neg), dim=1))
++        y2_pair, x_pair = _gated_resnorm_modulate(
++            x_pair, o_pair, gate_a, self.norm2, scale_f, shift_f
++        )
++        dtype = self.proj["qkv"].weight.dtype
++        ffn_out = self._ffn(y2_pair.to(dtype))
++        if (
++            defer_output_residual
++            and can_defer_moss_gated_residual(x_pair, ffn_out, gate_f)
++            and _CUDA_GATED_RESNORM_FUSION.can_attempt_once()
++        ):
++            return (x_pair, ffn_out, gate_f)
++        return residual_gate_add(x_pair, ffn_out, gate_f[:, None])
++
+     def forward(
+-        self, x, rope, modulation, attn_mask_meta=None, fuse_qkv=False, *, uncond=None
++        self,
++        x,
++        rope,
++        modulation,
++        attn_mask_meta=None,
++        fuse_qkv=False,
++        *,
++        uncond=None,
++        defer_output_residual=False,
+     ):
+         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
+         attn_params = shift_a, scale_a, gate_a
+-        x = self._attention_block(x, rope, attn_params, attn_mask_meta, fuse_qkv)
++        dtype = self.proj["qkv"].weight.dtype
+         if uncond is not None:
+-            # Attention needs each branch's own RoPE and token count. The FFN
+-            # acts on independent rows with the same timestep modulation.
++            # Attention needs each branch's own RoPE and token count; all four
++            # linear projections and norms act token-wise with shared modulation.
+             neg, neg_rope = uncond
+-            neg = self._attention_block(neg, neg_rope, attn_params)
+-            sizes = (x.shape[1], neg.shape[1])
+-            x = torch.cat((x, neg), dim=1)
++            n_pos, n_neg = x.shape[1], neg.shape[1]
++            pair_rope = (
++                torch.cat((rope[0], neg_rope[0]), dim=1),
++                torch.cat((rope[1], neg_rope[1]), dim=1),
++            )
++            out = self._forward_paired_concat(
++                torch.cat((x, neg), dim=1),
++                pair_rope,
++                n_pos,
++                modulation,
++                fuse_qkv=fuse_qkv,
++                defer_output_residual=False,
++            )
++            return out.split((n_pos, n_neg), dim=1)
+ 
+-        y = _norm_modulate(self.norm2, x, scale_f, shift_f)
+-        dtype = self.proj["qkv"].weight.dtype
+-        x = residual_gate_add(x, self._ffn(y.to(dtype)), gate_f[:, None])
+-        return x.split(sizes, dim=1) if uncond is not None else x
++        x, attn_out = self._attention_proj(
++            x, rope, attn_params, attn_mask_meta, fuse_qkv
++        )
++        y, x = _gated_resnorm_modulate(
++            x, attn_out, gate_a, self.norm2, scale_f, shift_f
++        )
++        ffn_out = self._ffn(y.to(dtype))
++        if (
++            defer_output_residual
++            and can_defer_moss_gated_residual(x, ffn_out, gate_f)
++            and _CUDA_GATED_RESNORM_FUSION.can_attempt_once()
++        ):
++            return (x, ffn_out, gate_f)
++        return residual_gate_add(x, ffn_out, gate_f[:, None])
+ 
+ 
+ class _RoPE(nn.Module):
+@@ -597,7 +752,6 @@ def forward(
+                 or not uncond_conditioning.is_single_sample
+                 or self._sequence_parallel
+                 or skip_layers
+-                or fuse_qkv
+             ):
+                 raise ValueError("Paired CFG requires two single-sample conditionings.")
+             uncond_skip_layers = validate_skip_layers(
+@@ -672,13 +826,90 @@ def forward(
+                 layer_kwargs["attn_mask_meta"] = tail_attn_meta(
+                     shard, x.shape[0], x.device
+                 )
+-            for layer_index, layer in enumerate(self.layers):
+-                if layer_index in skip_layers:
+-                    continue
+-                if neg is not None and layer_index not in uncond_skip_layers:
+-                    x, neg = layer(x, rope, group_mod, uncond=(neg, other.rope))
+-                else:
+-                    x = layer(x, rope, group_mod, **layer_kwargs)
++            defer_boundary = self._can_defer_block_boundary(self.layers)
++            if neg is not None:
++                n_pos, n_neg = x.shape[1], neg.shape[1]
++                pair_rope = (
++                    torch.cat((rope[0], other.rope[0]), dim=1),
++                    torch.cat((rope[1], other.rope[1]), dim=1),
++                )
++                paired_state = None
++                for layer_index, layer in enumerate(self.layers):
++                    if layer_index in skip_layers:
++                        continue
++                    if layer_index not in uncond_skip_layers:
++                        if paired_state is None:
++                            if isinstance(x, tuple):
++                                x = residual_gate_add(x[0], x[1], x[2][:, None])
++                            paired_state = torch.cat((x, neg), dim=1)
++                        if defer_boundary:
++                            paired_state = layer._forward_paired_concat(
++                                paired_state,
++                                pair_rope,
++                                n_pos,
++                                group_mod,
++                                fuse_qkv=fuse_qkv,
++                                defer_output_residual=True,
++                            )
++                        else:
++                            if isinstance(paired_state, tuple):
++                                paired_state = residual_gate_add(
++                                    paired_state[0],
++                                    paired_state[1],
++                                    paired_state[2][:, None],
++                                )
++                            x, neg = paired_state.split((n_pos, n_neg), dim=1)
++                            paired_state = None
++                            x, neg = layer(
++                                x,
++                                rope,
++                                group_mod,
++                                fuse_qkv=fuse_qkv,
++                                uncond=(neg, other.rope),
++                            )
++                    else:
++                        if paired_state is not None:
++                            if isinstance(paired_state, tuple):
++                                paired_state = residual_gate_add(
++                                    paired_state[0],
++                                    paired_state[1],
++                                    paired_state[2][:, None],
++                                )
++                            x, neg = paired_state.split((n_pos, n_neg), dim=1)
++                            paired_state = None
++                        x = layer(
++                            x,
++                            rope,
++                            group_mod,
++                            defer_output_residual=defer_boundary,
++                            **layer_kwargs,
++                        )
++                if paired_state is not None:
++                    if isinstance(paired_state, tuple):
++                        paired_state = residual_gate_add(
++                            paired_state[0],
++                            paired_state[1],
++                            paired_state[2][:, None],
++                        )
++                    x, neg = paired_state.split((n_pos, n_neg), dim=1)
++                elif isinstance(x, tuple):
++                    x = residual_gate_add(x[0], x[1], x[2][:, None])
++            else:
++                for layer_index, layer in enumerate(self.layers):
++                    if layer_index in skip_layers:
++                        continue
++                    if defer_boundary:
++                        x = layer(
++                            x,
++                            rope,
++                            group_mod,
++                            defer_output_residual=True,
++                            **layer_kwargs,
++                        )
++                    else:
++                        x = layer(x, rope, group_mod, **layer_kwargs)
++                if isinstance(x, tuple):
++                    x = residual_gate_add(x[0], x[1], x[2][:, None])
+             if self._sequence_parallel:
+                 x = gather_seq(x, shard.orig_len)
+             sample = self._video_head(x, group_head, height, width)
+@@ -701,6 +932,21 @@ def _video_head(self, x, group_head, height, width):
+             .to(dtype=torch.float32, memory_format=torch.contiguous_format)
+         )
+ 
++    @staticmethod
++    def _can_defer_block_boundary(layers) -> bool:
++        if (
++            torch.compiler.is_compiling()
++            or nn.modules.module._global_forward_pre_hooks
++            or nn.modules.module._global_forward_hooks
++        ):
++            return False
++        return all(
++            type(layer) is _Block
++            and not layer._forward_pre_hooks
++            and not layer._forward_hooks
++            for layer in layers
++        )
++
+     def post_load_weights(self):
+         self.rope.reset_bands()
+ 
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/moss_image.py b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/moss_image.py
+index de642de83e20..66f8f6ad331b 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/moss_image.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/moss_image.py
+@@ -114,11 +114,9 @@ def _supports_paired_cfg_execution(self, model, x, batch, args) -> bool:
+         ):
+             return False
+ 
+-        # Both branches must run eagerly on the same GPU.
+         if (
+             args.num_gpus != 1
+             or args.enable_cfg_parallel
+-            or args.enable_breakable_cuda_graph
+             or args.enable_torch_compile
+             or args.use_fsdp_inference
+         ):
+@@ -136,14 +134,17 @@ def _supports_paired_cfg_execution(self, model, x, batch, args) -> bool:
+         return self._step_precision is None
+ 
+     def _can_pair_cfg(self, model, x, batch, policy, args) -> bool:
+-        if type(model) is not MOSSImageTransformer:
++        raw_model = getattr(model, "transformer", model)
++        if type(raw_model) is not MOSSImageTransformer:
+             return False
+         params = batch.sampling_params
+-        if params.quality != "lossless" or self._has_extra_slg(params):
++        if not quality_allows(params.quality, "lossless") or self._has_extra_slg(
++            params
++        ):
+             return False
+         if type(policy) is not CFGPolicy or len(policy.branches) != 2:
+             return False
+-        if not self._supports_paired_cfg_execution(model, x, batch, args):
++        if not self._supports_paired_cfg_execution(raw_model, x, batch, args):
+             return False
+ 
+         pos, neg = policy.branches
+@@ -151,6 +152,8 @@ def _can_pair_cfg(self, model, x, batch, policy, args) -> bool:
+             not pos.is_conditional
+             or neg.is_conditional
+             or pos.kwargs.get("skip_layers")
++            or bool(pos.kwargs.get("fuse_qkv", False))
++            != bool(neg.kwargs.get("fuse_qkv", False))
+         ):
+             return False
+ 
+@@ -159,7 +162,6 @@ def _can_pair_cfg(self, model, x, batch, policy, args) -> bool:
+             cond = branch.kwargs.get("prepared_conditioning")
+             if (
+                 type(branch) is not CFGBranch
+-                or branch.kwargs.get("fuse_qkv") is not False
+                 or cond is None
+                 or cond.spatial_shape != x.shape[-2:]
+                 or not cond.is_single_sample
+@@ -168,7 +170,7 @@ def _can_pair_cfg(self, model, x, batch, policy, args) -> bool:
+             rows += x.shape[-2] * x.shape[-1] + cond.groups[0].text.shape[1]
+         # Allow for both residual streams and the larger BF16 packed FFN.
+         return self._batched_cfg_fits(
+-            2 * rows * (8 * model.config.dim + 4 * model.config.ffn_dim)
++            2 * rows * (8 * raw_model.config.dim + 4 * raw_model.config.ffn_dim)
+         )
+ 
+     def _predict_noise_with_cfg(
+diff --git a/python/sglang/multimodal_gen/test/unit/test_moss_image.py b/python/sglang/multimodal_gen/test/unit/test_moss_image.py
+index 09b66ca52374..de8087f5bab2 100644
+--- a/python/sglang/multimodal_gen/test/unit/test_moss_image.py
++++ b/python/sglang/multimodal_gen/test/unit/test_moss_image.py
+@@ -749,9 +749,14 @@ def test_denoising_stage_prepares_actual_cfg_branches(
+     def eligible():
+         return stage._can_pair_cfg(small_model, x, batch, ctx.cfg_policy, args)
+ 
+-    assert eligible() is (use_cfg and quality == "lossless")
++    assert eligible() is (use_cfg and quality in ("lossless", "high"))
+     args.enable_breakable_cuda_graph = True
+-    assert not eligible()
++    assert eligible() is (use_cfg and quality in ("lossless", "high"))
++    wrapped = SimpleNamespace(transformer=small_model)
++    with torch.inference_mode():
++        assert stage._can_pair_cfg(wrapped, x, batch, ctx.cfg_policy, args) is (
++            use_cfg and quality in ("lossless", "high")
++        )
+     args.enable_breakable_cuda_graph = False
+     stage._batched_cfg_fits = lambda size: False
+     assert not eligible()
+@@ -1276,3 +1281,210 @@ def test_warmup_resolution_aligns_to_the_patch_grid():
+             server_based_warmup=True,
+         )
+     assert [(r.width, r.height) for r in reqs] == [(1920, 1072)]
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
++@torch.inference_mode()
++def test_cuda_moss_fusions_bit_exact_and_unsupported_fallback():
++    from unittest.mock import patch
++
++    from sglang.kernels.ops.diffusion import (
++        can_defer_moss_gated_residual,
++        can_use_moss_gated_resnorm,
++        can_use_moss_norm_modulate,
++        can_use_moss_qk_rmsnorm_rope,
++        modulate_scale_shift,
++        moss_gated_resnorm_modulate_raw,
++        moss_norm_modulate_raw,
++        moss_qk_rmsnorm_rope_raw,
++        residual_gate_add,
++    )
++    from sglang.multimodal_gen.runtime.models.dits.moss_image import (
++        _RMSNorm,
++        _rotate_native,
++    )
++
++    torch.manual_seed(0)
++    norm = _RMSNorm(3072).cuda().bfloat16().eval()
++    q_norm = _RMSNorm(128).cuda().bfloat16().eval()
++    k_norm = _RMSNorm(128).cuda().bfloat16().eval()
++    torch.nn.init.normal_(norm.weight, mean=1.0, std=0.1)
++    torch.nn.init.normal_(q_norm.weight, mean=1.0, std=0.1)
++    torch.nn.init.normal_(k_norm.weight, mean=1.0, std=0.1)
++
++    for batch, seq in ((1, 64), (1, 137), (2, 33)):
++        res = torch.randn(batch, seq, 3072, device="cuda", dtype=torch.bfloat16)
++        upd = torch.randn_like(res)
++        mod = torch.randn(batch, 6, 3072, device="cuda", dtype=torch.bfloat16)
++        shift, scale, gate, _, _, _ = mod.unbind(1)
++
++        assert can_defer_moss_gated_residual(res, upd, gate)
++        assert can_use_moss_gated_resnorm(res, upd, gate, norm.weight, scale, shift)
++        assert can_use_moss_norm_modulate(res, norm.weight, scale, shift)
++
++        ref_res = residual_gate_add(res, upd, gate[:, None])
++        ref_out = modulate_scale_shift(norm.forward_native(ref_res), scale, shift)
++        act_out, act_res = moss_gated_resnorm_modulate_raw(
++            res, upd, gate, norm.weight, scale, shift
++        )
++        assert torch.equal(act_res, ref_res)
++        assert torch.equal(act_out, ref_out)
++
++        ref_nm = modulate_scale_shift(norm.forward_native(res), scale, shift)
++        act_nm = moss_norm_modulate_raw(res, norm.weight, scale, shift)
++        assert torch.equal(act_nm, ref_nm)
++
++        qkv = torch.randn(batch, seq, 3 * 3072, device="cuda", dtype=torch.bfloat16)
++        q, k, _ = qkv.chunk(3, -1)
++        q4, k4 = q.unflatten(-1, (24, 128)), k.unflatten(-1, (24, 128))
++        sin = torch.randn(batch, seq, 128, device="cuda", dtype=torch.bfloat16)
++        cos = torch.randn(batch, seq, 128, device="cuda", dtype=torch.bfloat16)
++        assert can_use_moss_qk_rmsnorm_rope(
++            q4, k4, q_norm.weight, k_norm.weight, cos.flatten(0, 1), sin.flatten(0, 1)
++        )
++        ref_q = _rotate_native(q_norm.forward_native(q4), (sin, cos))
++        ref_k = _rotate_native(k_norm.forward_native(k4), (sin, cos))
++        act_q, act_k = moss_qk_rmsnorm_rope_raw(
++            q4, k4, q_norm.weight, k_norm.weight, cos.flatten(0, 1), sin.flatten(0, 1)
++        )
++        assert torch.equal(act_q, ref_q)
++        assert torch.equal(act_k, ref_k)
++
++    # Reject wrong dtype, wrong width, and compile tracing cleanly.
++    res = torch.randn(1, 16, 3072, device="cuda", dtype=torch.bfloat16)
++    upd = torch.randn_like(res)
++    gate = torch.randn(1, 3072, device="cuda", dtype=torch.bfloat16)
++    assert not can_defer_moss_gated_residual(res.half(), upd.half(), gate.half())
++    assert not can_defer_moss_gated_residual(
++        res[:, :, :1024].contiguous(),
++        upd[:, :, :1024].contiguous(),
++        gate[:, :1024].contiguous(),
++    )
++    with patch("torch.compiler.is_compiling", return_value=True):
++        assert not can_defer_moss_gated_residual(res, upd, gate)
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
++@torch.inference_mode()
++def test_cuda_dim3072_model_fusions_paired_cfg_hooks_and_mismatch_fallback(monkeypatch):
++    from sglang.kernels.ops.diffusion import BitExactFusionGate
++    from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
++        DiffusionBreakableCudaGraphRunner,
++    )
++    from sglang.multimodal_gen.runtime.models.dits import moss_image as moss_mod
++
++    config = MOSSImageDiTConfig(
++        arch_config=MOSSImageArchConfig(
++            dim=3072,
++            ffn_dim=512,
++            num_heads=24,
++            num_layers=2,
++            text_dim=32,
++            freq_dim=16,
++            latent_channels=8,
++        )
++    )
++    torch.manual_seed(7)
++    model = MOSSImageTransformer(config).cuda().bfloat16().eval()
++    lat = torch.randn(1, 8, 4, 4, device="cuda", dtype=torch.bfloat16)
++    pos_txt = torch.randn(1, 7, 32, device="cuda", dtype=torch.bfloat16)
++    neg_txt = torch.randn(1, 3, 32, device="cuda", dtype=torch.bfloat16)
++    t = torch.tensor([630.0], device="cuda")
++
++    with set_forward_context(0, None):
++        pos_cond = model.prepare_conditioning(pos_txt, None, 4, 4, torch.bfloat16)
++        neg_cond = model.prepare_conditioning(neg_txt, None, 4, 4, torch.bfloat16)
++
++        disabled = BitExactFusionGate("disabled")
++        disabled.disable()
++        with monkeypatch.context() as ref:
++            ref.setattr(moss_mod, "_CUDA_GATED_RESNORM_FUSION", disabled)
++            ref.setattr(moss_mod, "_CUDA_NORM_MOD_FUSION", disabled)
++            ref.setattr(moss_mod, "_CUDA_QK_ROPE_FUSION", disabled)
++            ref_exact = model(
++                lat, t, pos_txt, prepared_conditioning=pos_cond, fuse_qkv=False
++            )
++            ref_qkv = model(
++                lat, t, pos_txt, prepared_conditioning=pos_cond, fuse_qkv=True
++            )
++            ref_neg_qkv = model(
++                lat,
++                t,
++                neg_txt,
++                prepared_conditioning=neg_cond,
++                skip_layers=(1,),
++                fuse_qkv=True,
++            )
++
++        g_res = BitExactFusionGate("test resnorm")
++        g_nm = BitExactFusionGate("test norm_mod")
++        g_qk = BitExactFusionGate("test qk_rope")
++        monkeypatch.setattr(moss_mod, "_CUDA_GATED_RESNORM_FUSION", g_res)
++        monkeypatch.setattr(moss_mod, "_CUDA_NORM_MOD_FUSION", g_nm)
++        monkeypatch.setattr(moss_mod, "_CUDA_QK_ROPE_FUSION", g_qk)
++
++        actual_exact = model(
++            lat, t, pos_txt, prepared_conditioning=pos_cond, fuse_qkv=False
++        )
++        assert torch.equal(actual_exact, ref_exact)
++        assert g_res.verified and g_nm.verified and g_qk.verified
++
++        # Full-block paired CFG with fuse_qkv=True matches unpaired outputs closely.
++        p_pos, p_neg = model(
++            lat,
++            t,
++            pos_txt,
++            prepared_conditioning=pos_cond,
++            fuse_qkv=True,
++            uncond_conditioning=neg_cond,
++            uncond_skip_layers=(1,),
++        )
++        torch.testing.assert_close(p_pos, ref_qkv, atol=1e-2, rtol=1e-2)
++        torch.testing.assert_close(p_neg, ref_neg_qkv, atol=1e-2, rtol=1e-2)
++
++        # Forward pre-hook disables block-boundary deferral so hook sees a Tensor.
++        seen_shapes = []
++        handle = model.layers[1].register_forward_pre_hook(
++            lambda _m, args: seen_shapes.append(args[0].shape)
++        )
++        try:
++            hooked = model(
++                lat, t, pos_txt, prepared_conditioning=pos_cond, fuse_qkv=False
++            )
++        finally:
++            handle.remove()
++        assert seen_shapes == [torch.Size([1, 23, 3072])]
++        assert torch.equal(hooked, ref_exact)
++
++        # BCG capture + replay works cleanly on full-block paired CFG.
++        runner = DiffusionBreakableCudaGraphRunner(model, torch.device("cuda"))
++        try:
++            bcg_kwargs = dict(
++                hidden_states=lat,
++                timestep=t,
++                encoder_hidden_states=pos_txt,
++                prepared_conditioning=pos_cond,
++                fuse_qkv=True,
++                uncond_conditioning=neg_cond,
++                uncond_skip_layers=(1,),
++            )
++            assert runner.capture(**bcg_kwargs)
++            bcg_pos, bcg_neg = runner(**bcg_kwargs)
++            assert torch.equal(bcg_pos, p_pos)
++            assert torch.equal(bcg_neg, p_neg)
++        finally:
++            runner.reset()
++
++        # Kernel mismatch disables the gate and falls back bit-exact to eager.
++        bad_gate = BitExactFusionGate("test mismatch")
++        monkeypatch.setattr(moss_mod, "_CUDA_GATED_RESNORM_FUSION", bad_gate)
++        monkeypatch.setattr(
++            moss_mod,
++            "moss_gated_resnorm_modulate_raw",
++            lambda r, u, g, w, s, sh: (torch.zeros_like(r), torch.zeros_like(r)),
++        )
++        fallback = model(
++            lat, t, pos_txt, prepared_conditioning=pos_cond, fuse_qkv=False
++        )
++        assert bad_gate.disabled and not bad_gate.verified
++        assert torch.equal(fallback, ref_exact)
+diff --git a/test/registered/kernels/ops/diffusion/test_model_fast_paths.py b/test/registered/kernels/ops/diffusion/test_model_fast_paths.py
+index 8a39e70fa218..bf1a7fc139e1 100644
+--- a/test/registered/kernels/ops/diffusion/test_model_fast_paths.py
++++ b/test/registered/kernels/ops/diffusion/test_model_fast_paths.py
+@@ -2751,14 +2751,20 @@ def test_moss_image_rmsnorm_verifies_each_regime_and_preserves_graph_capture(
+ 
+ 
+ @pytest.mark.skipif(torch.version.hip is not None, reason="Requires CUDA PTX")
+-@pytest.mark.parametrize("epilogue", ["modulate", "rope"])
++@pytest.mark.parametrize("epilogue", ["modulate", "cuda_modulate", "rope"])
+ def test_moss_image_norm_epilogue_gate_and_graph_replay(monkeypatch, epilogue):
+     import sglang.multimodal_gen.runtime.models.dits.moss_image as moss_image
+     from sglang.kernels.ops.diffusion import BitExactFusionGate
+ 
+     gate = BitExactFusionGate("test norm epilogue")
+-    if epilogue == "modulate":
+-        monkeypatch.setattr(moss_image, "_NORM_MOD_FUSION", gate)
++    if epilogue in ("modulate", "cuda_modulate"):
++        if epilogue == "modulate":
++            disabled = BitExactFusionGate("disabled")
++            disabled.disable()
++            monkeypatch.setattr(moss_image, "_CUDA_NORM_MOD_FUSION", disabled)
++            monkeypatch.setattr(moss_image, "_NORM_MOD_FUSION", gate)
++        else:
++            monkeypatch.setattr(moss_image, "_CUDA_NORM_MOD_FUSION", gate)
+         norm = moss_image._RMSNorm(3072).cuda().bfloat16()
+         x = torch.randn(1, 33, 3072, device="cuda", dtype=torch.bfloat16)
+         scale = torch.randn(1, 3072, device="cuda", dtype=torch.bfloat16)

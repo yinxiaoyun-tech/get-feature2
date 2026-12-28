@@ -1,0 +1,577 @@
+diff --git a/python/sglang/kernels/ops/diffusion/attention/flux2_vae.py b/python/sglang/kernels/ops/diffusion/attention/flux2_vae.py
+index a6b631943102..20b04ff812d2 100644
+--- a/python/sglang/kernels/ops/diffusion/attention/flux2_vae.py
++++ b/python/sglang/kernels/ops/diffusion/attention/flux2_vae.py
+@@ -1,5 +1,15 @@
+ # SPDX-License-Identifier: Apache-2.0
+-"""Full-context attention for the 512-wide FLUX.2 VAE bottleneck."""
++"""2D L2-resident tiled attention for 512-wide KL VAE mid-block bottlenecks.
++
++PyTorch's SDPA falls back to an SM80 memory-efficient FMHA kernel for
++``head_dim=512`` (cuDNN FlashAttention caps at ``head_dim <= 256``). On SM100+
++GPUs, tiling Q and K into ``4096 x 4096`` blocks keeps the FP32 logits and BF16
++unnormalized attention weights resident in L2 cache while executing both
++``Q @ K^T`` and ``P @ V`` on native Tensor Core GEMMs with FP32 accumulation
++and FP32 post-GEMM row normalization.
++"""
++
++from __future__ import annotations
+ 
+ import math
+ 
+@@ -7,42 +17,201 @@
+ import triton
+ import triton.language as tl
+ 
++_MIN_TOKENS = 4096
++_SUPPORTED_WIDTH = 512
++_Q_TILE = 4096
++_K_TILE = 4096
++
+ 
+ @triton.jit
+-def _scaled_softmax_bf16(
+-    logits, probabilities, columns: tl.constexpr, scale: tl.constexpr
++def _tile_online_softmax_bf16(
++    logits_ptr,
++    probs_ptr,
++    m_ptr,
++    l_ptr,
++    alpha_ptr,
++    cols,
++    logits_stride,
++    probs_stride,
++    scale: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    FIRST_TILE: tl.constexpr,
+ ):
+     row = tl.program_id(0)
+-    offsets = tl.arange(0, columns)
+-    values = tl.load(logits + row * columns + offsets) * scale
+-    numerators = tl.exp(values - tl.max(values, axis=0))
+-    tl.store(
+-        probabilities + row * (2 * columns) + offsets,
+-        numerators / tl.sum(numerators, axis=0),
++    offs = tl.arange(0, BLOCK_N)
++    mask = offs < cols
++    vals = (
++        tl.load(
++            logits_ptr + row.to(tl.int64) * logits_stride + offs,
++            mask=mask,
++            other=-float("inf"),
++        )
++        * scale
+     )
++    blk_max = tl.max(vals, axis=0)
++    if FIRST_TILE:
++        new_m = blk_max
++        p = tl.where(mask, tl.exp(vals - new_m), 0.0)
++        new_l = tl.sum(p, axis=0)
++        tl.store(m_ptr + row, new_m)
++        tl.store(l_ptr + row, new_l)
++        tl.store(
++            probs_ptr + row.to(tl.int64) * probs_stride + offs,
++            p.to(tl.bfloat16),
++            mask=mask,
++        )
++    else:
++        old_m = tl.load(m_ptr + row)
++        old_l = tl.load(l_ptr + row)
++        new_m = tl.maximum(old_m, blk_max)
++        alpha = tl.exp(old_m - new_m)
++        p = tl.where(mask, tl.exp(vals - new_m), 0.0)
++        new_l = old_l * alpha + tl.sum(p, axis=0)
++        tl.store(m_ptr + row, new_m)
++        tl.store(l_ptr + row, new_l)
++        tl.store(alpha_ptr + row, alpha)
++        tl.store(
++            probs_ptr + row.to(tl.int64) * probs_stride + offs,
++            p.to(tl.bfloat16),
++            mask=mask,
++        )
+ 
+ 
+-def try_flux2_vae_attention(query, key, value):
+-    """Compute all 65536 keys per row for a single-image VAE decode."""
+-    query, key, value = query[0], key[0], value[0]
+-    rows = 768
+-    tokens, width = query.shape
++@triton.jit
++def _acc_update_or_finalize(
++    acc_ptr,
++    pv_ptr,
++    alpha_ptr,
++    l_ptr,
++    out_ptr,
++    width: tl.constexpr,
++    IS_LAST: tl.constexpr,
++):
++    row = tl.program_id(0)
++    offs = tl.arange(0, width)
++    idx = row.to(tl.int64) * width + offs
++    a = tl.load(alpha_ptr + row)
++    acc = tl.load(acc_ptr + idx) * a + tl.load(pv_ptr + idx)
++    if IS_LAST:
++        inv_l = 1.0 / tl.load(l_ptr + row)
++        tl.store(out_ptr + idx, (acc * inv_l).to(tl.bfloat16))
++    else:
++        tl.store(acc_ptr + idx, acc)
++
++
++@triton.jit
++def _finalize_only(
++    acc_ptr,
++    l_ptr,
++    out_ptr,
++    width: tl.constexpr,
++):
++    row = tl.program_id(0)
++    offs = tl.arange(0, width)
++    idx = row.to(tl.int64) * width + offs
++    inv_l = 1.0 / tl.load(l_ptr + row)
++    acc = tl.load(acc_ptr + idx)
++    tl.store(out_ptr + idx, (acc * inv_l).to(tl.bfloat16))
++
++
++def try_flux2_vae_attention(
++    query: torch.Tensor,
++    key: torch.Tensor,
++    value: torch.Tensor,
++) -> torch.Tensor | None:
++    """Compute exact-softmax 2D-tiled BF16 attention for 512-wide VAE bottlenecks."""
++    if not (
++        query.ndim == 3
++        and query.shape == key.shape == value.shape
++        and query.shape[0] >= 1
++        and query.shape[1] >= _MIN_TOKENS
++        and query.shape[2] == _SUPPORTED_WIDTH
++        and query.is_cuda
++        and query.device == key.device == value.device
++        and query.dtype == key.dtype == value.dtype == torch.bfloat16
++        and query.is_contiguous()
++        and key.is_contiguous()
++        and value.is_contiguous()
++    ):
++        return None
++
++    batch, tokens, width = query.shape
++    q_tile = min(_Q_TILE, tokens)
++    k_tile = min(_K_TILE, tokens)
++    block_n = triton.next_power_of_2(k_tile)
++    device = query.device
++
+     try:
+         output = torch.empty_like(query)
+-        logits = torch.empty((rows, tokens), device=query.device, dtype=torch.float32)
++        logits = torch.empty((q_tile, k_tile), device=device, dtype=torch.float32)
++        probs = torch.empty((q_tile, k_tile), device=device, dtype=torch.bfloat16)
++        acc = torch.empty((q_tile, width), device=device, dtype=torch.float32)
++        pv = torch.empty((q_tile, width), device=device, dtype=torch.float32)
++        m_buf = torch.empty((q_tile,), device=device, dtype=torch.float32)
++        l_buf = torch.empty((q_tile,), device=device, dtype=torch.float32)
++        alpha_buf = torch.empty((q_tile,), device=device, dtype=torch.float32)
+     except torch.OutOfMemoryError:
+         return None
+ 
+-    # Each CTA consumes one complete FP32 row before writing its BF16
+-    # probabilities to the first half of that row. Reuse 192 MiB for all tiles.
+-    probabilities = logits.view(torch.bfloat16)[:, :tokens]
+-    key_t = key.T
+     scale = 1.0 / math.sqrt(width)
+-    for start in range(0, tokens, rows):
+-        count = min(rows, tokens - start)
+-        tile = slice(start, start + count)
+-        scores, probs = logits[:count], probabilities[:count]
+-        torch.mm(query[tile], key_t, out_dtype=torch.float32, out=scores)
+-        _scaled_softmax_bf16[(count,)](scores, probs, tokens, scale, num_warps=8)
+-        torch.mm(probs, value, out=output[tile])
+-    return output.unsqueeze(0)
++    num_k = (tokens + k_tile - 1) // k_tile
++
++    with torch.cuda.device(device):
++        for b in range(batch):
++            q0, k0, v0, out0 = query[b], key[b], value[b], output[b]
++            kt = k0.T
++            for qs in range(0, tokens, q_tile):
++                qn = min(q_tile, tokens - qs)
++                q_sl = q0[qs : qs + qn]
++                acc_sl = acc[:qn]
++                pv_sl = pv[:qn]
++                out_sl = out0[qs : qs + qn]
++                for ki in range(num_k):
++                    ks = ki * k_tile
++                    kn = min(k_tile, tokens - ks)
++                    sc = logits[:qn, :kn]
++                    pr = probs[:qn, :kn]
++                    torch.mm(q_sl, kt[:, ks : ks + kn], out_dtype=torch.float32, out=sc)
++                    _tile_online_softmax_bf16[(qn,)](
++                        sc,
++                        pr,
++                        m_buf,
++                        l_buf,
++                        alpha_buf,
++                        kn,
++                        sc.stride(0),
++                        pr.stride(0),
++                        scale=scale,
++                        BLOCK_N=block_n,
++                        FIRST_TILE=(ki == 0),
++                        num_warps=8,
++                    )
++                    if ki == 0:
++                        torch.mm(
++                            pr,
++                            v0[ks : ks + kn],
++                            out_dtype=torch.float32,
++                            out=acc_sl,
++                        )
++                        if num_k == 1:
++                            _finalize_only[(qn,)](
++                                acc_sl, l_buf, out_sl, width=width, num_warps=4
++                            )
++                    else:
++                        torch.mm(
++                            pr,
++                            v0[ks : ks + kn],
++                            out_dtype=torch.float32,
++                            out=pv_sl,
++                        )
++                        _acc_update_or_finalize[(qn,)](
++                            acc_sl,
++                            pv_sl,
++                            alpha_buf,
++                            l_buf,
++                            out_sl,
++                            width=width,
++                            IS_LAST=(ki == num_k - 1),
++                            num_warps=4,
++                        )
++    return output
+diff --git a/python/sglang/multimodal_gen/runtime/models/vaes/flux2_vae_cuda_opt.py b/python/sglang/multimodal_gen/runtime/models/vaes/flux2_vae_cuda_opt.py
+index 30ce52338601..293f2ff9d073 100644
+--- a/python/sglang/multimodal_gen/runtime/models/vaes/flux2_vae_cuda_opt.py
++++ b/python/sglang/multimodal_gen/runtime/models/vaes/flux2_vae_cuda_opt.py
+@@ -19,8 +19,10 @@
+ - attention V/proj fold: softmax rows sum to 1, so
+   ``A @ (V W_v^T + b_v) W_o^T + b_o == A @ (V W_v'^T + b')``.
+ 
+-The FLUX.2 SM103 decoder also tiles full-context attention at 65536 tokens in
+-high mode. BF16 probabilities round differently from SDPA.
++On SM100+ GPUs, both decoders also replace PyTorch's SM80 fallback for the
++512-wide single-head bottleneck attention (>= 4096 tokens) with a 2D L2-resident
++tiled Tensor Core GEMM + FP32 online-softmax path under ``quality="lossless"``
++(matching or improving upon SDPA's fp64-oracle error).
+ 
+ Install is all-or-nothing and fail-closed.
+ """
+@@ -341,10 +343,12 @@ def _attn_fast_forward(
+     out = None
+     if (
+         self._sgl_wide_attention
+-        and self._sgl_gate.high
+         and not torch.is_grad_enabled()
+         and not torch.compiler.is_compiling()
+-        and query.shape == (1, 65536, 512)
++        and query.ndim == 3
++        and query.shape[0] >= 1
++        and query.shape[1] >= 4096
++        and query.shape[2] == 512
+         and query.is_cuda
+         and all(
+             t.shape == query.shape
+@@ -523,7 +527,7 @@ def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
+         vae,
+         "FLUX.2 VAE",
+         vectorize_conv_bias=arch.is_sm_at_least(10),
+-        wide_attention=arch.is_sm(10, 3),
++        wide_attention=arch.is_sm_at_least(10),
+     )
+ 
+ 
+@@ -541,4 +545,5 @@ def maybe_optimize_autoencoder_kl(vae: nn.Module) -> nn.Module:
+         vae,
+         "AutoencoderKL VAE",
+         vectorize_conv_bias=current_arch().is_sm_at_least(10),
++        wide_attention=current_arch().is_sm_at_least(10),
+     )
+diff --git a/python/sglang/multimodal_gen/test/unit/test_kl_vae_tiled_attention.py b/python/sglang/multimodal_gen/test/unit/test_kl_vae_tiled_attention.py
+new file mode 100644
+index 000000000000..ffd3b1ea80b0
+--- /dev/null
++++ b/python/sglang/multimodal_gen/test/unit/test_kl_vae_tiled_attention.py
+@@ -0,0 +1,170 @@
++# SPDX-License-Identifier: Apache-2.0
++from __future__ import annotations
++
++import copy
++import math
++from contextlib import contextmanager
++
++import pytest
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++
++from sglang.kernels.arch import current_arch
++from sglang.kernels.ops.diffusion.attention import flux2_vae as vae_attn_mod
++from sglang.kernels.ops.diffusion.attention.flux2_vae import try_flux2_vae_attention
++from sglang.multimodal_gen.runtime.models.vaes import flux2_vae_cuda_opt as vae_opt
++from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
++    use_vae_decode_quality,
++)
++
++requires_sm100_cuda = pytest.mark.skipif(
++    not torch.cuda.is_available()
++    or torch.version.hip is not None
++    or not current_arch().is_sm_at_least(10),
++    reason="Requires NVIDIA SM100+ CUDA GPU",
++)
++
++
++@contextmanager
++def _count_tiled_attention():
++    calls = {"count": 0}
++    orig = vae_attn_mod.try_flux2_vae_attention
++
++    def wrapped(q, k, v):
++        calls["count"] += 1
++        return orig(q, k, v)
++
++    vae_attn_mod.try_flux2_vae_attention = wrapped
++    try:
++        yield calls
++    finally:
++        vae_attn_mod.try_flux2_vae_attention = orig
++
++
++@requires_sm100_cuda
++@pytest.mark.parametrize(
++    ("batch", "tokens"),
++    [
++        (1, 4096),
++        (1, 12000),  # non-power-of-two resolution (e.g. 1280x720 / rectangular)
++        (1, 16384),  # 1024x1024 image latent (128x128)
++        (2, 4096),
++    ],
++)
++@torch.no_grad()
++def test_try_flux2_vae_attention_fp64_oracle(batch: int, tokens: int) -> None:
++    torch.manual_seed(batch * 100000 + tokens)
++    device = torch.device("cuda")
++    width = 512
++    q = torch.randn(batch, tokens, width, device=device, dtype=torch.bfloat16) * 0.5
++    k = torch.randn(batch, tokens, width, device=device, dtype=torch.bfloat16) * 0.5
++    v = torch.randn(batch, tokens, width, device=device, dtype=torch.bfloat16) * 0.5
++
++    out = try_flux2_vae_attention(q, k, v)
++    assert out is not None
++    assert out.shape == q.shape and out.dtype == torch.bfloat16
++
++    ref_sdpa = F.scaled_dot_product_attention(
++        q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1)
++    ).squeeze(1)
++
++    # Check fp64 oracle on first 256 rows of every batch item.
++    rows = min(256, tokens)
++    for b in range(batch):
++        q64 = q[b, :rows].double()
++        k64 = k[b].double()
++        v64 = v[b].double()
++        ref64 = torch.softmax((q64 @ k64.T) * (1.0 / math.sqrt(width)), dim=-1) @ v64
++        err_fast = out[b, :rows].double() - ref64
++        err_sdpa = ref_sdpa[b, :rows].double() - ref64
++        rms_fast = err_fast.pow(2).mean().sqrt().item()
++        rms_sdpa = err_sdpa.pow(2).mean().sqrt().item()
++        max_fast = err_fast.abs().max().item()
++        max_sdpa = err_sdpa.abs().max().item()
++        assert rms_fast <= rms_sdpa * 1.15
++        assert max_fast <= max_sdpa * 1.35
++        assert abs(err_fast.mean().item()) < 1e-4
++
++
++@requires_sm100_cuda
++@torch.no_grad()
++def test_try_flux2_vae_attention_guards_and_nan() -> None:
++    device = torch.device("cuda")
++    # Unsupported token count, head width, dtype, or non-contiguous layout returns None.
++    q_small = torch.randn(1, 2048, 512, device=device, dtype=torch.bfloat16)
++    assert try_flux2_vae_attention(q_small, q_small, q_small) is None
++
++    q_w256 = torch.randn(1, 4096, 256, device=device, dtype=torch.bfloat16)
++    assert try_flux2_vae_attention(q_w256, q_w256, q_w256) is None
++
++    q_fp16 = torch.randn(1, 4096, 512, device=device, dtype=torch.float16)
++    assert try_flux2_vae_attention(q_fp16, q_fp16, q_fp16) is None
++
++    q_nc = torch.randn(1, 8192, 512, device=device, dtype=torch.bfloat16)[:, ::2, :]
++    assert try_flux2_vae_attention(q_nc, q_nc, q_nc) is None
++
++    # NaN in row 0 propagates to row 0 without poisoning row 1.
++    q = torch.randn(1, 4096, 512, device=device, dtype=torch.bfloat16) * 0.25
++    k = torch.randn_like(q) * 0.25
++    v = torch.randn_like(q) * 0.25
++    q[0, 0, 0] = float("nan")
++    out = try_flux2_vae_attention(q, k, v)
++    assert out is not None
++    assert torch.isnan(out[0, 0]).all()
++    assert torch.isfinite(out[0, 1]).all()
++
++
++@requires_sm100_cuda
++@torch.no_grad()
++def test_kl_vae_mid_block_attention_activates_and_respects_exact_mode() -> None:
++    from diffusers.models.autoencoders.vae import Decoder
++
++    class _MidAttnVAE(nn.Module):
++        def __init__(self) -> None:
++            super().__init__()
++            self.decoder = Decoder(
++                in_channels=16,
++                out_channels=3,
++                up_block_types=("UpDecoderBlock2D",),
++                block_out_channels=(512,),
++                layers_per_block=1,
++                norm_num_groups=32,
++                act_fn="silu",
++            )
++
++        def decode(self, z: torch.Tensor) -> torch.Tensor:
++            return self.decoder(z)
++
++    device = torch.device("cuda")
++    torch.manual_seed(77)
++    with torch.device(device):
++        torch.set_default_dtype(torch.bfloat16)
++        vae = _MidAttnVAE().eval()
++        torch.set_default_dtype(torch.float32)
++    for p in vae.parameters():
++        p.data.normal_(0.0, 0.02)
++    vae_orig = copy.deepcopy(vae)
++    vae_ref = copy.deepcopy(vae)
++
++    vae_opt._install_decoder_fast_paths(vae, "MidAttn-opt", wide_attention=True)
++    vae_opt._install_decoder_fast_paths(vae_ref, "MidAttn-ref", wide_attention=False)
++
++    # 64x64 latent -> 4096 tokens, 512 channels -> hits tiled wide attention!
++    z = torch.randn(1, 16, 64, 64, device=device, dtype=torch.bfloat16)
++
++    with _count_tiled_attention() as calls, use_vae_decode_quality(vae, "lossless"):
++        y_opt = vae.decode(z)
++    with use_vae_decode_quality(vae_ref, "lossless"):
++        y_ref = vae_ref.decode(z)
++
++    assert calls["count"] == 1
++    assert torch.isfinite(y_opt).all()
++    assert (y_opt.float() - y_ref.float()).abs().max().item() < 1e-2
++
++    # quality="exact" must bypass tiled attention and stay bit-identical to diffusers.
++    with _count_tiled_attention() as exact_calls, use_vae_decode_quality(vae, "exact"):
++        y_exact = vae.decode(z)
++    y_orig = vae_orig.decode(z)
++    assert exact_calls["count"] == 0
++    assert torch.equal(y_exact.view(torch.int16), y_orig.view(torch.int16))
+diff --git a/test/registered/kernels/ops/diffusion/test_model_fast_paths_sm103.py b/test/registered/kernels/ops/diffusion/test_model_fast_paths_sm103.py
+index b15963c469b2..070f48cb55bd 100644
+--- a/test/registered/kernels/ops/diffusion/test_model_fast_paths_sm103.py
++++ b/test/registered/kernels/ops/diffusion/test_model_fast_paths_sm103.py
+@@ -296,18 +296,59 @@ def test_qwen21_high_upsample_view_and_weight_lifetime():
+ 
+ @torch.inference_mode()
+ def test_flux2_high_vae_softmax_workspace():
+-    from sglang.kernels.ops.diffusion.attention.flux2_vae import _scaled_softmax_bf16
++    from sglang.kernels.ops.diffusion.attention.flux2_vae import (
++        _tile_online_softmax_bf16,
++    )
+ 
+-    cols = 65536
+-    scores = torch.randn(3, cols, device="cuda", dtype=torch.float32)
+-    original = scores.clone()
+-    probs = scores.view(torch.bfloat16)[:, :cols]
++    cols = 4096
++    rows = 3
++    logits_0 = torch.randn(rows, cols, device="cuda", dtype=torch.float32)
++    logits_1 = torch.randn(rows, cols, device="cuda", dtype=torch.float32)
++    probs_0 = torch.empty((rows, cols), device="cuda", dtype=torch.bfloat16)
++    probs_1 = torch.empty((rows, cols), device="cuda", dtype=torch.bfloat16)
++    m_buf = torch.empty((rows,), device="cuda", dtype=torch.float32)
++    l_buf = torch.empty((rows,), device="cuda", dtype=torch.float32)
++    alpha_buf = torch.empty((rows,), device="cuda", dtype=torch.float32)
+     scale = 512**-0.5
+-    _scaled_softmax_bf16[(len(scores),)](scores, probs, cols, scale, num_warps=8)
+-    expected = (original * scale).softmax(-1).to(torch.bfloat16)
+-    torch.testing.assert_close(probs, expected, rtol=0.008, atol=0)
+-    # Each row retains the unused half, including the final row in a short tile.
+-    assert torch.equal(scores[:, cols // 2 :], original[:, cols // 2 :])
++
++    _tile_online_softmax_bf16[(rows,)](
++        logits_0,
++        probs_0,
++        m_buf,
++        l_buf,
++        alpha_buf,
++        cols,
++        logits_0.stride(0),
++        probs_0.stride(0),
++        scale=scale,
++        BLOCK_N=cols,
++        FIRST_TILE=True,
++        num_warps=8,
++    )
++    _tile_online_softmax_bf16[(rows,)](
++        logits_1,
++        probs_1,
++        m_buf,
++        l_buf,
++        alpha_buf,
++        cols,
++        logits_1.stride(0),
++        probs_1.stride(0),
++        scale=scale,
++        BLOCK_N=cols,
++        FIRST_TILE=False,
++        num_warps=8,
++    )
++    combined = torch.cat([logits_0, logits_1], dim=-1)
++    expected = (combined * scale).softmax(-1)
++    actual = (
++        torch.cat(
++            [probs_0.float() * alpha_buf[:, None], probs_1.float()],
++            dim=-1,
++        )
++        / l_buf[:, None]
++    )
++    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-4)
+ 
+ 
+ @torch.inference_mode()
+@@ -330,7 +371,7 @@ def test_flux2_high_vae_full_context_attention(monkeypatch):
+     gate = VaeFastPathGate()
+     attention._sgl_gate = gate
+     register_weight_fold(attention)
+-    attention._sgl_wide_attention = True
++    attention._sgl_wide_attention = False
+     register_vae_fast_path_gate(attention, gate)
+     kernel = Mock(wraps=flux2_vae.try_flux2_vae_attention)
+     monkeypatch.setattr(flux2_vae, "try_flux2_vae_attention", kernel)
+@@ -338,8 +379,11 @@ def test_flux2_high_vae_full_context_attention(monkeypatch):
+     x = x.contiguous(memory_format=torch.channels_last)
+     with use_vae_fast_path(attention, True):
+         reference = _attn_fast_forward(attention, x)
++    kernel.assert_not_called()
++    attention._sgl_wide_attention = True
+     with use_vae_fast_path(attention, True, high=True):
+-        _attn_fast_forward(attention, x[:, :, :128, :128])
++        # 32x32 = 1024 tokens is below _MIN_TOKENS=4096 and stays on SDPA.
++        _attn_fast_forward(attention, x[:, :, :32, :32])
+         kernel.assert_not_called()
+         actual = _attn_fast_forward(attention, x)
+         kernel.assert_called_once()
+@@ -350,7 +394,7 @@ def test_flux2_high_vae_full_context_attention(monkeypatch):
+         empty = torch.empty
+ 
+         def limited_empty(shape, *args, **kwargs):
+-            if shape == (768, 65536) and kwargs.get("dtype") == torch.float32:
++            if shape == (4096, 4096) and kwargs.get("dtype") == torch.float32:
+                 raise torch.OutOfMemoryError("insufficient score workspace")
+             return empty(shape, *args, **kwargs)
+ 

@@ -1,0 +1,1677 @@
+diff --git a/python/sglang/kernels/jit/csrc/dsa/dcp_a2a_hip.cuh b/python/sglang/kernels/jit/csrc/dsa/dcp_a2a_hip.cuh
+new file mode 100644
+index 000000000000..283ce3d35adc
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/dsa/dcp_a2a_hip.cuh
+@@ -0,0 +1,346 @@
++// Fused DCP8 XGMI pull all-to-all + LSE combine on ROCm (wave64).
++//
++// Replaces dcp_pack_a2a_send + RCCL all_to_all_single + dcp_lse_combine_triton
++// with one HIP-graph-capturable kernel:
++//   1. 64 CTAs x 512 threads (co-residency verified against multiProcessorCount)
++//      copy local cp_out + cp_lse slices into local cached IPC memory (self_data).
++//   2. One CTA-level release/acquire barrier across the 8 peers using uncached
++//      flags in aiter CustomAllreduce's meta buffer tail (all ranks execute on
++//      their serialized model-runner stream in lockstep).
++//   3. Each wave pulls the 7 remote peers' slices over XGMI in rotated order
++//      with pre-normalized LSE weights and zero-weight NaN masking.
++
++#pragma once
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/utils.cuh>
++
++#include <hip/hip_bf16.h>
++#include <hip/hip_runtime.h>
++#include <tvm/ffi/container/tensor.h>
++
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <custom_all_reduce.cuh>
++
++#ifndef USE_ROCM
++#error "dsa/dcp_a2a_hip.cuh is a wave64 (ROCm) kernel"
++#endif
++
++namespace sglang {
++namespace dcp_a2a_hip {
++
++inline constexpr int kWorld = 8;
++inline constexpr int kWave = 64;
++inline constexpr int kThreads = 512;
++inline constexpr int kWaves = kThreads / kWave;  // 8 waves per CTA
++inline constexpr int kBlocks = 64;
++inline constexpr int kMaxSlots = 4608;
++inline constexpr int kMaxD = 512;
++// Local layout in data[src_rank]: [2 epochs][kWorld dst_ranks][kMaxSlots][kMaxVecsPerSlot]
++inline constexpr int kMaxVecsPerSlot = kMaxD / 8 + 1;  // 65 uint4 = 1040 B
++inline constexpr int64_t kEpochVecs = int64_t{kWorld} * kMaxSlots * kMaxVecsPerSlot;
++
++struct Params {
++  const uint4* __restrict__ cp_out;  // [B, kWorld * H_local, D/8]
++  const float* __restrict__ cp_lse;  // [B, kWorld * H_local]
++  uint4* __restrict__ out;           // [B, H_local, D/8]
++  uint4* data[kWorld];               // cached IPC buffers
++  uint4* self_data;
++  uint32_t* flags[kWorld];  // uncached IPC flags: [kBlocks][kWorld] uint32
++  const uint32_t* self_flags;
++  int32_t* __restrict__ epochs;  // [kBlocks], rank-local
++  int32_t batch_size;
++  int32_t h_local;
++  int32_t rank;
++};
++
++SGL_DEVICE float sanitize_lse(float v) {
++  return (isnan(v) || (isinf(v) && v > 0.0f)) ? -INFINITY : v;
++}
++
++SGL_DEVICE uint32_t next_flag(const int32_t* epochs, int bid) {
++  const uint32_t f = static_cast<uint32_t>(epochs[bid]) + 1u;
++  return f == 0u ? 2u : f;
++}
++
++SGL_DEVICE void unpack_bf16x8(uint4 w, float out[8]) {
++  const uint32_t ws[4] = {w.x, w.y, w.z, w.w};
++#pragma unroll
++  for (int i = 0; i < 4; ++i) {
++    out[2 * i] = __uint_as_float(ws[i] << 16);
++    out[2 * i + 1] = __uint_as_float(ws[i] & 0xFFFF0000u);
++  }
++}
++
++SGL_DEVICE uint16_t float_to_bf16_rne(float x) {
++  const uint32_t u = __float_as_uint(x);
++  if ((u & 0x7F800000u) == 0x7F800000u) {
++    return (u & 0x007FFFFFu) ? static_cast<uint16_t>((u >> 16) | 0x0040u) : static_cast<uint16_t>(u >> 16);
++  }
++  const uint32_t bias = 0x7FFFu + ((u >> 16) & 1u);
++  return static_cast<uint16_t>((u + bias) >> 16);
++}
++
++SGL_DEVICE uint4 pack_bf16x8(const float a[8]) {
++  uint32_t ws[4];
++#pragma unroll
++  for (int i = 0; i < 4; ++i) {
++    const uint32_t lo = float_to_bf16_rne(a[2 * i]);
++    const uint32_t hi = float_to_bf16_rne(a[2 * i + 1]);
++    ws[i] = lo | (hi << 16);
++  }
++  return make_uint4(ws[0], ws[1], ws[2], ws[3]);
++}
++
++template <int kHeadDim, bool kIsBaseE>
++__global__ __launch_bounds__(kThreads) void dcp_a2a_lse_kernel(const Params p) {
++  constexpr int kDataVecs = kHeadDim / 8;  // 16 (D=128) or 64 (D=512)
++  const int bid = blockIdx.x;
++  const int tid = threadIdx.x;
++  const int wave = tid / kWave;
++  const int lane = tid % kWave;
++  const int total_slots = p.batch_size * p.h_local;
++  const int h_total = kWorld * p.h_local;
++
++  const uint32_t flag = next_flag(p.epochs, bid);
++  const int64_t half_off = static_cast<int64_t>(flag & 1u) * kEpochVecs;
++
++  // Phase 1: write local cp_out + cp_lse for remote dst_rank != p.rank into own local IPC buffer.
++  for (int slot = bid * kWaves + wave; slot < total_slots; slot += kBlocks * kWaves) {
++    const int b = slot / p.h_local;
++    const int hl = slot % p.h_local;
++#pragma unroll
++    for (int dst_rank = 0; dst_rank < kWorld; ++dst_rank) {
++      if (dst_rank != p.rank) {
++        const int h_global = dst_rank * p.h_local + hl;
++        const int64_t in_row = (static_cast<int64_t>(b) * h_total + h_global) * kDataVecs;
++        uint4* dst = p.self_data + half_off + (static_cast<int64_t>(dst_rank) * kMaxSlots + slot) * kMaxVecsPerSlot;
++        if (lane < kDataVecs) {
++          dst[lane] = p.cp_out[in_row + lane];
++        }
++        if (lane == 0) {
++          const float lse_val = p.cp_lse[static_cast<int64_t>(b) * h_total + h_global];
++          dst[kDataVecs] = make_uint4(__float_as_uint(lse_val), 0u, 0u, 0u);
++        }
++      }
++    }
++  }
++
++  // Synchronize waves in CTA, then release/acquire barrier across 8 peers for CTA `bid`.
++  __syncthreads();
++  if (tid < kWorld && tid != p.rank) {
++    __hip_atomic_store(&p.flags[tid][bid * kWorld + p.rank], flag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
++    const uint32_t* fp = &p.self_flags[bid * kWorld + tid];
++    // 100 MHz gfx950 wall clock -> 60 s bounded wait prevents infinite hang on peer failure.
++    constexpr uint64_t kWaitTimeoutTicks = 6000000000ULL;
++    const uint64_t t0 = __builtin_amdgcn_s_memrealtime();
++    while (static_cast<int32_t>(__hip_atomic_load(fp, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - flag) < 0) {
++      if ((__builtin_amdgcn_s_memrealtime() - t0) > kWaitTimeoutTicks) {
++        __builtin_trap();
++      }
++    }
++  }
++  __syncthreads();
++
++  // Phase 2: pull 7 remote peers' slices over XGMI in rotated order with pre-normalized LSE weights.
++  const int64_t my_dst_off = half_off + static_cast<int64_t>(p.rank) * kMaxSlots * kMaxVecsPerSlot;
++  for (int slot = bid * kWaves + wave; slot < total_slots; slot += kBlocks * kWaves) {
++    const int b = slot / p.h_local;
++    const int hl = slot % p.h_local;
++    const int self_h_global = p.rank * p.h_local + hl;
++    const int64_t slot_vec_off = my_dst_off + static_cast<int64_t>(slot) * kMaxVecsPerSlot;
++
++    float lse_lane = -INFINITY;
++    if (lane < kWorld) {
++      if (lane == p.rank) {
++        lse_lane = sanitize_lse(p.cp_lse[static_cast<int64_t>(b) * h_total + self_h_global]);
++      } else {
++        const uint4 hdr = p.data[lane][slot_vec_off + kDataVecs];
++        lse_lane = sanitize_lse(__uint_as_float(hdr.x));
++      }
++    }
++
++    float lse_max = lse_lane;
++    lse_max = fmaxf(lse_max, __shfl_xor(lse_max, 1, kWave));
++    lse_max = fmaxf(lse_max, __shfl_xor(lse_max, 2, kWave));
++    lse_max = fmaxf(lse_max, __shfl_xor(lse_max, 4, kWave));
++    lse_max = __shfl(lse_max, 0, kWave);
++    if (lse_max == -INFINITY) {
++      lse_max = 0.0f;
++    }
++
++    // Pure FP32 pre-normalized LSE weights + rotated XGMI pulls (matches Triton LSE combine).
++    float w_lane = 0.0f;
++    if (lane < kWorld && isfinite(lse_lane)) {
++      const float centered = lse_lane - lse_max;
++      w_lane = kIsBaseE ? expf(centered) : exp2f(centered);
++    }
++    float weights[kWorld];
++    float weight_sum = 0.0f;
++#pragma unroll
++    for (int r = 0; r < kWorld; ++r) {
++      const float wr = __shfl(w_lane, r, kWave);
++      weights[r] = wr;
++      weight_sum += wr;
++    }
++    const float inv_denom = 1.0f / fmaxf(weight_sum, 1.0f);
++#pragma unroll
++    for (int r = 0; r < kWorld; ++r) {
++      weights[r] *= inv_denom;
++    }
++
++    if (lane < kDataVecs) {
++      const int64_t self_in_row = (static_cast<int64_t>(b) * h_total + self_h_global) * kDataVecs;
++      const int64_t out_row = static_cast<int64_t>(slot) * kDataVecs;
++      // Issue all 7 remote XGMI pulls + local load into compile-time-indexed VGPRs (zero scratch spill)
++      // so all 7 peer links overlap in one round-trip; zero-weight checks mask NaN ranks.
++      const uint4 self_val = p.cp_out[self_in_row + lane];
++      uint4 rem[kWorld - 1];
++#pragma unroll
++      for (int step = 1; step < kWorld; ++step) {
++        const int r = (p.rank + step) & (kWorld - 1);
++        rem[step - 1] = p.data[r][slot_vec_off + lane];
++      }
++      float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++      {
++        const float wr = weights[p.rank];
++        if (wr != 0.0f) {
++          float vals[8];
++          unpack_bf16x8(self_val, vals);
++#pragma unroll
++          for (int k = 0; k < 8; ++k) {
++            acc[k] = fmaf(vals[k], wr, acc[k]);
++          }
++        }
++      }
++#pragma unroll
++      for (int step = 1; step < kWorld; ++step) {
++        const int r = (p.rank + step) & (kWorld - 1);
++        const float wr = weights[r];
++        if (wr != 0.0f) {
++          float vals[8];
++          unpack_bf16x8(rem[step - 1], vals);
++#pragma unroll
++          for (int k = 0; k < 8; ++k) {
++            acc[k] = fmaf(vals[k], wr, acc[k]);
++          }
++        }
++      }
++      p.out[out_row + lane] = pack_bf16x8(acc);
++    }
++  }
++
++  if (tid == 0) {
++    p.epochs[bid] = static_cast<int32_t>(flag);
++  }
++}
++
++struct DcpA2aLseKernel {
++  static void
++  run(tvm::ffi::TensorView cp_out,
++      tvm::ffi::TensorView cp_lse,
++      tvm::ffi::TensorView out,
++      int64_t comm,
++      tvm::ffi::TensorView data_ptrs,
++      tvm::ffi::TensorView epochs,
++      bool is_lse_base_on_e) {
++    using namespace host;
++    auto B = SymbolicSize{"B"};
++    auto H_total = SymbolicSize{"H_total"};
++    auto H_local = SymbolicSize{"H_local"};
++    auto D = SymbolicSize{"D"};
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA, kDLROCM>();
++
++    TensorMatcher({B, H_total, D}).with_dtype<__hip_bfloat16>().with_device(device).verify(cp_out);
++    TensorMatcher({B, H_total}).with_dtype<float>().with_device(device).verify(cp_lse);
++    TensorMatcher({B, H_local, D}).with_dtype<__hip_bfloat16>().with_device(device).verify(out);
++    TensorMatcher({kWorld}).with_dtype<int64_t>().with_device<kDLCPU>().verify(data_ptrs);
++    TensorMatcher({kBlocks}).with_dtype<int32_t>().with_device(device).verify(epochs);
++
++    const int64_t batch_size = B.unwrap();
++    const int64_t h_local = H_local.unwrap();
++    const int64_t head_dim = D.unwrap();
++    RuntimeCheck(H_total.unwrap() == kWorld * h_local, "H_total must equal 8 * H_local");
++    RuntimeCheck(
++        batch_size > 0 && h_local > 0 && batch_size * h_local <= kMaxSlots, "B * H_local out of DCP IPC buffer range");
++    RuntimeCheck(head_dim == 128 || head_dim == 512, "head_dim must be 128 or 512");
++    RuntimeCheck(reinterpret_cast<uintptr_t>(cp_out.data_ptr()) % 16 == 0, "cp_out must be 16B aligned");
++    RuntimeCheck(reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0, "out must be 16B aligned");
++    RuntimeCheck(reinterpret_cast<uintptr_t>(cp_lse.data_ptr()) % 4 == 0, "cp_lse must be 4B aligned");
++
++    const DLDevice dev = device.unwrap();
++    int cu_count = 0;
++    RuntimeCheck(
++        hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, dev.device_id) == hipSuccess &&
++            cu_count >= kBlocks,
++        "DCP IPC a2a requires at least kBlocks CUs for co-residency");
++    const char* hsa_mask = std::getenv("HSA_CU_MASK");
++    RuntimeCheck(
++        hsa_mask == nullptr || hsa_mask[0] == '\0',
++        "DCP IPC a2a requires unmasked HSA_CU_MASK for 64-block co-residency");
++    const auto stream = static_cast<hipStream_t>(::TVMFFIEnvGetStream(dev.device_type, dev.device_id));
++    const uint32_t mask_words = static_cast<uint32_t>((cu_count + 31) / 32);
++    int active_cus = 0;
++    if (mask_words <= 32) {
++      uint32_t cu_mask[32] = {};
++      if (hipExtStreamGetCUMask(stream, mask_words, cu_mask) == hipSuccess) {
++        for (uint32_t w = 0; w < mask_words; ++w) {
++          uint32_t word = cu_mask[w];
++          const int rem = cu_count - static_cast<int>(w * 32);
++          if (rem < 32) word &= (1u << rem) - 1u;
++          active_cus += __builtin_popcount(word);
++        }
++      }
++    }
++    RuntimeCheck(active_cus >= kBlocks, "DCP IPC a2a requires at least kBlocks active CUs on the launch stream");
++
++    auto* communicator = reinterpret_cast<aiter::CustomAllreduce*>(comm);
++    RuntimeCheck(communicator->world_size_ == kWorld, "DCP IPC a2a requires world_size == 8");
++
++    const auto* dptrs = static_cast<const int64_t*>(data_ptrs.data_ptr());
++    Params params{
++        .cp_out = static_cast<const uint4*>(cp_out.data_ptr()),
++        .cp_lse = static_cast<const float*>(cp_lse.data_ptr()),
++        .out = static_cast<uint4*>(out.data_ptr()),
++        .data = {},
++        .self_data = nullptr,
++        .flags = {},
++        .self_flags = nullptr,
++        .epochs = static_cast<int32_t*>(epochs.data_ptr()),
++        .batch_size = static_cast<int32_t>(batch_size),
++        .h_local = static_cast<int32_t>(h_local),
++        .rank = communicator->rank_,
++    };
++    for (int i = 0; i < kWorld; ++i) {
++      params.data[i] = reinterpret_cast<uint4*>(dptrs[i]);
++      params.flags[i] =
++          reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(communicator->sg_.signals[i]) + sizeof(aiter::Signal));
++    }
++    params.self_data = params.data[communicator->rank_];
++    params.self_flags = params.flags[communicator->rank_];
++
++    const dim3 grid(kBlocks);
++    const dim3 block(kThreads);
++    if (head_dim == 128) {
++      if (is_lse_base_on_e) {
++        LaunchKernel(grid, block, dev)(dcp_a2a_lse_kernel<128, true>, params);
++      } else {
++        LaunchKernel(grid, block, dev)(dcp_a2a_lse_kernel<128, false>, params);
++      }
++    } else {
++      if (is_lse_base_on_e) {
++        LaunchKernel(grid, block, dev)(dcp_a2a_lse_kernel<512, true>, params);
++      } else {
++        LaunchKernel(grid, block, dev)(dcp_a2a_lse_kernel<512, false>, params);
++      }
++    }
++  }
++};
++
++}  // namespace dcp_a2a_hip
++}  // namespace sglang
+diff --git a/python/sglang/kernels/ops/communication/__init__.py b/python/sglang/kernels/ops/communication/__init__.py
+index b2d859372dea..6a6d0e3530ae 100644
+--- a/python/sglang/kernels/ops/communication/__init__.py
++++ b/python/sglang/kernels/ops/communication/__init__.py
+@@ -12,6 +12,13 @@
+ 
+ __all__ = []
+ 
++register_op(
++    "communication.dcp_a2a_lse_reduce_hip",
++    KernelBackend.JIT,
++    spec.HIP_ONLY,
++    module="dcp_a2a_hip",
++)
++
+ # Fused all-reduce: cluster push (1-shot / 2-shot) and NVLS pull, named in compute order.
+ for _mod, _fns in (
+     (
+diff --git a/python/sglang/kernels/ops/communication/dcp_a2a_hip.py b/python/sglang/kernels/ops/communication/dcp_a2a_hip.py
+new file mode 100644
+index 000000000000..9025ba260607
+--- /dev/null
++++ b/python/sglang/kernels/ops/communication/dcp_a2a_hip.py
+@@ -0,0 +1,156 @@
++"""Fused DCP8 XGMI pull all-to-all + LSE combine on ROCm (csrc/dsa/dcp_a2a_hip.cuh)."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING, NamedTuple, Optional
++
++import torch
++
++from sglang.kernels.jit.utils import cache_once, load_jit
++
++if TYPE_CHECKING:
++    from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
++    from tvm_ffi.module import Module
++
++WORLD_SIZE: int = 8
++NUM_BLOCKS: int = 64
++MAX_SLOTS: int = 4608
++MAX_HEAD_DIM: int = 512
++_VECS_PER_SLOT: int = MAX_HEAD_DIM // 8 + 1
++DATA_BYTES: int = 2 * MAX_SLOTS * WORLD_SIZE * _VECS_PER_SLOT * 16
++_FLAG_BYTES: int = NUM_BLOCKS * WORLD_SIZE * 4
++
++
++class DcpLLComm(NamedTuple):
++    comm: CustomAllreduce
++    data_ptrs: torch.Tensor
++    epochs: torch.Tensor
++    a2a_enabled: bool = True
++    a2a_stream: Optional[torch.cuda.Stream] = None
++    a2a_validated_streams: frozenset[int] = frozenset()
++
++
++def preflight_dcp_a2a_hip() -> bool:
++    """Local preflight: verify AITER CustomAllreduce import and JIT compile succeed."""
++    try:
++        from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
++
++        _ = CustomAllreduce
++        _module()
++        return True
++    except Exception:
++        return False
++
++
++def create_dcp_ll_comm(
++    cpu_group, device: torch.device, data_ptrs_list: list[int]
++) -> Optional[DcpLLComm]:
++    """Wrap an aiter signal communicator + cached IPC data pointers for DCP8."""
++    from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
++
++    with torch.cuda.device(device):
++        comm = CustomAllreduce(cpu_group, device, max_size=max(_FLAG_BYTES, 4096))
++        if comm.disabled or comm.world_size != WORLD_SIZE:
++            return None
++        if len(data_ptrs_list) != WORLD_SIZE:
++            return None
++        data_ptrs = torch.tensor(data_ptrs_list, dtype=torch.int64, device="cpu")
++        epochs = torch.zeros(NUM_BLOCKS, dtype=torch.int32, device=device)
++        # Pre-compile JIT module outside graph capture.
++        _module()
++        return DcpLLComm(comm, data_ptrs, epochs)
++
++
++@cache_once
++def _module() -> Module:
++    from aiter.jit.core import AITER_CSRC_DIR
++
++    return load_jit(
++        "dsa_dcp_a2a_hip",
++        cuda_files=["dsa/dcp_a2a_hip.cuh"],
++        cuda_wrappers=[
++            ("run", "dcp_a2a_hip::DcpA2aLseKernel::run"),
++        ],
++        extra_include_paths=[f"{AITER_CSRC_DIR}/include"],
++        extra_cuda_cflags=["-O3"],
++    )
++
++
++def dcp_a2a_hip_shape_eligible(
++    cp_attn_out: torch.Tensor,
++    cp_attn_lse: torch.Tensor,
++    comm: Optional[DcpLLComm],
++) -> bool:
++    """Rank-invariant shape, dtype, and device eligibility for fused DCP8 HIP kernel.
++
++    Contiguity and pointer alignment are normalized per rank inside
++    ``dcp_a2a_lse_reduce_hip`` so ranks never diverge on collective selection.
++    """
++    if comm is None or not comm.a2a_enabled:
++        return False
++    if cp_attn_out.dim() != 3 or cp_attn_lse.dim() != 2:
++        return False
++    if not (cp_attn_out.is_cuda and cp_attn_lse.is_cuda):
++        return False
++    if (
++        cp_attn_out.device != comm.epochs.device
++        or cp_attn_lse.device != comm.epochs.device
++    ):
++        return False
++    b, h_total, d = cp_attn_out.shape
++    return (
++        b > 0
++        and h_total > 0
++        and h_total % WORLD_SIZE == 0
++        and b * (h_total // WORLD_SIZE) <= MAX_SLOTS
++        and d in (128, 512)
++        and cp_attn_out.dtype == torch.bfloat16
++        and cp_attn_lse.dtype == torch.float32
++        and cp_attn_lse.shape == (b, h_total)
++    )
++
++
++def dcp_a2a_lse_reduce_hip(
++    cp_attn_out: torch.Tensor,
++    cp_attn_lse: torch.Tensor,
++    comm: DcpLLComm,
++    *,
++    is_lse_base_on_e: bool = True,
++) -> torch.Tensor:
++    """Fused XGMI pull all-to-all + LSE combine for DCP8 BF16 attention partials."""
++    if not (cp_attn_out.is_contiguous() and cp_attn_out.data_ptr() % 16 == 0):
++        cp_attn_out = cp_attn_out.clone(memory_format=torch.contiguous_format)
++    if not (cp_attn_lse.is_contiguous() and cp_attn_lse.data_ptr() % 4 == 0):
++        cp_attn_lse = cp_attn_lse.clone(memory_format=torch.contiguous_format)
++    b, h_total, d = cp_attn_out.shape
++    h_local = h_total // WORLD_SIZE
++    out = cp_attn_out.new_empty((b, h_local, d))
++    caller_stream = torch.cuda.current_stream(cp_attn_out.device)
++    if (
++        comm.a2a_stream is not None
++        and caller_stream.cuda_stream not in comm.a2a_validated_streams
++    ):
++        pinned = comm.a2a_stream
++        pinned.wait_stream(caller_stream)
++        with torch.cuda.stream(pinned):
++            _module().run(
++                cp_attn_out,
++                cp_attn_lse,
++                out,
++                int(comm.comm._ptr),
++                comm.data_ptrs,
++                comm.epochs,
++                bool(is_lse_base_on_e),
++            )
++        caller_stream.wait_stream(pinned)
++    else:
++        _module().run(
++            cp_attn_out,
++            cp_attn_lse,
++            out,
++            int(comm.comm._ptr),
++            comm.data_ptrs,
++            comm.epochs,
++            bool(is_lse_base_on_e),
++        )
++    return out
+diff --git a/python/sglang/srt/layers/attention/dsa/dcp_a2a_comm_hip.py b/python/sglang/srt/layers/attention/dsa/dcp_a2a_comm_hip.py
+new file mode 100644
+index 000000000000..5d31f0d2bb68
+--- /dev/null
++++ b/python/sglang/srt/layers/attention/dsa/dcp_a2a_comm_hip.py
+@@ -0,0 +1,627 @@
++"""ROCm gfx950 IPC communicator and dispatch for fused DCP8 all-to-all + LSE combine."""
++
++from __future__ import annotations
++
++import contextlib
++import ctypes
++import functools
++import itertools
++import logging
++import os
++from typing import TYPE_CHECKING, Optional
++
++import torch
++import torch.distributed as dist
++
++from sglang.kernels.ops.communication.dcp_a2a_hip import (
++    DATA_BYTES,
++    NUM_BLOCKS,
++    WORLD_SIZE,
++    DcpLLComm,
++    create_dcp_ll_comm,
++    dcp_a2a_hip_shape_eligible,
++    dcp_a2a_lse_reduce_hip,
++    preflight_dcp_a2a_hip,
++)
++from sglang.srt.layers.dcp import dcp_a2a_lse_reduce
++from sglang.srt.utils import is_gfx95_supported, is_hip
++
++if TYPE_CHECKING:
++    from sglang.srt.distributed.parallel_state import GroupCoordinator
++
++logger = logging.getLogger(__name__)
++
++_IPC_HANDLE_BYTES = 64
++_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 1
++_GRANULE = 2 << 20
++_GROUP_STATE_ATTR = "_dcp_ll_comm_hip_state"
++_GROUP_DESTROY_HOOKED_ATTR = "_dcp_ll_comm_hip_destroy_hooked"
++_CREATION_SEQ = itertools.count(1)
++_ACTIVE_REPLAY_COMM: dict[int, DcpLLComm] = {}
++
++
++class _IpcAlloc:
++    """Mutable ownership record holding pre-allocated ``c_void_p`` slots for HIP IPC pointers."""
++
++    def __init__(
++        self,
++        dev_idx: int,
++        world_size: int,
++        lib: Optional[ctypes.CDLL] = None,
++    ) -> None:
++        self.dev_idx = dev_idx
++        self.lib = lib
++        self.own_ptr = ctypes.c_void_p()
++        self.opened_peers: list[ctypes.c_void_p] = [
++            ctypes.c_void_p() for _ in range(world_size)
++        ]
++
++
++class _OwnedDcpComm:
++    """Owned DCP8 communicator; marked ``tearing_down`` before first close."""
++
++    def __init__(self, creation_id: int, comm: DcpLLComm, alloc: _IpcAlloc) -> None:
++        self.creation_id = creation_id
++        self.comm = comm
++        self.alloc = alloc
++        self.tearing_down = False
++
++
++class _GroupState:
++    """Group-owned DCP8 IPC state in collective creation order."""
++
++    def __init__(self) -> None:
++        self.by_dev: dict[int, Optional[_OwnedDcpComm]] = {}
++        self.order: list[int] = []
++        self.pending: list[_IpcAlloc] = []
++        self.active_dev: Optional[int] = None
++
++
++class _HipIpcHandle(ctypes.Structure):
++    _fields_ = [("reserved", ctypes.c_byte * _IPC_HANDLE_BYTES)]
++
++
++@functools.cache
++def _hip_runtime() -> ctypes.CDLL:
++    """Return the already-loaded libamdhip64 runtime handle."""
++    path: Optional[str] = None
++    with open("/proc/self/maps", encoding="utf-8") as maps:
++        for line in maps:
++            if "libamdhip64" in line:
++                parts = line.rstrip("\n").split(maxsplit=5)
++                if len(parts) == 6:
++                    path = parts[5]
++                    break
++    lib = ctypes.CDLL(path or "libamdhip64.so", mode=ctypes.RTLD_GLOBAL)
++    sigs = {
++        "hipMalloc": [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t],
++        "hipMemset": [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t],
++        "hipFree": [ctypes.c_void_p],
++        "hipIpcGetMemHandle": [ctypes.POINTER(_HipIpcHandle), ctypes.c_void_p],
++        "hipIpcOpenMemHandle": [
++            ctypes.POINTER(ctypes.c_void_p),
++            _HipIpcHandle,
++            ctypes.c_uint,
++        ],
++        "hipIpcCloseMemHandle": [ctypes.c_void_p],
++        "hipGetErrorString": [ctypes.c_int],
++    }
++    for name, argtypes in sigs.items():
++        fn = getattr(lib, name)
++        fn.argtypes = argtypes
++        fn.restype = ctypes.c_char_p if name == "hipGetErrorString" else ctypes.c_int
++    return lib
++
++
++def _check_hip(err: int, op: str) -> None:
++    if err != 0:
++        msg = _hip_runtime().hipGetErrorString(err)
++        raise RuntimeError(f"{op} failed: {msg.decode() if msg else err}")
++
++
++def _cleanup_ipc_alloc(
++    alloc: _IpcAlloc,
++    *,
++    cpu_group,
++    world_size: int,
++    sync_device: bool,
++) -> None:
++    """Collectively synchronize, close remaining peer handles, and free export.
++
++    Updates pre-allocated ``c_void_p`` slots in place immediately after each
++    close/free so a retry never double-closes or drops remaining ownership.
++    """
++    dev = torch.device("cuda", alloc.dev_idx)
++    has_peers = any(slot.value for slot in alloc.opened_peers)
++    has_own = bool(alloc.own_ptr.value)
++
++    if sync_device:
++        sync_ok = True
++        if has_peers or has_own:
++            try:
++                torch.cuda.synchronize(dev)
++            except Exception as exc:
++                logger.warning("DCP HIP teardown synchronize failed: %s", exc)
++                sync_ok = False
++        all_sync_ok: list[bool] = [False] * world_size
++        dist.all_gather_object(all_sync_ok, sync_ok, group=cpu_group)
++        if not all(all_sync_ok):
++            raise RuntimeError(
++                "torch.cuda.synchronize failed on one or more ranks during DCP IPC teardown"
++            )
++
++    close_ok = True
++    if alloc.lib is not None and has_peers:
++        try:
++            with torch.cuda.device(dev):
++                for slot in alloc.opened_peers:
++                    if not slot.value:
++                        continue
++                    if alloc.lib.hipIpcCloseMemHandle(slot) == 0:
++                        slot.value = None
++                    else:
++                        close_ok = False
++        except Exception as exc:
++            logger.warning("DCP HIP peer close failed: %s", exc)
++            close_ok = False
++
++    all_close_ok: list[bool] = [False] * world_size
++    dist.all_gather_object(all_close_ok, close_ok, group=cpu_group)
++    if not all(all_close_ok):
++        raise RuntimeError(
++            "hipIpcCloseMemHandle failed on one or more ranks; retaining IPC exports for retry"
++        )
++
++    free_ok = True
++    if alloc.lib is not None and alloc.own_ptr.value:
++        try:
++            with torch.cuda.device(dev):
++                if alloc.lib.hipFree(alloc.own_ptr) == 0:
++                    alloc.own_ptr.value = None
++                else:
++                    free_ok = False
++        except Exception as exc:
++            logger.warning("DCP HIP hipFree failed: %s", exc)
++            free_ok = False
++
++    all_free_ok: list[bool] = [False] * world_size
++    dist.all_gather_object(all_free_ok, free_ok, group=cpu_group)
++    if not all(all_free_ok):
++        raise RuntimeError(
++            "hipFree failed on one or more ranks during DCP IPC teardown"
++        )
++
++
++def _alloc_ipc_cached_buffers(
++    nbytes: int,
++    *,
++    cpu_group,
++    device: torch.device,
++    dev_idx: int,
++    rank: int,
++    world_size: int,
++    state: _GroupState,
++    cp_group: GroupCoordinator,
++) -> tuple[Optional[list[int]], Optional[_IpcAlloc]]:
++    """Collectively allocate and IPC-map cached device buffers on ``device``."""
++    alloc = _IpcAlloc(dev_idx, world_size)
++    state.pending.append(alloc)
++    _install_destroy_hook(cp_group)
++
++    raw_handle: Optional[bytes] = None
++    try:
++        lib = _hip_runtime()
++        alloc.lib = lib
++        size = ((nbytes + _GRANULE - 1) // _GRANULE) * _GRANULE
++        with torch.cuda.device(device):
++            _check_hip(lib.hipMalloc(ctypes.byref(alloc.own_ptr), size), "hipMalloc")
++            _check_hip(lib.hipMemset(alloc.own_ptr, 0, size), "hipMemset")
++            handle = _HipIpcHandle()
++            _check_hip(
++                lib.hipIpcGetMemHandle(ctypes.byref(handle), alloc.own_ptr),
++                "hipIpcGetMemHandle",
++            )
++            raw_handle = bytes(
++                ctypes.string_at(ctypes.byref(handle), _IPC_HANDLE_BYTES)
++            )
++    except Exception as exc:
++        logger.warning("DCP HIP IPC buffer allocation failed on rank %d: %s", rank, exc)
++        raw_handle = None
++
++    all_handles: list[Optional[bytes]] = [None] * world_size
++    dist.all_gather_object(all_handles, raw_handle, group=cpu_group)
++    if any(h is None for h in all_handles):
++        _cleanup_ipc_alloc(
++            alloc,
++            cpu_group=cpu_group,
++            world_size=world_size,
++            sync_device=False,
++        )
++        state.pending.remove(alloc)
++        return None, None
++
++    assert alloc.lib is not None and alloc.own_ptr.value
++    ptrs: list[int] = [0] * world_size
++    open_ok = True
++    try:
++        with torch.cuda.device(device):
++            for i, raw in enumerate(all_handles):
++                if i == rank:
++                    ptrs[i] = int(alloc.own_ptr.value)
++                    continue
++                handle = _HipIpcHandle()
++                ctypes.memmove(ctypes.byref(handle), raw, _IPC_HANDLE_BYTES)
++                err = alloc.lib.hipIpcOpenMemHandle(
++                    ctypes.byref(alloc.opened_peers[i]),
++                    handle,
++                    _IPC_MEM_LAZY_ENABLE_PEER_ACCESS,
++                )
++                if err != 0:
++                    alloc.opened_peers[i].value = None
++                    open_ok = False
++                else:
++                    ptrs[i] = int(alloc.opened_peers[i].value)
++    except Exception as exc:
++        logger.warning("DCP HIP peer open failed on rank %d: %s", rank, exc)
++        open_ok = False
++
++    all_ok: list[bool] = [False] * world_size
++    dist.all_gather_object(all_ok, open_ok, group=cpu_group)
++    if not all(all_ok):
++        _cleanup_ipc_alloc(
++            alloc, cpu_group=cpu_group, world_size=world_size, sync_device=False
++        )
++        state.pending.remove(alloc)
++        return None, None
++    return ptrs, alloc
++
++
++def _dev_index(device: torch.device) -> int:
++    return device.index if device.index is not None else torch.cuda.current_device()
++
++
++def _group_state(cp_group: GroupCoordinator) -> _GroupState:
++    state = cp_group.__dict__.get(_GROUP_STATE_ATTR)
++    if state is None:
++        state = _GroupState()
++        cp_group.__dict__[_GROUP_STATE_ATTR] = state
++    return state
++
++
++def _install_destroy_hook(cp_group: GroupCoordinator) -> None:
++    """Wrap ``cp_group.destroy`` once so all active and pending IPC allocations tear down first."""
++    if cp_group.__dict__.get(_GROUP_DESTROY_HOOKED_ATTR, False):
++        return
++    orig_destroy = cp_group.destroy
++
++    def _wrapped_destroy(*args, **kwargs):
++        destroy_all_dcp_ll_comms_hip(cp_group)
++        return orig_destroy(*args, **kwargs)
++
++    cp_group.__dict__["destroy"] = _wrapped_destroy
++    cp_group.__dict__[_GROUP_DESTROY_HOOKED_ATTR] = True
++
++
++def _get_capture_stream(device: torch.device) -> Optional[torch.cuda.Stream]:
++    """Return the global CUDA/HIP graph capture stream for ``device``."""
++    from sglang.srt.model_executor.runner_utils.pool import (
++        get_or_create_global_graph_capture_stream,
++    )
++
++    with torch.cuda.device(device):
++        return get_or_create_global_graph_capture_stream()
++
++
++def _local_a2a_stream_eligible(
++    device: torch.device, stream: Optional[torch.cuda.Stream] = None
++) -> bool:
++    """Return True iff ``stream`` (default: current stream) can co-reside NUM_BLOCKS CTAs."""
++    if os.environ.get("HSA_CU_MASK"):
++        return False
++    try:
++        with torch.cuda.device(device):
++            cus = torch.cuda.get_device_properties(device).multi_processor_count
++            if cus < NUM_BLOCKS:
++                return False
++            mask_words = (cus + 31) // 32
++            if mask_words > 32:
++                return False
++            lib = _hip_runtime()
++            target_stream = (
++                stream if stream is not None else torch.cuda.current_stream(device)
++            )
++            stream_ptr = ctypes.c_void_p(target_stream.cuda_stream)
++            cu_mask = (ctypes.c_uint32 * mask_words)()
++            if lib.hipExtStreamGetCUMask(stream_ptr, mask_words, cu_mask) != 0:
++                return False
++            active_cus = 0
++            for w in range(mask_words):
++                word = int(cu_mask[w])
++                rem = cus - w * 32
++                if rem < 32:
++                    word &= (1 << rem) - 1
++                active_cus += word.bit_count()
++            return active_cus >= NUM_BLOCKS
++    except Exception:
++        return False
++
++
++def _local_preflight(device: torch.device) -> bool:
++    """Run all non-collective rank-local checks inside the target device context."""
++    try:
++        if not (is_hip() and device.type == "cuda"):
++            return False
++        with torch.cuda.device(device):
++            if not is_gfx95_supported():
++                return False
++            if (
++                torch.cuda.get_device_properties(device).multi_processor_count
++                < NUM_BLOCKS
++            ):
++                return False
++            if torch.cuda.is_current_stream_capturing():
++                return False
++            _hip_runtime()
++            return preflight_dcp_a2a_hip()
++    except Exception:
++        return False
++
++
++def init_dcp_ll_comm_hip(
++    cp_group: GroupCoordinator, device: torch.device
++) -> Optional[DcpLLComm]:
++    """Collectively initialize or select the active ``DcpLLComm`` for ``(cp_group, device)``."""
++    if cp_group.world_size != WORLD_SIZE:
++        return None
++    cpu_group = cp_group.cpu_group
++    if cpu_group is None:
++        return None
++    state = _group_state(cp_group)
++    try:
++        dev_idx = _dev_index(device) if device.type == "cuda" else -1
++    except Exception:
++        dev_idx = -1
++    existing = state.by_dev.get(dev_idx) if dev_idx >= 0 else None
++
++    local_tearing = bool(state.pending) or any(
++        e is not None and e.tearing_down for e in state.by_dev.values()
++    )
++    all_tearing: list[bool] = [False] * cp_group.world_size
++    dist.all_gather_object(all_tearing, local_tearing, group=cpu_group)
++    if any(all_tearing):
++        state.active_dev = None
++        return None
++
++    local_cid = existing.creation_id if existing is not None else None
++    all_cids: list[Optional[int]] = [None] * cp_group.world_size
++    dist.all_gather_object(all_cids, local_cid, group=cpu_group)
++    if all(c is not None for c in all_cids):
++        if len(set(all_cids)) == 1:
++            assert existing is not None
++            state.active_dev = dev_idx
++            return existing.comm
++        state.active_dev = None
++        return None
++    if any(c is not None for c in all_cids):
++        state.active_dev = None
++        return None
++
++    local_ready = dev_idx >= 0 and _local_preflight(device)
++    all_ready_pre: list[bool] = [False] * cp_group.world_size
++    dist.all_gather_object(all_ready_pre, local_ready, group=cpu_group)
++    if not all(all_ready_pre):
++        state.active_dev = None
++        return None
++
++    ptrs, alloc = _alloc_ipc_cached_buffers(
++        DATA_BYTES,
++        cpu_group=cpu_group,
++        device=device,
++        dev_idx=dev_idx,
++        rank=cp_group.rank_in_group,
++        world_size=cp_group.world_size,
++        state=state,
++        cp_group=cp_group,
++    )
++    if ptrs is None or alloc is None:
++        state.by_dev[dev_idx] = None
++        state.active_dev = None
++        return None
++
++    comm: Optional[DcpLLComm] = None
++    ctor_err: Optional[Exception] = None
++    try:
++        comm = create_dcp_ll_comm(cpu_group, device, ptrs)
++    except Exception as exc:
++        logger.warning("DCP HIP CustomAllreduce init failed: %s", exc)
++        ctor_err = exc
++
++    pinned_stream: Optional[torch.cuda.Stream] = None
++    validated_streams: frozenset[int] = frozenset()
++    local_a2a_ok = False
++    if comm is not None and ctor_err is None:
++        try:
++            with torch.cuda.device(device):
++                init_stream = torch.cuda.current_stream(device)
++                # Non-default stream so fallback pinning is legal during HIP graph capture.
++                pinned_stream = torch.cuda.Stream(device=device)
++            cap_stream = _get_capture_stream(device)
++            init_ok = _local_a2a_stream_eligible(device, init_stream)
++            cap_ok = cap_stream is not None and _local_a2a_stream_eligible(
++                device, cap_stream
++            )
++            pin_ok = _local_a2a_stream_eligible(device, pinned_stream)
++            local_a2a_ok = init_ok and cap_ok and pin_ok
++            if local_a2a_ok and cap_stream is not None:
++                validated_streams = frozenset(
++                    {
++                        init_stream.cuda_stream,
++                        cap_stream.cuda_stream,
++                        pinned_stream.cuda_stream,
++                    }
++                )
++        except Exception:
++            local_a2a_ok = False
++    all_ready: list[tuple[bool, bool]] = [(False, False)] * cp_group.world_size
++    dist.all_gather_object(
++        all_ready,
++        (comm is not None and ctor_err is None, local_a2a_ok),
++        group=cpu_group,
++    )
++    if not all(ok for ok, _ in all_ready):
++        _cleanup_ipc_alloc(
++            alloc,
++            cpu_group=cpu_group,
++            world_size=cp_group.world_size,
++            sync_device=False,
++        )
++        state.pending.remove(alloc)
++        state.by_dev[dev_idx] = None
++        state.active_dev = None
++        return None
++
++    proposed = next(_CREATION_SEQ) if cp_group.rank_in_group == 0 else 0
++    gathered_ids: list[int] = [0] * cp_group.world_size
++    dist.all_gather_object(gathered_ids, proposed, group=cpu_group)
++    cid = gathered_ids[0]
++
++    assert comm is not None
++    a2a_enabled = all(a2a_ok for _, a2a_ok in all_ready)
++    comm = comm._replace(
++        a2a_enabled=a2a_enabled,
++        a2a_stream=pinned_stream if a2a_enabled else None,
++        a2a_validated_streams=validated_streams if a2a_enabled else frozenset(),
++    )
++    # Record active ownership BEFORE releasing pending ownership so ownership is never dropped.
++    state.by_dev[dev_idx] = _OwnedDcpComm(cid, comm, alloc)
++    state.order.append(dev_idx)
++    state.active_dev = dev_idx
++    if comm.a2a_enabled and comm.a2a_stream is not None:
++        _ACTIVE_REPLAY_COMM[dev_idx] = comm
++    state.pending.remove(alloc)
++    return comm
++
++
++def destroy_all_dcp_ll_comms_hip(cp_group: GroupCoordinator) -> None:
++    """Coordinated teardown of all pending and active DCP8 IPC allocations.
++
++    Records are retained if teardown fails so a retry can close remaining
++    handles and free exports safely.
++    """
++    state: Optional[_GroupState] = cp_group.__dict__.get(_GROUP_STATE_ATTR)
++    if state is None:
++        return
++    cpu_group = cp_group.cpu_group
++    if cpu_group is None:
++        return
++    state.active_dev = None
++    first_err: Optional[Exception] = None
++
++    for alloc in list(reversed(state.pending)):
++        try:
++            _cleanup_ipc_alloc(
++                alloc,
++                cpu_group=cpu_group,
++                world_size=cp_group.world_size,
++                sync_device=True,
++            )
++            state.pending.remove(alloc)
++        except Exception as exc:
++            if first_err is None:
++                first_err = exc
++
++    for dev_idx in list(reversed(state.order)):
++        entry = state.by_dev.get(dev_idx)
++        if entry is None:
++            state.order.remove(dev_idx)
++            state.by_dev.pop(dev_idx, None)
++            continue
++        entry.tearing_down = True
++        if _ACTIVE_REPLAY_COMM.get(dev_idx) is entry.comm:
++            _ACTIVE_REPLAY_COMM.pop(dev_idx, None)
++        try:
++            _cleanup_ipc_alloc(
++                entry.alloc,
++                cpu_group=cpu_group,
++                world_size=cp_group.world_size,
++                sync_device=True,
++            )
++            state.order.remove(dev_idx)
++            state.by_dev.pop(dev_idx, None)
++        except Exception as exc:
++            if first_err is None:
++                first_err = exc
++
++    if first_err is not None:
++        raise first_err
++
++
++def get_active_dcp_ll_comm(cp_group: GroupCoordinator) -> Optional[DcpLLComm]:
++    """Pure O(1) lookup of the group-wide active ``DcpLLComm``."""
++    state: Optional[_GroupState] = cp_group.__dict__.get(_GROUP_STATE_ATTR)
++    if state is None or state.active_dev is None:
++        return None
++    entry = state.by_dev.get(state.active_dev)
++    if entry is None or entry.tearing_down:
++        return None
++    return entry.comm
++
++
++def dcp_a2a_lse_reduce_or_fallback_hip(
++    cp_attn_out: torch.Tensor,
++    cp_attn_lse: torch.Tensor,
++    cp_group: GroupCoordinator,
++    *,
++    is_lse_base_on_e: bool = True,
++    comm_backend: str = "a2a",
++) -> torch.Tensor:
++    """Use fused XGMI pull DCP8 all-to-all + LSE combine on gfx950 when collectively active."""
++    if comm_backend == "a2a":
++        comm = get_active_dcp_ll_comm(cp_group)
++        if comm is not None:
++            if (
++                cp_attn_out.device != comm.epochs.device
++                or cp_attn_lse.device != comm.epochs.device
++            ):
++                raise RuntimeError(
++                    f"DCP8 HIP a2a inputs must live on the active communicator device "
++                    f"{comm.epochs.device}, got {cp_attn_out.device} / {cp_attn_lse.device}"
++                )
++            if dcp_a2a_hip_shape_eligible(cp_attn_out, cp_attn_lse, comm):
++                return dcp_a2a_lse_reduce_hip(
++                    cp_attn_out,
++                    cp_attn_lse,
++                    comm,
++                    is_lse_base_on_e=is_lse_base_on_e,
++                )
++    return dcp_a2a_lse_reduce(
++        cp_attn_out,
++        cp_attn_lse,
++        cp_group,
++        is_lse_base_on_e=is_lse_base_on_e,
++        comm_backend=comm_backend,
++    )
++
++
++@contextlib.contextmanager
++def dcp_a2a_replay_stream_scope_hip():
++    """Pin HIP graph replay to the validated a2a_stream if caller uses an unvalidated stream."""
++    if not _ACTIVE_REPLAY_COMM:
++        yield
++        return
++    dev_idx = torch.cuda.current_device()
++    comm = _ACTIVE_REPLAY_COMM.get(dev_idx)
++    if comm is None or not comm.a2a_enabled or comm.a2a_stream is None:
++        yield
++        return
++    caller = torch.cuda.current_stream(dev_idx)
++    if caller.cuda_stream in comm.a2a_validated_streams:
++        yield
++        return
++    pinned = comm.a2a_stream
++    pinned.wait_stream(caller)
++    try:
++        with torch.cuda.stream(pinned):
++            yield
++    finally:
++        caller.wait_stream(pinned)
+diff --git a/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py b/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py
+index 1d64c9e4c30b..ce82362a34f8 100644
+--- a/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py
++++ b/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py
+@@ -20,11 +20,13 @@
+ )
+ from sglang.srt.environ import envs
+ from sglang.srt.layers import deep_gemm_wrapper
++from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
++    dcp_a2a_lse_reduce_or_fallback_hip,
++)
+ from sglang.srt.layers.dcp import (
+     all_gather_kv_cache_for_mla_extend,
+     all_gather_q_for_mla_decode,
+     cp_lse_ag_out_rs_mla,
+-    dcp_a2a_lse_reduce,
+ )
+ from sglang.srt.layers.dcp.layout import (
+     dcp_projects_before_merge,
+@@ -1280,7 +1282,7 @@ def forward_absorb_rocm_core(
+                     # Project-before-merge: the LSE merge is linear in the
+                     # partial output, so V-project every group head first and
+                     # exchange v_head_dim instead of kv_lora_rank per head.
+-                    attn_bmm_output = dcp_a2a_lse_reduce(
++                    attn_bmm_output = dcp_a2a_lse_reduce_or_fallback_hip(
+                         self._dcp_project_partials(attn_output),
+                         lse.contiguous(),
+                         get_parallel().dcp_group,
+@@ -1295,7 +1297,7 @@ def forward_absorb_rocm_core(
+                     return output, topk_indices
+                 if dcp_comm_backend in ("a2a", "fi_a2a"):
+                     # A2A exchange of head partials + LSE, then local Triton combine.
+-                    attn_output = dcp_a2a_lse_reduce(
++                    attn_output = dcp_a2a_lse_reduce_or_fallback_hip(
+                         attn_output.contiguous(),
+                         lse.contiguous(),
+                         get_parallel().dcp_group,
+diff --git a/python/sglang/srt/models/kimi_k3_amd/moe.py b/python/sglang/srt/models/kimi_k3_amd/moe.py
+index cda833efc4a9..289fe1eadcf9 100644
+--- a/python/sglang/srt/models/kimi_k3_amd/moe.py
++++ b/python/sglang/srt/models/kimi_k3_amd/moe.py
+@@ -811,6 +811,19 @@ def link_column_tails_hip(model) -> None:
+     """Hand each stream-writing latent MoE of a KimiK3LinearModel the next layer's
+     attention read, which its column-parallel tail's all-gather then runs (gfx950
+     TP8)."""
++    parallel = get_parallel()
++    if (
++        not get_exec().comm.disable_custom_all_reduce
++        and parallel.attn_dcp_size == 8
++        and parallel.dcp_comm_backend == "a2a"
++    ):
++        from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
++            init_dcp_ll_comm_hip,
++        )
++
++        init_dcp_ll_comm_hip(
++            parallel.dcp_group, torch.device("cuda", torch.cuda.current_device())
++        )
+     if model.attn_bank is None:
+         return
+     layers = model.layers
+diff --git a/test/registered/dcp/test_dcp_a2a_hip.py b/test/registered/dcp/test_dcp_a2a_hip.py
+new file mode 100644
+index 000000000000..c81755b03489
+--- /dev/null
++++ b/test/registered/dcp/test_dcp_a2a_hip.py
+@@ -0,0 +1,445 @@
++"""Derived-property and negative-branch tests for ROCm fused DCP8 all-to-all + LSE combine."""
++
++import contextlib
++import sys
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from sglang.kernels.ops.communication import dcp_a2a_hip
++from sglang.srt.layers.attention.dsa import dcp_a2a_comm_hip
++from sglang.test.ci.ci_register import register_cpu_ci
++
++register_cpu_ci(est_time=10, suite="base-a-test-cpu")
++
++
++def _fake_comm(device: torch.device) -> dcp_a2a_hip.DcpLLComm:
++    return dcp_a2a_hip.DcpLLComm(
++        comm=SimpleNamespace(_ptr=1),
++        data_ptrs=torch.zeros(dcp_a2a_hip.WORLD_SIZE, dtype=torch.int64),
++        epochs=torch.zeros(dcp_a2a_hip.NUM_BLOCKS, dtype=torch.int32, device=device),
++    )
++
++
++def test_dcp_a2a_hip_shape_eligibility_rejects_cpu_and_none_comm() -> None:
++    """Negative-branch contract: CPU tensors and a None communicator are rejected."""
++    cpu_comm = _fake_comm(torch.device("cpu"))
++    assert not dcp_a2a_hip.dcp_a2a_hip_shape_eligible(
++        torch.zeros(8, 96, 128, dtype=torch.bfloat16),
++        torch.zeros(8, 96, dtype=torch.float32),
++        cpu_comm,
++    )
++    assert not dcp_a2a_hip.dcp_a2a_hip_shape_eligible(
++        torch.zeros(8, 96, 128, dtype=torch.bfloat16),
++        torch.zeros(8, 96, dtype=torch.float32),
++        None,
++    )
++
++
++def test_dcp_a2a_comm_hip_init_aborts_collectively_when_capturing(monkeypatch) -> None:
++    """Bug regression: init_dcp_ll_comm_hip agrees collectively and skips IPC alloc when capturing."""
++    alloc_called = False
++    gathered: list[bool] = []
++
++    def fail_alloc(*args, **kwargs):
++        nonlocal alloc_called
++        alloc_called = True
++        raise AssertionError("must not allocate IPC buffers during capture")
++
++    def fake_all_gather(out_list, obj, group=None):
++        gathered.append(obj)
++        for i in range(len(out_list)):
++            out_list[i] = obj
++
++    monkeypatch.setattr(dcp_a2a_comm_hip, "is_hip", lambda: True)
++    monkeypatch.setattr(dcp_a2a_comm_hip, "is_gfx95_supported", lambda: True)
++    monkeypatch.setattr(dcp_a2a_comm_hip, "_alloc_ipc_cached_buffers", fail_alloc)
++    monkeypatch.setattr(dcp_a2a_comm_hip.dist, "all_gather_object", fake_all_gather)
++    monkeypatch.setattr(
++        torch.cuda,
++        "get_device_properties",
++        lambda *_: SimpleNamespace(multi_processor_count=256),
++    )
++    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
++    monkeypatch.setattr(torch.cuda, "device", lambda *_: contextlib.nullcontext())
++
++    fake_group = SimpleNamespace(world_size=8, cpu_group=object(), rank_in_group=0)
++    assert (
++        dcp_a2a_comm_hip.init_dcp_ll_comm_hip(fake_group, torch.device("cuda", 0))
++        is None
++    )
++    assert gathered == [False, None, False]
++    assert not alloc_called
++
++
++def test_dcp_a2a_forward_lookup_is_non_collective_and_fallback_works(
++    monkeypatch,
++) -> None:
++    """Negative-branch contract: uninitialized group returns None via O(1) lookup and falls back."""
++    calls: list[str] = []
++
++    def fake_std(out, lse, group, *, is_lse_base_on_e, comm_backend):
++        calls.append(comm_backend)
++        return out[:, : out.shape[1] // 8, :]
++
++    monkeypatch.setattr(dcp_a2a_comm_hip, "dcp_a2a_lse_reduce", fake_std)
++    out = torch.zeros(8, 96, 128, dtype=torch.bfloat16)
++    lse = torch.zeros(8, 96, dtype=torch.float32)
++    fake_group = SimpleNamespace(world_size=8)
++
++    dcp_a2a_comm_hip.dcp_a2a_lse_reduce_or_fallback_hip(
++        out, lse, fake_group, is_lse_base_on_e=True, comm_backend="fi_a2a"
++    )
++    dcp_a2a_comm_hip.dcp_a2a_lse_reduce_or_fallback_hip(
++        out, lse, fake_group, is_lse_base_on_e=False, comm_backend="a2a"
++    )
++    assert calls == ["fi_a2a", "a2a"]
++
++
++def test_dcp_a2a_destroy_hook_wraps_once_and_runs_teardown(monkeypatch) -> None:
++    """Derived property: _install_destroy_hook binds cp_group.destroy once and tears down before orig."""
++    events: list[str] = []
++    monkeypatch.setattr(
++        dcp_a2a_comm_hip,
++        "destroy_all_dcp_ll_comms_hip",
++        lambda grp: events.append("teardown"),
++    )
++
++    class _FakeGroup:
++        def destroy(self):
++            events.append("orig_destroy")
++            return "ok"
++
++    grp = _FakeGroup()
++    dcp_a2a_comm_hip._install_destroy_hook(grp)
++    dcp_a2a_comm_hip._install_destroy_hook(grp)
++    assert grp.destroy() == "ok"
++    assert events == ["teardown", "orig_destroy"]
++
++
++def test_dcp_a2a_hip_slot_cap_and_a2a_enabled_gate() -> None:
++    """MAX_SLOTS=4608 covers c32 (96 rows) and c48 (288..384 rows); a2a_enabled gates dispatch."""
++    assert dcp_a2a_hip.MAX_SLOTS == 4608
++    dev = torch.device("cuda", 0)
++    comm_on = dcp_a2a_hip.DcpLLComm(
++        comm=SimpleNamespace(_ptr=1),
++        data_ptrs=torch.zeros(dcp_a2a_hip.WORLD_SIZE, dtype=torch.int64),
++        epochs=SimpleNamespace(device=dev),
++        a2a_enabled=True,
++    )
++    comm_off = comm_on._replace(a2a_enabled=False)
++
++    def _fake_tensor(shape, dtype):
++        return SimpleNamespace(
++            dim=lambda: len(shape),
++            is_cuda=True,
++            device=dev,
++            shape=shape,
++            dtype=dtype,
++        )
++
++    for b, want in ((96, True), (288, True), (384, True), (385, False)):
++        out = _fake_tensor((b, 96, 512), torch.bfloat16)
++        lse = _fake_tensor((b, 96), torch.float32)
++        assert dcp_a2a_hip.dcp_a2a_hip_shape_eligible(out, lse, comm_on) is want
++        assert not dcp_a2a_hip.dcp_a2a_hip_shape_eligible(out, lse, comm_off)
++
++
++def test_dcp_a2a_comm_hip_disables_a2a_collectively_when_one_rank_ineligible(
++    monkeypatch,
++) -> None:
++    """CPU-runnable collective regression: eligible init + ineligible capture stream votes False."""
++    dev = torch.device("cuda", 0)
++    fake_alloc = SimpleNamespace(own_ptr=1, peer_ptrs=[1] * 8)
++    raw_comm = dcp_a2a_hip.DcpLLComm(
++        comm=SimpleNamespace(_ptr=1),
++        data_ptrs=torch.zeros(8, dtype=torch.int64),
++        epochs=SimpleNamespace(device=dev),
++        a2a_enabled=True,
++    )
++    init_stream = SimpleNamespace(cuda_stream=1001)
++    cap_stream = SimpleNamespace(cuda_stream=2002)
++
++    def _run_rank(rank: int, init_ok: bool, cap_ok: bool, want_vote: bool) -> bool:
++        step = 0
++        submitted_votes: list[tuple[bool, bool]] = []
++
++        def fake_all_gather(out_list, obj, group=None):
++            nonlocal step
++            step += 1
++            if step == 4:
++                submitted_votes.append(obj)
++                # Combine this rank's real submitted vote with peer votes (rank 0 votes False).
++                for i in range(len(out_list)):
++                    out_list[i] = obj if i == rank else (True, i != 0)
++            else:
++                for i in range(len(out_list)):
++                    out_list[i] = obj
++
++        def _fake_alloc(*a, **kw):
++            kw["state"].pending.append(fake_alloc)
++            return ([1] * 8, fake_alloc)
++
++        monkeypatch.setattr(dcp_a2a_comm_hip, "_local_preflight", lambda *_: True)
++        monkeypatch.setattr(dcp_a2a_comm_hip, "_alloc_ipc_cached_buffers", _fake_alloc)
++        monkeypatch.setattr(
++            dcp_a2a_comm_hip, "create_dcp_ll_comm", lambda *a, **kw: raw_comm
++        )
++        monkeypatch.setattr(torch.cuda, "device", lambda *_: contextlib.nullcontext())
++        monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: init_stream)
++        pinned_stream = SimpleNamespace(cuda_stream=3003)
++        monkeypatch.setattr(torch.cuda, "Stream", lambda *a, **kw: pinned_stream)
++        monkeypatch.setattr(
++            dcp_a2a_comm_hip, "_get_capture_stream", lambda *_: cap_stream
++        )
++        monkeypatch.setattr(
++            dcp_a2a_comm_hip,
++            "_local_a2a_stream_eligible",
++            lambda _dev, st=None: (
++                init_ok if st is init_stream else (cap_ok if st is cap_stream else True)
++            ),
++        )
++        monkeypatch.setattr(dcp_a2a_comm_hip.dist, "all_gather_object", fake_all_gather)
++        monkeypatch.setattr(dcp_a2a_comm_hip, "_dev_index", lambda *_: 0)
++        monkeypatch.setattr(dcp_a2a_comm_hip, "_install_destroy_hook", lambda *_: None)
++
++        fake_group = SimpleNamespace(
++            world_size=8, cpu_group=object(), rank_in_group=rank
++        )
++        comm = dcp_a2a_comm_hip.init_dcp_ll_comm_hip(fake_group, dev)
++        assert comm is not None
++        # Assert production actually submitted the expected vote tuple.
++        assert submitted_votes == [(True, want_vote)]
++        assert not comm.a2a_enabled
++        assert comm.a2a_stream is None
++        assert comm.a2a_validated_streams == frozenset()
++
++        called = []
++        monkeypatch.setattr(
++            dcp_a2a_comm_hip,
++            "dcp_a2a_lse_reduce",
++            lambda o, l, g, **kw: called.append(kw["comm_backend"]) or o,
++        )
++        fake_out = SimpleNamespace(
++            dim=lambda: 3,
++            is_cuda=True,
++            device=dev,
++            shape=(96, 96, 512),
++            dtype=torch.bfloat16,
++        )
++        fake_lse = SimpleNamespace(
++            dim=lambda: 2,
++            is_cuda=True,
++            device=dev,
++            shape=(96, 96),
++            dtype=torch.float32,
++        )
++        dcp_a2a_comm_hip.dcp_a2a_lse_reduce_or_fallback_hip(
++            fake_out, fake_lse, fake_group, is_lse_base_on_e=True, comm_backend="a2a"
++        )
++        assert called == ["a2a"]
++        return comm.a2a_enabled
++
++    # Rank 0 has an eligible init stream but an ineligible capture stream -> votes (True, False).
++    assert _run_rank(0, init_ok=True, cap_ok=False, want_vote=False) is False
++    # Peer rank 3 has both streams eligible -> votes (True, True), still disables a2a collectively.
++    assert _run_rank(3, init_ok=True, cap_ok=True, want_vote=True) is False
++
++
++def test_dcp_a2a_hip_pins_unvalidated_launch_stream(monkeypatch) -> None:
++    """Launching on an unvalidated stream pins kernel execution to the validated a2a_stream."""
++    events: list[str] = []
++
++    class _FakeStream:
++        def __init__(self, name: str, ptr: int):
++            self.name = name
++            self.cuda_stream = ptr
++
++        def wait_stream(self, other) -> None:
++            events.append(f"{self.name}.wait({other.name})")
++
++    pinned = _FakeStream("pinned", 1001)
++    unvalidated = _FakeStream("unvalidated", 9999)
++
++    @contextlib.contextmanager
++    def _fake_stream_ctx(st):
++        events.append(f"enter({st.name})")
++        yield
++        events.append(f"exit({st.name})")
++
++    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: unvalidated)
++    monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
++    monkeypatch.setattr(
++        dcp_a2a_hip,
++        "_module",
++        lambda: SimpleNamespace(run=lambda *a: events.append("run")),
++    )
++
++    out_in = torch.zeros((2, 16, 128), dtype=torch.bfloat16)
++    lse_in = torch.zeros((2, 16), dtype=torch.float32)
++    comm = dcp_a2a_hip.DcpLLComm(
++        comm=SimpleNamespace(_ptr=1),
++        data_ptrs=torch.zeros(8, dtype=torch.int64),
++        epochs=torch.zeros(dcp_a2a_hip.NUM_BLOCKS, dtype=torch.int32),
++        a2a_enabled=True,
++        a2a_stream=pinned,
++        a2a_validated_streams=frozenset({1001, 2002}),
++    )
++    dcp_a2a_hip.dcp_a2a_lse_reduce_hip(out_in, lse_in, comm)
++    assert events == [
++        "pinned.wait(unvalidated)",
++        "enter(pinned)",
++        "run",
++        "exit(pinned)",
++        "unvalidated.wait(pinned)",
++    ]
++
++
++def _masked_replay_worker(rank: int, port: int) -> None:
++    import ctypes
++
++    import torch.distributed as dist
++
++    from sglang.srt.layers.dcp import dcp_a2a_lse_reduce
++
++    class _Group:
++        def __init__(self, r: int, dev_grp, cpu_grp):
++            self.world_size = dcp_a2a_hip.WORLD_SIZE
++            self.rank_in_group = r
++            self.device_group = dev_grp
++            self.cpu_group = cpu_grp
++
++        def all_to_all_single(self, out, inp, *args, **kwargs):
++            return dist.all_to_all_single(
++                out, inp, *args, group=self.device_group, **kwargs
++            )
++
++        def destroy(self) -> None:
++            pass
++
++    device = torch.device(f"cuda:{rank}")
++    torch.cuda.set_device(device)
++    dist.init_process_group(
++        backend="nccl",
++        init_method=f"tcp://127.0.0.1:{port}",
++        rank=rank,
++        world_size=dcp_a2a_hip.WORLD_SIZE,
++    )
++    cpu_group = dist.new_group(backend="gloo")
++    group = _Group(rank, dist.group.WORLD, cpu_group)
++    hip = dcp_a2a_comm_hip._hip_runtime()
++    masked_ptr = ctypes.c_void_p()
++    try:
++        comm = dcp_a2a_comm_hip.init_dcp_ll_comm_hip(group, device)
++        assert comm is not None and comm.a2a_enabled
++        if rank == 0:
++            mask = (ctypes.c_uint32 * 1)(0xFF)
++            assert (
++                hip.hipExtStreamCreateWithCUMask(ctypes.byref(masked_ptr), 1, mask) == 0
++            )
++            masked_stream = torch.cuda.ExternalStream(masked_ptr.value, device=device)
++
++        for batch_size in (96, 288):
++            torch.manual_seed(500 + rank + batch_size)
++            static_out = torch.randn(
++                (batch_size, 96, 512), dtype=torch.bfloat16, device=device
++            )
++            static_lse = (
++                torch.randn((batch_size, 96), dtype=torch.float32, device=device) * 2.0
++            )
++            cap_stream = dcp_a2a_comm_hip._get_capture_stream(device)
++            with torch.cuda.stream(cap_stream):
++                _ = dcp_a2a_comm_hip.dcp_a2a_lse_reduce_or_fallback_hip(
++                    static_out,
++                    static_lse,
++                    group,
++                    is_lse_base_on_e=True,
++                    comm_backend="a2a",
++                )
++            torch.cuda.synchronize()
++            graph = torch.cuda.CUDAGraph()
++            with torch.cuda.graph(graph, stream=cap_stream):
++                got = dcp_a2a_comm_hip.dcp_a2a_lse_reduce_or_fallback_hip(
++                    static_out,
++                    static_lse,
++                    group,
++                    is_lse_base_on_e=True,
++                    comm_backend="a2a",
++                )
++            torch.cuda.synchronize()
++
++            torch.manual_seed(900 + rank + batch_size)
++            static_out.copy_(
++                torch.randn((batch_size, 96, 512), dtype=torch.bfloat16, device=device)
++            )
++            static_lse.copy_(
++                torch.randn((batch_size, 96), dtype=torch.float32, device=device) * 2.0
++            )
++            ref = dcp_a2a_lse_reduce(
++                static_out, static_lse, group, is_lse_base_on_e=True, comm_backend="a2a"
++            )
++            got.zero_()
++            torch.cuda.synchronize()
++
++            if rank == 0:
++                with torch.cuda.stream(masked_stream):
++                    with dcp_a2a_comm_hip.dcp_a2a_replay_stream_scope_hip():
++                        graph.replay()
++                masked_stream.synchronize()
++            else:
++                with dcp_a2a_comm_hip.dcp_a2a_replay_stream_scope_hip():
++                    graph.replay()
++                torch.cuda.synchronize()
++
++            cos = torch.nn.functional.cosine_similarity(
++                ref.float().flatten(), got.float().flatten(), dim=0
++            ).item()
++            assert cos >= 0.999999, f"rank {rank} B={batch_size} replay cos={cos}"
++            dist.barrier()
++    finally:
++        dcp_a2a_comm_hip.destroy_all_dcp_ll_comms_hip(group)
++        if masked_ptr.value:
++            hip.hipStreamDestroy(masked_ptr)
++        dist.destroy_process_group()
++
++
++def test_dcp_a2a_hip_masked_replay_matches_rccl() -> None:
++    """8-rank MI355X regression: rank 0 replays on an 8-CU masked stream and matches RCCL."""
++    import multiprocessing
++    import socket
++    import time
++
++    from sglang.srt.utils import is_gfx95_supported
++
++    if not (
++        is_gfx95_supported() and torch.cuda.device_count() >= dcp_a2a_hip.WORLD_SIZE
++    ):
++        pytest.skip("needs eight gfx950 GPUs")
++
++    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
++        sock.bind(("", 0))
++        port = sock.getsockname()[1]
++
++    ctx = multiprocessing.get_context("spawn")
++    procs = [
++        ctx.Process(target=_masked_replay_worker, args=(rank, port))
++        for rank in range(dcp_a2a_hip.WORLD_SIZE)
++    ]
++    for proc in procs:
++        proc.start()
++    deadline = time.monotonic() + 180
++    for proc in procs:
++        proc.join(max(0, deadline - time.monotonic()))
++    if any(proc.is_alive() for proc in procs):
++        for proc in procs:
++            if proc.is_alive():
++                proc.terminate()
++                proc.join()
++        pytest.fail("masked replay test timed out")
++    for rank, proc in enumerate(procs):
++        assert proc.exitcode == 0, f"rank {rank} failed with exitcode {proc.exitcode}"
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))

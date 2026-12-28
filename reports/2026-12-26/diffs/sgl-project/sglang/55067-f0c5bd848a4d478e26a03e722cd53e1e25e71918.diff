@@ -1,0 +1,515 @@
+diff --git a/docs/docs/advanced_features/server_arguments.mdx b/docs/docs/advanced_features/server_arguments.mdx
+index 922054cafe82..e7c5bbffb649 100644
+--- a/docs/docs/advanced_features/server_arguments.mdx
++++ b/docs/docs/advanced_features/server_arguments.mdx
+@@ -2988,7 +2988,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
+     </tr>
+     <tr>
+       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--dense-dwdp-size`</td>
+-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DWDP group size for the dense weights (attention projections, shared experts): each rank keeps 1/N and gathers a layer over NVLink before it runs. Kimi-K3 PD prefill with attention DP only; must divide the attention-DP size.</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DWDP group size for the dense weights (attention projections, shared experts): each rank keeps 1/N and gathers a layer via NVLink (CUDA) or CANN VMM (Ascend NPU) before it runs. Kimi-K3 PD prefill with attention DP only; must divide the attention-DP size.</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+     </tr>
+diff --git a/python/sglang/srt/arg_groups/fields/parallel.py b/python/sglang/srt/arg_groups/fields/parallel.py
+index 2991ea8b581d..c1e2b7b4154a 100644
+--- a/python/sglang/srt/arg_groups/fields/parallel.py
++++ b/python/sglang/srt/arg_groups/fields/parallel.py
+@@ -282,9 +282,9 @@ class Parallel(msgspec.Struct):
+     dense_dwdp_size: A[
+         Optional[int],
+         "DWDP group size for the dense weights (attention projections, shared "
+-        "experts): each rank keeps 1/N and gathers a layer over NVLink before it "
+-        "runs. Kimi-K3 PD prefill with attention DP only; must divide the "
+-        "attention-DP size.",
++        "experts): each rank keeps 1/N and gathers a layer via NVLink (CUDA) or "
++        "CANN VMM (Ascend NPU) before it runs. Kimi-K3 PD prefill with attention "
++        "DP only; must divide the attention-DP size.",
+     ] = None
+     enable_layernorm_sp: A[
+         bool,
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_kda_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_kda_backend.py
+index 6d63226ca0d6..0cde173887d7 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_kda_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_kda_backend.py
+@@ -49,16 +49,12 @@ def extend(
+         num_sequences = query_start_loc.shape[0] - 1
+         source_indices = cache_indices[:num_sequences].to(torch.long)
+         valid_state_mask = source_indices >= 0
+-        # Forward metadata may use -1 for a padded request.  index_select would
+-        # otherwise read the last cache slot and index_copy_ would overwrite it.
++        # Forward metadata may use -1 for a padded request.
+         # Slot 0 is a gather placeholder for that padded row; its computed result
+         # is irrelevant because padded rows are filtered before state writeback.
+         gather_indices = source_indices.clamp_min(0)
+-        initial_state = (
+-            ssm_states.index_select(0, gather_indices)
+-            .to(dtype=torch.float32)
+-            .contiguous()
+-        )
++        # aclnnIndexSelect can reject a per-layer view's nonzero storage offset on A5.
++        initial_state = ssm_states[gather_indices].to(dtype=torch.float32).contiguous()
+         scale = k.shape[-1] ** -0.5
+         query_start_loc = query_start_loc.to(dtype=torch.int64).contiguous()
+ 
+diff --git a/python/sglang/srt/hardware_backend/npu/kda_vmm.py b/python/sglang/srt/hardware_backend/npu/kda_vmm.py
+new file mode 100644
+index 000000000000..0e9f00d29711
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/kda_vmm.py
+@@ -0,0 +1,274 @@
++"""CANN VMM transport for the KDA DWDP double-buffered prefetcher."""
++
++import ctypes
++import logging
++import socket
++import sys
++import weakref
++from contextlib import ExitStack, contextmanager
++
++import torch
++import torch.distributed as dist
++
++from sglang.srt.layers.communication.dense_dwdp.store import ShardStore
++from sglang.srt.runtime_context import get_parallel
++
++logger = logging.getLogger(__name__)
++
++
++def _check(ret: int, operation: str) -> None:
++    if ret != 0:
++        raise RuntimeError(f"NPU DWDP: {operation} failed with ACL error {ret}")
++
++
++class _FabricHandleAPI:
++    """CANN V2 ABI, which is not exposed by all pyACL versions."""
++
++    def __init__(self):
++        self.lib = ctypes.CDLL("libascendcl.so")
++        for name, args in (
++            (
++                "aclrtMemExportToShareableHandleV2",
++                [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int, ctypes.c_void_p],
++            ),
++            (
++                "aclrtMemSetPidToShareableHandleV2",
++                [
++                    ctypes.c_void_p,
++                    ctypes.c_int,
++                    ctypes.POINTER(ctypes.c_int32),
++                    ctypes.c_size_t,
++                ],
++            ),
++            (
++                "aclrtMemImportFromShareableHandleV2",
++                [
++                    ctypes.c_void_p,
++                    ctypes.c_int,
++                    ctypes.c_uint64,
++                    ctypes.POINTER(ctypes.c_void_p),
++                ],
++            ),
++        ):
++            function = getattr(self.lib, name)
++            function.argtypes, function.restype = args, ctypes.c_int
++
++    def export_handle(self, handle: int, peer_pids: list[int]) -> bytes:
++        share = ctypes.create_string_buffer(128)  # aclrtMemFabricHandle.data[128]
++        _check(
++            self.lib.aclrtMemExportToShareableHandleV2(handle, 0, 2, share),
++            "aclrtMemExportToShareableHandleV2(FABRIC)",
++        )
++        pids = (ctypes.c_int32 * len(peer_pids))(*peer_pids)
++        _check(
++            self.lib.aclrtMemSetPidToShareableHandleV2(share, 2, pids, len(pids)),
++            "aclrtMemSetPidToShareableHandleV2(FABRIC)",
++        )
++        return share.raw
++
++    def import_handle(self, share: bytes) -> int:
++        if len(share) != 128:
++            raise ValueError("NPU DWDP: invalid FABRIC handle size")
++        share = ctypes.create_string_buffer(share, 128)
++        handle = ctypes.c_void_p()
++        _check(
++            self.lib.aclrtMemImportFromShareableHandleV2(
++                share, 2, 0, ctypes.byref(handle)
++            ),
++            "aclrtMemImportFromShareableHandleV2(FABRIC)",
++        )
++        return handle.value
++
++
++def _value(result, operation):
++    value, ret = result
++    _check(ret, operation)
++    return value
++
++
++def _release(device, resources):
++    if not sys.is_finalizing():
++        torch.npu.synchronize(device)
++        resources.close()
++
++
++class NpuVmmShardStore(ShardStore):
++    """Map each rank's immutable shard and issue copies through torch_npu's queue."""
++
++    def map_shards(self, group, group_rank: int) -> None:
++        import acl
++        import torch_npu
++
++        self.group, self.group_rank = group, group_rank
++        rt = acl.rt
++        device = self.slots.device
++        es = self.slots.element_size()
++        world = dist.get_world_size(self.group)
++
++        def exchange(value):
++            values = [None] * world
++            dist.all_gather_object(values, value, group=self.group)
++            return values
++
++        @contextmanager
++        def setup_phase():
++            # All group members must reach the next metadata exchange, even if
++            # one rank cannot allocate or import a handle on this topology.
++            error = None
++            try:
++                yield
++            except Exception as exc:
++                error = f"rank {self.group_rank}: {exc}"
++            errors = [msg for msg in exchange(error) if msg]
++            if errors:
++                raise RuntimeError("NPU KDA VMM setup failed: " + "; ".join(errors))
++
++        host = (get_parallel().node_rank, socket.gethostname())
++        with setup_phase():
++            pid = _value(rt.device_get_bare_tgid(), "device_get_bare_tgid")
++        identities = exchange((host, device.index, pid))
++        with setup_phase():
++            fabric = (
++                _FabricHandleAPI()
++                if len({ident[0] for ident in identities}) > 1
++                else None
++            )
++            prop = dict(
++                handleType=0,
++                allocationType=0,
++                memAttr=4,
++                location=dict(type=1, id=device.index),
++                reserve=0,
++            )
++            gran = _value(
++                rt.mem_get_allocation_granularity(prop, 0), "allocation granularity"
++            )
++            unbound = [
++                layer
++                for layer, layout in zip(self.unit_layers, self.layouts)
++                if layout is None
++            ]
++            if unbound:
++                raise RuntimeError(f"DWDP: layers {unbound} were never bound")
++            self._unit_offset = []
++            numel = 0
++            for layout in self.layouts:
++                self._unit_offset.append(numel)
++                numel += layout.shard_numel
++            nbytes = numel * es
++            size = (nbytes + gran - 1) // gran * gran
++        with ExitStack() as resources:
++            with setup_phase():
++                local = _value(rt.malloc_physical(size, prop, 0), "malloc_physical")
++                resources.callback(rt.free_physical, local)
++                pids = [
++                    ident[2]
++                    for i, ident in enumerate(identities)
++                    if i != self.group_rank
++                ]
++                if fabric:
++                    token = fabric.export_handle(local, pids)
++                else:
++                    token = _value(
++                        rt.mem_export_to_shareable_handle(local, 0, 0), "export handle"
++                    )
++                    _check(
++                        rt.mem_set_pid_to_shareable_handle(token, pids),
++                        "authorize peers",
++                    )
++            shares = exchange(token)
++            with setup_phase():
++                for rank, share in enumerate(shares):
++                    handle = local
++                    if rank != self.group_rank:
++                        peer_host, peer_device, _ = identities[rank]
++                        if peer_host == host and peer_device != device.index:
++                            _check(
++                                rt.device_enable_peer_access(peer_device, 0),
++                                "device_enable_peer_access",
++                            )
++                        handle = (
++                            fabric.import_handle(share)
++                            if fabric
++                            else _value(
++                                rt.mem_import_from_shareable_handle(
++                                    share, device.index
++                                ),
++                                "import handle",
++                            )
++                        )
++                        resources.callback(rt.free_physical, handle)
++                    addr = _value(
++                        rt.reserve_mem_address(size, 0, 0, int(fabric is not None)),
++                        "reserve_mem_address",
++                    )
++                    resources.callback(rt.release_mem_address, addr)
++                    _check(rt.map_mem(addr, size, 0, handle, 0), "map_mem")
++                    resources.callback(rt.unmap_mem, addr)
++                    storage = torch_npu._C._construct_storage_from_data_pointer(
++                        addr, device, nbytes
++                    )
++                    tensor = (
++                        torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
++                            dict(
++                                size=(numel,),
++                                stride=(1,),
++                                nbytes=nbytes,
++                                dtype=self.dtype,
++                                data_ptr=addr,
++                                storage_offset=0,
++                                device=device,
++                                npu_format=2,
++                                layout=torch.strided,
++                                requires_grad=False,
++                            ),
++                            storage,
++                        )
++                    )
++                    self.peers.append(tensor)
++                self.shard = self.peers[self.group_rank]
++                # One copy stream serializes every staging-buffer read and write.
++                max_piece = max(
++                    (
++                        p.rows * p.cols
++                        for layout in self.layouts
++                        for p in layout.pieces
++                        if not layout.specs[p.param].row_blocks
++                    ),
++                    default=0,
++                )
++                self._staging = self.slots.new_empty(max_piece)
++                self._ops = [self._npu_ops(u) for u in range(len(self.layouts))]
++            weakref.finalize(self, _release, device, resources.pop_all())
++        logger.info("KDA DWDP: mapped %d CANN VMM peer shards on %s", world - 1, device)
++
++    def _npu_ops(self, u):
++        slot = self.slots[u % self.slots.shape[0]]
++        ops = []
++        for op in self.layouts[u].copy_ops(self.group_rank):
++            offset = self._unit_offset[u] + op.src_offset
++            count = op.rows * op.cols
++            src = (
++                self.peers[op.src_rank].narrow(0, offset, count).view(op.rows, op.cols)
++            )
++            dst = slot.as_strided(
++                src.shape,
++                (op.dst_pitch or op.cols, 1),
++                slot.storage_offset() + op.dst_offset,
++            )
++            if op.dst_pitch and op.src_rank != self.group_rank:
++                tmp = self._staging[:count].view_as(src)
++                ops.append((tmp, src))
++                src = tmp
++            ops.append((dst, src))
++        return ops
++
++    def copy_unit(self, u, stream):
++        # SlotPrefetcher has made stream current. Keep copies and events in the
++        # same torch_npu submission queue, including when task queuing is enabled.
++        for dst, src in self._ops[u]:
++            dst.copy_(src, non_blocking=True)
++
++    def nbytes(self):
++        shard, slots = super().nbytes()
++        return shard, slots + self._staging.nbytes
+diff --git a/python/sglang/srt/layers/communication/dense_dwdp/manager.py b/python/sglang/srt/layers/communication/dense_dwdp/manager.py
+index 963560314177..74314e4b7947 100644
+--- a/python/sglang/srt/layers/communication/dense_dwdp/manager.py
++++ b/python/sglang/srt/layers/communication/dense_dwdp/manager.py
+@@ -26,9 +26,12 @@
+     eager_on_graph,
+ )
+ from sglang.srt.runtime_context import get_parallel
++from sglang.srt.utils import is_npu
+ 
+ logger = logging.getLogger(__name__)
+ 
++_is_npu = is_npu()
++
+ # The running layer's slot and the next sharded layer's, gathered while it runs.
+ NUM_SLOTS = 2
+ _PURE_TP_WAIT_MIN_TOKENS = 8193
+@@ -255,7 +258,12 @@ def _bind_entries(
+         )
+         first_w = entries[0][1].weight
+         if self._store is None:
+-            self._store = ShardStore(
++            store_type = ShardStore
++            if _is_npu:
++                from sglang.srt.hardware_backend.npu.kda_vmm import NpuVmmShardStore
++
++                store_type = NpuVmmShardStore
++            self._store = store_type(
+                 unit_layers=self.layers,
+                 slot_numel=layout.slot_numel,
+                 num_slots=NUM_SLOTS,
+@@ -481,7 +489,10 @@ def build(self) -> None:
+         for w in self._families:
+             w.commit_registered()
+         self._families = [w for w in self._families if w.is_bound]
+-        if torch.cuda.is_available() and any(
++        if _is_npu and self._families:
++            # CANN VMM cannot reuse blocks cached by the torch_npu allocator.
++            torch.npu.empty_cache()
++        elif torch.cuda.is_available() and any(
+             w._device.type == "cuda" for w in self._families
+         ):
+             # Rebinding dense parameters frees their storage into PyTorch's
+diff --git a/test/registered/unit/npu/attention/test_npu_ascend_kda_backend.py b/test/registered/unit/npu/attention/test_npu_ascend_kda_backend.py
+index 249f8b2d22c7..8b9fec62e46d 100644
+--- a/test/registered/unit/npu/attention/test_npu_ascend_kda_backend.py
++++ b/test/registered/unit/npu/attention/test_npu_ascend_kda_backend.py
+@@ -398,7 +398,7 @@ def _kernel_inputs(self, num_sequences=2, seq_len=6, heads=2, dim=4):
+         ssm_states = torch.zeros(4, heads, dim, dim)
+         return q, k, v, g, beta, ssm_states, num_sequences
+ 
+-    def _run(self, cache_indices, return_intermediate_states):
++    def _run(self, cache_indices, return_intermediate_states, layer_states=None):
+         (
+             q,
+             k,
+@@ -408,8 +408,10 @@ def _run(self, cache_indices, return_intermediate_states):
+             ssm_states,
+             num_sequences,
+         ) = self._kernel_inputs()
++        if layer_states is not None:
++            ssm_states = layer_states
+         out = torch.zeros(6, 2, 4)
+-        final_state = torch.ones(num_sequences, 2, 4, 4)
++        final_state = torch.ones(num_sequences, 2, 4, 4, device=ssm_states.device)
+         chunk_states = torch.zeros(2, 2, 4, 4)
+         outputs = [out, final_state] + [None] * 8 + [chunk_states]
+         query_start_loc = torch.tensor([0, 3, 6], dtype=torch.int32)
+@@ -432,6 +434,18 @@ def _run(self, cache_indices, return_intermediate_states):
+             )
+         return result, fwd, ssm_states
+ 
++    def test_extend_gathers_from_later_layer_view(self):
++        device = "npu" if hasattr(torch, "npu") and torch.npu.is_available() else "cpu"
++        original = torch.arange(3 * 4 * 2 * 4 * 4).reshape(3, 4, 2, 4, 4).bfloat16()
++        pool = original.to(device, copy=True)
++        indices = torch.tensor([3, -1], device=device, dtype=torch.int32)
++        _, fwd, _ = self._run(indices, False, layer_states=pool[2])
++        torch.testing.assert_close(
++            fwd.call_args.kwargs["initial_state"].cpu(), original[2, [3, 0]].float()
++        )
++        original[2, 3].fill_(1)
++        torch.testing.assert_close(pool.cpu(), original)
++
+     def test_extend_scatters_final_state_and_returns_out(self):
+         result, fwd, ssm_states = self._run(
+             torch.tensor([1, 2], dtype=torch.int32), False
+diff --git a/test/registered/unit/npu/test_kda_vmm_slots.py b/test/registered/unit/npu/test_kda_vmm_slots.py
+new file mode 100644
+index 000000000000..8ede83c67180
+--- /dev/null
++++ b/test/registered/unit/npu/test_kda_vmm_slots.py
+@@ -0,0 +1,88 @@
++"""CPU regression tests for the NPU DWDP shard store."""
++
++import sys
++import unittest
++from unittest.mock import Mock, patch
++
++import torch
++
++from sglang.srt.hardware_backend.npu import kda_vmm
++from sglang.srt.layers.communication.dense_dwdp.layout import UnitLayout
++from sglang.test.ci.ci_register import register_npu_ci
++
++register_npu_ci(est_time=2, suite="extra-a-test-npu")
++
++
++class TestKdaVmmSlots(unittest.TestCase):
++    def _store(self):
++        layout = UnitLayout([((4, 4), 2), ((4, 4), 0)], 2)
++        store = kda_vmm.NpuVmmShardStore(
++            unit_layers=[0, 1, 2],
++            slot_numel=layout.slot_numel,
++            num_slots=2,
++            dtype=torch.float32,
++            device=torch.device("cpu"),
++            dummy_load=False,
++        )
++        store.layouts = [layout] * 3
++        return store
++
++    def test_prefetch_writes_only_the_next_slot(self):
++        weights = torch.arange(3 * 2 * 4 * 4, dtype=torch.float32).view(3, 2, 4, 4)
++        stores = [self._store(), self._store()]
++        for rank, store in enumerate(stores):
++            size = store.layouts[0].shard_numel
++            store.group_rank = rank
++            store._unit_offset = [0, size, 2 * size]
++            store.shard = torch.empty(3 * size)
++            for u, projections in enumerate(weights):
++                for i, weight in enumerate(projections):
++                    store.load(u, i, weight)
++
++        for store in stores:
++            store.peers = [peer.shard for peer in stores]
++            store._staging = torch.empty(8)
++            store._ops = [store._npu_ops(u) for u in range(3)]
++            for u in range(3):
++                store.copy_unit(u, stream=None)
++                # Unit 2 reuses slot 0 while unit 1 must remain intact.
++                for unit in range(max(0, u - 1), u + 1):
++                    for i, weight in enumerate(weights[unit]):
++                        self.assertTrue(torch.equal(store.param_view(unit, i), weight))
++
++    def test_same_hostname_on_different_nodes_uses_fabric(self):
++        store = self._store()
++        acl, torch_npu = Mock(), Mock()
++        rt = acl.rt
++        rt.device_get_bare_tgid.return_value = (10, 0)
++        rt.mem_get_allocation_granularity.return_value = (4096, 0)
++        rt.malloc_physical.return_value = (1, 0)
++        rt.reserve_mem_address.return_value = (4096, 0)
++        rt.map_mem.return_value = 0
++        torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata.side_effect = (
++            lambda meta, storage: torch.empty(meta["size"])
++        )
++
++        def gather(values, value, group):
++            values[:] = [value, value]
++            if isinstance(value, tuple):
++                self.assertEqual(value[0], (0, "shared"))
++                values[1] = ((1, "shared"), 1, 11)
++
++        with (
++            patch.dict(sys.modules, acl=acl, torch_npu=torch_npu),
++            patch.object(kda_vmm, "get_parallel", return_value=Mock(node_rank=0)),
++            patch.object(kda_vmm.socket, "gethostname", return_value="shared"),
++            patch.object(kda_vmm, "dist") as dist,
++            patch.object(kda_vmm, "_FabricHandleAPI") as fabric,
++            patch.object(kda_vmm, "_release"),
++        ):
++            dist.get_world_size.return_value = 2
++            dist.all_gather_object.side_effect = gather
++            store.map_shards(group=None, group_rank=0)
++        fabric.return_value.import_handle.assert_called_once()
++        rt.device_enable_peer_access.assert_not_called()
++
++
++if __name__ == "__main__":
++    unittest.main()

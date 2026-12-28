@@ -1,0 +1,594 @@
+diff --git a/python/sglang/srt/mem_cache/base_prefix_cache.py b/python/sglang/srt/mem_cache/base_prefix_cache.py
+index c925c5d6d9be..c7b6ec1d6739 100644
+--- a/python/sglang/srt/mem_cache/base_prefix_cache.py
++++ b/python/sglang/srt/mem_cache/base_prefix_cache.py
+@@ -102,6 +102,15 @@ class InsertParams:
+     # waits until the insert key is known, so a leaf that already has mamba
+     # never pays the D2H.
+     mamba_host_src: Optional[torch.Tensor] = None
++    # The request frees mamba_host_src right after the insert (finished), so
++    # the host waits for the copy; otherwise later forwards and loads wait on it.
++    mamba_host_src_freed: bool = False
++    # Finished request's tracking-slot index for mamba_host_src: the slot is parked
++    # (kept out of the free list) until its copy lands, instead of a host wait.
++    mamba_host_src_keep_idx: Optional[int] = None
++    mamba_host_parked: bool = False
++    # The D2H copy into mamba_host_value; freeing an unused host value waits on it.
++    mamba_host_copy_done: Optional[torch.cuda.Event] = None
+     # Both mamba values stay empty and the leaf already holds the checkpoint.
+     allow_missing_mamba: bool = False
+     # The ping-pong slot prepare picked; cleanup keeps that same slot.
+diff --git a/python/sglang/srt/mem_cache/unified_cache/components/mamba.py b/python/sglang/srt/mem_cache/unified_cache/components/mamba.py
+index 05eb2a1080fb..038247330163 100644
+--- a/python/sglang/srt/mem_cache/unified_cache/components/mamba.py
++++ b/python/sglang/srt/mem_cache/unified_cache/components/mamba.py
+@@ -79,6 +79,9 @@ class MambaComponent(TreeComponent):
+     family = TREE_STATE
+     # Subclasses that skip this __init__ (MLX auxiliary state) keep the LRU walk.
+     state_cost: Optional[StateCostStrategy] = None
++    # Nothing parked, for the same subclasses (they reach _try_alloc_mamba_slot).
++    _parked: Sequence = ()
++    _step = 0
+ 
+     def __init__(
+         self, cache: UnifiedRadixCache, params: CacheInitParams, slot: TreeSlot
+@@ -116,6 +119,10 @@ def __init__(
+         )
+ 
+         self.host_only_checkpoint = host_only_mamba_checkpoint()
++        # (scheduler step, tracking slot, copy done event) of finished requests'
++        # checkpoints still being copied to host; see reap_parked_slots.
++        self._parked: list = []
++        self._step = 0
+         # HiCache state
+         self._mamba_pool_host = None  # set to host mamba pool when HiCache enabled
+ 
+@@ -288,17 +295,64 @@ def _copy_mamba_slot_to_host(
+                 "Not enough host memory for a mamba host-only checkpoint"
+             )
+         device_indices = slot.reshape(-1).to(dtype=torch.int64)
++        # A finished request's tracking slot is parked, not freed, until its copy lands;
++        # when the host waits for the copy anyway, the slot is freed at once.
++        park = (
++            insert_params.mamba_host_src_freed
++            and insert_params.mamba_host_src_keep_idx is not None
++            and not self._host_waits_for_copy()
++        )
+         try:
+-            self._backup_mamba_slot(host_indices, device_indices)
++            done = self._backup_mamba_slot(
++                host_indices,
++                device_indices,
++                source_freed=insert_params.mamba_host_src_freed and not park,
++                parked=park,
++            )
+         except Exception:
+             self.free_host_values([host_indices])
+             raise
++        insert_params.mamba_host_copy_done = done
++        if park:
++            self._parked.append((self._step, slot.reshape(-1).clone(), done))
++            insert_params.mamba_keep_idx = insert_params.mamba_host_src_keep_idx
++            insert_params.mamba_host_parked = True
+         insert_params.mamba_host_value = host_indices
+         insert_params.mamba_host_src = None
+ 
++    def parked_slot_count(self) -> int:
++        return sum(int(slot.numel()) for _, slot, _ in self._parked)
++
++    def reap_parked_slots(self, *, force: bool = False) -> None:
++        """Free parked slots two scheduler steps after their copy was queued; counting
++        steps, not polling events, frees the same slots on every rank."""
++        if not force:
++            self._step += 1
++        if not self._parked:
++            return
++        keep = []
++        storage, sub_pool = self._state()
++        for step, slot, done in self._parked:
++            if force or step <= self._step - 2:
++                done.synchronize()
++                storage.free_state_slots(sub_pool, slot)
++            else:
++                keep.append((step, slot, done))
++        self._parked = keep
++
++    def _host_waits_for_copy(self) -> bool:
++        # The write-back fence's rule: without it some reader or writer of the slots
++        # (a CPU thread, another stream) does not follow the streams that wait.
++        return not self.cache._can_fence_write_back_on_streams()
++
+     def _backup_mamba_slot(
+-        self, host_indices: torch.Tensor, device_indices: torch.Tensor
+-    ) -> None:
++        self,
++        host_indices: torch.Tensor,
++        device_indices: torch.Tensor,
++        *,
++        source_freed: bool,
++        parked: bool = False,
++    ):
+         from sglang.srt.managers.cache_controller import CacheOperation
+ 
+         controller = self.cache.cache_controller
+@@ -307,6 +361,7 @@ def _backup_mamba_slot(
+                 "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT requires the hicache "
+                 "transfer engine"
+             )
++        engine = controller.l2_transfer_engine
+         transfer = PoolTransfer(
+             name=PoolName.MAMBA,
+             host_indices=host_indices,
+@@ -317,17 +372,36 @@ def _backup_mamba_slot(
+         write_host, write_device, write_pools = controller._move_write_operation(
+             operation
+         )
+-        completion = controller.l2_transfer_engine.submit_device_to_host(
+-            controller._l2_transfers(write_host, write_device, write_pools)
+-        )
+-        # The transfer engine owns the layout lease. Finish before the host
+-        # index is stored or the source slot is freed.
+-        completion.finish_event.synchronize()
++        transfers = controller._l2_transfers(write_host, write_device, write_pools)
++        completion = engine.submit_device_to_host(transfers)
++        done = completion.finish_event
++        if controller.kv_storage is not None:
++            # A unified-pool page move reuses the slot's old bytes only after this read.
++            controller.kv_storage.record_host_transfer(done, transfers, writes=False)
++        if source_freed or self._host_waits_for_copy():
++            # The slot is freed next, or nothing orders its next writer.
++            done.synchronize()
++            return done
++        # Loads of the host slot, and the next forward of a request that keeps the
++        # slot, wait on the copy on the GPU; a parked slot is freed only after its
++        # reap waits on the host, so no stream writes it earlier.
++        if not parked:
++            for stream in self.cache._write_back_wait_streams():
++                stream.wait_event(done)
++        engine.host_to_device_stream.wait_event(done)
++        return done
+ 
+     def _stash_host_checkpoint_source(
+-        self, insert_params: InsertParams, slot: torch.Tensor
++        self,
++        insert_params: InsertParams,
++        slot: torch.Tensor,
++        *,
++        is_finished: bool,
++        keep_idx: Optional[int] = None,
+     ) -> None:
+         insert_params.mamba_host_src = slot.reshape(-1).to(dtype=torch.int64)
++        insert_params.mamba_host_src_freed = is_finished
++        insert_params.mamba_host_src_keep_idx = keep_idx
+ 
+     def materialize_host_only_checkpoint(
+         self, insert_params: InsertParams, key
+@@ -368,6 +442,9 @@ def _release_unused_host_checkpoint(
+             return
+         inserted = insert_result is not None and not insert_result.mamba_exist
+         if not inserted:
++            if insert_params.mamba_host_copy_done is not None:
++                # Rare: the copy may still be writing the slot that is freed here.
++                insert_params.mamba_host_copy_done.synchronize()
+             self.free_host_values([insert_params.mamba_host_value])
+ 
+     def _commit_host_only_checkpoint(
+@@ -880,6 +957,10 @@ def _try_alloc_mamba_slot(
+                         ),
+                     )
+                     lock.receipt.skipped_lock_components += (ct,)
++            if self._parked:
++                self.reap_parked_slots(force=True)
++                slot = storage.take_state_slots(sub_pool, 1)
++        if slot is None:
+             self.cache.evict_for_alloc(KVDemand(state_slots=1))
+             slot = storage.take_state_slots(sub_pool, 1)
+         return slot
+@@ -1095,9 +1176,12 @@ def prepare_for_caching_req(
+                     req.kv.mamba_ping_pong_track_buffer[keep_idx].unsqueeze(-1).clone()
+                 )
+             else:
++                keep_idx = None
+                 active_value = req.kv.mamba_pool_idx.unsqueeze(-1).clone()
+             if self._mamba_host_only_checkpoint():
+-                self._stash_host_checkpoint_source(insert_params, active_value)
++                self._stash_host_checkpoint_source(
++                    insert_params, active_value, is_finished=True, keep_idx=keep_idx
++                )
+                 return cache_len
+             if self.quantizes_checkpoints:
+                 insert_params.mamba_value = self._commit_int8_checkpoint(active_value)
+@@ -1126,7 +1210,9 @@ def prepare_for_caching_req(
+                     empty = int(src_slot.reshape(-1)[0].item()) < 0
+                 if empty:
+                     return 0
+-                self._stash_host_checkpoint_source(insert_params, src_slot)
++                self._stash_host_checkpoint_source(
++                    insert_params, src_slot, is_finished=False
++                )
+                 return cache_len
+             # Donate the mamba index to the radix cache instead of copying.
+             if self.quantizes_checkpoints:
+@@ -1208,6 +1294,9 @@ def cleanup_after_caching_req(
+                     insert_params.mamba_keep_idx if insert_params is not None else None
+                 )
+                 keep_idx = prepared_keep_idx if mamba_value_inserted else None
++                if insert_params is not None and insert_params.mamba_host_parked:
++                    # Host-only: parked until its D2H copy lands (reap_parked_slots).
++                    keep_idx = prepared_keep_idx
+                 storage, sub_pool = self._state()
+                 storage.release_state(sub_pool, req, keep=keep_idx)
+                 return
+diff --git a/python/sglang/srt/mem_cache/unified_radix_cache.py b/python/sglang/srt/mem_cache/unified_radix_cache.py
+index 2d48025a6179..becc79be4531 100644
+--- a/python/sglang/srt/mem_cache/unified_radix_cache.py
++++ b/python/sglang/srt/mem_cache/unified_radix_cache.py
+@@ -623,6 +623,8 @@ def _reset_full(self) -> None:
+         for event in self._backup_copy_events:
+             event.synchronize()
+         self._backup_copy_events = []
++        # Parked slots go back now: a reap after the pool clear would free them twice.
++        self._reap_parked_mamba_slots()
+         self.tree_core.reset()
+         self.session_refs.reset()
+ 
+@@ -1006,8 +1008,17 @@ def insert(self, params: InsertParams) -> InsertResult:
+ 
+     @rank_consensus(same_params=True, same_results=True)
+     def evict(self, params: EvictParams) -> EvictResult:
++        if params.mamba_num > 0:
++            self._reap_parked_mamba_slots()
+         return self._evict(params)
+ 
++    def _reap_parked_mamba_slots(self) -> None:
++        # Host-only checkpoints need the HiCache controller; without it nothing parks.
++        if self.cache_controller is not None and self._mamba_host_only_checkpoint():
++            # Host-only keeps no device Mamba state in the tree, so the slots a finished
++            # request parked (its checkpoint still copying to host) are the only reclaim.
++            self.components[ComponentType.MAMBA].reap_parked_slots(force=True)
++
+     @rank_consensus(same_params=True, same_results=True)
+     def evict_for_alloc(self, demand: KVDemand) -> EvictResult:
+         """Evict so that an allocation of ``demand`` (what it will take, not
+@@ -1021,6 +1032,8 @@ def evict_for_alloc(self, demand: KVDemand) -> EvictResult:
+         """
+         if self.disable:
+             return EvictResult()
++        if demand.state_slots > 0:
++            self._reap_parked_mamba_slots()
+         return super().evict_for_alloc(demand)
+ 
+     def reclaim_jointly(
+@@ -5286,23 +5299,28 @@ def _can_fence_write_back_on_streams(self) -> bool:
+             and get_disagg().disaggregation_mode != "decode"
+         )
+ 
++    def _write_back_wait_streams(self) -> tuple:
++        """The streams that wait on a stream-fenced copy: the forward stream (and
++        through it the load stream), and the current stream when needed."""
++        cc = self.cache_controller
++        # Without overlap the forward and state copies run on the current stream.
++        # Frees that act at once take effect on the current stream too.
++        if (
++            cc.forward_on_fence_stream
++            and not self.token_to_kv_pool_allocator.frees_act_at_once
++        ):
++            return (cc.write_fence_stream,)
++        return (device_module.current_stream(), cc.write_fence_stream)
++
+     def _fence_write_back_on_streams(self) -> None:
+         """Submit queued write-backs and order the forward stream (and through it
+         the load stream) behind them instead of blocking the host on the copies."""
+         cc = self.cache_controller
+         cc.start_writing()
+-        # Without overlap the forward and state copies run on the current stream.
+-        # Frees that act at once take effect on the current stream too.
+-        current_stream = (
+-            None
+-            if cc.forward_on_fence_stream
+-            and not self.token_to_kv_pool_allocator.frees_act_at_once
+-            else device_module.current_stream()
+-        )
++        streams = self._write_back_wait_streams()
+         for ack in cc.ack_write_queue:
+-            if current_stream is not None:
+-                current_stream.wait_event(ack.finish_event)
+-            cc.write_fence_stream.wait_event(ack.finish_event)
++            for stream in streams:
++                stream.wait_event(ack.finish_event)
+             for ack_id in ack.node_ids:
+                 if ack_id in self.ongoing_write_through:
+                     self._finish_write_through_ack(ack_id)
+@@ -5410,6 +5428,8 @@ def loading_check(self, finish_count: Optional[int] = None) -> None:
+                 "write_back duplicate-reclaim victims diverged across TP ranks"
+             )
+ 
++        if self._mamba_host_only_checkpoint():
++            self.components[ComponentType.MAMBA].reap_parked_slots()
+         while finish_count > 0:
+             ack = cc.ack_load_queue.pop(0)
+             ack.finish_event.synchronize()
+@@ -6102,9 +6122,14 @@ def window_protected_size(self, sub_pool: str) -> int:
+         )
+ 
+     def mamba_protected_size(self) -> int:
+-        return self.tree_core.mamba_protected_size() + (
++        size = self.tree_core.mamba_protected_size() + (
+             self.linker.prefetch_size(PoolName.MAMBA) if self.linker is not None else 0
+         )
++        if self._mamba_host_only_checkpoint():
++            # Parked slots (a finished request's checkpoint still copying to host)
++            # are neither free, evictable nor held by a request.
++            size += self.components[ComponentType.MAMBA].parked_slot_count()
++        return size
+ 
+     def total_size(self) -> tuple[int, int]:
+         return self.tree_core.total_size()
+diff --git a/test/registered/unit/mem_cache/test_mamba_donated_alloc_ratio.py b/test/registered/unit/mem_cache/test_mamba_donated_alloc_ratio.py
+index e779f1540a61..0c66e742a0ef 100644
+--- a/test/registered/unit/mem_cache/test_mamba_donated_alloc_ratio.py
++++ b/test/registered/unit/mem_cache/test_mamba_donated_alloc_ratio.py
+@@ -12,8 +12,9 @@
+ 
+ import unittest
+ from array import array
++from contextlib import ExitStack
+ from types import MethodType, SimpleNamespace
+-from unittest.mock import PropertyMock, patch
++from unittest.mock import Mock, PropertyMock, call, patch
+ 
+ import torch
+ 
+@@ -22,6 +23,7 @@
+     DecLockRefParams,
+     IncLockRefResult,
+     InsertParams,
++    InsertResult,
+     MatchPrefixParams,
+     TreeLock,
+ )
+@@ -911,6 +913,244 @@ def test_empty_slot_decision_needs_no_device_read(self):
+                     self.assertEqual(params.mamba_host_src.tolist(), [5])
+ 
+ 
++class _FakeCopyEvent:
++    def __init__(self):
++        self.synchronize = Mock()
++
++
++def _host_only_component(*, enable_storage=False, linker=None, kv_storage=True):
++    """A MambaComponent whose HiCache D2H copy and state storage are recorded, not run."""
++    with patch(
++        "sglang.test.kits.unified_radix_cache.fixtures.get_device",
++        return_value="cpu",
++    ):
++        cache, _, _ = build_fixture(
++            TestMambaDonationCheckpointIntegration.cfg, mamba_cache_chunk_size=4
++        )
++    comp = cache.components[ComponentType.MAMBA]
++    done = _FakeCopyEvent()
++    engine = SimpleNamespace(
++        device_to_host_stream=SimpleNamespace(wait_event=Mock()),
++        host_to_device_stream=SimpleNamespace(wait_event=Mock()),
++        submit_device_to_host=Mock(return_value=SimpleNamespace(finish_event=done)),
++    )
++    forward_stream = SimpleNamespace(wait_event=Mock())
++    controller = SimpleNamespace(
++        l2_transfer_engine=engine,
++        load_fence_stream=forward_stream,
++        write_fence_stream=forward_stream,
++        forward_on_fence_stream=True,
++        _move_write_operation=lambda op: (None, None, op.pool_transfers),
++        _l2_transfers=lambda host, device, pools: pools,
++        enable_storage=enable_storage,
++        kv_storage=SimpleNamespace(record_host_transfer=Mock()) if kv_storage else None,
++    )
++    cache.cache_controller = controller
++    cache.linker = linker
++    cache.enable_storage = enable_storage
++    comp._mamba_pool_host = SimpleNamespace(alloc=lambda n: torch.tensor([7]))
++    storage = SimpleNamespace(free_state_slots=Mock())
++    comp._state = lambda: (storage, "state")
++    return comp, controller, engine, done, storage
++
++
++class TestHostOnlyParkedCheckpointCopy(CustomTestCase):
++    def _copy(self, comp, *, finished, keep_idx):
++        params = InsertParams()
++        comp._stash_host_checkpoint_source(
++            params, torch.tensor([3]), is_finished=finished, keep_idx=keep_idx
++        )
++        comp._copy_mamba_slot_to_host(params, params.mamba_host_src)
++        return params
++
++    def test_only_a_freed_unparked_source_waits_on_the_host(self):
++        for finished, keep_idx, host_wait, parked in (
++            (False, None, False, False),  # a running request keeps the slot
++            (True, None, True, False),  # the request slot is freed next
++            (True, 1, False, True),  # the tracking slot is parked instead
++        ):
++            comp, _, engine, done, _ = _host_only_component()
++            with self.subTest(finished=finished, keep_idx=keep_idx):
++                params = self._copy(comp, finished=finished, keep_idx=keep_idx)
++                self.assertEqual(done.synchronize.called, host_wait)
++                self.assertIs(params.mamba_host_parked, parked)
++                self.assertEqual(len(comp._parked), int(parked))
++                self.assertEqual(
++                    engine.host_to_device_stream.wait_event.called, not host_wait
++                )
++
++    def test_the_copy_is_recorded_for_page_moves_and_adds_no_wait(self):
++        """A unified pool's page move waits only for recorded transfers; unrecorded,
++        a relief can reuse a parked or running slot's bytes before the copy reads.
++        Recording adds no wait: the host waits only as it did without a storage."""
++        for finished, keep_idx, host_wait in (
++            (False, None, False),
++            (True, None, True),
++            (True, 1, False),
++        ):
++            for kv_storage in (True, False):
++                comp, controller, engine, done, _ = _host_only_component(
++                    kv_storage=kv_storage
++                )
++                with self.subTest(finished=finished, keep_idx=keep_idx, kv=kv_storage):
++                    self._copy(comp, finished=finished, keep_idx=keep_idx)
++                    self.assertEqual(done.synchronize.called, host_wait)
++                    if kv_storage:
++                        record = controller.kv_storage.record_host_transfer
++                        record.assert_called_once_with(
++                            done,
++                            engine.submit_device_to_host.call_args.args[0],
++                            writes=False,
++                        )
++
++    def test_l3_storage_or_a_linker_waits_for_the_copy_before_publishing(self):
++        # Their CPU threads read and write host slots outside the waiting streams;
++        # the host waits anyway, so a finished request's tracking slot is not parked.
++        for l3 in (dict(enable_storage=True), dict(linker=object())):
++            for finished, keep_idx in ((False, None), (True, 1)):
++                comp, _, _, done, _ = _host_only_component(**l3)
++                with self.subTest(l3=l3, finished=finished):
++                    params = self._copy(comp, finished=finished, keep_idx=keep_idx)
++                    done.synchronize.assert_called_once()
++                    self.assertFalse(params.mamba_host_parked)
++                    self.assertEqual(comp.parked_slot_count(), 0)
++
++    def test_the_host_waits_where_write_backs_cannot_fence_on_streams(self):
++        """The write-back fence's gate: under PD decode, a buffer pipeline, unified
++        memory or a load fence off the forward stream, stream waits miss a reader."""
++        from sglang.srt import runtime_context as rc
++
++        for case in ("pd_decode", "buffer_pipeline", "unified_memory", "load_fence"):
++            for finished, keep_idx in ((False, None), (True, 1)):
++                comp, controller, _, done, _ = _host_only_component()
++                with self.subTest(case=case, finished=finished), ExitStack() as stack:
++                    if case == "pd_decode":
++                        stack.enter_context(
++                            rc.get_disagg().override(disaggregation_mode="decode")
++                        )
++                    elif case == "unified_memory":
++                        stack.enter_context(
++                            rc.get_memory().override(enable_unified_memory=True)
++                        )
++                    elif case == "buffer_pipeline":
++                        comp.cache.buffer_pipeline = object()
++                    else:
++                        controller.load_fence_stream = SimpleNamespace()
++                    params = self._copy(comp, finished=finished, keep_idx=keep_idx)
++                    done.synchronize.assert_called_once()
++                    self.assertFalse(params.mamba_host_parked)
++                    self.assertEqual(comp.parked_slot_count(), 0)
++
++    def test_without_overlap_a_running_request_orders_the_current_stream(self):
++        """Without overlap the next forward writes a kept slot on the current stream,
++        so it waits on the copy too; a parked slot waits on the host at its reap."""
++        from sglang.srt.mem_cache import unified_radix_cache
++
++        for overlap in (True, False):
++            for finished, keep_idx, slot_waits in (
++                (False, None, True),  # the next forward writes the kept slot
++                (True, 1, False),  # parked: no stream writes it before its reap
++            ):
++                comp, controller, engine, done, _ = _host_only_component()
++                controller.forward_on_fence_stream = overlap
++                current = SimpleNamespace(wait_event=Mock())
++                with (
++                    self.subTest(overlap=overlap, finished=finished),
++                    patch.object(
++                        unified_radix_cache.device_module,
++                        "current_stream",
++                        return_value=current,
++                    ),
++                ):
++                    self._copy(comp, finished=finished, keep_idx=keep_idx)
++                    done.synchronize.assert_not_called()
++                    engine.host_to_device_stream.wait_event.assert_called_once_with(
++                        done
++                    )
++                    self.assertEqual(
++                        controller.write_fence_stream.wait_event.call_args_list,
++                        [call(done)] if slot_waits else [],
++                    )
++                    self.assertEqual(
++                        current.wait_event.call_args_list,
++                        [call(done)] if slot_waits and not overlap else [],
++                    )
++
++    def test_an_unused_host_value_waits_for_its_copy_before_it_is_freed(self):
++        comp, _, _, done, _ = _host_only_component()
++        params = self._copy(comp, finished=False, keep_idx=None)
++        done.synchronize.assert_not_called()
++        freed = []
++        comp.free_host_values = lambda values: freed.append(
++            (done.synchronize.call_count, values)
++        )
++        comp._release_unused_host_checkpoint(
++            InsertResult(prefix_len=0, mamba_exist=True), params
++        )
++        self.assertEqual(freed, [(1, [params.mamba_host_value])])
++
++    def test_parked_slots_are_freed_two_steps_later_or_on_demand(self):
++        comp, _, _, done, storage = _host_only_component()
++        self._copy(comp, finished=True, keep_idx=0)
++        comp.reap_parked_slots()
++        storage.free_state_slots.assert_not_called()
++        comp.reap_parked_slots()
++        done.synchronize.assert_called_once()
++        self.assertEqual(comp.parked_slot_count(), 0)
++        self._copy(comp, finished=True, keep_idx=0)
++        comp.reap_parked_slots(force=True)
++        self.assertEqual(storage.free_state_slots.call_count, 2)
++
++    def test_cleanup_leaves_a_parked_tracking_slot_to_the_reaper(self):
++        """Whether or not the insert stored the checkpoint, the request's release must
++        keep its parked tracking slot; freeing it there too hands it out twice."""
++        for mamba_exist in (False, True):
++            comp, _, _, _, storage = _host_only_component()
++            comp.host_only_checkpoint = True
++            comp.cache.enable_mamba_extra_buffer = True
++            comp.free_host_values = Mock()
++            storage.quantizes_checkpoints = lambda sub_pool: False
++            storage.release_state = Mock()
++            # A tracked checkpoint: cleanup's untracked-state assert does not apply.
++            req = SimpleNamespace(kv=SimpleNamespace(mamba_last_track_seqlen=4))
++            with self.subTest(mamba_exist=mamba_exist):
++                params = self._copy(comp, finished=True, keep_idx=1)
++                comp.cleanup_after_caching_req(
++                    req,
++                    is_finished=True,
++                    insert_result=InsertResult(prefix_len=0, mamba_exist=mamba_exist),
++                    insert_params=params,
++                )
++                storage.release_state.assert_called_once_with("state", req, keep=1)
++                storage.free_state_slots.assert_not_called()
++                comp.reap_parked_slots(force=True)
++                storage.free_state_slots.assert_called_once()
++                self.assertEqual(
++                    storage.free_state_slots.call_args.args[1].tolist(), [3]
++                )
++
++    def test_a_cache_flush_returns_parked_slots_before_the_pool_clear(self):
++        """A flush resets the cache and then clears the pools; a slot still parked
++        across the clear is freed twice, and two requests get it."""
++        with patch(
++            "sglang.test.kits.unified_radix_cache.fixtures.get_device",
++            return_value="cpu",
++        ):
++            cache, _, pool = build_fixture(
++                TestMambaDonationCheckpointIntegration.cfg, mamba_cache_chunk_size=4
++            )
++        comp = cache.components[ComponentType.MAMBA]
++        comp.host_only_checkpoint = True
++        cache.cache_controller = Mock(enable_storage=False)
++        comp._parked.append((0, pool.mamba_allocator.alloc(1), _FakeCopyEvent()))
++        cache.reset()
++        self.assertEqual(cache.mamba_protected_size(), 0)
++        pool.clear()
++        comp.reap_parked_slots(force=True)
++        free = pool.mamba_allocator.free_slots.tolist()
++        self.assertEqual(sorted(free), list(range(1, pool.mamba_allocator.size + 1)))
++
++
+ class TestBidirMambaCacheBoundaries(CustomTestCase):
+     def test_state_only_and_no_buffer_and_checkpoint_and_decode_guards(self):
+         import sys

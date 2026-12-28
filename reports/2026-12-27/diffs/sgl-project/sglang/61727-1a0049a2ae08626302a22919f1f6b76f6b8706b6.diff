@@ -1,0 +1,226 @@
+diff --git a/python/sglang/kernels/ops/attention/__init__.py b/python/sglang/kernels/ops/attention/__init__.py
+index 9668b52e..5d617dbb 100644
+--- a/python/sglang/kernels/ops/attention/__init__.py
++++ b/python/sglang/kernels/ops/attention/__init__.py
+@@ -78,6 +78,7 @@ del _mod, _fn
+ 
+ register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
+ register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
++register_op("attention.ring_merge", KernelBackend.TRITON, spec.CUDA_ONLY)
+ 
+ register_op(
+     "attention.kda_qwen38_qsa_sm121",
+diff --git a/python/sglang/kernels/ops/attention/ring_merge.py b/python/sglang/kernels/ops/attention/ring_merge.py
+new file mode 100644
+index 00000000..450065eb
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/ring_merge.py
+@@ -0,0 +1,86 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Dense ring attention with PyTorch's online output and LSE rounding."""
++
++import torch
++import triton
++import triton.language as tl
++from triton.language.extra import libdevice
++
++
++@triton.jit
++def _ring_merge_kernel(
++    Out,
++    Lse,
++    BlockOut,
++    BlockLse,
++    Merged,
++    MergedLse,
++    seq_len,
++    HEADS: tl.constexpr,
++    DIM: tl.constexpr,
++    ROWS: tl.constexpr,
++):
++    head = tl.program_id(1)
++    pos = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
++    valid = pos < seq_len
++    lse_idx = head * seq_len + pos
++    row = (pos * HEADS + head).to(tl.int64)
++    offsets = row[:, None] * DIM + tl.arange(0, DIM)[None, :]
++    a = tl.load(Lse + lse_idx, valid, other=0.0)
++    b = tl.load(BlockLse + lse_idx, valid, other=0.0)
++    x = tl.load(Out + offsets, valid[:, None], other=0.0).to(tl.float32)
++    y = tl.load(BlockOut + offsets, valid[:, None], other=0.0).to(tl.float32)
++
++    # Match _SDPAMerger's sigmoid and logsigmoid, including the separate
++    # rounding of the multiply and subtract in its eager output update.
++    delta = a - b
++    weight = tl.div_rn(1.0, 1.0 + libdevice.exp(delta))
++    log_weight = tl.minimum(delta, 0.0) - libdevice.log1p(libdevice.exp(-tl.abs(delta)))
++    tl.store(MergedLse + lse_idx, a - log_weight, valid)
++    tl.store(Merged + offsets, x - weight[:, None] * (x - y), valid[:, None])
++
++
++def ring_merge(
++    out: torch.Tensor,
++    lse: torch.Tensor,
++    block_out: torch.Tensor,
++    block_lse: torch.Tensor,
++    *,
++    final: bool,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Merge a BF16 [1, S, H, 128] partial and FP32 [1, H, S] LSE on CUDA.
++
++    Keep the accumulator in FP32 until the final BF16 store.
++    """
++    _, seq_len, heads, dim = out.shape
++    if not (
++        out.shape == block_out.shape == (1, seq_len, heads, 128)
++        and lse.shape == block_lse.shape == (1, heads, seq_len)
++        and out.dtype in (torch.bfloat16, torch.float32)
++        and block_out.dtype == torch.bfloat16
++        and lse.dtype == block_lse.dtype == torch.float32
++        and out.is_cuda
++        and all(
++            t.device == out.device and t.is_contiguous()
++            for t in (out, lse, block_out, block_lse)
++        )
++    ):
++        raise ValueError("Expected contiguous dense ring attention partials on one GPU")
++
++    merged = torch.empty_like(out, dtype=block_out.dtype if final else torch.float32)
++    merged_lse = torch.empty_like(lse)
++    rows = 16
++    _ring_merge_kernel[(triton.cdiv(seq_len, rows), heads)](
++        out,
++        lse,
++        block_out,
++        block_lse,
++        merged,
++        merged_lse,
++        seq_len,
++        heads,
++        dim,
++        rows,
++        enable_fp_fusion=False,
++    )
++    return merged, merged_lse
+diff --git a/python/sglang/multimodal_gen/runtime/layers/attention/parallel/usp.py b/python/sglang/multimodal_gen/runtime/layers/attention/parallel/usp.py
+index c90ea25d..a2428055 100644
+--- a/python/sglang/multimodal_gen/runtime/layers/attention/parallel/usp.py
++++ b/python/sglang/multimodal_gen/runtime/layers/attention/parallel/usp.py
+@@ -1022,6 +1022,60 @@ def _usp_output_all_to_all_varlen(
+     return x
+ 
+ 
++def _try_fused_ring(query, key, value, impl, group):
++    if (
++        torch.compiler.is_compiling()
++        or torch.is_grad_enabled()
++        or not query.is_cuda
++        or torch.version.hip is not None
++        or query.shape[2:] != (40, 128)
++        or query.shape[0] != 1
++        # Wan A14B, 81 frames at 480p, split over four GPUs.
++        or query.shape[1] < 8190
++        or not (query.shape == key.shape == value.shape)
++        or not (query.dtype == key.dtype == value.dtype == torch.bfloat16)
++        or torch.cuda.get_device_capability(query.device) not in ((10, 0), (10, 3))
++    ):
++        return None
++
++    from torch.distributed.tensor.experimental._attention import _RotateMethod
++
++    from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
++
++    world = dist.get_world_size(group)
++    if (
++        world not in (2, 4)
++        or not isinstance(impl, flash_attn.FlashAttentionImpl)
++        or flash_attn.fa_ver != 4
++        or impl.causal
++        or not _cp_options.convert_to_f32
++        or _cp_options.enable_load_balance
++        or _cp_options.rotate_method != _RotateMethod.ALL_GATHER
++    ):
++        return None
++
++    from sglang.kernels.ops.attention.ring_merge import ring_merge
++
++    # Match PyTorch's [K, V] BHSD wire layout even when another rank
++    # takes the generic path. FA4 accepts the transposed views directly.
++    rank = dist.get_rank(group)
++    kv = torch.stack((key.transpose(1, 2), value.transpose(1, 2)))
++    gathered = kv.new_empty((world * 2, *kv.shape[1:]))
++    work = dist.all_gather_into_tensor(gathered, kv, group=group, async_op=True)
++    out, lse = impl.forward(
++        query, key, value, attn_metadata=None, return_softmax_lse=True
++    )
++    work.wait()
++    chunks = gathered.unflatten(0, (world, 2)).transpose(3, 4)
++    for step in range(1, world):
++        k, v = chunks[rank - step].unbind()
++        block_out, block_lse = impl.forward(
++            query, k, v, attn_metadata=None, return_softmax_lse=True
++        )
++        out, lse = ring_merge(out, lse, block_out, block_lse, final=step == world - 1)
++    return out, lse
++
++
+ def ring_attn(
+     query: torch.Tensor,
+     key: torch.Tensor,
+@@ -1055,6 +1109,11 @@ def ring_attn(
+     ring_pg = get_sp_group().ring_group
+     assert ring_pg is not None, "Ring process group is not initialized."
+ 
++    if not is_causal and not dropout_p:
++        result = _try_fused_ring(query, key, value, attn_impl, ring_pg)
++        if result is not None:
++            return result if return_softmax_lse else result[0]
++
+     # Ring attention primitives expect tensors in [B, H, S, D] layout.
+     # We permute the inputs here.
+     query = torch.permute(query, [0, 2, 1, 3]).contiguous()
+diff --git a/test/registered/kernels/ops/attention/test_ring_merge.py b/test/registered/kernels/ops/attention/test_ring_merge.py
+new file mode 100644
+index 00000000..18c43804
+--- /dev/null
++++ b/test/registered/kernels/ops/attention/test_ring_merge.py
+@@ -0,0 +1,39 @@
++# SPDX-License-Identifier: Apache-2.0
++import unittest
++
++import torch
++import torch.nn.functional as F
++
++from sglang.kernels.ops.attention.ring_merge import ring_merge
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
++
++
++class TestRingMerge(CustomTestCase):
++    def test_partial_and_final_rounding(self):
++        rng = torch.Generator(device="cuda").manual_seed(17)
++        blocks = torch.randn(
++            4, 1, 35, 40, 128, device="cuda", dtype=torch.bfloat16, generator=rng
++        )
++        stats = torch.randn(4, 1, 40, 35, device="cuda", generator=rng)
++        out, lse = blocks[0], stats[0]
++        ref, logsum = out.float(), lse
++        for i in range(1, 4):
++            final = i == 3
++            out, lse = ring_merge(out, lse, blocks[i], stats[i], final=final)
++            weight = (stats[i] - logsum).sigmoid().transpose(1, 2).unsqueeze(-1)
++            ref = ref - weight * (ref - blocks[i].float())
++            logsum = logsum - F.logsigmoid(logsum - stats[i])
++            expected = ref.bfloat16() if final else ref
++            self.assertTrue(
++                torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
++            )
++            self.assertTrue(
++                torch.equal(lse.view(torch.uint8), logsum.view(torch.uint8))
++            )
++
++
++if __name__ == "__main__":
++    unittest.main()

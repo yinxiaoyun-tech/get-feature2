@@ -1,0 +1,2363 @@
+diff --git a/python/sglang/kernels/ops/moe/__init__.py b/python/sglang/kernels/ops/moe/__init__.py
+index d46cecc..571f301 100644
+--- a/python/sglang/kernels/ops/moe/__init__.py
++++ b/python/sglang/kernels/ops/moe/__init__.py
+@@ -310,6 +310,9 @@ for _mod, _fn in (
+ ):
+     register_op(f"moe.{_fn}", KernelBackend.FLYDSL, spec.HIP_ONLY, module=_mod)
+ del _mod, _fn
++# gfx942 (MI300X): the routed experts of a Quark MXFP4 layer, up to 64 rows a call;
++# BF16 activations x MXFP4 weights read where the W4A16 fallback keeps them.
++register_op("moe.w4a16_experts_gfx942", KernelBackend.FLYDSL, spec.HIP_ONLY)
+ register_op(
+     "moe.multi_router_topk", KernelBackend.TRITON, spec.CUDA_ONLY, module="multi_router"
+ )
+diff --git a/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/__init__.py b/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/__init__.py
+new file mode 100644
+index 0000000..6e5b119
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/__init__.py
+@@ -0,0 +1,291 @@
++"""The routed experts of a Quark MXFP4 MoE layer on gfx942 (MI300X, MI325X), for
++batches of up to 64 rows (a decode step, or a prefill that short): BF16 activations
++times MXFP4 weights, hand-written in FlyDSL.
++
++One rank's ``out[token] = sum over its top-k experts of weight * W2[e] @ swiglu(W13[e]
++@ x[token])``, in four launches (``prep``, ``gate_up`` with SwiGLU, ``down``,
++``combine``). The weights are read in place, where the W4A16 fallback of
++``QuarkW4A4MXFp4MoE`` keeps them for triton_kernels; nothing is copied or repacked.
++
++Coverage. gfx942 only; one shape, the one it was measured on: up to 128 experts,
++hidden 6144, 768 intermediate columns a rank (MiniMax-M3.1 at TP4), top-4, clamped
++SwiGLU-OAI, an expert's gate rows before its up rows in ``w13``. ``prepare`` returns
++None for anything else and the caller keeps the triton_kernels path, which also
++serves every batch of more than ``MAX_ROWS`` rows.
++
++Numerics against the triton_kernels path. The two matrix products add the same exact
++products in another order, so they differ by f32 reassociation only: an output is the
++sum of 2 accumulators here, or of 32 where a wave reads one row front to back (the
++diagonals of two MFMAs). Which of the two a gate/up output gets depends on whether
++other rows of the batch route to its expert, so a token's output is not batch
++invariant, and the caller keeps triton_kernels under deterministic inference. SwiGLU
++and the top-k sum are bit-identical to that path on the same input. A row that no
++expert is routed to (padding) comes out as +0; that path leaves +0 or -0 there.
++"""
++
++import logging
++from typing import Any, Optional
++
++import msgspec
++import torch
++
++logger = logging.getLogger(__name__)
++
++__all__ = ["MAX_ROWS", "W4a16Experts", "prepare", "w4a16_experts_gfx942"]
++
++# The one shape the kernels are written and measured for: MiniMax-M3.1 at TP4.
++HIDDEN = 6144
++INTER = 768  # a rank's share of an expert's intermediate width
++TOP_K = 4
++MAX_EXPERTS = 128
++# The E8M0 codes whose weights the byte tables turn into exact BF16.
++SCALE_CODES = range(2, 253)
++# The rows of one call: the slot table is built from a 64-bit row mask an expert.
++MAX_ROWS = 64
++# An expert's w13 rows as gate_up.py reads them: its gate rows, then its up rows.
++GATE_ROWS_FIRST = "gate rows first"
++
++
++class _Kernels(msgspec.Struct, frozen=True):
++    prep: Any
++    gate_up: Any
++    down: Any
++    sum: Any
++
++
++class W4a16Experts(msgspec.Struct, frozen=True):
++    """One layer's weights as ``w4a16_experts_gfx942`` reads them; from ``prepare``."""
++
++    # Device addresses of row-major bytes: fp4x2 [E, N, K / 2], E8M0 [E, N, K / 32].
++    w13: int
++    s13: int
++    w2: int
++    s2: int
++    sigmoid: torch.Tensor
++    kernels: _Kernels
++    # The tensors that own the bytes behind the addresses.
++    owners: tuple
++
++
++_compiled: dict = {}
++_sigmoid: dict = {}
++_logged: set = set()
++
++
++# f32 torch.sigmoid of every BF16 bit pattern, indexed by the pattern;
++# the installed PyTorch fills it, so it is the sigmoid the triton_kernels path calls.
++def _sigmoid_table(device) -> torch.Tensor:
++    if device not in _sigmoid:
++        bits = torch.arange(1 << 16, dtype=torch.int32, device=device)
++        every_bf16 = bits.to(torch.int16).view(torch.bfloat16)
++        _sigmoid[device] = torch.sigmoid(every_bf16).float().contiguous()
++    return _sigmoid[device]
++
++
++def _build(*, alpha: float, limit: float, device) -> _Kernels:
++    import flydsl.compiler as flyc
++
++    from . import combine, down, gate_up, prep
++    from ._isa import tab_words
++
++    stream = torch.cuda.current_stream(device)
++    # flyc.compile also runs the launch; with an empty slot table and zero rows,
++    # every kernel returns before it reads another address.
++    empty = torch.zeros(tab_words(0), dtype=torch.int32, device=device)
++    z = empty.data_ptr()
++    kernels = _Kernels(
++        prep=flyc.compile(prep.build_prep(), z, z, z, z, z, 0, stream),
++        gate_up=flyc.compile(
++            gate_up.build_gate_up(alpha=alpha, limit=limit), *([z] * 6), stream
++        ),
++        down=flyc.compile(down.build_down(), *([z] * 7), stream),
++        sum=flyc.compile(combine.build_sum(), z, z, z, z, 0, stream),
++    )
++    torch.cuda.synchronize(device)
++    return kernels
++
++
++# The kernels of this SwiGLU on this device, built once a process;
++# None when they cannot be had here, which is reported once and not retried.
++def _compile(*, alpha: float, limit: float, device) -> Optional[_Kernels]:
++    key = (alpha, limit, device)
++    if key not in _compiled:
++        try:
++            _compiled[key] = _build(alpha=alpha, limit=limit, device=device)
++        except ImportError as e:  # an environment without FlyDSL, or an older AITER
++            logger.info(
++                "w4a16_experts_gfx942 is not used: FlyDSL or AITER is missing or too "
++                "old (%s)",
++                e,
++            )
++            _compiled[key] = None
++        except Exception:  # whatever the compiler raises: the layers keep working
++            logger.warning(
++                "w4a16_experts_gfx942 did not build: its layers stay on triton_kernels",
++                exc_info=True,
++            )
++            _compiled[key] = None
++    return _compiled[key]
++
++
++# Whether t is triton_kernels' [E, K, N] view of row-major u8 [E, N, K],
++# from the start of its storage.
++def _row_major_bytes(t: torch.Tensor, *, experts: int, n: int, k_bytes: int) -> bool:
++    return (
++        t.dtype == torch.uint8
++        and t.is_cuda
++        and tuple(t.shape) == (experts, k_bytes, n)
++        and t.stride() == (n * k_bytes, 1, k_bytes)
++        and t.storage_offset() == 0
++    )
++
++
++# Why this layer is not covered, or None. Imports nothing of FlyDSL or AITER.
++def _rejection(
++    *,
++    w13,
++    s13,
++    w2,
++    s2,
++    w13_rows,
++    num_experts,
++    hidden_size,
++    intermediate_size,
++    top_k,
++    limit,
++):
++    # The bytes of another row order look the same: the caller has to name its order.
++    if w13_rows != GATE_ROWS_FIRST:
++        return f"w13 rows are {w13_rows!r}: only {GATE_ROWS_FIRST!r} is covered"
++    from sglang.kernels.arch import current_arch
++
++    hip = current_arch().hip
++    if hip is None or hip.gcn_arch != "gfx942":
++        return "not gfx942"
++    shape = (hidden_size, intermediate_size, top_k)
++    if num_experts > MAX_EXPERTS or shape != (HIDDEN, INTER, TOP_K):
++        return (
++            f"{num_experts} experts of (hidden, intermediate, top-k) {shape}: only "
++            f"up to {MAX_EXPERTS} of {(HIDDEN, INTER, TOP_K)} are covered"
++        )
++    layouts = (
++        (w13, 2 * INTER, HIDDEN // 2),
++        (s13, 2 * INTER, HIDDEN // 32),
++        (w2, HIDDEN, INTER // 2),
++        (s2, HIDDEN, INTER // 32),
++    )
++    if not all(
++        _row_major_bytes(t, experts=num_experts, n=n, k_bytes=k) for t, n, k in layouts
++    ):
++        return "the weights are not in triton_kernels' strided MXFP4 layout"
++    for scale in (s13, s2):
++        lo, hi = torch.aminmax(scale)
++        if int(lo) not in SCALE_CODES or int(hi) not in SCALE_CODES:
++            return f"E8M0 scale codes {int(lo)}..{int(hi)} leave the exact BF16 range"
++    # torch clamps a BF16 tensor at the BF16 of the limit; the kernel at its f32.
++    if torch.tensor(limit, dtype=torch.bfloat16).item() != limit:
++        return f"clamp limit {limit} is not a BF16 value"
++    return None
++
++
++def prepare(
++    *,
++    w13: torch.Tensor,
++    s13: torch.Tensor,
++    w2: torch.Tensor,
++    s2: torch.Tensor,
++    w13_rows: str,
++    num_experts: int,
++    hidden_size: int,
++    intermediate_size: int,
++    top_k: Optional[int],
++    alpha: float,
++    limit: float,
++) -> Optional[W4a16Experts]:
++    """Check one layer against the coverage and compile the kernels (once a process).
++
++    ``w13`` / ``w2`` and ``s13`` / ``s2`` are the u8 tensors under the layer's
++    triton_kernels weights and scales (``.storage.data``): ``[E, K / 2, N]`` and
++    ``[E, K / 32, N]`` views of row-major memory. ``w13_rows`` names the order of an
++    expert's rows in ``w13``; only ``GATE_ROWS_FIRST`` is covered. Returns None, and
++    logs why, when the layer is not covered or the kernels cannot be built here."""
++    reason = _rejection(
++        w13=w13,
++        s13=s13,
++        w2=w2,
++        s2=s2,
++        w13_rows=w13_rows,
++        num_experts=num_experts,
++        hidden_size=hidden_size,
++        intermediate_size=intermediate_size,
++        top_k=top_k,
++        limit=limit,
++    )
++    if reason is not None:
++        if reason not in _logged:  # once a reason, not once a layer
++            _logged.add(reason)
++            logger.info("w4a16_experts_gfx942 is not used: %s", reason)
++        return None
++    kernels = _compile(alpha=float(alpha), limit=float(limit), device=w13.device)
++    if kernels is None:  # reported where it failed
++        return None
++    owners = (w13, s13, w2, s2)
++    return W4a16Experts(
++        w13=w13.untyped_storage().data_ptr(),
++        s13=s13.untyped_storage().data_ptr(),
++        w2=w2.untyped_storage().data_ptr(),
++        s2=s2.untyped_storage().data_ptr(),
++        sigmoid=_sigmoid_table(w13.device),
++        kernels=kernels,
++        owners=owners,
++    )
++
++
++def w4a16_experts_gfx942(
++    layer: W4a16Experts,
++    x: torch.Tensor,
++    topk_ids: torch.Tensor,
++    topk_weights: torch.Tensor,
++) -> torch.Tensor:
++    """The routed experts' output of one rank, BF16 ``[S, hidden]``.
++
++    x: BF16 ``[S, hidden]``, S up to MAX_ROWS. topk_ids: ``[S, 4]`` expert indices; a
++    pair whose index is negative (an expert of another rank) or whose weight is zero
++    adds nothing, and a row that names an expert twice counts both weights, as the
++    triton_kernels path does. topk_weights: ``[S, 4]``.
++    Captures into a CUDA graph: no host work depends on the routing, and one build
++    serves every S."""
++    from ._isa import tab_words
++
++    rows, pairs = x.shape[0], x.shape[0] * TOP_K
++    if x.dtype != torch.bfloat16 or tuple(topk_ids.shape) != (rows, TOP_K):
++        raise ValueError(f"x {x.dtype} {tuple(x.shape)}, topk_ids {topk_ids.shape}")
++    if rows > MAX_ROWS:
++        raise ValueError(f"{rows} rows: at most {MAX_ROWS} a call")
++    if rows == 0:
++        return x.new_empty((0, HIDDEN))
++    device = x.device
++    x = x.contiguous()
++    ids = topk_ids.to(torch.int32).contiguous()
++    gam = topk_weights.to(torch.float32).contiguous()
++    tab = torch.empty(tab_words(pairs), dtype=torch.int32, device=device)
++    xp = torch.empty_like(x)
++    act = torch.empty((pairs, INTER), dtype=torch.bfloat16, device=device)
++    down = torch.empty((pairs, HIDDEN), dtype=torch.float32, device=device)
++    out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=device)
++    stream = torch.cuda.current_stream(device)
++    k = layer.kernels
++    k.prep(
++        ids.data_ptr(), gam.data_ptr(), x.data_ptr(), tab.data_ptr(), xp.data_ptr(),
++        rows, stream,
++    )  # fmt: skip
++    k.gate_up(
++        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(),
++        layer.sigmoid.data_ptr(), act.data_ptr(), stream,
++    )  # fmt: skip
++    k.down(
++        layer.w2, layer.s2, act.data_ptr(), tab.data_ptr(), ids.data_ptr(),
++        gam.data_ptr(), down.data_ptr(), stream,
++    )  # fmt: skip
++    k.sum(down.data_ptr(), ids.data_ptr(), gam.data_ptr(), out.data_ptr(), rows, stream)
++    return out
+diff --git a/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/_isa.py b/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/_isa.py
+new file mode 100644
+index 0000000..4a04160
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/_isa.py
+@@ -0,0 +1,97 @@
++"""The grid, the slot table and the small helpers the routed-expert kernels share.
++
++The slot table (int32) is written by ``prep`` and read by the gate/up and down kernels.
++A slot is an expert and up to SLOT_COLS of the step's (token, expert) pairs routed to
++it; a pair is ``TOP_K * token + j``. Word 0 holds the slots times SLOT_TASKS and word 1
++the slots; slot ``u`` starts at ``TAB0 + TAB_SLOT * u`` with its expert and its pair
++count, and its pairs follow from ``+ TAB_PAIR``.
++"""
++
++import flydsl.expr as fx
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
++from flydsl._mlir import ir
++from flydsl._mlir.dialects import llvm
++from flydsl.expr import rocdl
++from flydsl.expr.typing import T
++
++from . import HIDDEN, INTER
++
++UP_ROWS = 2 * INTER  # a rank's rows of an expert's gate/up weight: gate, then up
++
++# A launch is BLOCKS workgroups of THREADS, no more than an MI300X's 304 compute units,
++# so that all of them run at once and none waits for another.
++BLOCKS = 256
++THREADS = 512
++WAVES = THREADS // 64
++
++TAB0 = 8
++TAB_SLOT = 24
++TAB_PAIR = 8
++SLOT_COLS = 16
++# Both products cut a slot into the same number of tasks, so one count serves both.
++SLOT_TASKS = UP_ROWS // 16
++assert SLOT_TASKS == HIDDEN // 64
++
++CM_NT = 2  # nontemporal: a weight is read once a step
++
++_STREAM = fx.Stream(None)
++
++
++def tab_words(pairs: int) -> int:
++    # At most a slot a pair.
++    return TAB0 + TAB_SLOT * pairs
++
++
++def rsrc(addr):
++    return bo.create_buffer_resource_from_addr(addr, num_records_bytes=None)
++
++
++def ld_i32(ptr, word, cm=0):
++    return fx.Int32(
++        bo.buffer_load(rsrc(ptr), word, vec_width=1, dtype=T.i32, cache_modifier=cm)
++    )
++
++
++def ld_vec(ptr, dword, n, cm=0):
++    return fx.Vector(
++        bo.buffer_load(rsrc(ptr), dword, vec_width=n, dtype=T.i32, cache_modifier=cm)
++    )
++
++
++# v must be the same in every lane of the wave; the result is a scalar.
++def uniform(v):
++    return fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v)))
++
++
++# A scalar load of a word of an int32 table that an earlier launch wrote.
++def sload(addr, word):
++    at = fx.Int64(addr) + fx.Int64(4) * fx.Int64(word)
++    # Through readfirstlane: LLVM takes an address in a divergent branch for divergent,
++    # and its vector load would wait behind the wave's weight loads.
++    at = (fx.Int64(uniform(fx.Int32(at >> 32))) << 32) | fx.Int64(
++        fx.Uint32(uniform(fx.Int32(at)))
++    )
++    ptr = llvm.inttoptr(ir.Type.parse("!llvm.ptr<4>"), at.ir_value())
++    return fx.Int32(llvm.load(T.i32, ptr, alignment=4, invariant=True))
++
++
++def read_lane(value, lane):
++    return fx.Int32(rocdl.readlane(T.i32, fx.Int32(value), fx.Int32(lane)))
++
++
++# The f32 v of lane ``lane ^ off``, a DPP quad permute: off is 1 or 2.
++def xshfl(v, off):
++    ctrl = {1: 0xB1, 2: 0x4E}[off]
++    x = v.bitcast(fx.Int32)
++    return fx.Int32(update_dpp_i32(x, x, ctrl, 0xF, 0xF, False)).bitcast(fx.Float32)
++
++
++# A pair gets a slot when its expert is on this rank, not -1,
++# and its f32 routing weight is not zero; the rows of a padded batch carry zero.
++def routed(expert, weight_bits):
++    return (expert >= 0) & ((weight_bits & 0x7FFFFFFF) != 0)
++
++
++def bf16_round(v):
++    return fx.Float32(fx.Float32(v).to(fx.BFloat16))
+diff --git a/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/combine.py b/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/combine.py
+new file mode 100644
+index 0000000..75db555
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/combine.py
+@@ -0,0 +1,73 @@
++"""The top-k sum of the routed experts on gfx942, one launch.
++
++The down product, ``[4 S, 6144]`` f32 with the routing weights applied, to ``[S,
++6144]`` BF16: a token's routed pairs added in order and rounded once, which is
++bit-identical to the stock path's ``reduce`` on the same input.
++"""
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from flydsl.expr import range_constexpr
++from flydsl.expr.typing import Int32, Int64
++
++from . import HIDDEN, TOP_K
++from ._isa import (
++    _STREAM,
++    BLOCKS,
++    THREADS,
++    ld_i32,
++    ld_vec,
++    routed,
++    rsrc,
++)
++
++
++# A thread takes 4 outputs of a token at a time; a pair that prep gave no slot,
++# unrouted or a repeat that down has counted, was never written and adds nothing.
++@flyc.jit
++def _run_sum(dn, ids, gam, out, tokens, bid, tid):
++    one, zero = fx.Int32(1), fx.Int32(0)
++    for v in range(bid * THREADS + tid, tokens * (HIDDEN // 4), BLOCKS * THREADS):
++        tok, col = v // (HIDDEN // 4), v % (HIDDEN // 4)
++        expert = [ld_i32(ids, TOP_K * tok + j) for j in range(TOP_K)]
++        on = [routed(expert[j], ld_i32(gam, TOP_K * tok + j)) for j in range(TOP_K)]
++        acc = None
++        for j in range_constexpr(TOP_K):
++            first = on[j].select(one, zero)
++            for i in range_constexpr(j):
++                first = first - (on[i] & (expert[i] == expert[j])).select(one, zero)
++            term = ld_vec(dn, (TOP_K * tok + j) * HIDDEN + 4 * col, 4)
++            term = term.bitcast(fx.Float32)
++            term = fx.Vector.from_elements(
++                [(first > 0).select(term[n], fx.Float32(0.0)) for n in range(4)],
++                fx.Float32,
++            )
++            acc = term if acc is None else acc + term
++        bo.buffer_store(
++            acc.to(fx.BFloat16).bitcast(fx.Int32),
++            rsrc(out),
++            tok * (HIDDEN // 2) + 2 * col,
++        )
++
++
++# launch(dn, ids, gam, out, tokens, stream); ids int32 and gam f32 are both [4 S].
++def build_sum():
++    @flyc.kernel(name="w4a16_experts_gfx942_sum", known_block_size=[THREADS, 1, 1])
++    def kernel(dn: Int64, ids: Int64, gam: Int64, out: Int64, tokens: Int32):
++        _run_sum(dn, ids, gam, out, tokens, fx.block_idx.x, fx.thread_idx.x)
++
++    @flyc.jit
++    def launch(
++        dn: Int64,
++        ids: Int64,
++        gam: Int64,
++        out: Int64,
++        tokens: Int32,
++        stream: fx.Stream = _STREAM,
++    ):
++        kernel(dn, ids, gam, out, tokens).launch(
++            grid=(BLOCKS,), block=(THREADS,), stream=stream
++        )
++
++    return launch
+diff --git a/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/down.py b/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/down.py
+new file mode 100644
+index 0000000..1051499
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/down.py
+@@ -0,0 +1,150 @@
++"""The routed experts' down product of one rank on gfx942, one launch.
++
++``y[pair] = gamma[pair] W2[expert of pair] act[pair]``: W2 ``[E, 6144, 768]`` MXFP4
++(``mxfp4_bf16``), act ``[4 S, 768]`` BF16 (the SwiGLU output), gamma the routing
++weights, y ``[4 S, 6144]`` f32 (what the stock down kernel leaves for the top-k sum).
++The slot table keeps one pair an expert a row, so that pair's gamma is the sum over
++the row's pairs that name the expert: a row that names it twice counts both weights.
++
++A row of W2 is 384 bytes, so 16 rows are 6 KiB of consecutive memory: a wave takes
++them as the 16 rows of an MFMA, its lanes ``(row % 16, K / 32 % 4)``, in six 128-K
++steps, against the slot's up to 16 columns. A lane's 192 K of its column's
++activations stay in registers for the task (96 dwords), so the steps' only memory
++traffic is the weights. A task is ``TASK_GROUPS`` such 16-row groups; wave ``w`` of
++workgroup ``b`` takes tasks ``w BLOCKS + b``, ``+ BLOCKS WAVES``, ...
++
++``actp`` is act with every 8 K in the order 0, 2, 4, 6, 1, 3, 5, 7.
++"""
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from flydsl.expr import const_expr, range_constexpr, rocdl
++from flydsl.expr.typing import Int64
++
++from . import HIDDEN, INTER, TOP_K
++from ._isa import (
++    _STREAM,
++    BLOCKS,
++    CM_NT,
++    SLOT_TASKS,
++    TAB0,
++    TAB_PAIR,
++    TAB_SLOT,
++    THREADS,
++    WAVES,
++    ld_i32,
++    ld_vec,
++    rsrc,
++    uniform,
++)
++from .mxfp4_bf16 import step_mfma, tables, weight_load
++
++STEPS = INTER // 128
++SCALE_DWORDS = INTER // 128  # a row's scale bytes / 4
++TASK_GROUPS = HIDDEN // (16 * SLOT_TASKS)  # 16-row groups a task
++# 16-row groups of weights in flight beyond the one being multiplied.
++GROUPS_AHEAD = 1
++
++
++# The lane's weights of its row for the six steps and the row's scale codes,
++# the code of a step in dword step, byte q.
++def _group_loads(a, row, q):
++    ws = [weight_load(a["w2"], row, INTER // 2, q, st) for st in range(STEPS)]
++    lo = ld_vec(a["s2"], row * SCALE_DWORDS, 4, CM_NT)
++    hi = ld_vec(a["s2"], row * SCALE_DWORDS + 4, 2, CM_NT)
++    return ws, [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1]]
++
++
++# TASK_GROUPS 16-row groups of a slot's expert times the slot's columns;
++# the f32 results, times the columns' gammas, go to out.
++@flyc.jit
++def _down_task(a, task, lane):
++    col, q = lane % 16, lane // 16
++    u, j = task // SLOT_TASKS, task % SLOT_TASKS
++    slot = TAB0 + TAB_SLOT * u
++    e = uniform(ld_i32(a["tab"], slot))
++    cnt = uniform(ld_i32(a["tab"], slot + 1))
++    pair = ld_i32(a["tab"], slot + TAB_PAIR + fx.min(col, cnt - 1))
++    first = pair - pair % TOP_K
++    experts = ld_vec(a["ids"], first, TOP_K)
++    gammas = ld_vec(a["gam"], first, TOP_K).bitcast(fx.Float32)
++    gamma = fx.Float32(0.0)
++    for n in range_constexpr(TOP_K):
++        gamma = gamma + (experts[n] == e).select(gammas[n], fx.Float32(0.0))
++    at = pair * (INTER // 2) + 16 * q
++    xs = [
++        [ld_vec(a["actp"], at + 64 * st + 4 * d, 4) for d in range(4)]
++        for st in range(STEPS)
++    ]
++    row = e * HIDDEN + 16 * TASK_GROUPS * j + col
++    pend = [_group_loads(a, row + 16 * g, q) for g in range(GROUPS_AHEAD)]
++    rocdl.sched_barrier(0)
++    for g in range_constexpr(TASK_GROUPS):
++        if const_expr(g + GROUPS_AHEAD < TASK_GROUPS):
++            pend.append(_group_loads(a, row + 16 * (g + GROUPS_AHEAD), q))
++            rocdl.sched_barrier(0)
++        ws, codes = pend[g]
++        accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
++        for st in range_constexpr(STEPS):
++            tab = tables((fx.Int32(codes[st]) >> (q * 8)) & 0xFF)
++            accs = step_mfma(accs, ws[st], tab, xs[st])
++        y = accs[0] + accs[1]
++        y = fx.Vector.from_elements([y[n] * gamma for n in range(4)], fx.Float32)
++        if col < cnt:
++            bo.buffer_store(
++                y.bitcast(fx.Int32),
++                rsrc(a["out"]),
++                pair * HIDDEN + 16 * (TASK_GROUPS * j + g) + 4 * q,
++            )
++
++
++@flyc.jit
++def _run(a, bid, tid):
++    lane = tid % 64
++    wave = uniform(tid // 64)
++    total = uniform(ld_i32(a["tab"], 0))
++    for task in range(wave * BLOCKS + bid, total, BLOCKS * WAVES):
++        _down_task(a, task, lane)
++
++
++# launch(w2, s2, actp, tab, ids, gam, out, stream) takes addresses;
++# ids int32 and gam f32 are [4 S], out is f32 [4 S, 6144].
++def build_down():
++    @flyc.kernel(name="w4a16_experts_gfx942_down", known_block_size=[THREADS, 1, 1])
++    def kernel(
++        w2: Int64,
++        s2: Int64,
++        actp: Int64,
++        tab: Int64,
++        ids: Int64,
++        gam: Int64,
++        out: Int64,
++    ):
++        a = {
++            "w2": w2,
++            "s2": s2,
++            "actp": actp,
++            "tab": tab,
++            "ids": ids,
++            "gam": gam,
++            "out": out,
++        }
++        _run(a, fx.block_idx.x, fx.thread_idx.x)
++
++    @flyc.jit
++    def launch(
++        w2: Int64,
++        s2: Int64,
++        actp: Int64,
++        tab: Int64,
++        ids: Int64,
++        gam: Int64,
++        out: Int64,
++        stream: fx.Stream = _STREAM,
++    ):
++        kernel(w2, s2, actp, tab, ids, gam, out).launch(
++            grid=(BLOCKS,), block=(THREADS,), stream=stream
++        )
++
++    return launch
+diff --git a/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/gate_up.py b/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/gate_up.py
+new file mode 100644
+index 0000000..3ed87fc
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/gate_up.py
+@@ -0,0 +1,300 @@
++"""The routed experts' gate/up product and SwiGLU of one rank on gfx942, one launch.
++
++``act[pair] = swiglu(W13[expert of pair] x[token of pair])``: W13 ``[E, 1536, 6144]``
++MXFP4 (``mxfp4_bf16``), gate rows then up rows; x ``[S, 6144]`` BF16; act ``[4 S, 768]``
++BF16 with every 8 K in the order 0, 2, 4, 6, 1, 3, 5, 7 (what ``down`` reads).
++
++A task is 8 gate rows and the 8 up rows of the same K of a slot's expert, taken by one
++wave: wave ``w`` of workgroup ``b`` takes tasks ``w BLOCKS + b``, ``+ BLOCKS WAVES``,
++... Two forms, by the slot's pairs:
++
++* One pair (most slots of a small decode batch): the wave's 64 lanes read **one row
++  front to back**, 16 bytes a lane, 1 KiB a load, which on MI300X reads the weights
++  faster than 16 rows side by side. The lane keeps its 96 K of the token's
++  activations in registers, and its products come off the diagonal of the 16x16x16
++  MFMA: with A the weights and B the activations of the same K in every lane,
++  ``C[i][i]`` sums the products of lanes ``i``, ``i + 16``, ``i + 32``, ``i + 48``.
++  After a row's 24 MFMAs the 16 diagonal entries are summed over the wave.
++* More pairs: 16 rows x up to 16 columns, the lanes ``(row % 16, K / 32 % 4)`` reading
++  the rows' bytes front to back (16 rows x 64 bytes a 128-K step).
++
++Both read ``xp``, the activations in the K order above (what ``mxfp4_bf16.dequant``
++leaves a weight dword in), and the slot table; ``prep`` writes both.
++
++SwiGLU-OAI rounds to BF16 where ``_clamped_swiglu_oai`` (the stock W4A16 path) does,
++and reads the sigmoid from a table ``torch.sigmoid`` filled, so given the same
++gate/up product the two are bit-identical.
++"""
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
++from flydsl.expr import const_expr, range_constexpr, rocdl
++from flydsl.expr.typing import Int64
++
++from . import HIDDEN, INTER, TOP_K
++from ._isa import (
++    _STREAM,
++    BLOCKS,
++    CM_NT,
++    SLOT_TASKS,
++    TAB0,
++    TAB_PAIR,
++    TAB_SLOT,
++    THREADS,
++    UP_ROWS,
++    WAVES,
++    bf16_round,
++    ld_i32,
++    ld_vec,
++    read_lane,
++    rsrc,
++    sload,
++    uniform,
++    xshfl,
++)
++from .mxfp4_bf16 import dequant, mfma16, step_mfma, tables, weight_load
++
++ROW_DWORDS = HIDDEN // 8  # a row's weight bytes / 4
++SCALE_DWORDS = HIDDEN // 128  # a row's scale bytes / 4
++ROW_LOADS = HIDDEN // (64 * 32)  # 1 KiB loads a row in the one-pair form
++STEPS = HIDDEN // 128  # 128-K steps a row in the 16-column form
++QUADS = STEPS // 4  # a scale load covers 4 steps
++HALF_SCALE_DWORDS = 8 * SCALE_DWORDS  # the scale codes of a task's gate (or up) rows
++TASK_SCALE_DWORDS = 2 * HALF_SCALE_DWORDS
++SIGMOID_ENTRIES = 1 << 16  # the table: f32 sigmoid of every BF16 bit pattern
++# The one-pair form stages a task's scale codes in the LDS, a region a wave.
++LDS_BYTES = WAVES * TASK_SCALE_DWORDS * 4
++assert LDS_BYTES <= 64 << 10  # gfx942's LDS a workgroup
++# Weights loaded ahead of the ones being multiplied: rows in the one-pair form,
++# 4-step quads in the 16-column form. Measured on MI300X: deeper did not help.
++ROWS_AHEAD = 2
++QUADS_AHEAD = 2
++
++
++def _scale_lds():
++    @fx.struct
++    class Lds:
++        scales: fx.Array[fx.Int32, LDS_BYTES // 4, 16]
++
++    return fx.SharedAllocator().allocate(Lds).peek().scales.ptr
++
++
++# This lane's bytes of a row: K ``2048 ld + 32 lane ..`` of load ld.
++def _row_weights(a, row, lane):
++    return [
++        ld_vec(a["w13"], row * ROW_DWORDS + 256 * ld + 4 * lane, 4, CM_NT)
++        for ld in range(ROW_LOADS)
++    ]
++
++
++# The scale codes of the task's 8 gate rows (half 0) or 8 up rows (half 1),
++# in 1 KiB loads into this wave's part of the LDS; a short load repeats its end.
++def _scales_to_lds(a, row0, half, lane):
++    for k in range(-(-HALF_SCALE_DWORDS // 256)):
++        last = min(256, HALF_SCALE_DWORDS - 256 * k) - 4
++        at = 256 * k + fx.min(4 * lane, last)
++        v = ld_vec(a["s13"], row0 * SCALE_DWORDS + at, 4, CM_NT)
++        base = a["wave"] * TASK_SCALE_DWORDS + half * HALF_SCALE_DWORDS
++        fx.ptr_store(v, a["slds"] + (base + at))
++
++
++# Row r's scale dwords of this lane, from the LDS: its code is byte ``lane % 4``.
++def _scale_words(a, r, lane):
++    at = a["wave"] * TASK_SCALE_DWORDS + r * SCALE_DWORDS + lane // 4
++    return [
++        fx.Int32(fx.ptr_load(a["slds"] + (at + 16 * ld))) for ld in range(ROW_LOADS)
++    ]
++
++
++# _process_weights_triton_w4a16 leaves an expert's gate rows first, then its up rows;
++# only the four functions below read that order of its UP_ROWS rows of w13.
++def _task_row0(a, slot, j):
++    return sload(a["tab"], slot) * UP_ROWS + 8 * j
++
++
++def _task_rows(row0):
++    return [row0 + r for r in range(8)] + [row0 + INTER + r for r in range(8)]
++
++
++def _task_scales_to_lds(a, row0, lane):
++    _scales_to_lds(a, row0, 0, lane)
++    _scales_to_lds(a, row0 + INTER, 1, lane)
++
++
++def _mfma_row(row0, col):
++    return row0 + (col < 8).select(col, col + (INTER - 8))
++
++
++# The wave's sum of the accumulator's diagonal, four lane quads at 0, 20, 40 and 60;
++# entry (i, i) is element i % 4 of lane i + 16 (i // 4).
++def _diagonal_sum(acc, lane):
++    m = lane % 4
++    d = (m == 0).select(
++        acc[0], (m == 1).select(acc[1], (m == 2).select(acc[2], acc[3]))
++    )
++    d = d + xshfl(d, 1)
++    d = d + xshfl(d, 2)
++    q = [read_lane(d.bitcast(fx.Int32), 20 * g).bitcast(fx.Float32) for g in range(4)]
++    return (q[0] + q[1]) + (q[2] + q[3])
++
++
++# _clamped_swiglu_oai on a (gate, up) pair of f32 sums: BF16 after each tensor op.
++def _swiglu(a, g, u):
++    g = fx.min(bf16_round(g), fx.Float32(a["limit"]))
++    u = fx.max(fx.min(bf16_round(u), fx.Float32(a["limit"])), fx.Float32(-a["limit"]))
++    ag = bf16_round(g * fx.Float32(a["alpha"]))
++    sig = ld_i32(a["sig"], (ag.bitcast(fx.Int32) >> 16) & (SIGMOID_ENTRIES - 1))
++    return bf16_round(
++        bf16_round(g * sig.bitcast(fx.Float32)) * bf16_round(u + fx.Float32(1.0))
++    )
++
++
++# Two f32 that hold BF16 values, packed into one word.
++def _bf16_pair(lo, hi):
++    packed = fx.Vector.from_elements([lo, hi], fx.Float32).to(fx.BFloat16)
++    return packed.bitcast(fx.Float32)[0].bitcast(fx.Int32)
++
++
++# Gate rows 8 j .. and up rows 8 j .. of the slot's expert times its one token,
++# then SwiGLU: K 8 j .. of the pair's activations.
++@flyc.jit
++def _row_task(a, slot, j, lane):
++    pair = sload(a["tab"], slot + TAB_PAIR)
++    row0 = _task_row0(a, slot, j)
++    at = (pair // TOP_K) * (HIDDEN // 2) + 16 * lane
++    xs = [
++        [ld_vec(a["xp"], at + 1024 * ld + 4 * d, 4) for d in range(4)]
++        for ld in range(ROW_LOADS)
++    ]
++    _task_scales_to_lds(a, row0, lane)
++    # The task's rows in order: 8 of gate, then the 8 of up.
++    rows = _task_rows(row0)
++    pend = [_row_weights(a, rows[r], lane) for r in range(ROWS_AHEAD)]
++    # Left alone, LLVM's scheduler moves a load down to its first use;
++    # the barriers pin each row's loads ahead of the rows multiplied before it.
++    rocdl.sched_barrier(0)
++    res = fx.Float32(0.0)
++    for r in range_constexpr(16):
++        if const_expr(r + ROWS_AHEAD < 16):
++            pend.append(_row_weights(a, rows[r + ROWS_AHEAD], lane))
++            rocdl.sched_barrier(0)
++        ws = pend[r]
++        ss = _scale_words(a, r, lane)
++        accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
++        for ld in range_constexpr(ROW_LOADS):
++            tab = tables((ss[ld] >> ((lane % 4) * 8)) & 0xFF)
++            for d in range_constexpr(4):
++                even, odd = dequant(ws[ld][d], tab)
++                x = xs[ld][d]
++                accs[0] = mfma16(
++                    even, fx.Vector.from_elements([x[0], x[1]], fx.Int32), accs[0]
++                )
++                accs[1] = mfma16(
++                    odd, fx.Vector.from_elements([x[2], x[3]], fx.Int32), accs[1]
++                )
++        s = _diagonal_sum(accs[0] + accs[1], lane)
++        res = (lane == r).select(s, res)
++    # Lanes 0 .. 7 hold the gate sums and lanes 8 .. 15 the up sums of the same K;
++    # row_shl 8 brings a lane the up sum of its K.
++    bits = res.bitcast(fx.Int32)
++    up = fx.Int32(update_dpp_i32(bits, bits, 0x108, 0xF, 0x3, False))
++    y = _swiglu(a, res, up.bitcast(fx.Float32))
++    # K 0, 2 | 4, 6 | 1, 3 | 5, 7 of the group: lanes 0, 4, 1, 5 store with lane ^ 2.
++    word = _bf16_pair(y, xshfl(y, 2))
++    if (lane < 8) & ((lane & 2) == 0):
++        dword = 2 * (lane & 1) + lane // 4
++        bo.buffer_store(word, rsrc(a["out"]), pair * (INTER // 2) + 4 * j + dword)
++
++
++# The lane's weights of a row for steps 4 quad .. and the row's 16 scale codes,
++# where byte 4 i + q is the code of step 4 quad + i.
++def _quad_loads(a, row, q, quad):
++    ws = [weight_load(a["w13"], row, HIDDEN // 2, q, 4 * quad + i) for i in range(4)]
++    return ws, ld_vec(a["s13"], row * SCALE_DWORDS + 4 * quad, 4, CM_NT)
++
++
++def _x_loads(a, tok, q, step):
++    at = tok * (HIDDEN // 2) + 64 * step + 16 * q
++    return [ld_vec(a["xp"], at + 4 * d, 4) for d in range(4)]
++
++
++# Gate rows 8 j .. and up rows 8 j .. of the slot's expert times its cnt columns,
++# then SwiGLU.
++@flyc.jit
++def _wide_task(a, slot, cnt, j, lane):
++    col, q = lane % 16, lane // 16
++    pair = ld_i32(a["tab"], slot + TAB_PAIR + fx.min(col, cnt - 1))
++    tok = pair // TOP_K
++    # As a row of the MFMA, lane % 16 is one of 8 gate rows, then of the 8 up rows.
++    row = _mfma_row(_task_row0(a, slot, j), col)
++    pend = [_quad_loads(a, row, q, b) for b in range(QUADS_AHEAD)]
++    xs_next = _x_loads(a, tok, q, 0)
++    accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
++    for b in range_constexpr(QUADS):
++        if const_expr(b + QUADS_AHEAD < QUADS):
++            pend.append(_quad_loads(a, row, q, b + QUADS_AHEAD))
++        ws, codes = pend[b]
++        for i in range_constexpr(4):
++            step = 4 * b + i
++            xs = xs_next
++            if const_expr(step + 1 < STEPS):
++                xs_next = _x_loads(a, tok, q, step + 1)
++            # Keeps a step's loads where they are issued;
++            # LLVM's scheduler otherwise moves them many steps up, out of registers.
++            rocdl.sched_barrier(0)
++            code = (fx.Int32(codes[i]) >> (q * 8)) & 0xFF
++            accs = step_mfma(accs, ws[i], tables(code), xs)
++    # A lane holds rows 4 q .. of its column: gate in lane groups 0 and 1,
++    # the up sums of the same K 32 lanes further.
++    sums = accs[0] + accs[1]
++    y = [_swiglu(a, sums[n], sums[n].shuffle_xor(32, 64)) for n in range(4)]
++    # K 0, 2 | 4, 6 | 1, 3 | 5, 7 of the group: this lane has K 4 q .. of it.
++    if (col < cnt) & (q < 2):
++        at = pair * (INTER // 2) + 4 * j + q
++        bo.buffer_store(_bf16_pair(y[0], y[2]), rsrc(a["out"]), at)
++        bo.buffer_store(_bf16_pair(y[1], y[3]), rsrc(a["out"]), at + 2)
++
++
++@flyc.jit
++def _run(a, bid, tid):
++    lane = tid % 64
++    wave = uniform(tid // 64)
++    total = sload(a["tab"], 0)
++    for task in range(wave * BLOCKS + bid, total, BLOCKS * WAVES):
++        slot = TAB0 + TAB_SLOT * (task // SLOT_TASKS)
++        j = task % SLOT_TASKS
++        cnt = sload(a["tab"], slot + 1)
++        if cnt > 1:
++            _wide_task(a, slot, cnt, j, lane)
++        else:
++            _row_task(a, slot, j, lane)
++
++
++# launch(w13, s13, xp, tab, sig, out, stream) takes addresses;
++# sig is the f32 sigmoid table indexed by BF16 bits, out BF16 [4 S, 768].
++def build_gate_up(alpha: float, limit: float):
++    @flyc.kernel(name="w4a16_experts_gfx942_gate_up", known_block_size=[THREADS, 1, 1])
++    def kernel(w13: Int64, s13: Int64, xp: Int64, tab: Int64, sig: Int64, out: Int64):
++        a = {"w13": w13, "s13": s13, "xp": xp, "tab": tab, "sig": sig, "out": out}
++        a["alpha"], a["limit"] = alpha, limit
++        a["slds"] = _scale_lds()
++        a["wave"] = uniform(fx.thread_idx.x // 64)
++        _run(a, fx.block_idx.x, fx.thread_idx.x)
++
++    @flyc.jit
++    def launch(
++        w13: Int64,
++        s13: Int64,
++        xp: Int64,
++        tab: Int64,
++        sig: Int64,
++        out: Int64,
++        stream: fx.Stream = _STREAM,
++    ):
++        kernel(w13, s13, xp, tab, sig, out).launch(
++            grid=(BLOCKS,), block=(THREADS,), stream=stream
++        )
++
++    return launch
+diff --git a/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/mxfp4_bf16.py b/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/mxfp4_bf16.py
+new file mode 100644
+index 0000000..9839abd
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/mxfp4_bf16.py
+@@ -0,0 +1,97 @@
++"""MXFP4 weights as BF16 MFMA operands on gfx942, which has no FP4 conversion.
++
++The weights are read where the W4A16 fallback keeps them (triton_kernels' strided
++layout): row-major fp4x2 bytes ``[E, N, K / 2]``, the low nibble the even K, and E8M0
++scale codes ``[E, N, K / 32]``. A lane takes 16 bytes of one row: 32 K under one scale.
++
++The codes become BF16 through byte tables: ``v_perm_b32`` reads a byte out of eight by
++a selector byte, and an E2M1 magnitude is three bits. The BF16 of magnitude index
++``m >= 1`` (0.5, 1, 1.5, 2, 3, 4, 6) under scale code ``s`` is ``(s << 7) + OFF[m]``,
++``OFF = (-0x80, 0, 0x40, 0x80, 0xC0, 0x100, 0x140)``, and index 0 is zero. With
++``s = 2 (h + 1) + p`` the high byte is ``h`` plus 0, 1 or 2 and the low byte one of
++four constants, both by ``m`` and the parity ``p``. The conversion is exact for the
++codes in ``SCALE_CODES`` (no subnormal, no infinity).
++"""
++
++import flydsl.expr as fx
++from flydsl.expr import rocdl
++from flydsl.expr.typing import T
++
++from ._isa import CM_NT, ld_vec
++
++
++def _i32(v):
++    return v - (1 << 32) if v >= 1 << 31 else v
++
++
++# Entry m of a table is byte m % 4 of word m // 4; the index is the scale's parity.
++_LO = {0: (0x40008000, 0x4000C080), 1: (0xC0800000, 0xC0804000)}
++# What the high byte adds to h (entry 0, zero, apart).
++_HI = {0: (0x01010000, 0x02020101), 1: (0x01010100, 0x02020202)}
++# Byte selectors that interleave (lo, hi) byte vectors into two BF16.
++_EVEN_BYTES = 0x05010400
++_ODD_BYTES = 0x07030602
++
++
++# v_perm_b32: selector bytes 0-3 take a byte of lo, 4-7 one of hi.
++def perm(hi, lo, sel):
++    return fx.Int32(rocdl.perm_b32(fx.Int32(hi), fx.Int32(lo), fx.Int32(sel)))
++
++
++# The lane's 16 weight bytes: K ``128 step + 32 q ..`` of a row of k_bytes bytes.
++def weight_load(w, row, k_bytes, q, step):
++    return ld_vec(w, row * (k_bytes // 4) + 16 * step + 4 * q, 4, CM_NT)
++
++
++# The lane's byte tables under an E8M0 code: (lo0, lo1, hi0, hi1).
++def tables(code):
++    odd = (code & 1) != 0
++    h = (code >> 1) - 1
++    rep = h * 0x01010101
++    lo = [
++        odd.select(fx.Int32(_i32(_LO[1][i])), fx.Int32(_i32(_LO[0][i])))
++        for i in range(2)
++    ]
++    add = [odd.select(fx.Int32(_HI[1][i]), fx.Int32(_HI[0][i])) for i in range(2)]
++    return lo[0], lo[1], rep - h + add[0], rep + add[1]
++
++
++# One fp4x2 dword (8 K) as two MFMA operands of 4 BF16: its even K, then its odd K.
++def dequant(word, tab):
++    lo0, lo1, hi0, hi1 = tab
++    word = fx.Int32(word)
++    out = []
++    for codes, sign in (
++        (word & 0x07070707, (word & 0x08080808) << 4),
++        ((word >> 4) & 0x07070707, word & _i32(0x80808080)),
++    ):
++        lo = perm(lo1, lo0, codes)
++        hi = perm(hi1, hi0, codes) | sign
++        out.append(
++            fx.Vector.from_elements(
++                [perm(hi, lo, _EVEN_BYTES), perm(hi, lo, _ODD_BYTES)], fx.Int32
++            )
++        )
++    return out
++
++
++# acc plus the 16x16x16 BF16 product; a and b are 4 BF16 a lane and acc 4 f32,
++# lane % 16 the row or the column and lane // 16 the 4 K.
++def mfma16(a, b, acc):
++    return fx.Vector(
++        rocdl.mfma_f32_16x16x16bf16_1k(
++            T.vec(4, T.f32),
++            [a.bitcast(fx.Int16), b.bitcast(fx.Int16), acc, 0, 0, 0],
++        )
++    )
++
++
++# One 128-K step of 16 rows x 16 columns: weight dwords wv times activations xs.
++# The even and the odd K keep an accumulator each, so the MFMAs do not chain.
++def step_mfma(accs, wv, tab, xs):
++    for d in range(4):
++        even, odd = dequant(wv[d], tab)
++        x = xs[d]
++        accs[0] = mfma16(even, fx.Vector.from_elements([x[0], x[1]], fx.Int32), accs[0])
++        accs[1] = mfma16(odd, fx.Vector.from_elements([x[2], x[3]], fx.Int32), accs[1])
++    return accs
+diff --git a/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/prep.py b/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/prep.py
+new file mode 100644
+index 0000000..0b30d70
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/w4a16_experts_gfx942/prep.py
+@@ -0,0 +1,181 @@
++"""What the two products read, written on the device from the step's routing: the
++slot table and the K-permuted activations. One launch.
++
++The table (``_isa``) groups the step's (token, expert) pairs by expert, in expert
++order, up to SLOT_COLS a slot, an expert's pairs in the order they come. One wave
++builds it, a lane for two experts (its index and its index + 64):
++
++1. Which rows route to the lane's experts, as bit masks over the rows, one mask a
++   position in the row. The rows are walked once (not the pairs), each of a row's
++   four experts broadcast to the lanes.
++2. A prefix sum over the lanes of the slots each expert needs: where its slots start.
++3. Every lane writes its experts' slots itself, a set bit of its masks at a time.
++
++``xp`` is x with every 8 K in the order 0, 2, 4, 6, 1, 3, 5, 7: a byte permute, a
++thread taking 8 K at a time.
++"""
++
++import flydsl.compiler as flyc
++import flydsl.expr as fx
++from aiter.ops.flydsl.kernels import buffer_ops as bo
++from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
++from flydsl.expr import math as fmath
++from flydsl.expr import range_constexpr
++from flydsl.expr.typing import Int32, Int64
++
++from . import HIDDEN, MAX_EXPERTS, MAX_ROWS, TOP_K
++from ._isa import (
++    _STREAM,
++    BLOCKS,
++    SLOT_COLS,
++    SLOT_TASKS,
++    TAB0,
++    TAB_PAIR,
++    TAB_SLOT,
++    THREADS,
++    ld_i32,
++    ld_vec,
++    read_lane,
++    routed,
++    rsrc,
++    uniform,
++)
++from .mxfp4_bf16 import perm
++
++# Byte selectors over two words of two BF16 each: their low halves, their high halves.
++_LOW_HALVES = 0x05040100
++_HIGH_HALVES = 0x07060302
++# A lane's row masks are two 32-bit words, and it stands for two experts.
++assert MAX_ROWS == 64 and MAX_EXPERTS == 128 and TOP_K == 4
++
++
++def _any(masks):
++    return masks[0] | masks[1] | masks[2] | masks[3]
++
++
++def _popcount(v):
++    return fx.Int32(fmath.ctpop(fx.Int32(v)))
++
++
++# (the inclusive prefix sum of x over the wave's lanes, the wave's total)
++def _wave_prefix(x, lane):
++    for k in (1, 2, 4, 8):
++        # row_shr k: a lane takes the lane k below it in its row of 16, the first k zero
++        x = x + fx.Int32(update_dpp_i32(fx.Int32(0), x, 0x110 + k, 0xF, 0xF, True))
++    rows = [read_lane(x, 16 * r + 15) for r in range(4)]
++    zero = fx.Int32(0)
++    below = (
++        (lane >= 16).select(rows[0], zero)
++        + (lane >= 32).select(rows[1], zero)
++        + (lane >= 48).select(rows[2], zero)
++    )
++    return x + below, rows[0] + rows[1] + rows[2] + rows[3]
++
++
++# (masks of expert lane, of expert lane + 64) over rows 32 word ..;
++# bit t of mask j says pair j of row 32 word + t goes to it.
++@flyc.jit
++def _row_masks(ids, gam, rows, lane, word):
++    zero = fx.Int32(0)
++    lo = (zero, zero, zero, zero)
++    hi = (zero, zero, zero, zero)
++    for half in range_constexpr(2):
++        first = 32 * word + 16 * half
++        # 16 rows of pairs, a lane each; an unrouted pair matches no expert
++        at = fx.max(fx.min(TOP_K * first + lane, TOP_K * rows - 1), 0)
++        expert = ld_i32(ids, at)
++        expert = routed(expert, ld_i32(gam, at)).select(expert, fx.Int32(-1))
++        for t in range(first, fx.min(first + 16, rows)):
++            bit = fx.Int32(1) << (t - 32 * word)
++            e = [read_lane(expert, TOP_K * (t - first) + j) for j in range(TOP_K)]
++            lo = tuple((lane == e[j]).select(lo[j] | bit, lo[j]) for j in range(TOP_K))
++            hi = tuple(
++                ((lane + 64) == e[j]).select(hi[j] | bit, hi[j]) for j in range(TOP_K)
++            )
++    return lo, hi
++
++
++# Writes the expert's pairs of rows 32 word .. into its slots, lowest row first,
++# after the done pairs already written; returns the new done.
++@flyc.jit
++def _write_slots(tab, masks, word, expert, first_slot, count, done):
++    left = _any(masks)
++    while left != 0:
++        bit = left & (fx.Int32(0) - left)
++        left = left ^ bit
++        row = 32 * word + _popcount(bit - 1)
++        # The expert's position in the row: the first, should the row name it twice.
++        j = ((masks[2] & bit) != 0).select(fx.Int32(2), fx.Int32(3))
++        j = ((masks[1] & bit) != 0).select(fx.Int32(1), j)
++        j = ((masks[0] & bit) != 0).select(fx.Int32(0), j)
++        slot = TAB0 + TAB_SLOT * (first_slot + done // SLOT_COLS)
++        col = done % SLOT_COLS
++        bo.buffer_store(TOP_K * row + j, rsrc(tab), slot + TAB_PAIR + col)
++        if col == 0:
++            bo.buffer_store(expert, rsrc(tab), slot)
++            bo.buffer_store(fx.min(count - done, SLOT_COLS), rsrc(tab), slot + 1)
++        done = done + 1
++    return done
++
++
++@flyc.jit
++def _build_table(ids, gam, tab, rows, lane):
++    lo0, hi0 = _row_masks(ids, gam, rows, lane, 0)
++    lo1, hi1 = _row_masks(ids, gam, rows, lane, 1)
++    count_lo = _popcount(_any(lo0)) + _popcount(_any(lo1))
++    count_hi = _popcount(_any(hi0)) + _popcount(_any(hi1))
++    slots_lo = (count_lo + (SLOT_COLS - 1)) // SLOT_COLS
++    slots_hi = (count_hi + (SLOT_COLS - 1)) // SLOT_COLS
++    upto_lo, total_lo = _wave_prefix(slots_lo, lane)
++    upto_hi, total_hi = _wave_prefix(slots_hi, lane)
++    done = _write_slots(tab, lo0, 0, lane, upto_lo - slots_lo, count_lo, fx.Int32(0))
++    _write_slots(tab, lo1, 1, lane, upto_lo - slots_lo, count_lo, done)
++    first_hi = total_lo + upto_hi - slots_hi
++    done = _write_slots(tab, hi0, 0, lane + 64, first_hi, count_hi, fx.Int32(0))
++    _write_slots(tab, hi1, 1, lane + 64, first_hi, count_hi, done)
++    if lane == 0:
++        slots = total_lo + total_hi
++        bo.buffer_store(slots * SLOT_TASKS, rsrc(tab), 0)
++        bo.buffer_store(slots, rsrc(tab), 1)
++
++
++@flyc.jit
++def _run(ids, gam, x, tab, xp, rows, bid, tid):
++    if (bid == 0) & (uniform(tid // 64) == 0):
++        _build_table(ids, gam, tab, rows, tid % 64)
++    for v in range(bid * THREADS + tid, rows * (HIDDEN // 8), BLOCKS * THREADS):
++        w = ld_vec(x, 4 * v, 4)
++        out = fx.Vector.from_elements(
++            [
++                perm(w[1], w[0], _LOW_HALVES),
++                perm(w[3], w[2], _LOW_HALVES),
++                perm(w[1], w[0], _HIGH_HALVES),
++                perm(w[3], w[2], _HIGH_HALVES),
++            ],
++            fx.Int32,
++        )
++        bo.buffer_store(out, rsrc(xp), 4 * v)
++
++
++# launch(ids, gam, x, tab, xp, rows, stream): ids int32 and gam f32 [S, 4],
++# x and xp BF16 [S, 6144], tab int32 of tab_words(4 S).
++def build_prep():
++    @flyc.kernel(name="w4a16_experts_gfx942_prep", known_block_size=[THREADS, 1, 1])
++    def kernel(ids: Int64, gam: Int64, x: Int64, tab: Int64, xp: Int64, rows: Int32):
++        _run(ids, gam, x, tab, xp, rows, fx.block_idx.x, fx.thread_idx.x)
++
++    @flyc.jit
++    def launch(
++        ids: Int64,
++        gam: Int64,
++        x: Int64,
++        tab: Int64,
++        xp: Int64,
++        rows: Int32,
++        stream: fx.Stream = _STREAM,
++    ):
++        kernel(ids, gam, x, tab, xp, rows).launch(
++            grid=(BLOCKS,), block=(THREADS,), stream=stream
++        )
++
++    return launch
+diff --git a/python/sglang/srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py b/python/sglang/srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py
+index 5db3bf0..e2709a3 100644
+--- a/python/sglang/srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py
++++ b/python/sglang/srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py
+@@ -20,6 +20,7 @@ from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+ from sglang.srt.layers.quantization.mxfp4 import (
+     _aiter_situ_uses_gu_interleaved_weights,
+ )
++from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
+ from sglang.srt.layers.quantization.online_quantization import CopyNumelCounter
+ from sglang.srt.layers.quantization.quark.schemes import QuarkMoEScheme
+ from sglang.srt.layers.quantization.quark.utils import Nvfp4SourceConfig
+@@ -151,6 +152,12 @@ def _route_w4a16_experts(arch, topk_ids, topk_weights, num_experts):
+ 
+ 
+ _TRITON_W4A16_NUM_WARPS = 8
++# The most rows gfx942 runs in moe.w4a16_experts_gfx942, which takes no more a call;
++# it measured faster than triton_kernels on MI300X at 1, 2, 4 ... 64 rows.
++_W4A16_EXPERTS_GFX942_MAX_ROWS = 64
++# An expert's w13 rows as _process_weights_triton_w4a16 swizzles them: as loaded,
++# its gate rows, then its up rows. moe.w4a16_experts_gfx942 takes this order alone.
++_W4A16_W13_ROWS = "gate rows first"
+ 
+ # gfx942 (MI300X / MI325X) tile overrides for the two W4A16 grouped GEMMs, keyed by
+ # (num_experts, hidden_size, per-rank intermediate_size) and then by a token bucket.
+@@ -334,6 +341,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
+ 
+         self.static_input_scales = not self.input_quant.get("is_dynamic")
+         self.with_bias = False
++        # Set where the W4A16 weights are processed, on gfx942, for a covered layer.
++        self._w4a16_experts = None
+ 
+         if not self.is_checkpoint_mxfp4_serialized:
+             if not is_gfx95_supported():
+@@ -1490,6 +1499,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
+         self._w4a16_tile_table = _w4a16_opt_flags_table(
+             self.num_experts, layer.w2_weight.shape[1], self.intermediate_size
+         )
++        # A change of the w13 row order below names its order here: the kernel reads
++        # the rows in place and cannot tell one order from another.
++        w13_rows = _W4A16_W13_ROWS
+         precision_configs = []
+         for name in ("w13", "w2"):
+             weight, flex, scale = _swizzle_mxfp4(
+@@ -1509,11 +1521,51 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
+                 )
+             )
+         self.w13_precision_config, self.w2_precision_config = precision_configs
++        # Holds the swizzled tensors' addresses: build it again if one is replaced.
++        self._w4a16_experts = self._prepare_w4a16_experts_gfx942(
++            layer, w13_rows=w13_rows
++        )
+         # The swizzled copies above own the data now; drop the loaded tensors.
+         for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+             delattr(layer, name)
+         torch.cuda.empty_cache()
+ 
++    def _prepare_w4a16_experts_gfx942(self, layer: torch.nn.Module, *, w13_rows: str):
++        cfg = self.moe_runner_config
++        # The kernel has no unclamped SwiGLU and takes top_k routed columns alone;
++        # its sums follow the batch's routing, so deterministic inference skips it.
++        if (
++            _arch != "gfx942"
++            or not self._w4a16_clamp_limit
++            or cfg.num_fused_shared_experts
++            or batch_invariant_or_deterministic()
++        ):
++            return None
++        from sglang.kernels.ops.moe.w4a16_experts_gfx942 import MAX_ROWS, prepare
++
++        assert _W4A16_EXPERTS_GFX942_MAX_ROWS <= MAX_ROWS
++        experts = prepare(
++            w13=self.w13_triton_weight.storage.data,
++            s13=self.w13_precision_config.b_mx_scale.storage.data,
++            w2=self.w2_triton_weight.storage.data,
++            s2=self.w2_precision_config.b_mx_scale.storage.data,
++            w13_rows=w13_rows,
++            num_experts=self.num_experts,
++            # fp4x2: two K a byte
++            hidden_size=2 * layer.w13_weight.shape[2],
++            intermediate_size=self.intermediate_size,
++            top_k=cfg.top_k,
++            alpha=self._w4a16_alpha,
++            limit=self._w4a16_clamp_limit,
++        )
++        if experts is not None:
++            logger.info_once(
++                "Quark MXFP4 W4A16 on gfx942: batches of up to "
++                f"{_W4A16_EXPERTS_GFX942_MAX_ROWS} rows run in "
++                "moe.w4a16_experts_gfx942."
++            )
++        return experts
++
+     def _apply_triton_w4a16(
+         self, dispatch_output: StandardDispatchOutput
+     ) -> CombineInput:
+@@ -1534,6 +1586,26 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
+             # empty combine input before the grouped GEMMs. x is (0, hidden_size).
+             return StandardCombineInput(hidden_states=x)
+ 
++        # A batch of up to 64 rows, a decode step or a prefill that short,
++        # runs on gfx942 in a hand-written kernel over the same weights.
++        if (
++            self._w4a16_experts is not None
++            and num_tokens <= _W4A16_EXPERTS_GFX942_MAX_ROWS
++            and top_k == self.moe_runner_config.top_k
++            and x.dtype == torch.bfloat16
++        ):
++            from sglang.kernels.ops.moe.w4a16_experts_gfx942 import (
++                w4a16_experts_gfx942,
++            )
++
++            out = w4a16_experts_gfx942(
++                layer=self._w4a16_experts,
++                x=x,
++                topk_ids=topk_ids,
++                topk_weights=topk_weights,
++            )
++            return StandardCombineInput(hidden_states=out)
++
+         # Expert-major routing for triton_kernels: row i of the grouped GEMM is flat
+         # slot combine[i] (= token * top_k + j), sorted by expert id. Everything
+         # stays on device (no bincount) so this is CUDA-graph capturable.
+diff --git a/test/registered/kernels/benchmark/moe/bench_w4a16_experts_gfx942.py b/test/registered/kernels/benchmark/moe/bench_w4a16_experts_gfx942.py
+new file mode 100644
+index 0000000..39d4e3c
+--- /dev/null
++++ b/test/registered/kernels/benchmark/moe/bench_w4a16_experts_gfx942.py
+@@ -0,0 +1,138 @@
++"""moe.w4a16_experts_gfx942 against the triton_kernels path it takes batches of up to
++64 rows from on gfx942, both through ``QuarkW4A4MXFp4MoE.apply_weights``: the stock
++arm with its routing bookkeeping, the kernel arm with its slot table.
++
++Cold weights. A timed step runs LAYERS layers that each own their weights (128
++experts, 0.9 GB a layer), and reads the 7 MB of every expert it hits. Where a step
++hits few experts, consecutive steps route to disjoint pools of them, so that at every
++row count at least 3.9 GB of other weights go by between two reads of the same bytes:
++15 times MI300X's 256 MB Infinity Cache. A reported time is one step: LAYERS layers.
++
++Routing: a row draws its 4 experts from a pool sized so that a step hits about as
++many experts as the decode steps of MiniMax-M3.1-Flash recorded under AgentX traffic
++(20 a layer at 8 rows; larger batches as several such steps stacked). 1, 2 and 4
++rows are the shapes of a short prefill.
++"""
++
++import functools
++import itertools
++
++import torch
++
++from sglang.kernels.arch import current_arch
++from sglang.kernels.jit.benchmark import marker
++from sglang.srt.layers.moe import MoeRunnerConfig
++from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
++from sglang.srt.layers.moe.topk import StandardTopKOutput
++from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
++    QuarkW4A4MXFp4MoE,
++)
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=90, stage="base-a-jit-kernel-benchmark", runner_config="amd")
++
++LAYERS = 10
++# MiniMax-M3.1 at TP4, the one shape the kernel covers.
++EXPERTS, HIDDEN, INTERMEDIATE, TOP_K = 128, 6144, 768, 4
++# rows of a step -> the pool its rows draw experts from, sized for the experts hit;
++# 8, 16 and 32 rows hit 19, 35 and 56, as 1, 2 and 4 recorded steps hit 20, 35, 55.
++POOLS = {1: 4, 2: 16, 4: 24, 8: 26, 16: 46, 32: 64, 64: 128}
++
++
++# LAYERS schemes over random weights of the covered shape: (scheme, layer module).
++@functools.cache
++def _layers():
++    config = MoeRunnerConfig(
++        activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0, top_k=TOP_K
++    )
++    built = []
++    for seed in range(LAYERS):
++        g = torch.Generator(device="cuda").manual_seed(seed)
++
++        def u8(shape, low=0, high=256):
++            return torch.randint(
++                low, high, shape, dtype=torch.uint8, device="cuda", generator=g
++            )
++
++        # Scales near the E8M0 bias keep the outputs finite.
++        weights = {
++            "w13_weight": u8((EXPERTS, 2 * INTERMEDIATE, HIDDEN // 2)),
++            "w2_weight": u8((EXPERTS, HIDDEN, INTERMEDIATE // 2)),
++            "w13_weight_scale": u8(
++                (EXPERTS, 2 * INTERMEDIATE, HIDDEN // 32), low=116, high=122
++            ),
++            "w2_weight_scale": u8(
++                (EXPERTS, HIDDEN, INTERMEDIATE // 32), low=116, high=122
++            ),
++        }
++        scheme = QuarkW4A4MXFp4MoE(
++            weight_config={"qscheme": "per_group"},
++            input_config={"qscheme": "per_group", "is_dynamic": True},
++        )
++        layer = torch.nn.Module()
++        for name, tensor in weights.items():
++            layer.register_parameter(
++                name, torch.nn.Parameter(tensor, requires_grad=False)
++            )
++        scheme.create_moe_runner(layer, config)
++        scheme.process_weights_after_loading(layer)
++        built.append((scheme, layer))
++    return built
++
++
++# A step's input for one layer; steps of different turn draw from disjoint pools.
++def _batch(rows: int, seed: int, turn: int) -> StandardDispatchOutput:
++    g = torch.Generator().manual_seed(seed)
++    first = turn * POOLS[rows]
++    pool = torch.randperm(EXPERTS, generator=g)[first : first + POOLS[rows]]
++    ids = torch.stack(
++        [pool[torch.randperm(len(pool), generator=g)[:TOP_K]] for _ in range(rows)]
++    )
++    weights = torch.rand(rows, TOP_K, generator=g) + 0.05
++    x = torch.randn(rows, HIDDEN, generator=g).to(torch.bfloat16)
++    return StandardDispatchOutput(
++        hidden_states=x.cuda(),
++        hidden_states_scale=None,
++        topk_output=StandardTopKOutput(
++            topk_weights=weights.cuda(),
++            topk_ids=ids.to(torch.int32).cuda(),
++            router_logits=None,
++        ),
++    )
++
++
++@marker.parametrize("rows", list(POOLS), [1, 8, 32])
++@marker.benchmark("provider", ["triton", "flydsl"], gate=["flydsl"])
++def benchmark(rows: int, provider: str):
++    hip = current_arch().hip
++    if hip is None or hip.gcn_arch != "gfx942":
++        marker.skip("requires gfx942")
++    try:
++        import triton_kernels  # noqa: F401
++    except ImportError:
++        marker.skip("requires triton_kernels")
++    layers = _layers()
++    kernels = [scheme._w4a16_experts for scheme, _ in layers]
++    assert all(kernel is not None for kernel in kernels)
++    turns = EXPERTS // POOLS[rows]
++    batches = [
++        [_batch(rows, seed=1000 * rows + i, turn=turn) for i in range(LAYERS)]
++        for turn in range(turns)
++    ]
++    calls = itertools.count()
++
++    def step():
++        for (scheme, layer), batch in zip(layers, batches[next(calls) % turns]):
++            scheme.apply_weights(layer, batch)
++
++    try:
++        for (scheme, _), kernel in zip(layers, kernels):
++            scheme._w4a16_experts = kernel if provider == "flydsl" else None
++        return marker.do_bench(step, disable_log_bandwidth=True)
++    finally:
++        for (scheme, _), kernel in zip(layers, kernels):
++            scheme._w4a16_experts = kernel
++
++
++if __name__ == "__main__":
++    benchmark.run()
+diff --git a/test/registered/kernels/ops/moe/test_w4a16_experts_gfx942.py b/test/registered/kernels/ops/moe/test_w4a16_experts_gfx942.py
+new file mode 100644
+index 0000000..44496ad
+--- /dev/null
++++ b/test/registered/kernels/ops/moe/test_w4a16_experts_gfx942.py
+@@ -0,0 +1,549 @@
++"""moe.w4a16_experts_gfx942 against references that share no code with it.
++
++The kernel reads MXFP4 bytes in triton_kernels' strided layout, so the tests build
++that layout from random bytes and need neither a checkpoint nor triton_kernels.
++"""
++
++import logging
++import sys
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from sglang.kernels.arch import current_arch
++from sglang.kernels.ops.moe.w4a16_experts_gfx942 import (
++    GATE_ROWS_FIRST,
++    prepare,
++    w4a16_experts_gfx942,
++)
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=90, stage="base-a-jit-kernel-unit", runner_config="amd")
++
++# The one shape the kernel covers; the expert count is free up to 128.
++EXPERTS, MAX_EXPERTS, HIDDEN, INTER, TOP_K = 8, 128, 6144, 768, 4
++ALPHA, LIMIT = 1.702, 7.0
++_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
++# The order the kernels keep the 8 K of a weight dword in between their launches.
++K_ORDER = (0, 2, 4, 6, 1, 3, 5, 7)
++
++
++@pytest.fixture(autouse=True, scope="module")
++def _gfx942_only():
++    hip = current_arch().hip
++    if hip is None or hip.gcn_arch != "gfx942":
++        pytest.skip("requires gfx942")
++
++
++# fp4x2 bytes [E, N, K / 2], the low nibble the even K, and E8M0 codes [E, N, K / 32],
++# as their exact values: f64 [E, N, K].
++def _decode(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
++    nibbles = torch.stack([codes & 0xF, codes >> 4], dim=-1).flatten(-2).long()
++    magnitude = torch.tensor(_MAGNITUDES, dtype=torch.float64, device=codes.device)
++    value = magnitude[nibbles & 7] * torch.where((nibbles & 8) != 0, -1.0, 1.0)
++    return value * torch.exp2(scales.double() - 127).repeat_interleave(32, dim=-1)
++
++
++def _prepare(packed, **changes):
++    w13, s13, w2, s2 = packed
++    args = dict(
++        w13=w13.transpose(1, 2),
++        s13=s13.transpose(1, 2),
++        w2=w2.transpose(1, 2),
++        s2=s2.transpose(1, 2),
++        w13_rows=GATE_ROWS_FIRST,
++        num_experts=w13.shape[0],
++        hidden_size=HIDDEN,
++        intermediate_size=INTER,
++        top_k=TOP_K,
++        alpha=ALPHA,
++        limit=LIMIT,
++    )
++    return prepare(**(args | changes))
++
++
++# Random experts with every E2M1 code pair and E8M0 codes drawn from scale_codes;
++# identity makes expert 0's gate/up product x[:1536], its weight the identity there.
++def _experts(seed: int, scale_codes, identity=False, count=EXPERTS) -> SimpleNamespace:
++    g = torch.Generator(device="cuda").manual_seed(seed)
++    choices = torch.tensor(scale_codes, dtype=torch.uint8, device="cuda")
++
++    def packed(n, k):
++        codes = torch.randint(
++            0, 256, (count, n, k // 2), dtype=torch.uint8, device="cuda", generator=g
++        )
++        picks = torch.randint(
++            0, len(scale_codes), (count, n, k // 32), device="cuda", generator=g
++        )
++        return codes, choices[picks]
++
++    w13, s13 = packed(n=2 * INTER, k=HIDDEN)
++    w2, s2 = packed(n=HIDDEN, k=INTER)
++    if identity:
++        n = torch.arange(2 * INTER, device="cuda")
++        w13[0] = 0
++        # E2M1 code 2 is 1.0 and E8M0 code 127 is 2^0; the low nibble is the even K.
++        w13[0, n, n // 2] = (2 << (4 * (n % 2))).to(torch.uint8)
++        s13[0] = 127
++    layer = _prepare((w13, s13, w2, s2))
++    assert layer is not None
++    return SimpleNamespace(layer=layer, packed=(w13, s13, w2, s2), count=count)
++
++
++# Expert e's exact weights: gate/up f64 [1536, 6144], down f64 [6144, 768].
++def _values(experts, e: int):
++    w13, s13, w2, s2 = (t[e : e + 1] for t in experts.packed)
++    return _decode(codes=w13, scales=s13)[0], _decode(codes=w2, scales=s2)[0]
++
++
++@pytest.fixture(scope="module")
++def experts():
++    # Scales that keep a random activation's products near one.
++    return _experts(seed=0, scale_codes=range(116, 122))
++
++
++@pytest.fixture(scope="module")
++def edge_experts():
++    # Both ends of the range the decode covers (2 .. 252), and both parities.
++    return _experts(seed=1, scale_codes=(2, 3, 120, 121, 251, 252), identity=True)
++
++
++@pytest.fixture(scope="module")
++def all_experts():
++    # As many experts as the model has: the slot table gives a lane two of them.
++    return _experts(seed=2, scale_codes=range(116, 122), count=MAX_EXPERTS)
++
++
++# Experts on both sides of every boundary of the slot table's prefix sum,
++# 4, 2, 3 and 5 of them in the four rows of 16 lanes, for either expert of a lane.
++_BOUNDARY_ROWS = (
++    (0, 16, 32, 48),
++    (1, 31, 47, 63),
++    (2, 33, 49, 64),
++    (15, 50, 65, 80),
++    (51, 66, 95, 96),
++    (79, 100, 111, 112),
++    (113, 114, 115, 127),
++    (0, 64, 127, 48),
++)
++
++
++# topk_ids int32 and topk_weights f32, both [rows, 4].
++def _route(rows: int, pattern: str, seed: int, count: int = EXPERTS):
++    g = torch.Generator().manual_seed(seed)
++    if pattern == "same":
++        ids = torch.arange(TOP_K).repeat(rows, 1)
++    elif pattern == "split":  # every expert once in two rows
++        ids = (torch.arange(rows)[:, None] % 2) * TOP_K + torch.arange(TOP_K)
++    elif pattern == "boundaries":
++        ids = torch.tensor(
++            [_BOUNDARY_ROWS[r % len(_BOUNDARY_ROWS)] for r in range(rows)]
++        )
++    else:
++        ids = torch.stack(
++            [torch.randperm(count, generator=g)[:TOP_K] for _ in range(rows)]
++        )
++    weights = torch.rand(rows, TOP_K, generator=g) + 0.05
++    return ids.to(torch.int32).cuda(), weights.cuda()
++
++
++# Routing that sends every row to expert 0 alone, with weight 1.
++def _only_expert_0(rows: int):
++    ids = torch.arange(TOP_K, dtype=torch.int32).repeat(rows, 1).cuda()
++    weights = torch.zeros((rows, TOP_K), device="cuda")
++    weights[:, 0] = 1.0
++    return ids, weights
++
++
++def _clamped_swiglu_oai(gate_up: torch.Tensor) -> torch.Tensor:
++    from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
++        _clamped_swiglu_oai as stock_swiglu,
++    )
++
++    swiglu = stock_swiglu(gate_up, intermediate_size=INTER, alpha=ALPHA, limit=LIMIT)
++    return swiglu.to(torch.bfloat16)
++
++
++# The kernel's first two launches alone: the SwiGLU of the gate/up product,
++# BF16 [4 S, 768] in K order, zeros for a pair without a slot.
++def _gate_up(*, layer, x, ids, weights) -> torch.Tensor:
++    from sglang.kernels.ops.moe.w4a16_experts_gfx942._isa import tab_words
++
++    rows, pairs = x.shape[0], x.shape[0] * TOP_K
++    stream = torch.cuda.current_stream()
++    gam = weights.to(torch.float32).contiguous()
++    tab = torch.zeros(tab_words(pairs), dtype=torch.int32, device="cuda")
++    xp = torch.empty_like(x)
++    act = torch.zeros((pairs, INTER), dtype=torch.bfloat16, device="cuda")
++    k = layer.kernels
++    k.prep(
++        ids.data_ptr(), gam.data_ptr(), x.data_ptr(), tab.data_ptr(), xp.data_ptr(),
++        rows, stream,
++    )  # fmt: skip
++    k.gate_up(
++        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(), layer.sigmoid.data_ptr(),
++        act.data_ptr(), stream,
++    )  # fmt: skip
++    torch.cuda.synchronize()
++    natural = [K_ORDER.index(k8) for k8 in range(8)]
++    return act.view(pairs, INTER // 8, 8)[:, :, natural].reshape(pairs, INTER)
++
++
++@pytest.mark.parametrize("rows,pattern", [(2, "split"), (48, "rand")])
++def test_gate_up_of_a_one_hot_activation_is_the_swiglu_of_a_weight_column(
++    experts, rows, pattern
++):
++    # A one-hot activation makes the gate/up product a weight column, exactly;
++    # two rows of disjoint experts take the one-pair form, 48 rows the 16-column one.
++    g = torch.Generator().manual_seed(rows)
++    ids, weights = _route(rows, pattern, seed=rows)
++    gate_up_of = [_values(experts, e)[0] for e in range(experts.count)]
++    for _ in range(4):
++        hot = torch.randint(0, HIDDEN, (rows,), generator=g).cuda()
++        x = torch.zeros((rows, HIDDEN), dtype=torch.bfloat16, device="cuda")
++        # 64 spreads these weights over the range where SwiGLU tells them apart.
++        x[torch.arange(rows), hot] = 64.0
++        act = _gate_up(layer=experts.layer, x=x, ids=ids, weights=weights)
++        columns = torch.stack(
++            [gate_up_of[int(e)][:, hot[t]] for t in range(rows) for e in ids[t]]
++        )
++        want = _clamped_swiglu_oai((64.0 * columns).to(torch.bfloat16))
++        assert torch.equal(act.float(), want.float())
++
++
++# A BF16 gate whose SwiGLU with up = 0 is exactly 1.
++def _unit_gate() -> float:
++    gates = torch.arange(1.0, 1.5, 1 / 128, device="cuda").to(torch.bfloat16)
++    gate_up = torch.zeros((1, 2 * INTER), dtype=torch.bfloat16, device="cuda")
++    gate_up[0, : len(gates)] = gates
++    unit = gates[_clamped_swiglu_oai(gate_up)[0, : len(gates)] == 1.0]
++    assert len(unit) > 0
++    return float(unit[0])
++
++
++def test_block_of_a_one_hot_activation_is_a_down_weight_column(edge_experts):
++    # Expert 0's gate/up weight is the identity; with one gate that SwiGLU maps to 1,
++    # the block's output is one column of its down weight, exactly.
++    rows = 64
++    g = torch.Generator().manual_seed(7)
++    ids, weights = _only_expert_0(rows)
++    gate = _unit_gate()
++    down = _values(edge_experts, 0)[1]
++    for _ in range(4):
++        hot = torch.randint(0, INTER, (rows,), generator=g).cuda()
++        x = torch.zeros((rows, HIDDEN), dtype=torch.bfloat16, device="cuda")
++        x[torch.arange(rows), hot] = gate
++        out = w4a16_experts_gfx942(
++            layer=edge_experts.layer, x=x, topk_ids=ids, topk_weights=weights
++        )
++        assert torch.equal(out.double(), down[:, hot].T)
++
++
++@pytest.mark.parametrize("rows", [1, 43])
++def test_swiglu_is_identical_to_the_stock_one_on_every_bf16_gate(edge_experts, rows):
++    # Expert 0's identity weight makes the gate/up product x itself, on every BF16 gate;
++    # 1 row takes the one-pair form of the launch, 43 rows the 16-column form.
++    bits = torch.arange(1 << 16, dtype=torch.int32, device="cuda")
++    gates = bits.to(torch.int16).view(torch.bfloat16)
++    # An infinite activation would turn every row's sum into NaN.
++    gates = gates[torch.isfinite(gates.float())]
++    gates = torch.cat([gates, gates.new_zeros((-len(gates)) % INTER)]).view(-1, INTER)
++    ids, weights = _only_expert_0(rows)
++    layer = edge_experts.layer
++    for up in (0.0, 1.0, 0.37109375, -2.75, 6.5, -9.0, 123.0):
++        for first in range(0, len(gates), rows):
++            chunk = gates[first : first + rows]
++            x = torch.zeros((rows, HIDDEN), dtype=torch.bfloat16, device="cuda")
++            x[: len(chunk), :INTER] = chunk
++            x[: len(chunk), INTER : 2 * INTER] = up
++            act = _gate_up(layer=layer, x=x, ids=ids, weights=weights)[::TOP_K]
++            want = _clamped_swiglu_oai(x[:, : 2 * INTER])
++            # By value: the product of a -0 activation is +0.
++            assert torch.equal(act.float(), want.float()), (up, first)
++
++
++# The block in float64 with the kernel's rounding points: BF16 after gate/up,
++# the stock SwiGLU, f32 after down, the top-k sum in order, a repeated expert twice.
++def _reference(*, experts, x, ids, weights):
++    rows = x.shape[0]
++    terms = torch.zeros((rows, TOP_K, HIDDEN), dtype=torch.float32, device="cuda")
++    routed = (ids >= 0) & (weights != 0)
++    for e in ids[routed].unique().tolist():
++        gate_up_weight, down_weight = _values(experts, e)
++        for token, j in ((ids == e) & routed).nonzero().tolist():
++            gate_up = (gate_up_weight @ x[token].double()).to(torch.bfloat16)
++            act = _clamped_swiglu_oai(gate_up[None])[0]
++            term = (down_weight @ act.double()) * weights[token, j].double()
++            terms[token, j] = term.float()
++    out = terms[:, 0]
++    for j in range(1, TOP_K):
++        out = out + terms[:, j]
++    return out.to(torch.bfloat16)
++
++
++def _assert_block_matches(*, experts, x, ids, weights):
++    got = w4a16_experts_gfx942(
++        layer=experts.layer, x=x, topk_ids=ids, topk_weights=weights
++    )
++    want = _reference(experts=experts, x=x, ids=ids, weights=weights)
++    assert got.dtype == torch.bfloat16 and got.shape == want.shape
++    assert bool(torch.isfinite(got.float()).all())
++    routed = ((ids >= 0) & (weights != 0)).any(dim=1)
++    # A row with no routed pair is exactly zero, not merely small.
++    assert bool((got[~routed] == 0).all())
++    if bool(routed.any()):
++        g64, w64 = got[routed].double(), want[routed].double()
++        # The two products differ by f32 reassociation: up to 2.5e-4 and 0.4% here.
++        # One routing weight off by 1% is 1.2e-3; a row routed to other experts 0.4.
++        assert float((g64 - w64).norm() / w64.norm()) < 1e-3
++        same = (got[routed].view(torch.int16) == want[routed].view(torch.int16)).sum()
++        assert int(same) >= 0.99 * got[routed].numel()
++
++
++def _rows_of(pattern: str):
++    # 17 rows on the same experts: a slot of 16 pairs and a slot of one.
++    return {"split": (1, 2), "same": (16, 17), "rand": (3, 8, 33, 64)}[pattern]
++
++
++@pytest.mark.parametrize(
++    "rows,pattern",
++    [(rows, p) for p in ("split", "same", "rand") for rows in _rows_of(p)],
++)
++@pytest.mark.parametrize("unrouted", ["none", "padded", "other-rank", "repeat"])
++def test_block_matches_a_float64_reference(experts, rows, pattern, unrouted):
++    ids, weights = _route(rows, pattern, seed=rows)
++    g = torch.Generator().manual_seed(100 + rows)
++    x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
++    if unrouted == "padded":  # what a padded batch adds: expert 0, weight 0
++        ids[rows // 2 :] = 0
++        weights[rows // 2 :] = 0.0
++    elif unrouted == "other-rank":  # expert parallelism: experts another rank owns
++        ids.view(-1)[::3] = -1
++    elif unrouted == "repeat":  # no router does this; both weights must count
++        ids[::2, 2] = ids[::2, 0]
++    _assert_block_matches(experts=experts, x=x, ids=ids, weights=weights)
++
++
++# The entry's four launches over buffers that start as NaN, the table as -1;
++# whatever a launch reads that none has written shows in the output.
++def _block_over_nan_buffers(*, layer, x, ids, weights) -> torch.Tensor:
++    from sglang.kernels.ops.moe.w4a16_experts_gfx942._isa import tab_words
++
++    rows, pairs = x.shape[0], x.shape[0] * TOP_K
++    stream = torch.cuda.current_stream()
++    gam = weights.to(torch.float32).contiguous()
++    nan = float("nan")
++    tab = torch.full((tab_words(pairs),), -1, dtype=torch.int32, device="cuda")
++    xp = torch.full_like(x, nan)
++    act = torch.full((pairs, INTER), nan, dtype=torch.bfloat16, device="cuda")
++    down = torch.full((pairs, HIDDEN), nan, dtype=torch.float32, device="cuda")
++    out = torch.full((rows, HIDDEN), nan, dtype=torch.bfloat16, device="cuda")
++    k = layer.kernels
++    k.prep(
++        ids.data_ptr(), gam.data_ptr(), x.data_ptr(), tab.data_ptr(), xp.data_ptr(),
++        rows, stream,
++    )  # fmt: skip
++    k.gate_up(
++        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(), layer.sigmoid.data_ptr(),
++        act.data_ptr(), stream,
++    )  # fmt: skip
++    k.down(
++        layer.w2, layer.s2, act.data_ptr(), tab.data_ptr(), ids.data_ptr(),
++        gam.data_ptr(), down.data_ptr(), stream,
++    )  # fmt: skip
++    k.sum(down.data_ptr(), ids.data_ptr(), gam.data_ptr(), out.data_ptr(), rows, stream)
++    torch.cuda.synchronize()
++    return out
++
++
++@pytest.mark.parametrize("unrouted", ["padded", "other-rank", "repeat"])
++def test_no_launch_reads_what_none_has_written(experts, unrouted):
++    # The entry's buffers are uninitialized and a pair without a slot has no row there;
++    # NaN buffers show a read that would otherwise pass or fail by the allocator.
++    rows = 8
++    ids, weights = _route(rows, "rand", seed=17)
++    g = torch.Generator().manual_seed(500)
++    x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
++    if unrouted == "padded":
++        ids[rows // 2 :] = 0
++        weights[rows // 2 :] = 0.0
++    elif unrouted == "other-rank":
++        ids.view(-1)[::3] = -1
++    elif unrouted == "repeat":
++        ids[::2, 2] = ids[::2, 0]
++    out = _block_over_nan_buffers(layer=experts.layer, x=x, ids=ids, weights=weights)
++    assert bool(torch.isfinite(out.float()).all())
++    entry = w4a16_experts_gfx942(
++        layer=experts.layer, x=x, topk_ids=ids, topk_weights=weights
++    )
++    assert torch.equal(out.view(torch.int16), entry.view(torch.int16))
++
++
++@pytest.mark.parametrize("rows,pattern", [(8, "boundaries"), (8, "rand"), (64, "rand")])
++def test_block_matches_a_float64_reference_over_128_experts(all_experts, rows, pattern):
++    # Only the slot table's build depends on the expert index; with 8 experts,
++    # the second expert of a lane and the prefix sum across rows of lanes stay idle.
++    ids, weights = _route(rows, pattern, seed=rows, count=all_experts.count)
++    g = torch.Generator().manual_seed(200 + rows)
++    x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
++    _assert_block_matches(experts=all_experts, x=x, ids=ids, weights=weights)
++
++
++def test_ids_and_weights_of_other_dtypes_and_strides_give_the_same_bits(experts):
++    rows = 8
++    ids, weights = _route(rows, "rand", seed=5)
++    # BF16 values, so that the f32 and the BF16 tensor carry the same weights.
++    weights = weights.to(torch.bfloat16)
++    g = torch.Generator().manual_seed(400)
++    x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
++    want = w4a16_experts_gfx942(
++        layer=experts.layer, x=x, topk_ids=ids, topk_weights=weights.float()
++    )
++
++    def strided(t):
++        return torch.stack([t, t], dim=-1)[..., 0]
++
++    for these_ids in (ids.to(torch.int64), strided(ids)):
++        for these_weights in (weights, weights.float(), strided(weights.float())):
++            got = w4a16_experts_gfx942(
++                layer=experts.layer,
++                x=strided(x),
++                topk_ids=these_ids,
++                topk_weights=these_weights,
++            )
++            assert torch.equal(got.view(torch.int16), want.view(torch.int16))
++
++
++@pytest.mark.parametrize("rows", [1, 8, 64])
++def test_cuda_graph_replays_are_bit_identical_to_eager(experts, rows):
++    # Replays whose routing and slot count change catch a table baked in at capture,
++    # host work that depends on the routing, and a step that leans on the last one.
++    g = torch.Generator().manual_seed(300 + rows)
++    ids, weights = _route(rows, "rand", seed=rows)
++    x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
++    static = dict(x=x.clone(), topk_ids=ids.clone(), topk_weights=weights.clone())
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        out = w4a16_experts_gfx942(layer=experts.layer, **static)
++    steps = ("rand", "same", "rand", "padded", "split", "rand", "other-rank", "rand")
++    for step, pattern in enumerate(steps):
++        named = pattern if pattern in ("same", "split") else "rand"
++        new_ids, new_weights = _route(rows, named, seed=1000 * (step + 1) + rows)
++        if pattern == "padded":
++            new_ids[rows // 2 :] = 0
++            new_weights[rows // 2 :] = 0.0
++        elif pattern == "other-rank":
++            new_ids.view(-1)[::3] = -1
++        new_x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
++        new = dict(x=new_x, topk_ids=new_ids, topk_weights=new_weights)
++        for name, value in new.items():
++            static[name].copy_(value)
++        graph.replay()
++        torch.cuda.synchronize()
++        eager = w4a16_experts_gfx942(layer=experts.layer, **new)
++        assert torch.equal(out.view(torch.int16), eager.view(torch.int16)), step
++
++
++@pytest.mark.parametrize(
++    "change",
++    [
++        "hidden",
++        "intermediate",
++        "top_k",
++        "experts",
++        "layout",
++        "strides",
++        "offset",
++        "w13 rows",
++        "s13 scale 1",
++        "s13 scale 253",
++        "s2 scale 1",
++        "s2 scale 253",
++        "s2 scale 255",
++        "limit",
++    ],
++)
++def test_prepare_rejects_what_the_kernel_does_not_cover(experts, change):
++    w13, s13, w2, s2 = experts.packed
++    packed, changes = experts.packed, {}
++    if change == "hidden":
++        changes["hidden_size"] = 4096
++    elif change == "intermediate":  # MiniMax-M3.1 at TP2
++        changes["intermediate_size"] = 1536
++    elif change == "top_k":
++        changes["top_k"] = 8
++    elif change == "experts":  # one more than the slot table's lanes stand for
++        more = torch.arange(MAX_EXPERTS + 1, device="cuda") % experts.count
++        packed = tuple(t[more] for t in experts.packed)
++    elif change == "layout":  # row-major bytes without triton_kernels' transpose
++        changes["w13"] = w13
++    elif change == "strides":  # the same shape over a copy that is not row-major
++        changes["w13"] = w13.transpose(1, 2).contiguous()
++    elif change == "offset":  # the same view, not at the start of its storage
++        changes["w13"] = torch.cat([w13[:1], w13])[1:].transpose(1, 2)
++    elif change == "w13 rows":  # the same bytes, said to hold gate and up rows in turn
++        changes["w13_rows"] = "gate and up rows interleaved"
++    elif "scale" in change:  # the BF16 decode is exact for 2 .. 252 alone
++        which, _, code = change.split()
++        scales = {"s13": s13, "s2": s2}[which].clone()
++        scales[0, 0, 0] = int(code)
++        changes[which] = scales.transpose(1, 2)
++    elif change == "limit":  # torch would clamp at the BF16 of 7.3, the kernel at 7.3
++        changes["limit"] = 7.3
++    assert _prepare(packed, **changes) is None
++
++
++def test_a_build_that_fails_is_warned_about_once_and_not_retried(
++    experts, monkeypatch, caplog
++):
++    # A compiler that fails must not run again for every layer of the model,
++    # and must not fail quietly.
++    import sglang.kernels.ops.moe.w4a16_experts_gfx942 as package
++
++    builds = []
++
++    def broken_build(**kwargs):
++        builds.append(kwargs)
++        raise RuntimeError("no compiler")
++
++    monkeypatch.setattr(package, "_build", broken_build)
++    monkeypatch.setattr(package, "_compiled", {})
++    with caplog.at_level(logging.WARNING, logger=package.__name__):
++        assert _prepare(experts.packed) is None
++        assert _prepare(experts.packed) is None
++    assert len(builds) == 1
++    assert [r.levelname for r in caplog.records] == ["WARNING"]
++    assert caplog.records[0].exc_info is not None
++
++
++def test_a_missing_flydsl_or_aiter_is_a_reason_not_a_failure(
++    experts, monkeypatch, caplog
++):
++    # An environment without FlyDSL keeps the layer on triton_kernels and says why,
++    # without the traceback of a build that failed.
++    import sglang.kernels.ops.moe.w4a16_experts_gfx942 as package
++
++    monkeypatch.setitem(sys.modules, package.__name__ + "._isa", None)
++    monkeypatch.setattr(package, "_compiled", {})
++    with caplog.at_level(logging.INFO, logger=package.__name__):
++        assert _prepare(experts.packed) is None
++        assert _prepare(experts.packed) is None
++    assert [r.levelname for r in caplog.records] == ["INFO"]
++    assert "missing or too old" in caplog.records[0].getMessage()
++
++
++def test_an_error_in_the_coverage_checks_is_not_swallowed(experts, monkeypatch):
++    # A bug in the checks must fail the load, not turn into a quiet fallback.
++    import sglang.kernels.ops.moe.w4a16_experts_gfx942 as package
++
++    def broken_check(*args, **kwargs):
++        raise TypeError("a bug in the checks")
++
++    monkeypatch.setattr(package, "_row_major_bytes", broken_check)
++    with pytest.raises(TypeError, match="a bug in the checks"):
++        _prepare(experts.packed)
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/unit/layers/quantization/test_quark_w4a4_mxfp4_moe_w4a16.py b/test/registered/unit/layers/quantization/test_quark_w4a4_mxfp4_moe_w4a16.py
+index 1b90a19..d6a7f54 100644
+--- a/test/registered/unit/layers/quantization/test_quark_w4a4_mxfp4_moe_w4a16.py
++++ b/test/registered/unit/layers/quantization/test_quark_w4a4_mxfp4_moe_w4a16.py
+@@ -4,6 +4,8 @@ The path replaces the AITER path on consumer RDNA (gfx11 / gfx120) and on gfx942
+ (CDNA3, no FP4 MoE kernel); other AMD GPUs, including gfx1250, keep AITER.
+ With EP > 1 the dispatcher maps experts owned by other ranks to -1; the W4A16
+ path must drop those slots instead of indexing with -1 (a GPU memory fault).
++On gfx942 batches of up to 64 rows of one shape leave triton_kernels for
++moe.w4a16_experts_gfx942; everything else must stay.
+ """
+ 
+ import importlib
+@@ -13,6 +15,7 @@ from unittest import mock
+ 
+ import torch
+ 
++from sglang.kernels.arch import current_arch
+ from sglang.srt.layers.moe import MoeRunnerConfig
+ from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
+ from sglang.srt.layers.moe.topk import StandardTopKOutput
+@@ -22,8 +25,9 @@ from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
+ )
+ from sglang.srt.utils import is_hip
+ from sglang.test.ci.ci_register import register_amd_ci
++from sglang.test.test_utils import CustomTestCase
+ 
+-register_amd_ci(est_time=40, stage="base-b", runner_config="1-gpu-small-amd")
++register_amd_ci(est_time=70, stage="base-b", runner_config="1-gpu-small-amd")
+ 
+ try:
+     import triton_kernels  # noqa: F401
+@@ -37,7 +41,9 @@ EP_SIZE = 2
+ LOCAL_EXPERTS = NUM_EXPERTS // EP_SIZE
+ 
+ 
+-def _random_weights(seed: int) -> dict[str, torch.Tensor]:
++def _random_weights(
++    seed: int, hidden: int = HIDDEN, intermediate: int = INTERMEDIATE
++) -> dict[str, torch.Tensor]:
+     g = torch.Generator(device="cuda").manual_seed(seed)
+ 
+     def u8(shape, low=0, high=256):
+@@ -47,10 +53,14 @@ def _random_weights(seed: int) -> dict[str, torch.Tensor]:
+ 
+     # Scales stay near e8m0 bias 127 so outputs remain finite.
+     return {
+-        "w13_weight": u8((NUM_EXPERTS, 2 * INTERMEDIATE, HIDDEN // 2)),
+-        "w2_weight": u8((NUM_EXPERTS, HIDDEN, INTERMEDIATE // 2)),
+-        "w13_weight_scale": u8((NUM_EXPERTS, 2 * INTERMEDIATE, HIDDEN // 32), 118, 124),
+-        "w2_weight_scale": u8((NUM_EXPERTS, HIDDEN, INTERMEDIATE // 32), 118, 124),
++        "w13_weight": u8((NUM_EXPERTS, 2 * intermediate, hidden // 2)),
++        "w2_weight": u8((NUM_EXPERTS, hidden, intermediate // 2)),
++        "w13_weight_scale": u8(
++            (NUM_EXPERTS, 2 * intermediate, hidden // 32), low=118, high=124
++        ),
++        "w2_weight_scale": u8(
++            (NUM_EXPERTS, hidden, intermediate // 32), low=118, high=124
++        ),
+     }
+ 
+ 
+@@ -112,6 +122,54 @@ class TestQuarkMxfp4MoeW4A16Gate(unittest.TestCase):
+                 self.assertTrue(_w4a16_enabled_on(arch))
+ 
+ 
++class TestQuarkMxfp4MoeW4A16RowOrder(CustomTestCase):
++    # (the handle, what the kernel logged) for a layer whose weight processing names
++    # w13_rows; stand-in weights, so neither a GPU nor triton_kernels is needed.
++    def _prepared(self, w13_rows: str):
++        kernel_module = importlib.import_module(
++            "sglang.kernels.ops.moe.w4a16_experts_gfx942"
++        )
++        scheme = QuarkW4A4MXFp4MoE(
++            weight_config={"qscheme": "per_group"},
++            input_config={"qscheme": "per_group", "is_dynamic": True},
++        )
++        scheme.moe_runner_config = MoeRunnerConfig(
++            activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0, top_k=4
++        )
++        scheme._w4a16_alpha, scheme._w4a16_clamp_limit = 1.702, 7.0
++        scheme.num_experts, scheme.intermediate_size = NUM_EXPERTS, 768
++        held = SimpleNamespace(storage=SimpleNamespace(data=torch.empty(0)))
++        scheme.w13_triton_weight = scheme.w2_triton_weight = held
++        precision = SimpleNamespace(b_mx_scale=held)
++        scheme.w13_precision_config = scheme.w2_precision_config = precision
++        layer = SimpleNamespace(
++            w13_weight=SimpleNamespace(shape=(NUM_EXPERTS, 2 * 768, 6144 // 2))
++        )
++        with (
++            mock.patch.object(quark_w4a4_mxfp4_moe, "_arch", "gfx942"),
++            mock.patch.object(
++                quark_w4a4_mxfp4_moe,
++                "batch_invariant_or_deterministic",
++                return_value=False,
++            ),
++            mock.patch.object(kernel_module, "_logged", set()),
++            self.assertLogs(kernel_module.logger, level="INFO") as logs,
++        ):
++            experts = scheme._prepare_w4a16_experts_gfx942(layer, w13_rows=w13_rows)
++        return experts, logs.output
++
++    def test_w13_rows_in_another_order_stay_on_the_existing_path(self):
++        # The kernel reads an expert's gate rows first and cannot tell another order
++        # from the bytes: a weight processing that reorders w13 must not reach it.
++        experts, logged = self._prepared("gate and up rows interleaved")
++        self.assertIsNone(experts)
++        self.assertEqual(len(logged), 1)
++        self.assertIn("interleaved", logged[0])
++        # The order the weight processing names today is not what declines a layer.
++        _, logged = self._prepared(quark_w4a4_mxfp4_moe._W4A16_W13_ROWS)
++        self.assertNotIn("w13 rows", " ".join(logged))
++
++
+ @unittest.skipUnless(
+     is_hip() and _has_triton_kernels, "needs a ROCm GPU and triton_kernels"
+ )
+@@ -179,5 +237,178 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
+         self.assertEqual(out.shape, self.hidden_states.shape)
+ 
+ 
++class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
++    # The one shape moe.w4a16_experts_gfx942 covers: MiniMax-M3.1 at TP4.
++    COVERED_HIDDEN, COVERED_INTERMEDIATE, COVERED_TOP_K = 6144, 768, 4
++
++    @classmethod
++    def setUpClass(cls):
++        hip = current_arch().hip
++        if hip is None or hip.gcn_arch != "gfx942" or not _has_triton_kernels:
++            raise unittest.SkipTest("needs gfx942 and triton_kernels")
++        cls.kernel_module = importlib.import_module(
++            "sglang.kernels.ops.moe.w4a16_experts_gfx942"
++        )
++        cls.weights = _random_weights(
++            seed=2, hidden=cls.COVERED_HIDDEN, intermediate=cls.COVERED_INTERMEDIATE
++        )
++
++    # (scheme, layer) over the covered shape, SwiGLU-OAI unless config says otherwise.
++    def _covered(self, **config):
++        base = dict(
++            activation="silu",
++            gemm1_alpha=1.702,
++            gemm1_clamp_limit=7.0,
++            top_k=self.COVERED_TOP_K,
++        )
++        return _build_rank(
++            weights=self.weights,
++            experts=slice(None),
++            runner_config=MoeRunnerConfig(**base | config),
++        )
++
++    # A batch as the keywords of _run.
++    def _batch(self, num_tokens: int, top_k: int = COVERED_TOP_K) -> dict:
++        g = torch.Generator(device="cuda").manual_seed(num_tokens)
++        hidden_states = 0.1 * torch.randn(
++            num_tokens,
++            self.COVERED_HIDDEN,
++            dtype=torch.bfloat16,
++            device="cuda",
++            generator=g,
++        )
++        logits = torch.randn(num_tokens, NUM_EXPERTS, device="cuda", generator=g)
++        topk_weights, topk_ids = torch.topk(logits.softmax(-1), top_k, dim=-1)
++        return dict(
++            hidden_states=hidden_states,
++            topk_weights=topk_weights,
++            topk_ids=topk_ids.to(torch.int32),
++        )
++
++    # The kernel's entry, wrapped so that its calls are counted.
++    def _kernel_calls(self):
++        entry = self.kernel_module.w4a16_experts_gfx942
++        return mock.patch.object(
++            self.kernel_module, "w4a16_experts_gfx942", wraps=entry
++        )
++
++    def assert_matches_triton_kernels(self, *, scheme, layer, batch, from_kernel):
++        kernel, scheme._w4a16_experts = scheme._w4a16_experts, None
++        try:
++            stock = _run(scheme, layer, **batch)
++        finally:
++            scheme._w4a16_experts = kernel
++        got, want = from_kernel.double(), stock.double()
++        # The two paths add the same products in another order: 1.2e-4, 0.26% here.
++        # One routing weight off by 1% is 1.2e-3; a row routed to other experts 0.4.
++        self.assertLess(float((got - want).norm() / want.norm()), 1e-3)
++        same = from_kernel.view(torch.int16) == stock.view(torch.int16)
++        self.assertGreaterEqual(float(same.float().mean()), 0.99)
++
++    def test_a_scheme_has_the_kernel_handle_before_its_weights_are_processed(self):
++        # The dispatch reads the field on every call,
++        # also when the weight processing returned before it built the handle.
++        scheme = QuarkW4A4MXFp4MoE(
++            weight_config={"qscheme": "per_group"},
++            input_config={"qscheme": "per_group", "is_dynamic": True},
++        )
++        self.assertIsNone(scheme._w4a16_experts)
++
++    def test_only_batches_up_to_the_row_limit_take_the_kernel(self):
++        scheme, layer = self._covered()
++        self.assertIsNotNone(scheme._w4a16_experts)
++        limit = quark_w4a4_mxfp4_moe._W4A16_EXPERTS_GFX942_MAX_ROWS
++        small, large = self._batch(limit), self._batch(limit + 1)
++
++        with self._kernel_calls() as kernel:
++            from_kernel = _run(scheme, layer, **small)
++            self.assertEqual(kernel.call_count, 1)
++            past_limit = _run(scheme, layer, **large)
++            self.assertEqual(kernel.call_count, 1)
++
++        self.assert_matches_triton_kernels(
++            scheme=scheme, layer=layer, batch=small, from_kernel=from_kernel
++        )
++        scheme._w4a16_experts = None
++        self.assertTrue(torch.equal(past_limit, _run(scheme, layer, **large)))
++
++    def test_the_kernel_reads_the_gate_up_rows_as_the_loader_orders_them(self):
++        # The kernel reads w13 in place, as the loader leaves it: gate rows first;
++        # a loader that reorders the rows must fail here, in both forms of gate/up.
++        scheme, layer = self._covered()
++        for num_tokens in (1, 33):  # every slot one pair; slots of up to 16 pairs
++            batch = self._batch(num_tokens)
++            with self.subTest(num_tokens=num_tokens):
++                with self._kernel_calls() as kernel:
++                    from_kernel = _run(scheme, layer, **batch)
++                    self.assertEqual(kernel.call_count, 1)
++                self.assert_matches_triton_kernels(
++                    scheme=scheme, layer=layer, batch=batch, from_kernel=from_kernel
++                )
++
++    def test_a_row_that_names_an_expert_twice_counts_it_as_triton_kernels_does(self):
++        # No router does this; the two paths must still agree on what it means.
++        scheme, layer = self._covered()
++        batch = self._batch(8)
++        batch["topk_ids"][::2, 2] = batch["topk_ids"][::2, 0]
++
++        with self._kernel_calls() as kernel:
++            from_kernel = _run(scheme, layer, **batch)
++            self.assertEqual(kernel.call_count, 1)
++
++        self.assert_matches_triton_kernels(
++            scheme=scheme, layer=layer, batch=batch, from_kernel=from_kernel
++        )
++
++    def test_other_shapes_stay_on_triton_kernels(self):
++        scheme, _ = _build_rank(
++            weights=_random_weights(seed=0),
++            experts=slice(None),
++            runner_config=MoeRunnerConfig(
++                activation="silu",
++                gemm1_alpha=1.702,
++                gemm1_clamp_limit=7.0,
++                top_k=self.COVERED_TOP_K,
++            ),
++        )
++        self.assertIsNone(scheme._w4a16_experts)
++
++    def test_what_the_kernel_is_not_for_stays_on_triton_kernels(self):
++        # The kernel is SwiGLU-OAI with a clamp, takes top_k columns alone,
++        # and is not batch invariant: its sums follow the batch's routing.
++        for name, config, deterministic in (
++            ("no clamp", dict(gemm1_alpha=None, gemm1_clamp_limit=None), False),
++            ("fused shared experts", dict(num_fused_shared_experts=1), False),
++            ("deterministic inference", {}, True),
++        ):
++            with (
++                self.subTest(case=name),
++                mock.patch.object(
++                    quark_w4a4_mxfp4_moe,
++                    "batch_invariant_or_deterministic",
++                    return_value=deterministic,
++                ),
++            ):
++                scheme, layer = self._covered(**config)
++                self.assertIsNone(scheme._w4a16_experts)
++                with self._kernel_calls() as kernel:
++                    _run(scheme, layer, **self._batch(8))
++                    self.assertEqual(kernel.call_count, 0)
++
++    def test_a_batch_the_kernel_does_not_take_stays_on_triton_kernels(self):
++        scheme, layer = self._covered()
++        batch = self._batch(8)
++        more_columns = self._batch(8, top_k=self.COVERED_TOP_K + 1)
++        other_dtype = batch | {
++            "hidden_states": batch["hidden_states"].to(torch.float16)
++        }
++
++        for name, case in (("columns", more_columns), ("dtype", other_dtype)):
++            with self.subTest(batch=name), self._kernel_calls() as kernel:
++                out = _run(scheme, layer, **case)
++                self.assertEqual(kernel.call_count, 0)
++                self.assertEqual(out.dtype, case["hidden_states"].dtype)
++
++
+ if __name__ == "__main__":
+     unittest.main()

@@ -1,0 +1,245 @@
+diff --git a/python/sglang/srt/models/kimi_k3.py b/python/sglang/srt/models/kimi_k3.py
+index 37bf203602c6..e4a07aeb7528 100644
+--- a/python/sglang/srt/models/kimi_k3.py
++++ b/python/sglang/srt/models/kimi_k3.py
+@@ -514,6 +514,51 @@ def _add3(
+     return add3.add3(a, b, c, prefetch_bc=prefetch_bc)
+ 
+ 
++# The sharded tail adds one collective launch, so it only pays off at prefill
++# sizes.
++_ROCM_SHARDED_UP_PROJ_MIN_TOKENS = 1024
++
++
++def _sharded_up_proj_eligible(
++    up_proj: Optional[nn.Module], tp_size: int, *, on_hip: bool
++) -> bool:
++    """ROCm TP8 and a bf16 up_proj whose rows split evenly over TP. Quantized
++    weights (FP8, packed MXFP4) have another dtype and keep the stock tail.
++    TP4 and TP2 measured slower than the replicated tail at 4096 tokens."""
++    weight = getattr(up_proj, "weight", None)
++    return (
++        on_hip
++        and tp_size == 8
++        and isinstance(weight, torch.Tensor)
++        and weight.dtype == torch.bfloat16
++        and weight.shape[0] % tp_size == 0
++    )
++
++
++def _tp_row_slice(num_rows: int, *, tp_size: int, tp_rank: int) -> slice:
++    rows = num_rows // tp_size
++    return slice(tp_rank * rows, (tp_rank + 1) * rows)
++
++
++def _sharded_up_proj_tail(
++    latent: torch.Tensor,
++    shared_output: torch.Tensor,
++    up_weight: torch.Tensor,
++    rows: slice,
++    *,
++    reduce_latent: Callable[[torch.Tensor], torch.Tensor],
++    reduce_shared: Callable[[torch.Tensor], torch.Tensor],
++    prefix_sum: Optional[torch.Tensor],
++) -> torch.Tensor:
++    """reduce(shared) + up_proj(reduce_latent(latent)) [+ prefix_sum], where
++    this rank computes only `rows` of up_proj and folds them into its shared
++    partial sum before that sum is reduced. Updates shared_output in place."""
++    latent = reduce_latent(latent)
++    shared_output[:, rows] += _k3_bf16_gemm(latent, up_weight[rows])
++    out = reduce_shared(shared_output)
++    return out if prefix_sum is None else out + prefix_sum
++
++
+ # One-shot log guard: proves the merged front is live (see _ep_front).
+ _EP_FRONT_LOGGED = False
+ 
+@@ -919,6 +964,15 @@ def __init__(
+             and self.routed_expert_up_proj.weight.dtype == torch.bfloat16
+             and self.routed_expert_up_proj.weight.is_contiguous()
+         )
++        self._shard_up_proj = _sharded_up_proj_eligible(
++            self.routed_expert_up_proj, self.tp_size, on_hip=_is_hip
++        )
++        if self._shard_up_proj:
++            self._up_proj_rows = _tp_row_slice(
++                self.routed_expert_up_proj.weight.shape[0],
++                tp_size=self.tp_size,
++                tp_rank=get_parallel().tp_rank,
++            )
+         # gfx950's paths, switched on post-load by prepare_hip_paths
+         self._hip = KimiK3MoEHip(self) if _is_gfx95 else None
+ 
+@@ -1994,6 +2048,21 @@ def _forward_fused(
+         else:  # single collective over the flat [latent | shared] pair
+             self._forward_shared(gate_up, shared_output)
+             self._forward_routed(hidden_states, router_logits, routed_input, latent)
++            if (
++                self._shard_up_proj
++                and not scatters
++                and num_tokens >= _ROCM_SHARDED_UP_PROJ_MIN_TOKENS
++                and not k3_ar_fusion.enabled()
++            ):
++                return _sharded_up_proj_tail(
++                    latent=latent,
++                    shared_output=shared_output,
++                    up_weight=self.routed_expert_up_proj.weight,
++                    rows=self._up_proj_rows,
++                    reduce_latent=self._reduce_latent,
++                    reduce_shared=self._reduce_shared,
++                    prefix_sum=prefix_sum,
++                )
+             if scatters:
+                 latent = k3_sp_collective.sp_reduce_scatter(latent)
+                 shared_output = k3_sp_collective.sp_reduce_scatter(shared_output)
+diff --git a/test/registered/unit/models/test_kimi_k3_sharded_up_proj.py b/test/registered/unit/models/test_kimi_k3_sharded_up_proj.py
+new file mode 100644
+index 000000000000..148d86e736a9
+--- /dev/null
++++ b/test/registered/unit/models/test_kimi_k3_sharded_up_proj.py
+@@ -0,0 +1,145 @@
++"""Kimi-K3 row-sharded latent up_proj tail against the replicated tail."""
++
++import unittest
++
++import torch
++
++from sglang.srt.models.kimi_k3 import (
++    _sharded_up_proj_eligible,
++    _sharded_up_proj_tail,
++    _tp_row_slice,
++)
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cpu_ci(est_time=5, suite="base-a-test-cpu")
++
++TOKENS = 5
++LATENT = 16
++# Divisible by every TP size from 1 to 8.
++HIDDEN = 840
++SHARDED_TP_SIZES = range(2, 9)
++# Kimi-K3's up_proj output rows: 7168 = 2**10 * 7.
++K3_UP_PROJ_ROWS = 7168
++
++
++def _rms_norm(x: torch.Tensor) -> torch.Tensor:
++    return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
++
++
++def _partial_sums(dtype, tp_size):
++    generator = torch.Generator().manual_seed(tp_size)
++
++    def randn(*shape):
++        return torch.randn(*shape, generator=generator, dtype=torch.float64).to(dtype)
++
++    latents = [randn(TOKENS, LATENT) for _ in range(tp_size)]
++    shared_partials = [randn(TOKENS, HIDDEN) for _ in range(tp_size)]
++    up_weight = randn(HIDDEN, LATENT)
++    return latents, shared_partials, up_weight
++
++
++def _replicated_tail(latents, shared_partials, up_weight):
++    latent = _rms_norm(torch.stack(latents).sum(dim=0))
++    shared = torch.stack(shared_partials).sum(dim=0)
++    return torch.nn.functional.linear(latent, up_weight) + shared
++
++
++def _sharded_tail_sum(latents, shared_partials, up_weight):
++    """Each rank's tail with the shared all-reduce replaced by identity, summed
++    over ranks: the value the real all-reduce would return on every rank."""
++    tp_size = len(latents)
++    reduced_latent = _rms_norm(torch.stack(latents).sum(dim=0))
++    contributions = [
++        _sharded_up_proj_tail(
++            latent=latents[rank].clone(),
++            shared_output=shared_partials[rank].clone(),
++            up_weight=up_weight,
++            rows=_tp_row_slice(HIDDEN, tp_size=tp_size, tp_rank=rank),
++            reduce_latent=lambda _: reduced_latent,
++            reduce_shared=lambda shared: shared,
++            prefix_sum=None,
++        )
++        for rank in range(tp_size)
++    ]
++    return torch.stack(contributions).sum(dim=0)
++
++
++def _dense_up_proj(out_features: int, dtype=torch.bfloat16) -> torch.nn.Module:
++    return torch.nn.Linear(4, out_features, bias=False, dtype=dtype, device="meta")
++
++
++class TestKimiK3ShardedUpProjTail(CustomTestCase):
++    def test_matches_replicated_tail_in_float64(self):
++        for tp_size in SHARDED_TP_SIZES:
++            with self.subTest(tp=tp_size):
++                inputs = _partial_sums(torch.float64, tp_size)
++                torch.testing.assert_close(
++                    _sharded_tail_sum(*inputs),
++                    _replicated_tail(*inputs),
++                    rtol=1e-12,
++                    atol=1e-12,
++                )
++
++    def test_adds_prefix_sum_after_the_shared_reduction(self):
++        tp_size = 8
++        reduced = torch.full((TOKENS, HIDDEN), 2.0, dtype=torch.float64)
++        prefix_sum = torch.full((TOKENS, HIDDEN), 3.0, dtype=torch.float64)
++        latents, shared_partials, up_weight = _partial_sums(torch.float64, tp_size)
++        out = _sharded_up_proj_tail(
++            latent=latents[0],
++            shared_output=shared_partials[0],
++            up_weight=up_weight,
++            rows=_tp_row_slice(HIDDEN, tp_size=tp_size, tp_rank=0),
++            reduce_latent=lambda latent: latent,
++            reduce_shared=lambda _: reduced,
++            prefix_sum=prefix_sum,
++        )
++        torch.testing.assert_close(out, reduced + prefix_sum, rtol=0, atol=0)
++
++    def test_k3_eligibility_for_every_tp_size(self):
++        """Only TP8 takes the sharded tail; TP4 and TP2 measured slower."""
++        layer = _dense_up_proj(K3_UP_PROJ_ROWS)
++        for tp_size in range(1, 9):
++            with self.subTest(tp=tp_size):
++                self.assertIs(
++                    _sharded_up_proj_eligible(layer, tp_size, on_hip=True),
++                    tp_size == 8,
++                )
++
++    def test_eligibility(self):
++        cases = [
++            (torch.bfloat16, 7168, 8, True),
++            (torch.float16, 7168, 8, False),
++            (torch.bfloat16, 7168, 1, False),
++            (torch.bfloat16, 7170, 8, False),
++            (torch.float32, 7168, 8, False),
++        ]
++        for dtype, out_features, tp_size, eligible in cases:
++            with self.subTest(dtype=dtype, out_features=out_features, tp=tp_size):
++                self.assertIs(
++                    _sharded_up_proj_eligible(
++                        _dense_up_proj(out_features, dtype), tp_size, on_hip=True
++                    ),
++                    eligible,
++                )
++        self.assertFalse(_sharded_up_proj_eligible(None, 8, on_hip=True))
++        packed = torch.nn.Module()
++        packed.weight = torch.nn.Parameter(
++            torch.empty(7168, 2, dtype=torch.uint8, device="meta"),
++            requires_grad=False,
++        )
++        self.assertFalse(_sharded_up_proj_eligible(packed, 8, on_hip=True))
++
++    def test_not_eligible_off_rocm(self):
++        for tp_size in range(1, 9):
++            with self.subTest(tp=tp_size):
++                self.assertFalse(
++                    _sharded_up_proj_eligible(
++                        _dense_up_proj(K3_UP_PROJ_ROWS), tp_size, on_hip=False
++                    )
++                )
++
++
++if __name__ == "__main__":
++    unittest.main()

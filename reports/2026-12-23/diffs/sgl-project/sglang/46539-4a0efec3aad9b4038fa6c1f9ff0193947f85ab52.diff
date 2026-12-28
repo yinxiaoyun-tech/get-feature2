@@ -1,0 +1,1354 @@
+diff --git a/docs/docs/advanced_features/speculative_decoding.mdx b/docs/docs/advanced_features/speculative_decoding.mdx
+index ab905e053448..705e441d3b3d 100644
+--- a/docs/docs/advanced_features/speculative_decoding.mdx
++++ b/docs/docs/advanced_features/speculative_decoding.mdx
+@@ -18,6 +18,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
+ - [Multi Token Prediction](#multi-token-prediction)
+ - [UNO decoding](#uno-decoding)
+ - [DFlash Decoding](#dflash-decoding)
++  - [XPress refinement](#xpress-refinement)
+ - [Standalone Speculative Decoding (Small Draft Model)](#standalone-speculative-decoding-small-draft-model)
+ - [Speculative Decoding V2 (Overlap Scheduler)](#speculative-decoding-v2-overlap-scheduler)
+ - [Ngram Speculative Decoding](#ngram-speculative-decoding)
+@@ -35,6 +36,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
+ - **Model is MTP-enabled**: Use **MTP via speculative decoding** (often with small `speculative_num_steps/topk/num_draft_tokens`, see the example section).
+ - **You have a UNO adapter for the target model**: Use **UNO** with `--speculative-algorithm UNO` and `--uno-lora-path ...`.
+ - **You have a DFlash draft checkpoint**: Use **DFLASH** with `--speculative-algorithm DFLASH` and `--speculative-draft-model-path ...`.
++- **You have an XPress draft checkpoint**: Use the DFLASH algorithm with that checkpoint; its refiner runs automatically.
+ - **You have a smaller draft LLM**: Use **STANDALONE** (`--speculative-algorithm STANDALONE`).
+ - **No extra model available**: Use **NGRAM** (`--speculative-algorithm NGRAM`, CUDA, CPU, XPU, or Ascend NPU).
+ 
+@@ -692,6 +694,29 @@ attention DP or DCP; CP is supported only on a CP-TP group-sharing PD prefill,
+ whose draft runs plain TP. Do not combine the ring with
+ `--speculative-draft-window-size`, unified memory, or host KV receive.
+ 
++### XPress refinement
++
++XPress adds a causal refiner to a DFlash draft. SGLang selects it when the draft
++config declares `Qwen3XPressModel` or `DFlashQwen3XPressModel`. Use the published
++Qwen3-8B checkpoint with its matching target on NVIDIA CUDA and tensor parallel
++size 1:
++
++```bash
++python3 -m sglang.launch_server \
++    --model-path Qwen/Qwen3-8B \
++    --tp 1 \
++    --speculative-algorithm DFLASH \
++    --speculative-draft-model-path UIUC-SSAIL/Qwen3-8B-XPress-b16 \
++    --speculative-num-draft-tokens 16
++```
++
++The checkpoint sets the number of Jacobi passes and the top-C candidate count;
++the defaults are six passes and 512 candidates. Set `xpress_topc: 0` in the
++draft config for full-vocabulary scoring. The refiner requires a dense target
++LM head, the same vocabulary size as the target, and the checkpoint's block
++size. It does not support ROCm, NPU, XPU or tensor parallel size above 1.
++As with DFlash, the target verifies the proposed tokens before committing them.
++
+ ### DFlash and DFlash2 with DP attention
+ 
+ On NVIDIA CUDA, you can use attention DP with plain DFlash drafts and DFlash2
+diff --git a/python/sglang/srt/models/xpress.py b/python/sglang/srt/models/xpress.py
+new file mode 100644
+index 000000000000..0c7d93794237
+--- /dev/null
++++ b/python/sglang/srt/models/xpress.py
+@@ -0,0 +1,289 @@
++# SPDX-License-Identifier: Apache-2.0
++# Adapted from vLLM's Qwen3 XPress implementation.
++
++from __future__ import annotations
++
++from typing import Iterable, Tuple
++
++import torch
++import torch.nn.functional as F
++from torch import nn
++
++from sglang.kernels.ops.sampling.topk import radix_topk
++from sglang.srt.models.dflash import DFlashDraftModel
++from sglang.srt.speculative import xpress_kernels
++
++
++class XPressRefinerHead(nn.Module):
++    def __init__(
++        self,
++        vocab_size: int,
++        hidden_size: int,
++        block_size: int,
++        rank: int = 256,
++        mlp_hidden: int = 512,
++        topc: int = 512,
++    ) -> None:
++        super().__init__()
++        self.vocab_size = int(vocab_size)
++        self.block_size = int(block_size)
++        self.rank = int(rank)
++        self.topc = int(topc)
++        if self.rank < 32 or self.rank & (self.rank - 1):
++            raise ValueError("XPress rank must be a power of two and at least 32.")
++        if mlp_hidden <= 0 or mlp_hidden % 64:
++            raise ValueError("XPress MLP width must be a positive multiple of 64.")
++        if not 0 <= self.topc <= self.vocab_size:
++            raise ValueError("XPress top-C must be between 0 and vocab_size.")
++        self.w1 = nn.Embedding(vocab_size, rank)
++        self.down_h = nn.Linear(hidden_size, rank, bias=False)
++        self.down_g = nn.Linear(hidden_size, rank, bias=False)
++        self.in_proj = nn.Linear(3 * rank, rank, bias=False)
++        self.mix_L = nn.Parameter(
++            torch.eye(block_size).expand(rank, -1, -1).contiguous()
++        )
++        self.mlp_gate = nn.Linear(rank, mlp_hidden, bias=False)
++        self.mlp_up = nn.Linear(rank, mlp_hidden, bias=False)
++        self.mlp_down = nn.Linear(mlp_hidden, rank, bias=False)
++        self.w2 = nn.Linear(rank, vocab_size, bias=False)
++        self._fused_buf = None
++
++    @torch.no_grad()
++    def fold_from_raw_(self, raw: torch.Tensor) -> None:
++        self.mix_L.copy_(self.folded_mixer(raw))
++
++    def folded_mixer(self, raw: torch.Tensor) -> torch.Tensor:
++        if tuple(raw.shape) != tuple(self.mix_L.shape):
++            raise ValueError(
++                f"XPress mixer shape {tuple(raw.shape)} does not match "
++                f"{tuple(self.mix_L.shape)}."
++            )
++        b = self.block_size
++        tril = torch.tril(torch.ones(b, b, dtype=raw.dtype, device=raw.device))
++        eye = torch.eye(b, dtype=raw.dtype, device=raw.device)
++        return raw * tril + eye
++
++    def hidden_cache(self, hidden: torch.Tensor) -> torch.Tensor:
++        global_hidden = hidden.mean(dim=1, keepdim=True).expand_as(hidden)
++        return torch.cat([self.down_h(hidden), self.down_g(global_hidden)], dim=-1)
++
++    def refine_bias(self, prev_ids: torch.Tensor, hcache: torch.Tensor) -> torch.Tensor:
++        x = self.in_proj(torch.cat([hcache, self.w1(prev_ids)], dim=-1))
++        x = torch.bmm(self.mix_L.to(x.dtype), x.permute(2, 1, 0)).permute(2, 1, 0)
++        x = x + self.mlp_down(F.silu(self.mlp_gate(x)) * self.mlp_up(x))
++        return self.w2(x)
++
++    @torch.no_grad()
++    def build_fused_buffers(self) -> None:
++        r = self.rank
++        w = self.in_proj.weight.detach()
++        views = {
++            "whc_t": w[:, : 2 * r].t(),
++            "wlat_t": w[:, 2 * r :].t(),
++            "mix_kjc": self.mix_L.detach().permute(1, 2, 0),
++            "wg_t": self.mlp_gate.weight.detach().t(),
++            "wu_t": self.mlp_up.weight.detach().t(),
++            "wd_t": self.mlp_down.weight.detach().t(),
++        }
++        if self.topc == 0:
++            views["w2_t"] = self.w2.weight.detach().t()
++
++        if self._fused_buf is None:
++            self._fused_buf = {}
++        for name, view in views.items():
++            buf = self._fused_buf.get(name)
++            if buf is None or buf.device != view.device or buf.dtype != view.dtype:
++                self._fused_buf[name] = view.clone(
++                    memory_format=torch.contiguous_format
++                )
++            else:
++                # Captured draft graphs retain the original device addresses.
++                buf.copy_(view)
++
++    def jacobi_refine_greedy(
++        self,
++        base_logits: torch.Tensor,
++        hidden: torch.Tensor,
++        anchor: torch.Tensor,
++        num_passes: int,
++    ) -> torch.Tensor:
++        n, b, v = base_logits.shape
++        if b != self.block_size or v != self.vocab_size:
++            raise ValueError(
++                "XPress base logits have an incompatible block or vocabulary."
++            )
++        buf = self._fused_buf
++        if buf is None:
++            raise RuntimeError("XPress weights must be loaded before drafting.")
++        rows = n * (b - 1)
++        blk = torch.empty((n, b), dtype=torch.int64, device=hidden.device)
++        blk[:, 0] = anchor
++        blk[:, 1:] = base_logits[:, 1:].argmax(dim=-1)
++        hcache = self.hidden_cache(hidden)
++        xh = torch.mm(hcache.reshape(n * b, -1), buf["whc_t"]).view(n, b, self.rank)
++        lat = torch.empty(
++            (n, b - 1, self.rank), dtype=hidden.dtype, device=hidden.device
++        )
++
++        if self.topc:
++            c = min(self.topc, v)
++            base_c, cand = radix_topk(base_logits[:, 1:].reshape(rows, v), c)
++            w2c = self.w2.weight[cand].reshape(rows, c, self.rank)
++            for _ in range(num_passes):
++                xpress_kernels.xpress_latent_pass(
++                    blk,
++                    anchor,
++                    xh,
++                    lat,
++                    self.w1.weight,
++                    buf["wlat_t"],
++                    buf["mix_kjc"],
++                    buf["wg_t"],
++                    buf["wu_t"],
++                    buf["wd_t"],
++                )
++                bias = torch.bmm(w2c, lat.reshape(rows, self.rank, 1)).view(n, b - 1, c)
++                xpress_kernels.fused_topc_argmax_to_blk(
++                    base_c.view(n, b - 1, c), bias, cand.view(n, b - 1, c), blk
++                )
++        else:
++            base = base_logits[:, 1:].reshape(rows, v)
++            bias = torch.empty_like(base)
++            chunks = (v + 4095) // 4096
++            out_val = torch.empty(
++                (rows, chunks), dtype=torch.float32, device=hidden.device
++            )
++            out_idx = torch.empty(
++                (rows, chunks), dtype=torch.int64, device=hidden.device
++            )
++            for _ in range(num_passes):
++                xpress_kernels.xpress_latent_pass(
++                    blk,
++                    anchor,
++                    xh,
++                    lat,
++                    self.w1.weight,
++                    buf["wlat_t"],
++                    buf["mix_kjc"],
++                    buf["wg_t"],
++                    buf["wu_t"],
++                    buf["wd_t"],
++                )
++                torch.mm(lat.reshape(rows, self.rank), buf["w2_t"], out=bias)
++                xpress_kernels.fused_add_argmax_to_blk(
++                    base, bias, out_val, out_idx, blk
++                )
++        return blk[:, 1:]
++
++
++_HEAD_NAMES = {
++    "w1.weight": "w1.weight",
++    "down_h.weight": "down_h.weight",
++    "down_g.weight": "down_g.weight",
++    "in_proj.weight": "in_proj.weight",
++    "mlp.gate_proj.weight": "mlp_gate.weight",
++    "mlp.up_proj.weight": "mlp_up.weight",
++    "mlp.down_proj.weight": "mlp_down.weight",
++    "w2.weight": "w2.weight",
++}
++
++
++class Qwen3XPressModel(DFlashDraftModel):
++    _direct_weight_update_error = (
++        "Direct updates skip the XPress loader and leave its fused weights stale."
++    )
++
++    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
++        super().__init__(config, quant_config=quant_config, prefix=prefix)
++        if self.own_lm_head is not None:
++            raise ValueError(
++                "XPress checkpoints with a separate LM head are not supported."
++            )
++        if self.draft_config.is_domino:
++            raise ValueError("XPress cannot be combined with a Domino draft head.")
++        dflash_config = getattr(config, "dflash_config", None) or {}
++        if not isinstance(dflash_config, dict):
++            dflash_config = vars(dflash_config)
++        if getattr(config, "sample_from_anchor", False) or dflash_config.get(
++            "sample_from_anchor", False
++        ):
++            raise ValueError(
++                "XPress requires fill-in layout, with the anchor at slot 0."
++            )
++        if (
++            getattr(config, "draft_vocab_size", None) or config.vocab_size
++        ) != config.vocab_size:
++            raise ValueError("XPress requires a full-vocabulary draft.")
++        block_size = int(getattr(config, "xpress_block_size", None) or self.block_size)
++        if block_size != self.block_size:
++            raise ValueError(
++                "XPress mixer block size must equal the DFlash block size."
++            )
++        self.xpress_head = XPressRefinerHead(
++            vocab_size=int(config.vocab_size),
++            hidden_size=int(config.hidden_size),
++            block_size=block_size,
++            rank=int(getattr(config, "xpress_rank", 256)),
++            mlp_hidden=int(getattr(config, "xpress_mlp_hidden", 512)),
++            topc=int(getattr(config, "xpress_topc", 512)),
++        )
++        self.num_jacobi_passes = int(getattr(config, "xpress_num_passes", 6))
++        if self.num_jacobi_passes < 1:
++            raise ValueError("XPress requires at least one Jacobi pass.")
++
++    def set_block_size(self, block_size: int) -> None:
++        if int(block_size) != self.xpress_head.block_size:
++            raise ValueError("XPress block size must match the checkpoint mixer.")
++        super().set_block_size(block_size)
++
++    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
++        mapped = []
++        for name, weight in weights:
++            stripped = name.removeprefix("model.")
++            if stripped.startswith("lm_head."):
++                raise ValueError(
++                    "XPress checkpoints with a separate LM head are not supported."
++                )
++            if stripped.startswith("xpress_head."):
++                suffix = stripped[len("xpress_head.") :]
++                if suffix == "mix.L":
++                    folded = self.xpress_head.folded_mixer(weight)
++                    mapped.append(("xpress_head.mix_L", folded))
++                    continue
++                if suffix not in _HEAD_NAMES:
++                    raise ValueError(f"Unknown XPress head weight {name!r}.")
++                mapped_name = "xpress_head." + _HEAD_NAMES[suffix]
++                mapped.append((mapped_name, weight))
++            else:
++                mapped.append((name, weight))
++        if not self._checkpoint_loaded:
++            self._validate_xpress_weights({name for name, _ in mapped})
++        super().load_weights(mapped)
++
++    def _validate_xpress_weights(self, loaded: set[str]) -> None:
++        required = {
++            "xpress_head." + name for name, _ in self.xpress_head.named_parameters()
++        }
++        missing = required - loaded
++        if missing:
++            raise ValueError(
++                f"XPress checkpoint is missing mixer or head weights: {sorted(missing)}."
++            )
++
++    def validate_loaded_weights(self) -> None:
++        super().validate_loaded_weights()
++        self._validate_xpress_weights(self._last_loaded_params)
++
++    def post_load_weights(self) -> None:
++        super().post_load_weights()
++        # Some SGLang loaders copy an already-folded state directly into the
++        # parameters instead of calling load_weights(). Their transposed mixer
++        # and projection buffers must follow the newly loaded parameters.
++        self.xpress_head.build_fused_buffers()
++
++
++class DFlashQwen3XPressModel(Qwen3XPressModel):
++    pass
++
++
++EntryClass = [Qwen3XPressModel, DFlashQwen3XPressModel]
+diff --git a/python/sglang/srt/speculative/dflash_worker_v2.py b/python/sglang/srt/speculative/dflash_worker_v2.py
+index c96eeb5974de..98ad40d7025d 100644
+--- a/python/sglang/srt/speculative/dflash_worker_v2.py
++++ b/python/sglang/srt/speculative/dflash_worker_v2.py
+@@ -294,6 +294,57 @@ def __call__(self, hidden_states, input_ids=None, req_pool_indices=None):
+         self.out[:n].copy_(selected.view(-1))
+ 
+ 
++class _XPressDraftSampler:
++    """Run the XPress head inside the DFlash draft graph."""
++
++    def __init__(self, *, draft_model, lm_head, block_size, max_bs, device):
++        _validate_xpress_lm_head(lm_head, draft_model.xpress_head, draft_model.config)
++        self.draft_model = draft_model
++        self.weight = lm_head.weight[: int(draft_model.config.vocab_size)]
++        self.logit_scale = float(getattr(draft_model.config, "logit_scale", 1.0))
++        self.block_size = int(block_size)
++        self.out = torch.empty(
++            (int(max_bs) * (self.block_size - 1),),
++            dtype=torch.int64,
++            device=device,
++        )
++
++    def prepare_step(self, *, bs: int, sampling_info: SamplingBatchInfo) -> None:
++        pass
++
++    @in_draft_model_scope
++    def __call__(self, hidden_states, input_ids, req_pool_indices=None):
++        b = self.block_size
++        n = hidden_states.shape[0] // b
++        hidden = hidden_states.view(n, b, -1)
++        base = torch.matmul(hidden.to(self.weight.dtype), self.weight.T)
++        if self.logit_scale != 1.0:
++            base.mul_(self.logit_scale)
++        anchor = input_ids.view(n, b)[:, 0]
++        tokens = self.draft_model.xpress_head.jacobi_refine_greedy(
++            base, hidden, anchor, self.draft_model.num_jacobi_passes
++        )
++        self.out[: n * (b - 1)].copy_(tokens.reshape(-1))
++
++
++def _validate_xpress_lm_head(lm_head, xpress_head, draft_config):
++    weight = getattr(lm_head, "weight", None)
++    if not is_dense_head_weight(weight) or should_apply_lm_head_quant_method(
++        lm_head, getattr(lm_head, "quant_method", None)
++    ):
++        raise ValueError("XPress requires an unquantized, dense target LM head.")
++    if (
++        weight.ndim != 2
++        or weight.shape[0] < xpress_head.vocab_size
++        or weight.shape[1] != int(draft_config.hidden_size)
++    ):
++        raise ValueError(
++            "XPress target LM head shape must match the draft vocabulary and hidden size."
++        )
++    if weight.dtype != xpress_head.w2.weight.dtype:
++        raise ValueError("XPress refiner and target LM head must use the same dtype.")
++
++
+ def _resolve_dflash_embedding_module(draft_model, target_model):
+     with draft_model_scope():
+         if getattr(draft_model, "is_nemotron_35_draft", False):
+@@ -702,6 +753,7 @@ def __init__(
+             target_worker.model_runner.model_config.hf_config.architectures,
+         )
+         self._draft_sampler = None
++        self._xpress_eager_sampler = None
+         self.draft_model = bundle.draft_model
+         if hasattr(self.draft_model, "prepare_refinement"):
+             from sglang.srt.arg_groups.model_override_base import resolved_view
+@@ -738,6 +790,21 @@ def __init__(
+                     "DFLASH prefill context projection runs before the target's "
+                     "sequence-parallel gather."
+                 )
++        self.xpress = getattr(self.draft_model, "xpress_head", None)
++        if self.xpress is not None:
++            if not is_cuda() or is_hip():
++                raise ValueError("XPress currently requires CUDA.")
++            if int(get_parallel().tp_group.world_size) != 1:
++                raise ValueError("XPress currently requires tensor parallel size 1.")
++            target_vocab = int(self.model_runner.model_config.vocab_size)
++            if target_vocab != self.xpress.vocab_size:
++                raise ValueError(
++                    "XPress draft and target vocabularies must have the same size."
++                )
++            target_head = unwrap_lora_layer(
++                getattr(self._target_worker.model_runner.model, "lm_head", None)
++            )
++            _validate_xpress_lm_head(target_head, self.xpress, self.draft_model.config)
+         self.selector = self.draft_model.candidate_selector
+         # Before the scheduler sizes the KV pools, so they account for the hot head copy.
+         self._bind_hot_vocab()
+@@ -869,6 +936,8 @@ def __init__(
+         self.draft_block_size = self._resolve_draft_block_size()
+         with draft_model_scope():
+             self.draft_model.set_block_size(self.draft_block_size)
++        if self.xpress is not None and self.draft_block_size <= 1:
++            raise ValueError("XPress block size must be greater than 1.")
+         self.speculative_num_draft_tokens = int(self.block_size)
+         if self._is_domino and self.block_size <= 1:
+             raise ValueError(
+@@ -1544,6 +1613,16 @@ def _eager(reason):
+         lm_head = self._sampling_lm_head
+         if lm_head is None:
+             return _eager("no sampling lm_head")
++
++        if self.xpress is not None:
++            return _XPressDraftSampler(
++                draft_model=self.draft_model,
++                lm_head=lm_head,
++                block_size=self.block_size,
++                max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
++                device=self.device,
++            )
++
+         sampling_params_table = self.draft_model_runner.sampling_params_pool.table
+ 
+         # A gate-admitted quantized head is capture-safe: the target's own
+@@ -4196,6 +4275,34 @@ def forward_batch_generation(
+                     self._draft_sampler.candidate_out[:bs],
+                     self._draft_sampler.q_out[:bs],
+                 )
++        elif self.xpress is not None:
++            draft_hidden = draft_logits_output.hidden_states
++            if draft_hidden is None:
++                raise RuntimeError("XPress draft model returned no hidden states.")
++            with draft_tp_context(self.draft_parallel_layout):
++                sampler = self._draft_sampler
++                if sampler is not None and sampler.out.numel() < bs * (
++                    self.block_size - 1
++                ):
++                    sampler = None
++                if sampler is None:
++                    if (
++                        self._xpress_eager_sampler is None
++                        or self._xpress_eager_sampler.out.numel()
++                        < bs * (self.block_size - 1)
++                    ):
++                        self._xpress_eager_sampler = _XPressDraftSampler(
++                            draft_model=self.draft_model,
++                            lm_head=lm_head,
++                            block_size=self.block_size,
++                            max_bs=bs,
++                            device=self.device,
++                        )
++                    sampler = self._xpress_eager_sampler
++                sampler(draft_hidden, block_ids.reshape(-1))
++                draft_next = sampler.out[: bs * (self.block_size - 1)].view(
++                    bs, self.block_size - 1
++                )
+         elif self.selector is not None:
+             with draft_tp_context(self.draft_parallel_layout):
+                 draft_next = self._propose_selector_block(
+diff --git a/python/sglang/srt/speculative/xpress_kernels.py b/python/sglang/srt/speculative/xpress_kernels.py
+new file mode 100644
+index 000000000000..d91d00e59045
+--- /dev/null
++++ b/python/sglang/srt/speculative/xpress_kernels.py
+@@ -0,0 +1,437 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Triton kernels for one XPress Jacobi pass.
++
++A pass over a batch of N blocks (B slots each, slot 0 = the verified anchor) is:
++
++    latent   u[n, b, :] = causal_mix(hcache[n, b] + embed(prev[n, b]) @ W_lat)
++             x[n, b, :] = u[n, b, :] + SwiGLU_MLP(u[n, b, :])
++    readout  logits[n, b, :] = base[n, b, :] + x[n, b, :] @ W2      (a matmul)
++    argmax   blk[n, b] = argmax_v logits[n, b, v]
++
++Only the latent and argmax stages are custom. The latent stage is a dozen tiny
++ops per block that torch launches separately; fusing them removes the launch
++floor, which is what bounds a small head. The argmax stage would otherwise
++materialize [N * (B - 1), V] bf16 logits per pass (~146 MB at N = 32, V = 152k)
++only to reduce them; fusing the add into the reduction never writes them.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _xpress_add_argmax_partial_kernel(
++    base_ptr,
++    bias_ptr,
++    out_val_ptr,
++    out_idx_ptr,
++    V,
++    stride_base_r,
++    stride_bias_r,
++    stride_ov_r,
++    stride_oi_r,
++    BLOCK_V: tl.constexpr,
++):
++    """Stage 1 of the fused argmax: per (row, vocab chunk) max and its index.
++
++    Grid: (ceil(V / BLOCK_V), rows). Each program sums one BLOCK_V-wide chunk of
++    ``base[row] + bias[row]`` in registers and reduces it, so the full [rows, V]
++    sum is never stored.
++
++    Args:
++        base_ptr (tl.tensor): [rows, V] base logits (bf16), row stride
++            ``stride_base_r``.
++        bias_ptr (tl.tensor): [rows, V] refiner bias, same layout.
++        out_val_ptr (tl.tensor): [rows, num_chunks] fp32 chunk maxima (written).
++        out_idx_ptr (tl.tensor): [rows, num_chunks] int64 chunk argmax, in vocab
++            ids (written).
++        V (int): vocabulary size; the last chunk is masked to it.
++        stride_base_r (int): row stride of ``base_ptr``.
++        stride_bias_r (int): row stride of ``bias_ptr``.
++        stride_ov_r (int): row stride of ``out_val_ptr``.
++        stride_oi_r (int): row stride of ``out_idx_ptr``.
++        BLOCK_V: vocab chunk width per program.
++
++    """
++    pid_v = tl.program_id(0)
++    row = tl.program_id(1).to(tl.int64)
++    offs = pid_v * BLOCK_V + tl.arange(0, BLOCK_V)
++    mask = offs < V
++    a = tl.load(base_ptr + row * stride_base_r + offs, mask=mask, other=0.0)
++    b = tl.load(bias_ptr + row * stride_bias_r + offs, mask=mask, other=0.0)
++    s = (a + b).to(base_ptr.dtype.element_ty).to(tl.float32)
++    s = tl.where(mask, s, -float("inf"))
++    val = tl.max(s, axis=0)
++    idx = tl.argmax(s, axis=0)
++    tl.store(out_val_ptr + row * stride_ov_r + pid_v, val)
++    tl.store(out_idx_ptr + row * stride_oi_r + pid_v, pid_v * BLOCK_V + idx)
++
++
++@triton.jit
++def _xpress_latent_kernel(
++    blk_ptr,
++    anchor_ptr,
++    xh_ptr,
++    lat_out_ptr,
++    w1_ptr,
++    wlat_ptr,
++    mixl_ptr,
++    wg_ptr,
++    wu_ptr,
++    wd_ptr,
++    anchor_stride,
++    B: tl.constexpr,
++    R: tl.constexpr,
++    H: tl.constexpr,
++    BP: tl.constexpr,
++    HT: tl.constexpr,
++    KT: tl.constexpr,
++    DO_MLP: tl.constexpr,
++):
++    """The latent stage of one Jacobi pass for one block, fused end to end.
++
++    Grid: (N,), one program per block. For every slot b it gathers the previous
++    slot's token embedding (slot 0 also reads the anchor),
++    adds the pass-invariant hidden cache, applies the folded causal mixer
++    ``u[b] = sum_{j <= b} L[b, j, :] * x[j]``, then a SwiGLU MLP with a
++    residual, and writes the latent for slots 1..B-1 (slot 0 is the anchor and
++    is never read out).
++
++    Args:
++        blk_ptr (tl.tensor): [N, B] int64 current block tokens; slot b reads
++            ``blk[b - 1]``.
++        anchor_ptr (tl.tensor): [N] int64 anchor tokens.
++        anchor_stride (int): element stride between consecutive anchors.
++        xh_ptr (tl.tensor): [N, B, R] hidden cache, ``down_h(h) ++ down_g(mean h)``
++            projected to R, constant across passes.
++        lat_out_ptr (tl.tensor): [N, B - 1, R] latent output (written).
++        w1_ptr (tl.tensor): [V, R] token embedding.
++        wlat_ptr (tl.tensor): [R, R] embedding-to-latent projection (transposed).
++        mixl_ptr (tl.tensor): [B, B, R] folded mixer ``L * tril + I``, per channel.
++        wg_ptr (tl.tensor): [R, H] SwiGLU gate (transposed).
++        wu_ptr (tl.tensor): [R, H] SwiGLU up (transposed).
++        wd_ptr (tl.tensor): [H, R] SwiGLU down (transposed).
++        B: block size.
++        R: latent rank.
++        H: MLP hidden size.
++        BP: B rounded up to a power of two (tile size).
++        HT: MLP hidden tile size.
++        KT: token embedding projection reduction tile size.
++        DO_MLP: whether to run the SwiGLU MLP here. False stops after the mixer
++            and hands its output back, so the caller can run the SwiGLU as
++            cuBLAS GEMMs instead -- see the comment at the MLP loop for why
++            that is faster.
++
++    """
++    n = tl.program_id(0).to(tl.int64)
++    offs_b = tl.arange(0, BP)
++    offs_r = tl.arange(0, R)
++    mask_b = offs_b < B
++
++    xh = tl.load(
++        xh_ptr + n * B * R + offs_b[:, None] * R + offs_r[None, :],
++        mask=mask_b[:, None],
++        other=0.0,
++    ).to(tl.float32)
++    if KT == R:
++        wlat = tl.load(wlat_ptr + offs_r[:, None] * R + offs_r[None, :])
++
++    prev = tl.load(blk_ptr + n * B + offs_b - 1, mask=mask_b & (offs_b >= 1), other=0)
++    anchor = tl.load(anchor_ptr + n * anchor_stride)
++    prev = tl.where(offs_b == 0, anchor, prev)
++
++    if KT == R:
++        lat = tl.load(
++            w1_ptr + prev[:, None] * R + offs_r[None, :],
++            mask=mask_b[:, None],
++            other=0.0,
++        )
++        projected = tl.dot(lat, wlat, out_dtype=tl.float32)
++    else:
++        # A full rank-by-rank BF16 weight tile alone can exceed SM120's
++        # per-block shared memory. Reduce over smaller K tiles instead.
++        projected = tl.zeros([BP, R], dtype=tl.float32)
++        for k0 in range(0, R, KT):
++            offs_k = k0 + tl.arange(0, KT)
++            lat = tl.load(
++                w1_ptr + prev[:, None] * R + offs_k[None, :],
++                mask=mask_b[:, None],
++                other=0.0,
++            )
++            wlat = tl.load(wlat_ptr + offs_k[:, None] * R + offs_r[None, :])
++            projected = tl.dot(lat, wlat, projected)
++    x = xh + projected
++
++    u = tl.zeros([BP, R], dtype=tl.float32)
++    for j in tl.static_range(B):
++        lj = tl.load(
++            mixl_ptr + offs_b[:, None] * B * R + j * R + offs_r[None, :],
++            mask=mask_b[:, None],
++            other=0.0,
++        ).to(tl.float32)
++        xj = tl.sum(tl.where(offs_b[:, None] == j, x, 0.0), axis=0)
++        u += lj * xj[None, :]
++
++    ub = u.to(wg_ptr.dtype.element_ty)
++    x = u
++    # DO_MLP=False stops after the mixer and hands u back, so the caller can run the
++    # SwiGLU as cuBLAS GEMMs. The MLP's wg/wu/wd are ~768KB of the ~940KB this program
++    # reads, and with grid (N,) one SM pulls all of it; cuBLAS spreads the same reads
++    # over many SMs, and under a CUDA graph the extra launches cost nothing.
++    for h0 in range(0, H if DO_MLP else 0, HT):
++        offs_ht = h0 + tl.arange(0, HT)
++        g = tl.dot(
++            ub,
++            tl.load(wg_ptr + offs_r[:, None] * H + offs_ht[None, :]),
++            out_dtype=tl.float32,
++        )
++        v = tl.dot(
++            ub,
++            tl.load(wu_ptr + offs_r[:, None] * H + offs_ht[None, :]),
++            out_dtype=tl.float32,
++        )
++        m = (g * tl.sigmoid(g) * v).to(wd_ptr.dtype.element_ty)
++        x += tl.dot(
++            m,
++            tl.load(wd_ptr + offs_ht[:, None] * R + offs_r[None, :]),
++            out_dtype=tl.float32,
++        )
++
++    tl.store(
++        lat_out_ptr + n * (B - 1) * R + (offs_b[:, None] - 1) * R + offs_r[None, :],
++        x.to(lat_out_ptr.dtype.element_ty),
++        mask=mask_b[:, None] & (offs_b[:, None] >= 1),
++    )
++
++
++# Cache the launch configuration that fits each device and shape. CUDA Graph
++# capture reuses the configuration selected by the eager warm-up.
++_LATENT_LAUNCH_CONFIGS = {}
++
++
++def xpress_latent_pass(
++    blk,
++    anchor,
++    xh,
++    lat_out,
++    w1_weight,
++    wlat_t,
++    mix_kjc,
++    wg_t,
++    wu_t,
++    wd_t,
++    do_mlp: bool = True,
++) -> None:
++    """Run ``_xpress_latent_kernel`` over N blocks; see its docstring for shapes.
++
++    The caller follows this with the readout matmul ``lat_out @ W2`` and one of
++    the fused argmax entry points below.
++    """
++    N, B = blk.shape
++    R = xh.shape[-1]
++    H = wg_t.shape[-1]
++    anchor_stride = anchor.stride(0)
++    key = (xh.device.index, B, R, H, xh.dtype, anchor_stride, do_mlp)
++    cached = _LATENT_LAUNCH_CONFIGS.get(key)
++    if cached is not None:
++        configs = (cached,)
++    else:
++        # Keep the original three-stage fast path on GPUs with enough SMEM.
++        # At rank 256 it can require about 202 KiB on SM120, where only
++        # about 99 KiB is available. Start with smaller tiles on these GPUs.
++        max_shared = triton.runtime.driver.active.utils.get_device_properties(
++            xh.device.index
++        )["max_shared_mem"]
++        small_tiles = (
++            (min(R, 64), 64, 1),
++            (min(R, 64), 32, 1),
++            (min(R, 32), 16, 1),
++        )
++        configs = (
++            small_tiles
++            if R >= 256 and max_shared < 208 * 1024
++            else ((R, 64, 3), *small_tiles)
++        )
++
++    for kt, ht, stages in configs:
++        try:
++            _xpress_latent_kernel[(N,)](
++                blk,
++                anchor,
++                xh,
++                lat_out,
++                w1_weight,
++                wlat_t,
++                mix_kjc,
++                wg_t,
++                wu_t,
++                wd_t,
++                anchor_stride,
++                B=B,
++                R=R,
++                H=H,
++                BP=triton.next_power_of_2(B),
++                HT=ht,
++                KT=kt,
++                DO_MLP=do_mlp,
++                num_warps=8,
++                num_stages=stages,
++            )
++        except triton.runtime.errors.OutOfResources:
++            if (kt, ht, stages) == configs[-1]:
++                raise
++            continue
++        if cached is None:
++            _LATENT_LAUNCH_CONFIGS[key] = (kt, ht, stages)
++        return
++
++
++@triton.jit
++def _xpress_add_argmax_reduce_to_blk_kernel(
++    out_val_ptr,
++    out_idx_ptr,
++    blk_ptr,
++    N,
++    Bm1,
++    stride_ov_r,
++    stride_oi_r,
++    BLOCK_N: tl.constexpr,
++):
++    """Stage 2 of the fused argmax: reduce one row's chunk maxima into ``blk``.
++
++    Grid: (rows,). Row r is slot ``1 + r % (B - 1)`` of block ``r // (B - 1)``;
++    the winner is written to ``blk[n, slot]`` so the next pass reads it in place.
++    """
++    row = tl.program_id(0).to(tl.int64)
++    best_val = -float("inf")
++    best_idx = tl.zeros([], dtype=tl.int64)
++    for start in range(0, N, BLOCK_N):
++        offs = start + tl.arange(0, BLOCK_N)
++        mask = offs < N
++        vals = tl.load(
++            out_val_ptr + row * stride_ov_r + offs, mask=mask, other=-float("inf")
++        )
++        pos = tl.argmax(vals, axis=0)
++        val = tl.max(vals, axis=0)
++        idx = tl.load(out_idx_ptr + row * stride_oi_r + start + pos)
++        take = val > best_val
++        best_val = tl.where(take, val, best_val)
++        best_idx = tl.where(take, idx, best_idx)
++    n = row // Bm1
++    b = row % Bm1
++    tl.store(blk_ptr + n * (Bm1 + 1) + 1 + b, best_idx)
++
++
++def fused_add_argmax_to_blk(
++    base: torch.Tensor,
++    bias: torch.Tensor,
++    out_val: torch.Tensor,
++    out_idx: torch.Tensor,
++    blk: torch.Tensor,
++    block_v: int = 4096,
++) -> None:
++    """``blk[n, 1 + b] = argmax_v(base[r, v] + bias[r, v])`` for row r = n * (B-1) + b.
++
++    The [rows, V] sum is never materialized: stage 1 reduces it chunk-wise in
++    registers, stage 2 reduces the chunk maxima and scatters the winner into the
++    block buffer, so one pass stays at three launches inside the captured graph.
++
++    Args:
++        base: [N * (B - 1), V] base logits for the draft slots.
++        bias: [N * (B - 1), V] refiner bias for the same rows.
++        out_val: [rows, ceil(V / block_v)] fp32 scratch for the chunk maxima.
++        out_idx: [rows, ceil(V / block_v)] int64 scratch for the chunk argmax.
++        blk: [N, B] int64 block buffer; slots 1..B-1 are written.
++        block_v: vocab chunk width for stage 1; sets the scratch width.
++
++    """
++    rows, v = base.shape
++    num_v_blocks = (v + block_v - 1) // block_v
++    _xpress_add_argmax_partial_kernel[(num_v_blocks, rows)](
++        base,
++        bias,
++        out_val,
++        out_idx,
++        v,
++        base.stride(0),
++        bias.stride(0),
++        out_val.stride(0),
++        out_idx.stride(0),
++        BLOCK_V=block_v,
++        num_warps=8,
++    )
++    _xpress_add_argmax_reduce_to_blk_kernel[(rows,)](
++        out_val,
++        out_idx,
++        blk,
++        num_v_blocks,
++        blk.shape[1] - 1,
++        out_val.stride(0),
++        out_idx.stride(0),
++        BLOCK_N=64,
++        num_warps=1,
++    )
++
++
++@triton.jit
++def _xpress_topc_argmax_to_blk_kernel(
++    base_ptr,
++    bias_ptr,
++    cand_ptr,
++    blk_ptr,
++    C,
++    B: tl.constexpr,
++    BLOCK_C: tl.constexpr,
++):
++    """Argmax over a slot's C candidates, written straight back as a token id.
++
++    Grid: (N * (B - 1),), one program per draft slot. The candidate axis fits in one
++    block at the C values this path uses, so unlike the full-vocab epilogue there is
++    no partial/reduce split; the gather from candidate index to vocab id happens in
++    the same program, which removes a second kernel and its round trip.
++
++    Args:
++        base_ptr (tl.tensor): [rows, C] base logits gathered at the candidates (bf16).
++        bias_ptr (tl.tensor): [rows, C] refiner bias on the same candidates.
++        cand_ptr (tl.tensor): [rows, C] int64 vocab ids of the candidates.
++        blk_ptr (tl.tensor): [N, B] int64 block tokens; slot j of row n is written
++            at j + 1.
++        C (int): candidates per slot.
++        B: block size, to map a row back to its (block, slot).
++        BLOCK_C: C rounded up to a power of two.
++
++    """
++    row = tl.program_id(0).to(tl.int64)
++    offs = tl.arange(0, BLOCK_C)
++    mask = offs < C
++    a = tl.load(base_ptr + row * C + offs, mask=mask, other=0.0).to(tl.float32)
++    b = tl.load(bias_ptr + row * C + offs, mask=mask, other=0.0).to(tl.float32)
++    # Round the sum back to the input dtype before comparing, exactly as the
++    # full-vocab epilogue does: the reference spelling adds two bf16 tensors, so
++    # keeping fp32 precision here would break ties differently and change the draft.
++    s = (a + b).to(base_ptr.dtype.element_ty).to(tl.float32)
++    s = tl.where(mask, s, float("-inf"))
++    best = tl.argmax(s, axis=0)
++    tok = tl.load(cand_ptr + row * C + best)
++    n = row // (B - 1)
++    j = row % (B - 1)
++    tl.store(blk_ptr + n * B + j + 1, tok)
++
++
++def fused_topc_argmax_to_blk(
++    base_c: torch.Tensor, bias_c: torch.Tensor, cand: torch.Tensor, blk: torch.Tensor
++) -> None:
++    """Run ``_xpress_topc_argmax_to_blk_kernel``; see it for shapes."""
++    N, Bm1, C = base_c.shape
++    _xpress_topc_argmax_to_blk_kernel[(N * Bm1,)](
++        base_c,
++        bias_c,
++        cand,
++        blk,
++        C,
++        B=Bm1 + 1,
++        BLOCK_C=triton.next_power_of_2(C),
++        num_warps=4,
++    )
+diff --git a/test/registered/spec/dflash/test_xpress_cuda.py b/test/registered/spec/dflash/test_xpress_cuda.py
+new file mode 100644
+index 000000000000..d0ab0853b798
+--- /dev/null
++++ b/test/registered/spec/dflash/test_xpress_cuda.py
+@@ -0,0 +1,156 @@
++"""CUDA coverage for XPress refinement and the DFlash draft capture tail."""
++
++import unittest
++from types import SimpleNamespace
++
++import torch
++from torch import nn
++
++from sglang.kernels.ops.sampling.topk import radix_topk
++from sglang.srt.layers.logits_processor import LogitsProcessorOutput
++from sglang.srt.models.xpress import XPressRefinerHead
++from sglang.srt.speculative.dflash_worker_v2 import _XPressDraftSampler
++from sglang.srt.speculative.draft_worker_common import make_draft_sampler_capture_hook
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
++
++
++@torch.inference_mode()
++def _check_fused_jacobi_matches_reference(topc, block_size, rank):
++    torch.manual_seed(17)
++    head = XPressRefinerHead(
++        61, 32, block_size, rank=rank, mlp_hidden=2 * rank, topc=topc
++    ).to(device="cuda", dtype=torch.bfloat16)
++    head.fold_from_raw_(torch.randn_like(head.mix_L) * 0.1)
++    head.build_fused_buffers()
++    assert ("w2_t" in head._fused_buf) == (topc == 0)
++    base = torch.randn(2, block_size, 61, device="cuda", dtype=torch.bfloat16)
++    hidden = torch.randn(2, block_size, 32, device="cuda", dtype=torch.bfloat16)
++    anchor = torch.randint(0, 61, (2,), device="cuda")
++    block = torch.cat([anchor[:, None], base[:, 1:].argmax(dim=-1)], dim=1)
++    candidates = (
++        radix_topk(base[:, 1:].reshape(-1, 61), topc)[1].view(2, block_size - 1, topc)
++        if topc
++        else None
++    )
++    cache = head.hidden_cache(hidden)
++    # The fused kernel rounds BF16 intermediates at different boundaries from
++    # eager PyTorch. Check the score gap independently at each Jacobi pass.
++    for passes in range(1, 5):
++        prev = torch.cat([anchor[:, None], block[:, :-1]], dim=1)
++        scores = (base + head.refine_bias(prev, cache))[:, 1:]
++        actual = head.jacobi_refine_greedy(base, hidden, anchor, passes)
++        selected_scores = scores.gather(-1, actual.unsqueeze(-1)).squeeze(-1)
++        if candidates is not None:
++            assert (candidates == actual.unsqueeze(-1)).any(dim=-1).all().item()
++            scores = scores.gather(-1, candidates)
++        torch.testing.assert_close(
++            selected_scores, scores.amax(dim=-1), rtol=0, atol=0.02
++        )
++        block[:, 1:] = actual
++
++
++@torch.inference_mode()
++def _check_graph_replays_each_blocks_strided_anchor(topc):
++    """The second block must read its own anchor, even when the padding differs."""
++    batch_size, block_size, hidden_size, rank = 2, 16, 32, 256
++    vocab_size = 520 if topc else 4104
++    first_token, last_token = 1, vocab_size - 1
++    device, dtype = "cuda", torch.bfloat16
++    head = XPressRefinerHead(
++        vocab_size, hidden_size, block_size, rank=rank, topc=topc
++    ).to(device=device, dtype=dtype)
++    for param in head.parameters():
++        if param is not head.mix_L:
++            param.zero_()
++    # The first slot's winner depends on the anchor entering through the mixer.
++    head.mix_L[0, 1, 0] = 1
++    head.w1.weight[first_token, 0] = 1
++    head.w1.weight[last_token, 0] = -1
++    head.in_proj.weight[0, 2 * rank] = 1
++    head.w2.weight[first_token, 0] = 1
++    head.w2.weight[last_token, 0] = -1
++    head.build_fused_buffers()
++    lm_head = nn.Linear(hidden_size, vocab_size, bias=False, device=device, dtype=dtype)
++    lm_head.weight.zero_()
++    lm_head.weight[[first_token, last_token], 0] = 1
++    draft_model = SimpleNamespace(
++        config=SimpleNamespace(vocab_size=vocab_size, hidden_size=hidden_size),
++        xpress_head=head,
++        num_jacobi_passes=6,
++    )
++    sampler = _XPressDraftSampler(
++        draft_model=draft_model,
++        lm_head=lm_head,
++        block_size=block_size,
++        max_bs=batch_size,
++        device=device,
++    )
++    hidden = torch.zeros(
++        batch_size * block_size, hidden_size, device=device, dtype=dtype
++    )
++    hidden[:, 0] = 1
++    block_ids = torch.ones((batch_size, block_size), device=device, dtype=torch.int64)
++    block_ids[1, 0] = last_token
++    batch = SimpleNamespace(
++        input_ids=block_ids.flatten(),
++        req_pool_indices=torch.arange(batch_size, device=device),
++    )
++    result = LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
++    hook = make_draft_sampler_capture_hook(sampler)
++
++    current_stream = torch.cuda.current_stream()
++    capture_stream = torch.cuda.Stream()
++    capture_stream.wait_stream(current_stream)
++    with torch.cuda.stream(capture_stream):
++        sampler(hidden, batch.input_ids)
++    current_stream.wait_stream(capture_stream)
++
++    eager = sampler.out.clone()
++    expected = torch.tensor([first_token, last_token], device=device)
++    torch.testing.assert_close(eager.view(batch_size, -1)[:, 0], expected)
++
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph, stream=capture_stream):
++        hook(None, result, batch, batch.input_ids.numel())
++
++    graph.replay()
++    torch.testing.assert_close(sampler.out, eager)
++
++    block_ids[:, 0].copy_(expected.flip(0))
++    graph.replay()
++    replayed = sampler.out.clone()
++    sampler(hidden, batch.input_ids)
++    torch.testing.assert_close(replayed, sampler.out)
++    torch.testing.assert_close(replayed.view(batch_size, -1)[:, 0], expected.flip(0))
++
++    # Reload a packed projection without recapturing. Replay must see the new
++    # projection at the same storage address and now prefer the opposite token.
++    head.in_proj.weight[0, 2 * rank] = -1
++    head.build_fused_buffers()
++    graph.replay()
++    torch.testing.assert_close(sampler.out.view(batch_size, -1)[:, 0], expected)
++
++
++@unittest.skipUnless(
++    torch.cuda.is_available() and torch.version.hip is None, "requires NVIDIA CUDA"
++)
++class TestXPressCuda(CustomTestCase):
++    def test_fused_jacobi_matches_reference(self):
++        # Exercise the production-sized latent mixer and MLP with nonzero
++        # weights as well as the smaller reference case.
++        for block_size, rank in ((8, 32), (16, 256)):
++            for topc in (0, 8):
++                with self.subTest(topc=topc, block_size=block_size, rank=rank):
++                    _check_fused_jacobi_matches_reference(topc, block_size, rank)
++
++    def test_graph_replays_each_blocks_strided_anchor(self):
++        for topc in (0, 512):
++            with self.subTest(topc=topc):
++                _check_graph_replays_each_blocks_strided_anchor(topc)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/spec/test_dflash_logits.py b/test/registered/unit/spec/test_dflash_logits.py
+index 8b9320528e59..86620a9de639 100644
+--- a/test/registered/unit/spec/test_dflash_logits.py
++++ b/test/registered/unit/spec/test_dflash_logits.py
+@@ -642,6 +642,7 @@ def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
+         block_size=4,
+         _target_tp_rank=1,
+         selector=None,
++        xpress=None,
+         lilicorr=None,
+         corrector=object(),
+         domino_candidate_pool_size=2048,
+diff --git a/test/registered/unit/spec/test_xpress.py b/test/registered/unit/spec/test_xpress.py
+new file mode 100644
+index 000000000000..2b62314b6f19
+--- /dev/null
++++ b/test/registered/unit/spec/test_xpress.py
+@@ -0,0 +1,233 @@
++import sys
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++import torch
++from torch import nn
++
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import maybe_stub_sgl_kernel
++
++register_cpu_ci(est_time=10, suite="base-a-test-cpu")
++# The worker can import the optional accelerator extension during collection.
++maybe_stub_sgl_kernel()
++
++from sglang.srt.layers.logits_processor import LogitsProcessorOutput
++from sglang.srt.models import dflash
++from sglang.srt.models.xpress import Qwen3XPressModel, XPressRefinerHead
++from sglang.srt.speculative.dflash_worker_v2 import (
++    _validate_xpress_lm_head,
++    _XPressDraftSampler,
++)
++from sglang.srt.speculative.draft_worker_common import make_draft_sampler_capture_hook
++
++
++def _head():
++    torch.manual_seed(17)
++    return XPressRefinerHead(61, 32, 8, rank=32, mlp_hidden=64, topc=0)
++
++
++def _bare_xpress_model():
++    # The tests exercise the real loader without building attention layers.
++    model = Qwen3XPressModel.__new__(Qwen3XPressModel)
++    nn.Module.__init__(model)
++    model.corrector = None
++    model.own_lm_head = None
++    model._checkpoint_loaded = False
++    model.use_hc = False
++    model._ora_precision = None
++    model.mask_embedding = None
++    return model
++
++
++def test_xpress_mixer_folds_training_residual():
++    head = _head()
++    raw = torch.randn_like(head.mix_L)
++    h = torch.randn(2, 8, 32)
++    prev = torch.randint(0, 61, (2, 8))
++    cache = head.hidden_cache(h)
++    x = head.in_proj(torch.cat([cache, head.w1(prev)], dim=-1))
++    causal = raw.tril()
++    mixed = x + torch.bmm(causal, x.permute(2, 1, 0)).permute(2, 1, 0)
++    expected = head.w2(
++        mixed
++        + head.mlp_down(
++            torch.nn.functional.silu(head.mlp_gate(mixed)) * head.mlp_up(mixed)
++        )
++    )
++    head.fold_from_raw_(raw)
++    torch.testing.assert_close(head.refine_bias(prev, cache), expected)
++
++
++def test_xpress_mixer_is_causal():
++    head = _head()
++    head.fold_from_raw_(torch.randn_like(head.mix_L) * 0.3)
++    hidden = torch.randn(2, 8, 32)
++    prev = torch.randint(0, 61, (2, 8))
++    hcache = head.hidden_cache(hidden)
++    bias = head.refine_bias(prev, hcache)
++    changed = prev.clone()
++    changed[:, 5] = (changed[:, 5] + 1) % 61
++    changed_bias = head.refine_bias(changed, hcache)
++    torch.testing.assert_close(changed_bias[:, :5], bias[:, :5])
++    assert not torch.allclose(changed_bias[:, 5:], bias[:, 5:])
++
++
++def test_xpress_target_head_validation():
++    head = _head()
++    target_head = nn.Linear(32, 64, bias=False)  # A padded vocabulary is valid.
++    config = SimpleNamespace(hidden_size=32)
++    _validate_xpress_lm_head(target_head, head, config)
++
++    class QuantizedMethod:
++        def apply(self, layer, x, bias):
++            return x
++
++    target_head.quant_method = QuantizedMethod()
++    with pytest.raises(ValueError, match="unquantized"):
++        _validate_xpress_lm_head(target_head, head, config)
++
++    target_head.quant_method = None
++    with pytest.raises(ValueError, match="shape"):
++        _validate_xpress_lm_head(nn.Linear(31, 64, bias=False), head, config)
++
++
++def test_xpress_draft_sampler_capture_hook():
++    head = _head()
++    expected = torch.arange(14).view(2, 7)
++    head.jacobi_refine_greedy = Mock(return_value=expected)
++    lm_head = nn.Linear(32, 64, bias=False)
++    draft_model = SimpleNamespace(
++        config=SimpleNamespace(vocab_size=61, hidden_size=32, logit_scale=0.5),
++        xpress_head=head,
++        num_jacobi_passes=6,
++    )
++    sampler = _XPressDraftSampler(
++        draft_model=draft_model, lm_head=lm_head, block_size=8, max_bs=3, device="cpu"
++    )
++    input_ids = torch.arange(16)
++    hidden = torch.randn(16, 32)
++    out = LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
++    batch = SimpleNamespace(input_ids=input_ids, req_pool_indices=torch.tensor([1, 5]))
++
++    sampler.prepare_step(bs=2, sampling_info=None)
++    make_draft_sampler_capture_hook(sampler)(None, out, batch, input_ids.numel())
++
++    base, _, anchor, passes = head.jacobi_refine_greedy.call_args.args
++    expected_base = (lm_head(hidden)[:, :61] * 0.5).view(2, 8, 61)
++    torch.testing.assert_close(base, expected_base, atol=1e-6, rtol=1e-5)
++    torch.testing.assert_close(anchor, input_ids[::8])
++    assert passes == 6
++    torch.testing.assert_close(sampler.out[:14], expected.flatten())
++    sampler.out.fill_(-1)
++    sampler(hidden, input_ids)
++    torch.testing.assert_close(sampler.out[:14], expected.flatten())
++
++
++@pytest.mark.parametrize(
++    "own_head, is_domino, expected_error",
++    [(True, False, "separate LM head"), (False, True, "Domino draft head")],
++)
++def test_xpress_rejects_conflicting_dflash_heads(
++    monkeypatch, own_head, is_domino, expected_error
++):
++    def init_dflash(model, config, **kwargs):
++        nn.Module.__init__(model)
++        model.own_lm_head = nn.Identity() if own_head else None
++        model.draft_config = SimpleNamespace(is_domino=is_domino)
++
++    monkeypatch.setattr(dflash.DFlashDraftModel, "__init__", init_dflash)
++    with pytest.raises(ValueError, match=expected_error):
++        Qwen3XPressModel(SimpleNamespace())
++
++
++def test_xpress_checkpoint_load_folds_mixer(monkeypatch):
++    model = _bare_xpress_model()
++    model.layers = nn.ModuleList()
++    model.projector_type = None
++    model.xpress_head = _head()
++    head = model.xpress_head
++    raw = torch.randn_like(head.mix_L)
++    weights = [
++        ("xpress_head.w1.weight", torch.randn_like(head.w1.weight)),
++        ("xpress_head.down_h.weight", torch.randn_like(head.down_h.weight)),
++        ("xpress_head.down_g.weight", torch.randn_like(head.down_g.weight)),
++        ("xpress_head.in_proj.weight", torch.randn_like(head.in_proj.weight)),
++        ("xpress_head.mlp.gate_proj.weight", torch.randn_like(head.mlp_gate.weight)),
++        ("xpress_head.mlp.up_proj.weight", torch.randn_like(head.mlp_up.weight)),
++        ("xpress_head.mlp.down_proj.weight", torch.randn_like(head.mlp_down.weight)),
++        ("xpress_head.w2.weight", torch.randn_like(head.w2.weight)),
++        ("xpress_head.mix.L", raw),
++    ]
++
++    model.use_hc = True
++    with pytest.raises(ValueError, match="mix_L"):
++        model.load_weights(weights[:-1])
++
++    build_buffers = Mock(wraps=head.build_fused_buffers)
++    monkeypatch.setattr(head, "build_fused_buffers", build_buffers)
++    model.load_weights(weights)
++    build_buffers.assert_called_once_with()
++    torch.testing.assert_close(head.mix_L, raw.tril() + torch.eye(head.block_size))
++    torch.testing.assert_close(head._fused_buf["mix_kjc"], head.mix_L.permute(1, 2, 0))
++    torch.testing.assert_close(
++        head._fused_buf["w2_t"], dict(weights)["xpress_head.w2.weight"].T
++    )
++
++    model.validate_loaded_weights()
++    mixer = head.mix_L.clone()
++    updated = torch.randn_like(head.w2.weight)
++    model.load_weights([("xpress_head.w2.weight", updated)])
++    torch.testing.assert_close(head.mix_L, mixer)
++    torch.testing.assert_close(head._fused_buf["w2_t"], updated.T)
++    model.begin_full_weight_load()
++    model.load_weights(weights[:-1])
++    with pytest.raises(ValueError, match="mix_L"):
++        model.validate_loaded_weights()
++
++
++def test_xpress_post_load_refreshes_fused_mixer():
++    model = _bare_xpress_model()
++    model.layers = nn.ModuleList()
++    model.xpress_head = _head()
++    model.post_load_weights()
++    buffers = model.xpress_head._fused_buf.copy()
++    old_mixer = buffers["mix_kjc"].clone()
++    model.xpress_head.fold_from_raw_(torch.randn_like(model.xpress_head.mix_L))
++    model.post_load_weights()
++    for name, buf in buffers.items():
++        assert model.xpress_head._fused_buf[name] is buf
++    assert not torch.equal(buffers["mix_kjc"], old_mixer)
++
++
++def test_xpress_post_load_runs_parent_before_refiner(monkeypatch):
++    model = _bare_xpress_model()
++    model.xpress_head = _head()
++    events = []
++
++    class FakeMLAAttention:
++        def absorb_kv_b_proj(self):
++            events.append("parent")
++
++    # Exercise the real parent hook without constructing a GPU attention layer.
++    monkeypatch.setattr(dflash, "DFlashMLAAttention", FakeMLAAttention)
++    model.layers = [SimpleNamespace(self_attn=FakeMLAAttention())]
++    build_fused_buffers = model.xpress_head.build_fused_buffers
++
++    def build_after_parent():
++        events.append("refiner")
++        build_fused_buffers()
++
++    monkeypatch.setattr(model.xpress_head, "build_fused_buffers", build_after_parent)
++    model.post_load_weights()
++    assert events == ["parent", "refiner"]
++    old_mixer = model.xpress_head._fused_buf["mix_kjc"].clone()
++    model.xpress_head.fold_from_raw_(torch.randn_like(model.xpress_head.mix_L))
++    model.post_load_weights()
++    assert events == ["parent", "refiner", "parent", "refiner"]
++    assert not torch.equal(model.xpress_head._fused_buf["mix_kjc"], old_mixer)
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))

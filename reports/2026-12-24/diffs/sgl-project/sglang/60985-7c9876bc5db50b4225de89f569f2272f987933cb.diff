@@ -1,0 +1,2353 @@
+diff --git a/python/sglang/kernels/jit/csrc/elementwise/rmsnorm_fp8_group_quant.cuh b/python/sglang/kernels/jit/csrc/elementwise/rmsnorm_fp8_group_quant.cuh
+new file mode 100644
+index 000000000000..f8eb9ca0d7b8
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/elementwise/rmsnorm_fp8_group_quant.cuh
+@@ -0,0 +1,325 @@
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/math.cuh>
++#include <sgl_kernel/runtime.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <sgl_kernel/quantization/fp8.cuh>
++
++#include <tvm/ffi/container/tensor.h>
++#include <tvm/ffi/optional.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cuda_fp8.h>
++#include <type_traits>
++
++namespace sglang {
++
++struct RMSNormFP8GroupQuantParams {
++  const void* __restrict__ input;
++  const void* __restrict__ weight;
++  void* __restrict__ residual;        // fused_add only: residual in, T(x + residual) out
++  fp8_e4m3_t* __restrict__ output_q;  // contiguous [num_tokens, kDim] fp8_e4m3
++  int32_t* __restrict__ output_s;     // col-major packed UE8M0 [num_tokens, ceil(G/4)], stride=(1, padded_m)
++  int64_t input_stride;
++  int64_t residual_stride;
++  int64_t output_q_stride;
++  int64_t scale_group_stride;  // stride(1) of output_s (== padded_m)
++  uint32_t num_tokens;
++  float eps;
++};
++
++// Fused (optional residual-add +) RMSNorm + 1x128 UE8M0 FP8 group quantization
++// emitting DeepGEMM's native TMA-aligned column-major packed int32 UE8M0 scales.
++//
++// Each 32-thread warp owns 4 contiguous 128-element groups (= 512 elements = 1 packed
++// int32 scale word): 8 consecutive lanes per group, each lane loading/storing 16 BF16/FP16
++// elements (32B load, 16B FP8 store). The row stays in registers from residual-add through
++// RMSNorm and 1x128 group quantization, eliminating the intermediate BF16 HBM round-trip.
++template <typename T, int64_t kDim, bool kFusedAdd, bool kUsePDL, uint32_t kWarpsPerRow, uint32_t kRowsPerCTA>
++__global__ __launch_bounds__(kWarpsPerRow* device::kWarpThreads* kRowsPerCTA) void rmsnorm_fp8_group_quant_kernel(
++    const RMSNormFP8GroupQuantParams __grid_constant__ params) {
++  using namespace device;
++  using T2 = packed_t<T>;
++  static_assert(sizeof(T) == 2, "bf16 / fp16 only");
++  static_assert(kDim >= 128 && kDim % 128 == 0, "hidden size must be a positive multiple of 128");
++
++  constexpr uint32_t kGroupSize = 128;
++  constexpr uint32_t kVecBytes = 32;  // 16 elements = 8 packed T2 per lane
++  constexpr uint32_t kPacks = (kVecBytes / sizeof(T)) / 2;
++  constexpr uint32_t kLanesPerGroup = kGroupSize / (kVecBytes / sizeof(T));  // 8 lanes
++  static_assert(kLanesPerGroup == 8 && kPacks == 8);
++  constexpr uint32_t kNumGroups = static_cast<uint32_t>(kDim / kGroupSize);
++  constexpr uint32_t kPackedGroups = host::div_ceil(kNumGroups, 4u);
++  constexpr uint32_t kIters = host::div_ceil(kPackedGroups, kWarpsPerRow);
++  constexpr uint32_t kThreadsPerRow = kWarpsPerRow * kWarpThreads;
++  constexpr float kInvDim = 1.0f / static_cast<float>(kDim);
++  constexpr float kFP8MaxInv = 1.0f / kFP8E4M3Max;
++  constexpr bool kMixedFMA = std::is_same_v<T, bf16_t> && SGL_ARCH_BLACKWELL_OR_GREATER;
++
++  using vec_t = AlignedVector<T2, kPacks>;
++  using out_vec_t = AlignedVector<fp8x2_e4m3_t, kPacks>;
++
++  const uint32_t tid = threadIdx.x % kThreadsPerRow;
++  const uint32_t row_in_cta = threadIdx.x / kThreadsPerRow;
++  const uint32_t warp_in_row = tid / kWarpThreads;
++  const uint32_t lane_id = tid % kWarpThreads;
++  const uint32_t subwarp_id = lane_id / kLanesPerGroup;  // 0..3 within packed int32
++  const uint32_t row = blockIdx.x * kRowsPerCTA + row_in_cta;
++  const bool valid = (kRowsPerCTA == 1) || (row < params.num_tokens);
++
++  __shared__ float s_partial[kRowsPerCTA][kWarpsPerRow];
++
++  // Prefetch weight slices before waiting on upstream PDL kernel.
++  vec_t weight[kIters];
++#pragma unroll
++  for (uint32_t i = 0; i < kIters; ++i) {
++    const uint32_t packed_g = i * kWarpsPerRow + warp_in_row;
++    const uint32_t group_idx = packed_g * 4u + subwarp_id;
++    const uint32_t vec_idx = packed_g * kWarpThreads + lane_id;
++    if (group_idx < kNumGroups) {
++      weight[i].load(params.weight, vec_idx);
++    } else {
++      weight[i].fill(T2{});
++    }
++  }
++
++  PDLWaitPrimary<kUsePDL>();
++
++  const auto input_ptr =
++      assume_global(pointer::offset<T>(params.input, static_cast<int64_t>(row) * params.input_stride));
++  vec_t x[kIters];
++#pragma unroll
++  for (uint32_t i = 0; i < kIters; ++i) {
++    const uint32_t packed_g = i * kWarpsPerRow + warp_in_row;
++    const uint32_t group_idx = packed_g * 4u + subwarp_id;
++    const uint32_t vec_idx = packed_g * kWarpThreads + lane_id;
++    if (valid && group_idx < kNumGroups) {
++      x[i].load(input_ptr, vec_idx);
++    } else {
++      x[i].fill(T2{});
++    }
++  }
++
++  if constexpr (kFusedAdd) {
++    const auto residual_ptr =
++        assume_global(pointer::offset<T>(params.residual, static_cast<int64_t>(row) * params.residual_stride));
++    vec_t res[kIters];
++#pragma unroll
++    for (uint32_t i = 0; i < kIters; ++i) {
++      const uint32_t packed_g = i * kWarpsPerRow + warp_in_row;
++      const uint32_t group_idx = packed_g * 4u + subwarp_id;
++      const uint32_t vec_idx = packed_g * kWarpThreads + lane_id;
++      if (valid && group_idx < kNumGroups) {
++        res[i].load(residual_ptr, vec_idx);
++      } else {
++        res[i].fill(T2{});
++      }
++    }
++#pragma unroll
++    for (uint32_t i = 0; i < kIters; ++i) {
++      const uint32_t packed_g = i * kWarpsPerRow + warp_in_row;
++      const uint32_t group_idx = packed_g * 4u + subwarp_id;
++      const uint32_t vec_idx = packed_g * kWarpThreads + lane_id;
++#pragma unroll
++      for (uint32_t j = 0; j < kPacks; ++j) {
++        x[i][j] = ReductionTrait<ReductionOp::SUM, T2>::reduce(x[i][j], res[i][j]);
++      }
++      if (valid && group_idx < kNumGroups) {
++        x[i].store(residual_ptr, vec_idx);
++      }
++    }
++  }
++
++  // Row RMS reduction (matches rmsnorm.cuh mixed-FMA two-chain accumulation).
++  float acc0 = 0.0f;
++  float acc1 = 0.0f;
++#pragma unroll
++  for (uint32_t i = 0; i < kIters; ++i) {
++#pragma unroll
++    for (uint32_t j = 0; j < kPacks; ++j) {
++      if constexpr (kMixedFMA) {
++        const auto& e = unpack(x[i][j]);
++        acc0 = math::fma_f32_bf16(e[0], e[0], acc0);
++        acc1 = math::fma_f32_bf16(e[1], e[1], acc1);
++      } else {
++        const auto v = cast<fp32x2_t>(x[i][j]);
++        acc0 = fmaf(v.x, v.x, acc0);
++        acc1 = fmaf(v.y, v.y, acc1);
++      }
++    }
++  }
++  float sum = warp::reduce_sum<kWarpThreads>(acc0 + acc1);
++  if constexpr (kWarpsPerRow > 1) {
++    if (lane_id == 0) {
++      s_partial[row_in_cta][warp_in_row] = sum;
++    }
++    __syncthreads();
++    sum = 0.0f;
++#pragma unroll
++    for (uint32_t w = 0; w < kWarpsPerRow; ++w) {
++      sum += s_partial[row_in_cta][w];
++    }
++  }
++  const float r = math::rsqrt(sum * kInvDim + params.eps);
++
++  const auto output_q_ptr =
++      assume_global(pointer::offset<fp8_e4m3_t>(params.output_q, static_cast<int64_t>(row) * params.output_q_stride));
++
++#pragma unroll
++  for (uint32_t i = 0; i < kIters; ++i) {
++    const uint32_t packed_g = i * kWarpsPerRow + warp_in_row;
++    const uint32_t group_idx = packed_g * 4u + subwarp_id;
++    const uint32_t vec_idx = packed_g * kWarpThreads + lane_id;
++
++    // Normalize and round to T (BF16/FP16) before group quantization so FP8 codes
++    // match an unfused RMSNorm followed by per_token_group_quant.
++    vec_t y;
++#pragma unroll
++    for (uint32_t j = 0; j < kPacks; ++j) {
++      fp32x2_t norm_val;
++      if constexpr (kMixedFMA) {
++        const auto& e = unpack(x[i][j]);
++        const auto& g = unpack(weight[i][j]);
++        norm_val = fp32x2_t{
++            math::fma_f32_bf16(e[0], g[0], -0.0f) * r,
++            math::fma_f32_bf16(e[1], g[1], -0.0f) * r,
++        };
++      } else {
++        const auto v = cast<fp32x2_t>(x[i][j]);
++        const auto g = cast<fp32x2_t>(weight[i][j]);
++        norm_val = fp32x2_t{v.x * g.x * r, v.y * g.y * r};
++      }
++      y[j] = cast<T2>(norm_val);
++    }
++
++    // 1x128 absmax over the 8-lane subwarp (exact in packed 16-bit domain).
++    T2 local_amax2 = math::abs(y[0]);
++#pragma unroll
++    for (uint32_t j = 1; j < kPacks; ++j) {
++      local_amax2 = math::max(local_amax2, math::abs(y[j]));
++    }
++    const auto amax2 = cast<fp32x2_t>(warp::reduce_max<kLanesPerGroup>(local_amax2));
++    const float amax = math::max(math::max(amax2.x, amax2.y), 1e-10f);
++    const int32_t exp = device::fp8::cast_to_ue8m0(amax * kFP8MaxInv);
++    const float quant_scale = device::fp8::inv_scale_ue8m0(exp);
++
++    out_vec_t q_out;
++    if constexpr (std::is_same_v<T, bf16_t>) {
++      // Exact power-of-two scale multiplication in BF16.
++      const auto scale2 = cast<T2>(fp32x2_t{quant_scale, quant_scale});
++#pragma unroll
++      for (uint32_t j = 0; j < kPacks; ++j) {
++        q_out[j] = static_cast<fp8x2_e4m3_t>(__hmul2(y[j], scale2));
++      }
++    } else {
++      const fp32x2_t scale2{quant_scale, quant_scale};
++#pragma unroll
++      for (uint32_t j = 0; j < kPacks; ++j) {
++        const auto sv = math::mul_f32x2(cast<fp32x2_t>(y[j]), scale2);
++        q_out[j] = device::fp8::pack_fp8<false>(sv.x, sv.y);
++      }
++    }
++
++    if (valid && group_idx < kNumGroups) {
++      q_out.store(output_q_ptr, vec_idx);
++    }
++
++    // Pack the 4 UE8M0 scale bytes of this warp into a single coalesced int32 store.
++    const uint32_t my_byte = (group_idx < kNumGroups) ? static_cast<uint32_t>(exp & 0xFF) : 0u;
++    const uint32_t b0 = warp::broadcast(my_byte, 0);
++    const uint32_t b1 = warp::broadcast(my_byte, 8);
++    const uint32_t b2 = warp::broadcast(my_byte, 16);
++    const uint32_t b3 = warp::broadcast(my_byte, 24);
++    if (valid && lane_id == 0 && packed_g < kPackedGroups) {
++      const uint32_t packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
++      params.output_s[static_cast<int64_t>(packed_g) * params.scale_group_stride + row] = static_cast<int32_t>(packed);
++    }
++  }
++
++  PDLTriggerSecondary<kUsePDL>();
++}
++
++template <typename T, int64_t kDim, bool kFusedAdd, bool kUsePDL, uint32_t kWarpsPerRow, uint32_t kRowsPerCTA>
++struct RMSNormFP8GroupQuantKernel {
++  static constexpr uint32_t kNumThreads = kWarpsPerRow * device::kWarpThreads * kRowsPerCTA;
++  static constexpr auto kernel = rmsnorm_fp8_group_quant_kernel<T, kDim, kFusedAdd, kUsePDL, kWarpsPerRow, kRowsPerCTA>;
++
++  static void
++  run(const tvm::ffi::TensorView input,
++      const tvm::ffi::TensorView weight,
++      const tvm::ffi::TensorView output_q,
++      const tvm::ffi::TensorView output_s,
++      const tvm::ffi::Optional<tvm::ffi::TensorView> residual,
++      const float eps) {
++    using namespace host;
++    constexpr int64_t D = kDim;
++    constexpr int64_t kPackedGroups = div_ceil(D / 128, int64_t{4});
++    auto N = SymbolicSize{"num_tokens"};
++    auto S_stride = SymbolicSize{"scale_group_stride"};
++    auto device_sym = SymbolicDevice{};
++    device_sym.set_options<kDLGPU>();
++
++    TensorMatcher({N, D})
++        .with_strides({-1, 1})
++        .with_dtype<T>()
++        .with_device(device_sym)
++        .ensure_alignment(32)
++        .verify(input);
++    TensorMatcher({D}).with_dtype<T>().with_device(device_sym).ensure_alignment(32).verify(weight);
++    TensorMatcher({N, D})
++        .with_strides({-1, 1})
++        .with_dtype<fp8_e4m3_t>()
++        .with_device(device_sym)
++        .ensure_alignment(16)
++        .verify(output_q);
++    TensorMatcher({N, kPackedGroups})
++        .with_strides({1, S_stride})
++        .with_dtype<int32_t>()
++        .with_device(device_sym)
++        .verify(output_s);
++
++    RMSNormFP8GroupQuantParams params{};
++    params.input = input.data_ptr();
++    params.weight = weight.data_ptr();
++    params.output_q = static_cast<fp8_e4m3_t*>(output_q.data_ptr());
++    params.output_s = static_cast<int32_t*>(output_s.data_ptr());
++    params.input_stride = input.stride(0);
++    params.output_q_stride = output_q.stride(0);
++    params.scale_group_stride = S_stride.unwrap();
++    params.eps = eps;
++
++    if constexpr (kFusedAdd) {
++      CHECK_HOST(residual.has_value()) << "fused_add mode requires residual";
++      TensorMatcher({N, D})
++          .with_strides({-1, 1})
++          .with_dtype<T>()
++          .with_device(device_sym)
++          .ensure_alignment(32)
++          .verify(residual.value());
++      params.residual = residual.value().data_ptr();
++      params.residual_stride = residual.value().stride(0);
++    }
++
++    const auto num_tokens = static_cast<uint32_t>(N.unwrap());
++    if (num_tokens == 0) return;
++    CHECK_HOST(num_tokens == 1 || params.output_q_stride >= D)
++        << "output_q stride(0) must be >= hidden_size when num_tokens > 1";
++    if constexpr (kFusedAdd) {
++      CHECK_HOST(num_tokens == 1 || params.residual_stride >= D)
++          << "residual stride(0) must be >= hidden_size when num_tokens > 1";
++    }
++    CHECK_HOST(params.scale_group_stride >= static_cast<int64_t>(num_tokens))
++        << "scale_group_stride must be >= num_tokens";
++    params.num_tokens = num_tokens;
++    const auto num_blocks = div_ceil(num_tokens, kRowsPerCTA);
++    LaunchKernel(num_blocks, kNumThreads, device_sym.unwrap()).enable_pdl(kUsePDL)(kernel, params);
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/ops/layernorm/__init__.py b/python/sglang/kernels/ops/layernorm/__init__.py
+index 82a04677750f..8d3bf6b24686 100644
+--- a/python/sglang/kernels/ops/layernorm/__init__.py
++++ b/python/sglang/kernels/ops/layernorm/__init__.py
+@@ -38,6 +38,12 @@
+ del _fn
+ 
+ register_op("layernorm.grouped_gemma_rmsnorm", KernelBackend.JIT, spec.CUDA_ONLY)
++register_op(
++    "layernorm.fused_rmsnorm_fp8_group_quant_ue8m0",
++    KernelBackend.JIT,
++    spec.CUDA_SM10X,
++    module="rmsnorm_fp8_group_quant",
++)
+ register_op("layernorm.rmsnorm_fanout", KernelBackend.CUTE_DSL, spec.CUDA_SM10X)
+ 
+ # One dispatcher: the generic two-launch kernels, the SM90 single-pass kernels
+diff --git a/python/sglang/kernels/ops/layernorm/rmsnorm_fp8_group_quant.py b/python/sglang/kernels/ops/layernorm/rmsnorm_fp8_group_quant.py
+new file mode 100644
+index 000000000000..28ea9e681bf7
+--- /dev/null
++++ b/python/sglang/kernels/ops/layernorm/rmsnorm_fp8_group_quant.py
+@@ -0,0 +1,179 @@
++"""Fused (Residual Add +) RMSNorm + 1x128 UE8M0 FP8 group quantization for DeepGEMM."""
++
++from __future__ import annotations
++
++import functools
++from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
++
++import torch
++
++from sglang.kernels.jit.utils import (
++    cache_once,
++    is_arch_support_pdl,
++    load_jit,
++    make_cpp_args,
++    parallel_compile,
++)
++from sglang.kernels.kernel_api_logging import debug_kernel_api
++from sglang.srt.utils.custom_op import register_custom_op
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++_MAX_HIDDEN_SIZE = 16384
++
++
++class _NormQuantSchedule(NamedTuple):
++    warps_per_row: int
++    rows_per_cta: int
++
++
++def _div_ceil(a: int, b: int) -> int:
++    return -(-a // b)
++
++
++def is_supported_rmsnorm_fp8_group_quant_hidden_size(hidden_size: int) -> bool:
++    return (
++        hidden_size >= 128
++        and hidden_size % 128 == 0
++        and hidden_size <= _MAX_HIDDEN_SIZE
++    )
++
++
++@cache_once
++def _schedule_rmsnorm_fp8_group_quant(
++    dim: int,
++    fused_add: bool,
++) -> Tuple[_NormQuantSchedule, _NormQuantSchedule, int]:
++    """Return ``(decode_schedule, prefill_schedule, token_threshold)``.
++
++    Mirrors ``elementwise/rmsnorm.cuh``'s warp-per-row schedule (including its
++    B200 overrides for 1536/3072) so fused norm+quant stays bit-for-bit
++    identical to unfused ``rmsnorm`` / ``fused_add_rmsnorm`` +
++    ``per_token_group_quant`` across both decode and prefill token regimes.
++    """
++    from sglang.kernels.ops.layernorm.norm import _schedule_rmsnorm
++
++    num_groups = dim // 128
++    packed_groups = _div_ceil(num_groups, 4)
++    rms_decode, rms_prefill, threshold = _schedule_rmsnorm(dim, 2, fused_add)
++
++    def _to_norm_quant(rms) -> _NormQuantSchedule:
++        warps = max(1, min(packed_groups, rms.threads_per_row // 32))
++        rows = max(1, min(8, rms.rows_per_cta))
++        if warps * rows > 16:
++            rows = max(1, 16 // warps)
++        return _NormQuantSchedule(warps, rows)
++
++    return _to_norm_quant(rms_decode), _to_norm_quant(rms_prefill), threshold
++
++
++@cache_once
++def _jit_module(
++    dtype: torch.dtype,
++    dim: int,
++    fused_add: bool,
++    schedule: _NormQuantSchedule,
++) -> Module:
++    args = make_cpp_args(
++        dtype,
++        dim,
++        fused_add,
++        is_arch_support_pdl(),
++        schedule.warps_per_row,
++        schedule.rows_per_cta,
++    )
++    return load_jit(
++        "rmsnorm_fp8_group_quant",
++        *args,
++        cuda_files=["elementwise/rmsnorm_fp8_group_quant.cuh"],
++        cuda_wrappers=[
++            (
++                "rmsnorm_fp8_group_quant",
++                f"RMSNormFP8GroupQuantKernel<{args}>::run",
++            )
++        ],
++    )
++
++
++@cache_once
++def _dispatch_rmsnorm_fp8_group_quant(
++    dtype: torch.dtype,
++    dim: int,
++    fused_add: bool,
++) -> Tuple[Module, Module, int]:
++    """Compile both schedules together so crossing the token threshold inside a
++    CUDA graph capture never triggers lazy JIT compilation."""
++    decode_sched, prefill_sched, threshold = _schedule_rmsnorm_fp8_group_quant(
++        dim, fused_add
++    )
++    unique = list(dict.fromkeys((decode_sched, prefill_sched)))
++    modules = parallel_compile(
++        functools.partial(_jit_module, dtype, dim, fused_add, s) for s in unique
++    )
++    return modules[0], modules[-1], threshold
++
++
++@register_custom_op(
++    op_name="rmsnorm_fp8_group_quant_ue8m0",
++    mutates_args=["output_q", "output_s", "residual"],
++)
++def _rmsnorm_fp8_group_quant_custom_op(
++    input: torch.Tensor,
++    weight: torch.Tensor,
++    output_q: torch.Tensor,
++    output_s: torch.Tensor,
++    residual: Optional[torch.Tensor],
++    eps: float,
++) -> None:
++    num_tokens, dim = input.shape
++    fused_add = residual is not None
++    decode_mod, prefill_mod, threshold = _dispatch_rmsnorm_fp8_group_quant(
++        input.dtype, dim, fused_add
++    )
++    module = decode_mod if num_tokens <= threshold else prefill_mod
++    module.rmsnorm_fp8_group_quant(
++        input, weight, output_q, output_s, residual, float(eps)
++    )
++
++
++@debug_kernel_api
++def fused_rmsnorm_fp8_group_quant_ue8m0(
++    input: torch.Tensor,
++    weight: torch.Tensor,
++    eps: float,
++    residual: Optional[torch.Tensor] = None,
++) -> Tuple[Tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
++    """Fused (residual-add +) RMSNorm + 1x128 UE8M0 FP8 group quant for DeepGEMM.
++
++    When ``residual`` is provided, ``residual`` is updated in-place to ``input + residual``
++    and returned as the second tuple element; when ``residual`` is ``None``, ``input`` is
++    returned as the residual without modification.
++
++    Returns ``((q_fp8, packed_int32_ue8m0_scales), residual_out)``.
++    """
++    from sglang.kernels.ops.quantization.fp8_kernel import (
++        create_per_token_group_quant_fp8_output_scale,
++    )
++
++    assert input.ndim == 2
++    output_q = torch.empty(input.shape, device=input.device, dtype=torch.float8_e4m3fn)
++    output_s = create_per_token_group_quant_fp8_output_scale(
++        x_shape=input.shape,
++        device=input.device,
++        group_size=128,
++        column_major_scales=True,
++        scale_tma_aligned=True,
++        scale_ue8m0=True,
++    )
++    if input.shape[0] > 0:
++        _rmsnorm_fp8_group_quant_custom_op(
++            input=input,
++            weight=weight,
++            output_q=output_q,
++            output_s=output_s,
++            residual=residual,
++            eps=eps,
++        )
++    residual_out = input if residual is None else residual
++    return (output_q, output_s), residual_out
+diff --git a/python/sglang/srt/layers/layer_boundary/residual/add_norm.py b/python/sglang/srt/layers/layer_boundary/residual/add_norm.py
+index 10960f03d947..c81e94b63773 100644
+--- a/python/sglang/srt/layers/layer_boundary/residual/add_norm.py
++++ b/python/sglang/srt/layers/layer_boundary/residual/add_norm.py
+@@ -19,6 +19,7 @@
+ from typing import Optional
+ 
+ import torch
++import torch.nn as nn
+ 
+ from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+ from sglang.srt.layers.flashinfer_comm_fusion import (
+@@ -31,7 +32,7 @@
+     get_attn_tp_context,
+ )
+ from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
+-from sglang.srt.layers.layernorm import GemmaRMSNorm
++from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
+ from sglang.srt.layers.quantization.fp8_utils import (
+     emit_transposed_bpreshuffle_scale,
+     materialize_bpreshuffle_fp8_scale_tuple,
+@@ -265,11 +266,86 @@ def _update_and_read_residual_aiter_fp8_per_token(
+     )
+ 
+ 
++def _update_and_read_residual_cuda_fp8_group(
++    norm, hidden_states, residual, post_residual_addition
++):
++    """Blackwell (SM100/SM103) fused (residual-add +) RMSNorm + 1x128 UE8M0
++    FP8 group quant emitting DeepGEMM's native packed int32 column-major scales."""
++    from sglang.kernels.fused_op import get_fused_op_backend
++    from sglang.kernels.ops.layernorm.rmsnorm_fp8_group_quant import (
++        fused_rmsnorm_fp8_group_quant_ue8m0,
++        is_supported_rmsnorm_fp8_group_quant_hidden_size,
++    )
++
++    has_overlapping_residual = (
++        residual is not None
++        and residual.ndim == 2
++        and residual.shape[0] > 1
++        and residual.stride(0) < residual.shape[1]
++    )
++
++    if (
++        post_residual_addition is not None
++        or type(norm) is not RMSNorm
++        or not norm.has_weight
++        or norm.cast_x_before_out_mul
++        or norm.override_orig_dtype is not None
++        or norm.fp32_residual
++        or norm.variance_size_override is not None
++        or (norm._forward_method or norm._resolve_forward_method()) != norm.forward_cuda
++        or norm.is_torch_compile
++        or bool(norm._forward_hooks)
++        or bool(norm._forward_pre_hooks)
++        or bool(nn.modules.module._global_forward_hooks)
++        or bool(nn.modules.module._global_forward_pre_hooks)
++        or getattr(norm, "x_pad_to_multiple", 0) > 0
++        or get_fused_op_backend() is not None
++        or norm.weight.dtype != torch.bfloat16
++        or hidden_states.dtype != torch.bfloat16
++        or not hidden_states.is_cuda
++        or hidden_states.ndim != 2
++        or hidden_states.stride(1) != 1
++        or hidden_states.data_ptr() % 32 != 0
++        or hidden_states.stride(0) % 16 != 0
++        or norm.weight.data_ptr() % 32 != 0
++        or not is_supported_rmsnorm_fp8_group_quant_hidden_size(hidden_states.shape[1])
++        or (
++            residual is not None
++            and (
++                residual.dtype != torch.bfloat16
++                or residual.device != hidden_states.device
++                or residual.shape != hidden_states.shape
++                or residual.stride(1) != 1
++                or residual.data_ptr() % 32 != 0
++                or residual.stride(0) % 16 != 0
++                or has_overlapping_residual
++            )
++        )
++    ):
++        if has_overlapping_residual:
++            # Plain RMSNorm.forward_cuda also updates residual in place per row,
++            # so materialize independent row storage before falling back.
++            residual = residual.contiguous()
++        return _update_and_read_residual_plain(
++            norm, hidden_states, residual, post_residual_addition
++        )
++    return fused_rmsnorm_fp8_group_quant_ue8m0(
++        hidden_states,
++        norm.weight.data,
++        norm.variance_epsilon,
++        residual=residual,
++    )
++
++
+ def _norm_quant_kernel(quant_format: str):
+     """Add the previous layer's output to the residual and read the attention
+     input from it: the input norm, fused with the quantization this format
+     wants. Without a residual (the first layer, or one already folded into
+     hidden_states) the input itself becomes the residual."""
++    if not quant_format:
++        return _update_and_read_residual_plain
++    if _is_sm100_supported and quant_format == "fp8_ue8m0":
++        return _update_and_read_residual_cuda_fp8_group
+     if _use_aiter and _is_gfx95_supported and "mxfp4" in quant_format:
+         return _update_and_read_residual_aiter_mxfp4
+     if _use_aiter and _is_gfx95_supported and quant_format == "fp8":
+diff --git a/python/sglang/srt/layers/quantization/fp8_activation.py b/python/sglang/srt/layers/quantization/fp8_activation.py
+index b426a60cec3f..95556029126b 100644
+--- a/python/sglang/srt/layers/quantization/fp8_activation.py
++++ b/python/sglang/srt/layers/quantization/fp8_activation.py
+@@ -7,8 +7,11 @@
+ from typing import TYPE_CHECKING
+ 
+ import torch
++import torch.nn as nn
+ 
+ from sglang.kernels.fused_op import get_fused_op_backend
++from sglang.srt.layers import layernorm_sp
++from sglang.srt.model_executor.forward_mode import ForwardMode
+ from sglang.srt.runtime_context import (
+     get_exec,
+     get_forward,
+@@ -54,6 +57,162 @@ def aiter_prefers_bf16_input(linear, num_tokens: int) -> bool:
+     return linear.bias is None and smallm.prefers_bf16_input(num_tokens, n, k)
+ 
+ 
++def deepgemm_takes_fp8_group_input(linear) -> bool:
++    """Whether ``linear`` runs Blackwell DeepGEMM [128, 128] UE8M0 block-FP8
++    and can consume a pre-quantized ``(fp8, packed_int32_ue8m0_scale)`` tuple
++    directly from a fused RMSNorm+quant producer."""
++    if not (is_cuda() and get_platform().is_sm100):
++        return False
++
++    from sglang.kernels.ops.layernorm.rmsnorm_fp8_group_quant import (
++        is_supported_rmsnorm_fp8_group_quant_hidden_size,
++    )
++    from sglang.srt.layers import deep_gemm_wrapper
++    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
++    from sglang.srt.layers.quantization.fp8_utils import (
++        _deepgemm_block_fp8_supported,
++        deepgemm_w8a8_block_fp8_linear_with_fallback,
++    )
++
++    method = getattr(linear, "quant_method", None)
++    weight = getattr(linear, "weight", None)
++    weight_scale = getattr(linear, "weight_scale_inv", None)
++    if not (
++        type(method) is Fp8LinearMethod
++        and method.weight_block_size == [128, 128]
++        and method.quant_config.activation_scheme == "dynamic"
++        and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
++        and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
++        and weight is not None
++        and weight.ndim == 2
++        and weight_scale is not None
++        and weight_scale.dtype == torch.int32
++        and is_supported_rmsnorm_fp8_group_quant_hidden_size(weight.shape[1])
++        and not hasattr(linear, "base_layer")
++    ):
++        return False
++    backend = method.w8a8_block_fp8_linear
++    if isinstance(backend, partial):
++        if backend.args or set(backend.keywords) - {"act_scale_ue8m0"}:
++            return False
++        backend = backend.func
++    return backend is deepgemm_w8a8_block_fp8_linear_with_fallback and (
++        _deepgemm_block_fp8_supported(
++            weight.shape, method.weight_block_size, torch.bfloat16
++        )
++    )
++
++
++def boundary_checks_sp_entry(boundary) -> bool:
++    """Whether ``boundary`` enters the layer stack with a SEQUENCE_PARALLEL path."""
++    from sglang.srt.layers.layer_boundary.contracts import BatchVariant
++
++    plan = getattr(boundary, "plan", None)
++    return bool(
++        plan is not None
++        and plan.enters_stack
++        and BatchVariant.SEQUENCE_PARALLEL in plan.paths
++    )
++
++
++def norm_read_uses_sp(
++    checks_sp_entry: bool,
++    forward_mode: ForwardMode,
++    num_tokens: int,
++) -> bool:
++    """Whether LayerNorm SP applies to this layer's norm read.
++
++    Only the first boundary entering the layer stack with a SEQUENCE_PARALLEL
++    path needs ``layernorm_sp.runs_sp`` before ``StageBoundary._select`` writes
++    ``sp_active`` on EXTEND; all subsequent layers and non-SP/decode forwards
++    reuse ``get_forward().sp_active``.
++    """
++    if checks_sp_entry:
++        return forward_mode == ForwardMode.EXTEND and layernorm_sp.runs_sp(
++            forward_mode, num_tokens
++        )
++    return bool(get_forward().sp_active)
++
++
++def deepgemm_prefers_bf16_input(linear, num_tokens: int) -> bool:
++    """Whether ``linear`` should keep a BF16 input instead of pre-quantizing:
++    sequence-parallel column projections all-gather BF16 first, and small-M
++    W8A16 projections bypass FP8 activation quantization for M <= 16."""
++    if get_forward().sp_active:
++        return True
++    return bool(
++        getattr(linear, "small_m_w8a16", False)
++        and linear.bias is None
++        and 1 <= num_tokens <= 16
++    )
++
++
++def resolve_deepgemm_norm_quant_formats(
++    layer,
++    forward_batch,
++    positions: torch.Tensor | None,
++) -> tuple[str, str]:
++    """Resolve ``(attn_quant_format, ffn_quant_format)`` for a dense decoder
++    layer targeting Blackwell DeepGEMM [128, 128] UE8M0 block-FP8."""
++    cache = getattr(layer, "_quant_formats_cache", ("", ""))
++    if cache == ("", ""):
++        return "", ""
++    if not (
++        forward_batch.forward_mode.is_decode() or forward_batch.forward_mode.is_extend()
++    ):
++        return "", ""
++
++    norms = (
++        getattr(layer, "input_layernorm", None),
++        getattr(layer, "post_attention_layernorm", None),
++    )
++    linears = (
++        getattr(layer.self_attn, "qkv_proj", None),
++        getattr(layer.mlp, "gate_up_proj", None),
++    )
++    boundaries = (layer.attn_boundary, layer.ffn_boundary)
++    if cache is None:
++        from sglang.srt.layers.layer_boundary.residual.add_norm import (
++            NORM_QUANT_READOUT,
++            NormQuantReadout,
++        )
++
++        cache = tuple(
++            "fp8_ue8m0"
++            if norm is not None
++            and linear is not None
++            and isinstance(
++                getattr(getattr(boundary, "plan", None), "read", NORM_QUANT_READOUT),
++                NormQuantReadout,
++            )
++            and deepgemm_takes_fp8_group_input(linear)
++            and linear.params_dtype == torch.bfloat16
++            else ""
++            for norm, boundary, linear in zip(norms, boundaries, linears)
++        )
++        layer._quant_formats_cache = cache
++        layer._checks_sp_entry = boundary_checks_sp_entry(layer.attn_boundary)
++    if not any(cache) or not fp8_group_quant_fusion_allowed():
++        return "", ""
++    num_tokens = positions.shape[-1] if positions is not None else 0
++    if norm_read_uses_sp(
++        getattr(layer, "_checks_sp_entry", False),
++        forward_batch.forward_mode,
++        num_tokens,
++    ):
++        return "", ""
++    return tuple(
++        (
++            quant
++            if quant
++            and boundary.reads_quantized(forward_batch)
++            and not deepgemm_prefers_bf16_input(linear, num_tokens)
++            else ""
++        )
++        for quant, boundary, linear in zip(cache, boundaries, linears)
++    )
++
++
+ def fp8_group_quant_fusion_allowed() -> bool:
+     """Whether this forward may hand an aiter bpreshuffle block-FP8 linear an
+     input its producer already quantized, as the fused norm reads and the fused
+@@ -86,7 +245,7 @@ def __init__(self, down_proj: RowParallelLinear) -> None:
+         if _is_hip:
+             self.enabled = self._rocm_candidate(down_proj)
+             return
+-        if not (is_cuda() and get_platform().is_sm100 and get_parallel().tp_size == 1):
++        if not (is_cuda() and get_platform().is_sm100):
+             return
+ 
+         from sglang.srt.layers import deep_gemm_wrapper
+@@ -186,20 +345,33 @@ def _forward_decode_rocm(
+         q, scale = silu_and_mul_fp8_per_tensor(x)
+         return q, scale, x.dtype
+ 
+-    def forward_decode(
++    def forward(
+         self,
+         x: torch.Tensor,
+         act_fn: SiluAndMul,
+         down_proj: RowParallelLinear,
++        *,
++        is_decode: bool = True,
+     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+-        """Try fusion for decode; callers must bypass this helper in other modes."""
++        """Try fused activation+FP8 quantization; fall back to ``act_fn(x)``."""
++        if (
++            act_fn._forward_hooks
++            or act_fn._forward_pre_hooks
++            or nn.modules.module._global_forward_hooks
++            or nn.modules.module._global_forward_pre_hooks
++        ):
++            return act_fn(x)
+         # On ROCm, enabled marks a per-tensor down_proj; the aiter group-quant
+         # path is for block-FP8 ones, so the two never apply to the same layer.
+         if self.aiter and not self.enabled:
++            if not is_decode:
++                return act_fn(x)
+             return self._forward_decode_aiter(x, act_fn, down_proj)
+         if not self.enabled or torch.compiler.is_compiling():
+             return act_fn(x)
+         if _is_hip:
++            if not is_decode:
++                return act_fn(x)
+             return self._forward_decode_rocm(x, act_fn, down_proj)
+ 
+         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+@@ -224,6 +396,11 @@ def forward_decode(
+             or not x.is_cuda
+             or x.ndim != 2
+             or x.shape[0] == 0
++            or (
++                getattr(down_proj, "small_m_w8a16", False)
++                and down_proj.bias is None
++                and x.shape[0] <= 16
++            )
+             or not x.is_contiguous()
+             or x.data_ptr() % 32 != 0
+             or x.stride(0) % 16 != 0
+@@ -245,6 +422,15 @@ def forward_decode(
+             silu_and_mul_mode="dense",
+         )
+ 
++    def forward_decode(
++        self,
++        x: torch.Tensor,
++        act_fn: SiluAndMul,
++        down_proj: RowParallelLinear,
++    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
++        """Try fusion for decode; retained for decode-only callers and tests."""
++        return self.forward(x, act_fn, down_proj, is_decode=True)
++
+     def _forward_decode_aiter(
+         self,
+         x: torch.Tensor,
+diff --git a/python/sglang/srt/layers/quantization/fp8_utils.py b/python/sglang/srt/layers/quantization/fp8_utils.py
+index f609e6bc80b6..253944f0a958 100755
+--- a/python/sglang/srt/layers/quantization/fp8_utils.py
++++ b/python/sglang/srt/layers/quantization/fp8_utils.py
+@@ -1987,7 +1987,7 @@ def _deepgemm_packed_input_valid(input, weight, input_scale, weight_scale) -> bo
+         and k == weight.shape[1]
+         and input.device == weight.device == input_scale.device == weight_scale.device
+         and input_scale.shape == (m, packed_groups)
+-        and input_scale.stride() == (1, padded_m)
++        and (m == 0 or input_scale.stride() == (1, padded_m))
+         and input.data_ptr() % 16 == 0
+         and input_scale.data_ptr() % 16 == 0
+     )
+@@ -2112,6 +2112,13 @@ def _finish(result: torch.Tensor) -> torch.Tensor:
+         # Pre-quantized activations retain their group size and scale format.
+         # DeepGEMM aligns fp32 scale storage for TMA when needed.
+         input_2d = input.view(-1, input.shape[-1])
++        if input_2d.shape[0] == 0:
++            result = torch.empty(
++                (*input.shape[:-1], weight.shape[0]),
++                dtype=output_dtype,
++                device=input.device,
++            )
++            return _finish(result)
+         result = w8a8_block_fp8_matmul_deepgemm(
+             input_2d,
+             weight,
+diff --git a/python/sglang/srt/models/llama.py b/python/sglang/srt/models/llama.py
+index 847f23148312..7a4f06e29431 100644
+--- a/python/sglang/srt/models/llama.py
++++ b/python/sglang/srt/models/llama.py
+@@ -50,7 +50,10 @@
+ from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
+ from sglang.srt.layers.pooler import Pooler, PoolingType
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
+-from sglang.srt.layers.quantization.fp8_activation import DenseSiluAndMulQuant
++from sglang.srt.layers.quantization.fp8_activation import (
++    DenseSiluAndMulQuant,
++    resolve_deepgemm_norm_quant_formats,
++)
+ from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+     can_run_silu_fp4_quant_fusion,
+     maybe_enable_silu_fp4_quant_fusion,
+@@ -72,8 +75,8 @@
+     maybe_remap_kv_scale_name,
+ )
+ from sglang.srt.platforms import current_platform
+-from sglang.srt.runtime_context import get_parallel
+-from sglang.srt.utils import is_npu, is_xpu
++from sglang.srt.runtime_context import get_parallel, get_platform
++from sglang.srt.utils import is_cuda, is_npu, is_xpu
+ 
+ _is_xpu = is_xpu()
+ 
+@@ -138,9 +141,15 @@ def forward(
+             gate_up, _ = self.gate_up_proj(x)
+             if can_run_silu_fp4_quant_fusion(self, gate_up):
+                 x = silu_and_mul_fp4_quant(self, gate_up)
+-            elif forward_batch is not None and forward_batch.forward_mode.is_decode():
+-                x = self.activation_quant.forward_decode(
+-                    gate_up, self.act_fn, self.down_proj
++            elif forward_batch is not None and (
++                forward_batch.forward_mode.is_decode()
++                or forward_batch.forward_mode.is_extend()
++            ):
++                x = self.activation_quant.forward(
++                    gate_up,
++                    self.act_fn,
++                    self.down_proj,
++                    is_decode=forward_batch.forward_mode.is_decode(),
+                 )
+             else:
+                 x = self.act_fn(gate_up)
+@@ -387,6 +396,9 @@ def __init__(
+             (attn, self.input_layernorm),
+             (ffn, self.post_attention_layernorm),
+         )
++        self._quant_formats_cache = (
++            None if (is_cuda() and get_platform().is_sm100) else ("", "")
++        )
+ 
+     @classmethod
+     def stage_facts(cls, config: LlamaConfig, layer_id: int):
+@@ -395,7 +407,7 @@ def stage_facts(cls, config: LlamaConfig, layer_id: int):
+         with too (see make_layers). A subclass's attention read takes part."""
+         return (
+             declare_attn(read=cls._attn_readout(layer_id)),
+-            declare_ffn(sparse=False, next_layer_sparse=False),
++            declare_ffn(sparse=False, next_layer_sparse=False, read=NORM_QUANT_READOUT),
+         )
+ 
+     @classmethod
+@@ -409,9 +421,15 @@ def forward(
+         forward_batch: ForwardBatch,
+         capture_output=None,
+     ) -> torch.Tensor:
++        attn_quant, ffn_quant = resolve_deepgemm_norm_quant_formats(
++            self, forward_batch, positions
++        )
+         # Self Attention
+         hidden_states = self.attn_boundary.prepare(
+-            hidden_states, forward_batch, capture=capture_output
++            hidden_states,
++            forward_batch,
++            capture=capture_output,
++            **({"quant_format": attn_quant} if attn_quant else {}),
+         )
+         hidden_states = self.self_attn(
+             positions=positions,
+@@ -421,7 +439,11 @@ def forward(
+ 
+         # Fully Connected
+         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
++        hidden_states = self.ffn_boundary.prepare(
++            hidden_states,
++            forward_batch,
++            **({"quant_format": ffn_quant} if ffn_quant else {}),
++        )
+         hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
+         return self.ffn_boundary.finish(hidden_states, forward_batch)
+ 
+diff --git a/python/sglang/srt/models/qwen2.py b/python/sglang/srt/models/qwen2.py
+index 2170a9e56b5e..694292f8f821 100644
+--- a/python/sglang/srt/models/qwen2.py
++++ b/python/sglang/srt/models/qwen2.py
+@@ -47,7 +47,10 @@
+ from sglang.srt.layers.logits_processor import LogitsProcessor
+ from sglang.srt.layers.pooler import Pooler, PoolingType
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
+-from sglang.srt.layers.quantization.fp8_activation import DenseSiluAndMulQuant
++from sglang.srt.layers.quantization.fp8_activation import (
++    DenseSiluAndMulQuant,
++    resolve_deepgemm_norm_quant_formats,
++)
+ from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+     can_run_silu_fp4_quant_fusion,
+     silu_and_mul_fp4_quant,
+@@ -69,7 +72,8 @@
+ )
+ from sglang.srt.models.utils import configure_eagle3_capture
+ from sglang.srt.platforms import current_platform
+-from sglang.srt.runtime_context import get_exec, get_parallel
++from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
++from sglang.srt.utils import is_cuda
+ 
+ Qwen2Config = None
+ 
+@@ -129,9 +133,15 @@ def forward(
+             gate_up, _ = self.gate_up_proj(x)
+             if can_run_silu_fp4_quant_fusion(self, gate_up):
+                 x = silu_and_mul_fp4_quant(self, gate_up)
+-            elif forward_batch is not None and forward_batch.forward_mode.is_decode():
+-                x = self.activation_quant.forward_decode(
+-                    gate_up, self.act_fn, self.down_proj
++            elif forward_batch is not None and (
++                forward_batch.forward_mode.is_decode()
++                or forward_batch.forward_mode.is_extend()
++            ):
++                x = self.activation_quant.forward(
++                    gate_up,
++                    self.act_fn,
++                    self.down_proj,
++                    is_decode=forward_batch.forward_mode.is_decode(),
+                 )
+             else:
+                 x = self.act_fn(gate_up)
+@@ -317,6 +327,9 @@ def __init__(
+             (attn, self.input_layernorm),
+             (ffn, self.post_attention_layernorm),
+         )
++        self._quant_formats_cache = (
++            None if (is_cuda() and get_platform().is_sm100) else ("", "")
++        )
+ 
+     @classmethod
+     def stage_facts(cls, config: Qwen2Config, layer_id: int):
+@@ -325,7 +338,7 @@ def stage_facts(cls, config: Qwen2Config, layer_id: int):
+         with too (see make_layers). A subclass's attention read takes part."""
+         return (
+             declare_attn(read=cls._attn_readout(layer_id)),
+-            declare_ffn(sparse=False, next_layer_sparse=False),
++            declare_ffn(sparse=False, next_layer_sparse=False, read=NORM_QUANT_READOUT),
+         )
+ 
+     @classmethod
+@@ -339,9 +352,15 @@ def forward(
+         forward_batch: ForwardBatch,
+         capture_output=None,
+     ) -> torch.Tensor:
++        attn_quant, ffn_quant = resolve_deepgemm_norm_quant_formats(
++            self, forward_batch, positions
++        )
+         # Self Attention
+         hidden_states = self.attn_boundary.prepare(
+-            hidden_states, forward_batch, capture=capture_output
++            hidden_states,
++            forward_batch,
++            capture=capture_output,
++            **({"quant_format": attn_quant} if attn_quant else {}),
+         )
+         hidden_states = self.self_attn(
+             positions=positions,
+@@ -351,7 +370,11 @@ def forward(
+ 
+         # Fully Connected
+         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
++        hidden_states = self.ffn_boundary.prepare(
++            hidden_states,
++            forward_batch,
++            **({"quant_format": ffn_quant} if ffn_quant else {}),
++        )
+         hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
+         return self.ffn_boundary.finish(hidden_states, forward_batch)
+ 
+@@ -439,7 +462,6 @@ def forward(
+         input_embeds: torch.Tensor = None,
+         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+     ) -> Union[torch.Tensor, PPProxyTensors]:
+-
+         if self.pp_group.is_first_rank:
+             if input_embeds is None:
+                 hidden_states = self.embed_tokens(input_ids)
+diff --git a/python/sglang/srt/models/qwen3.py b/python/sglang/srt/models/qwen3.py
+index e2736dc5f02d..26fe7967e574 100644
+--- a/python/sglang/srt/models/qwen3.py
++++ b/python/sglang/srt/models/qwen3.py
+@@ -26,7 +26,11 @@
+ from sglang.srt.layers.quantization.fp8_activation import (
+     aiter_prefers_bf16_input,
+     aiter_takes_fp8_group_input,
++    boundary_checks_sp_entry,
++    deepgemm_prefers_bf16_input,
++    deepgemm_takes_fp8_group_input,
+     fp8_group_quant_fusion_allowed,
++    norm_read_uses_sp,
+ )
+ from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+     maybe_enable_silu_fp4_quant_fusion,
+@@ -58,6 +62,7 @@
+     attention_backends,
+     get_exec,
+     get_parallel,
++    get_platform,
+     get_spec,
+     get_stream,
+ )
+@@ -610,9 +615,13 @@ def __init__(
+             (attn, self.input_layernorm),
+             (ffn, self.post_attention_layernorm),
+         )
+-        # Only aiter on gfx95 needs detection after weight loading.
+-        # Other platforms can resolve the empty formats before tracing forward.
+-        self._decode_quant_formats = None if (_use_aiter and _is_gfx95) else ("", "")
++        # Both aiter on gfx95 and DeepGEMM block-FP8 on SM100+ need detection
++        # after weight loading (when preshuffle / UE8M0 scale packing finishes).
++        self._decode_quant_formats = (
++            None
++            if ((_use_aiter and _is_gfx95) or (_is_cuda and get_platform().is_sm100))
++            else ("", "")
++        )
+ 
+     @staticmethod
+     def stage_facts(config: Qwen3Config, layer_id: int):
+@@ -625,36 +634,64 @@ def stage_facts(config: Qwen3Config, layer_id: int):
+         )
+ 
+     def _quant_formats(self, forward_batch: ForwardBatch, positions: torch.Tensor):
+-        """quant_format for the attention and FFN input norms: "fp8" fuses the
+-        1x128 fp8 quant of qkv_proj / gate_up_proj into the norm (decode only,
+-        unless the linear runs this batch's rows faster on a bf16 input)."""
+-        if not forward_batch.forward_mode.is_decode():
++        """quant_format for the attention and FFN input norms: fuses the 1x128
++        fp8 quant of qkv_proj / gate_up_proj into the norm (aiter gfx95 decode,
++        or Blackwell SM100/SM103 DeepGEMM decode + extend)."""
++        if self._decode_quant_formats == ("", ""):
++            return "", ""
++        use_aiter_fp8 = _use_aiter and _is_gfx95
++        if use_aiter_fp8:
++            if not forward_batch.forward_mode.is_decode():
++                return "", ""
++        elif not (
++            forward_batch.forward_mode.is_decode()
++            or forward_batch.forward_mode.is_extend()
++        ):
+             return "", ""
++
+         linears = (self.self_attn.qkv_proj, self.mlp.gate_up_proj)
+         if self._decode_quant_formats is None:
+-            self._decode_quant_formats = tuple(
+-                "fp8"
+-                if _use_aiter
+-                and _is_gfx95
+-                and aiter_takes_fp8_group_input(linear)
+-                # The GEMM returns bf16 for a pre-quantized input.
+-                and linear.params_dtype == torch.bfloat16
+-                else ""
+-                for linear in linears
+-            )
++            if use_aiter_fp8:
++                self._decode_quant_formats = tuple(
++                    "fp8"
++                    if aiter_takes_fp8_group_input(linear)
++                    # The GEMM returns bf16 for a pre-quantized input.
++                    and linear.params_dtype == torch.bfloat16
++                    else ""
++                    for linear in linears
++                )
++            else:
++                self._decode_quant_formats = tuple(
++                    "fp8_ue8m0"
++                    if deepgemm_takes_fp8_group_input(linear)
++                    and linear.params_dtype == torch.bfloat16
++                    else ""
++                    for linear in linears
++                )
++                self._checks_sp_entry = boundary_checks_sp_entry(self.attn_boundary)
+         if not any(self._decode_quant_formats) or not fp8_group_quant_fusion_allowed():
+             return "", ""
+         # The layer input may be an opaque OwedOutput; positions has one entry
+         # per token (in its last dim under M-RoPE).
+         num_tokens = positions.shape[-1]
+-        # A read that the input moves after (attention DP, scattered rows)
+-        # cannot hand on the quantized input.
++        if not use_aiter_fp8 and norm_read_uses_sp(
++            getattr(self, "_checks_sp_entry", False),
++            forward_batch.forward_mode,
++            num_tokens,
++        ):
++            return "", ""
++        # A read that the input moves after (attention DP, scattered rows,
++        # layer-norm SP) cannot hand on the quantized input.
+         return tuple(
+             (
+                 quant
+                 if quant
+                 and boundary.reads_quantized(forward_batch)
+-                and not aiter_prefers_bf16_input(linear, num_tokens)
++                and not (
++                    aiter_prefers_bf16_input(linear, num_tokens)
++                    if use_aiter_fp8
++                    else deepgemm_prefers_bf16_input(linear, num_tokens)
++                )
+                 else ""
+             )
+             for quant, boundary, linear in zip(
+diff --git a/test/registered/kernels/ops/layernorm/test_rmsnorm_fp8_group_quant.py b/test/registered/kernels/ops/layernorm/test_rmsnorm_fp8_group_quant.py
+new file mode 100644
+index 000000000000..259586b6c323
+--- /dev/null
++++ b/test/registered/kernels/ops/layernorm/test_rmsnorm_fp8_group_quant.py
+@@ -0,0 +1,351 @@
++"""Unit tests for Blackwell fused (residual-add +) RMSNorm + 1x128 UE8M0 FP8 group quant."""
++
++import unittest
++
++import torch
++
++from sglang.kernels.fused_op import get_fused_op_backend, set_fused_op_backend
++from sglang.kernels.ops.layernorm.norm import fused_add_rmsnorm, rmsnorm
++from sglang.kernels.ops.layernorm.rmsnorm_fp8_group_quant import (
++    fused_rmsnorm_fp8_group_quant_ue8m0,
++    is_supported_rmsnorm_fp8_group_quant_hidden_size,
++)
++from sglang.kernels.ops.quantization.fp8_kernel import (
++    sglang_per_token_group_quant_fp8,
++)
++from sglang.kernels.spec import KernelBackend
++from sglang.srt.layers.layer_boundary.residual.add_norm import (
++    NORM_QUANT_READOUT,
++    PLAIN_ADD,
++)
++from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
++from sglang.srt.layers.quantization.fp8_utils import (
++    _deepgemm_packed_input_valid,
++    deepgemm_w8a8_block_fp8_linear_with_fallback,
++)
++from sglang.srt.utils import get_device_sm
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cuda_ci(est_time=25, stage="base-b", runner_config="4-gpu-b200")
++
++
++def _unfused_ref(x, weight, eps, residual=None):
++    if x.shape[0] == 0:
++        q, s = sglang_per_token_group_quant_fp8(
++            x,
++            group_size=128,
++            column_major_scales=True,
++            scale_tma_aligned=True,
++            scale_ue8m0=True,
++        )
++        return (q, s), (x if residual is None else residual)
++    if residual is not None:
++        x_copy = x.clone()
++        res_copy = residual.clone()
++        fused_add_rmsnorm(x_copy, res_copy, weight, eps=eps)
++        normed = x_copy
++        res_out = res_copy
++    else:
++        normed = torch.empty_like(x)
++        rmsnorm(x, weight, out=normed, eps=eps)
++        res_out = x
++    q, s = sglang_per_token_group_quant_fp8(
++        normed,
++        group_size=128,
++        column_major_scales=True,
++        scale_tma_aligned=True,
++        scale_ue8m0=True,
++    )
++    return (q, s), res_out
++
++
++@unittest.skipUnless(
++    get_device_sm() in (100, 103), "Blackwell UE8M0 RMSNorm+FP8 quant kernel"
++)
++class TestRMSNormFP8GroupQuant(CustomTestCase):
++    @torch.inference_mode()
++    def test_bit_exact_parity_shapes_and_modes(self):
++        """Fused kernel must match unfused RMSNorm + per_token_group_quant bit-for-bit."""
++        torch.manual_seed(42)
++        eps = 1e-6
++        # Include G % 4 in {0, 1, 2, 3}, B200 schedule overrides (1536, 3072), and max H=16384.
++        dims = (
++            128,
++            256,
++            384,
++            512,
++            640,
++            1536,
++            2048,
++            3072,
++            4096,
++            5120,
++            7168,
++            8192,
++            16384,
++        )
++        # Cover empty, unaligned TMA M, decode/prefill schedule thresholds (128/129, 512/513).
++        ms = (0, 1, 3, 4, 16, 64, 128, 129, 512, 513, 1024)
++        for dim in dims:
++            self.assertTrue(is_supported_rmsnorm_fp8_group_quant_hidden_size(dim))
++            weight = torch.randn(dim, device="cuda", dtype=torch.bfloat16) * 0.5 + 1.0
++            for m in ms:
++                for fused_add in (False, True):
++                    with self.subTest(dim=dim, m=m, fused_add=fused_add):
++                        x = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
++                        res = (
++                            torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
++                            if fused_add
++                            else None
++                        )
++                        (q_ref, s_ref), r_ref = _unfused_ref(x, weight, eps, res)
++                        res_fused = res.clone() if fused_add else None
++                        (q_out, s_out), r_out = fused_rmsnorm_fp8_group_quant_ue8m0(
++                            x, weight, eps, residual=res_fused
++                        )
++                        self.assertEqual(q_out.dtype, torch.float8_e4m3fn)
++                        self.assertEqual(s_out.dtype, torch.int32)
++                        self.assertEqual(q_out.shape, (m, dim))
++                        self.assertEqual(s_out.shape, s_ref.shape)
++                        self.assertEqual(s_out.stride(), s_ref.stride())
++                        if m > 0:
++                            self.assertTrue(
++                                torch.equal(
++                                    q_out.view(torch.uint8), q_ref.view(torch.uint8)
++                                )
++                            )
++                            self.assertTrue(torch.equal(s_out, s_ref))
++                            self.assertTrue(torch.equal(r_out, r_ref))
++
++    @torch.inference_mode()
++    def test_edge_values_and_strided_rows(self):
++        """Zero rows, small/large scales, and strided rows must stay bit-exact."""
++        torch.manual_seed(7)
++        dim = 640  # G = 5 (G % 4 == 1)
++        m = 13
++        eps = 1e-6
++        weight = torch.randn(dim, device="cuda", dtype=torch.bfloat16)
++
++        for scale in (0.0, 1e-4, 1.0, 50.0):
++            with self.subTest(scale=scale):
++                x = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16) * scale
++                res = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16) * scale
++                (q_ref, s_ref), r_ref = _unfused_ref(x, weight, eps, res)
++                res_fused = res.clone()
++                (q_out, s_out), r_out = fused_rmsnorm_fp8_group_quant_ue8m0(
++                    x, weight, eps, residual=res_fused
++                )
++                self.assertTrue(
++                    torch.equal(q_out.view(torch.uint8), q_ref.view(torch.uint8))
++                )
++                self.assertTrue(torch.equal(s_out, s_ref))
++                self.assertTrue(torch.equal(r_out, r_ref))
++
++        # 32-byte aligned non-contiguous row stride (stride(0) == dim + 16).
++        buf_x = torch.randn(m, dim + 16, device="cuda", dtype=torch.bfloat16)
++        buf_r = torch.randn(m, dim + 16, device="cuda", dtype=torch.bfloat16)
++        x_strided = buf_x[:, :dim]
++        r_strided = buf_r[:, :dim]
++        (q_ref, s_ref), r_ref = _unfused_ref(
++            x_strided.contiguous(), weight, eps, r_strided.contiguous()
++        )
++        (q_out, s_out), r_out = fused_rmsnorm_fp8_group_quant_ue8m0(
++            x_strided, weight, eps, residual=r_strided
++        )
++        self.assertTrue(torch.equal(q_out.view(torch.uint8), q_ref.view(torch.uint8)))
++        self.assertTrue(torch.equal(s_out, s_ref))
++        self.assertTrue(torch.equal(r_out, r_ref))
++
++    @torch.inference_mode()
++    def test_deepgemm_consumption_and_cuda_graph_replay(self):
++        """Packed output must satisfy DeepGEMM contracts and match through GEMM + graph replay."""
++        from sglang.srt.layers.linear import ColumnParallelLinear
++        from sglang.srt.layers.quantization.fp8 import Fp8Config
++        from sglang.srt.model_loader.utils import set_default_torch_dtype
++        from sglang.test.layer_ut_utils import init_single_process_dist
++
++        init_single_process_dist()
++        torch.manual_seed(99)
++        dim, out_dim, eps = 1536, 512, 1e-6
++        config = Fp8Config(
++            is_checkpoint_fp8_serialized=True,
++            activation_scheme="dynamic",
++            weight_block_size=[128, 128],
++        )
++        with set_default_torch_dtype(torch.bfloat16):
++            linear = ColumnParallelLinear(
++                dim, out_dim, bias=False, quant_config=config, gather_output=False
++            ).cuda()
++        with torch.no_grad():
++            w = (
++                torch.randn(linear.weight.shape, device="cuda", dtype=torch.bfloat16)
++                * 0.02
++            )
++            linear.weight.copy_(w.to(torch.float8_e4m3fn))
++            linear.weight_scale_inv.fill_(1.0)
++            linear.quant_method.process_weights_after_loading(linear)
++
++        weight = torch.randn(dim, device="cuda", dtype=torch.bfloat16) + 1.0
++        for m in (0, 1, 17, 64, 128, 129, 513):
++            with self.subTest(m=m):
++                x = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
++                res = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
++
++                # Fused: one-shot RMSNorm+quant -> DeepGEMM packed input path.
++                res_fused = res.clone()
++                (q, s), r_out = fused_rmsnorm_fp8_group_quant_ue8m0(
++                    x, weight, eps, residual=res_fused
++                )
++                self.assertTrue(
++                    _deepgemm_packed_input_valid(
++                        q, linear.weight, s, linear.weight_scale_inv
++                    )
++                )
++                actual = deepgemm_w8a8_block_fp8_linear_with_fallback(
++                    q,
++                    linear.weight,
++                    [128, 128],
++                    linear.weight_scale_inv,
++                    input_scale=s,
++                )
++                if m == 0:
++                    self.assertEqual(actual.shape, (0, out_dim))
++                    self.assertEqual(actual.dtype, torch.bfloat16)
++                    continue
++
++                # Reference: unfused fused_add_rmsnorm + DeepGEMM quantizing internally.
++                x_ref = x.clone()
++                res_ref = res.clone()
++                fused_add_rmsnorm(x_ref, res_ref, weight, eps)
++                expected = deepgemm_w8a8_block_fp8_linear_with_fallback(
++                    x_ref, linear.weight, [128, 128], linear.weight_scale_inv
++                )
++                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
++                torch.testing.assert_close(r_out, res_ref, rtol=0, atol=0)
++
++        # CUDA graph capture and replay across amplitudes.
++        m = 32
++        x = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
++        res_in = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
++        res_buf = res_in.clone()
++        # Warmup before capture.
++        fused_rmsnorm_fp8_group_quant_ue8m0(x, weight, eps, residual=res_buf)
++        res_buf.copy_(res_in)
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            (q_g, s_g), r_g = fused_rmsnorm_fp8_group_quant_ue8m0(
++                x, weight, eps, residual=res_buf
++            )
++            y_g = deepgemm_w8a8_block_fp8_linear_with_fallback(
++                q_g, linear.weight, [128, 128], linear.weight_scale_inv, input_scale=s_g
++            )
++        for amp in (0.0, 0.25, 4.0):
++            x.normal_().mul_(amp)
++            res_in.normal_().mul_(amp)
++            res_buf.copy_(res_in)
++            graph.replay()
++            x_ref = x.clone()
++            res_ref = res_in.clone()
++            fused_add_rmsnorm(x_ref, res_ref, weight, eps)
++            y_ref = deepgemm_w8a8_block_fp8_linear_with_fallback(
++                x_ref, linear.weight, [128, 128], linear.weight_scale_inv
++            )
++            torch.testing.assert_close(y_g, y_ref, rtol=0, atol=0)
++            torch.testing.assert_close(r_g, res_ref, rtol=0, atol=0)
++
++    @torch.inference_mode()
++    def test_norm_quant_readout_dispatch_and_fallbacks(self):
++        """NORM_QUANT_READOUT must fuse on supported RMSNorm and fall back cleanly otherwise."""
++        dim = 512
++        m = 8
++        norm = RMSNorm(dim).cuda().to(torch.bfloat16)
++        x = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
++        res = torch.randn(m, dim, device="cuda", dtype=torch.bfloat16)
++
++        # Supported read (no residual) and update_and_read (with residual).
++        out_read, r_read = NORM_QUANT_READOUT.read(x, norm, quant_format="fp8_ue8m0")
++        self.assertIsInstance(out_read, tuple)
++        self.assertEqual(out_read[0].dtype, torch.float8_e4m3fn)
++        self.assertEqual(out_read[1].dtype, torch.int32)
++        self.assertIs(r_read, x)
++
++        res_copy = res.clone()
++        out_upd, r_upd = NORM_QUANT_READOUT.update_and_read(
++            PLAIN_ADD, x, res_copy, norm, quant_format="fp8_ue8m0"
++        )
++        self.assertIsInstance(out_upd, tuple)
++        self.assertIs(r_upd, res_copy)
++
++        # Fallbacks must return plain BF16 tensors instead of tuples.
++        out_addend, _ = NORM_QUANT_READOUT.update_and_read(
++            PLAIN_ADD,
++            x.clone(),
++            res.clone(),
++            norm,
++            quant_format="fp8_ue8m0",
++            post_residual_addition=torch.ones_like(x),
++        )
++        self.assertIsInstance(out_addend, torch.Tensor)
++
++        gemma = GemmaRMSNorm(dim).cuda().to(torch.bfloat16)
++        out_gemma, _ = NORM_QUANT_READOUT.read(x, gemma, quant_format="fp8_ue8m0")
++        self.assertIsInstance(out_gemma, torch.Tensor)
++
++        native_norm = RMSNorm(dim, force_native=True).cuda().to(torch.bfloat16)
++        out_native, _ = NORM_QUANT_READOUT.read(
++            x, native_norm, quant_format="fp8_ue8m0"
++        )
++        self.assertIsInstance(out_native, torch.Tensor)
++
++        old_backend = get_fused_op_backend()
++        try:
++            set_fused_op_backend(KernelBackend.TORCH)
++            out_torch, _ = NORM_QUANT_READOUT.read(x, norm, quant_format="fp8_ue8m0")
++            self.assertIsInstance(out_torch, torch.Tensor)
++        finally:
++            set_fused_op_backend(old_backend)
++
++        # Broadcast residual (stride(0) == 0 < D) must be rejected by the kernel
++        # and materialize independent storage on fallback so distinct rows do not alias.
++        x_bcast = torch.ones((2, dim), device="cuda", dtype=torch.bfloat16)
++        x_bcast[1].fill_(2.0)
++        broadcast_res = torch.zeros_like(x_bcast[:1]).expand(2, -1)
++        with self.assertRaises(RuntimeError):
++            fused_rmsnorm_fp8_group_quant_ue8m0(
++                x_bcast, norm.weight.data, norm.variance_epsilon, residual=broadcast_res
++            )
++        out_bcast, _ = NORM_QUANT_READOUT.update_and_read(
++            PLAIN_ADD,
++            x_bcast.clone(),
++            broadcast_res.clone(),
++            norm,
++            quant_format="fp8_ue8m0",
++        )
++        self.assertIsInstance(out_bcast, tuple)
++        out_bcast_view, res_bcast_view = NORM_QUANT_READOUT.update_and_read(
++            PLAIN_ADD,
++            x_bcast.clone(),
++            broadcast_res,
++            norm,
++            quant_format="fp8_ue8m0",
++        )
++        self.assertIsInstance(out_bcast_view, torch.Tensor)
++        self.assertEqual(res_bcast_view.stride(), (dim, 1))
++        torch.testing.assert_close(res_bcast_view, x_bcast, rtol=0, atol=0)
++        torch.testing.assert_close(
++            out_bcast_view, norm(x_bcast.clone()), rtol=0, atol=0
++        )
++
++        # Kernel registry lookup must resolve the registered JIT op.
++        from sglang.kernels import select_kernel
++
++        spec = select_kernel(
++            "layernorm.fused_rmsnorm_fp8_group_quant_ue8m0",
++            backend=KernelBackend.JIT,
++        )
++        self.assertIs(spec.load(), fused_rmsnorm_fp8_group_quant_ue8m0)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+diff --git a/test/registered/unit/layers/quantization/test_dense_swiglu_fp8.py b/test/registered/unit/layers/quantization/test_dense_swiglu_fp8.py
+index 59a2f612c9ba..50d413275bb1 100644
+--- a/test/registered/unit/layers/quantization/test_dense_swiglu_fp8.py
++++ b/test/registered/unit/layers/quantization/test_dense_swiglu_fp8.py
+@@ -55,8 +55,7 @@ def _make_mlp(self, model):
+         return mlp
+ 
+     def test_mlp_parity_and_graph_replay(self):
+-        """Cold first-decode dispatch and graph replay must match the unfused MLP."""
+-        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
++        """Cold decode/extend dispatch and graph replay must match the unfused MLP."""
+         torch.manual_seed(123)
+         with torch.inference_mode():
+             for model in ("llama", "qwen"):
+@@ -64,39 +63,57 @@ def test_mlp_parity_and_graph_replay(self):
+                 self.assertTrue(mlp.activation_quant.enabled)
+                 self.assertIsNone(mlp.dual_gemm.mode)
+                 self.assertIsNone(mlp.act_fn._forward_method)
+-                for m in (1, 3, 32, 128):
+-                    with self.subTest(model=model, m=m):
+-                        x = torch.randn(m, 512, device="cuda", dtype=torch.bfloat16)
+-                        gate_up, _ = mlp.gate_up_proj(x)
+-                        quantized = mlp.activation_quant.forward_decode(
+-                            gate_up, mlp.act_fn, mlp.down_proj
+-                        )
+-                        self.assertIsInstance(quantized, tuple)
+-                        expected = mlp(x)
+-                        actual = mlp(x, batch)
+-                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+-                        graph = torch.cuda.CUDAGraph()
+-                        with torch.cuda.graph(graph):
++                for mode in (
++                    ForwardMode.DECODE,
++                    ForwardMode.EXTEND,
++                    ForwardMode.MIXED,
++                    ForwardMode.TARGET_VERIFY,
++                    ForwardMode.DLLM_EXTEND,
++                ):
++                    batch = SimpleNamespace(forward_mode=mode)
++                    ms = (
++                        (1, 3, 32, 128)
++                        if mode in (ForwardMode.DECODE, ForwardMode.EXTEND)
++                        else (4, 32)
++                    )
++                    for m in ms:
++                        with self.subTest(model=model, mode=mode, m=m):
++                            x = torch.randn(m, 512, device="cuda", dtype=torch.bfloat16)
++                            gate_up, _ = mlp.gate_up_proj(x)
++                            quantized = mlp.activation_quant.forward(
++                                gate_up,
++                                mlp.act_fn,
++                                mlp.down_proj,
++                                is_decode=mode.is_decode(),
++                            )
++                            self.assertIsInstance(quantized, tuple)
++                            expected = mlp(x)
+                             actual = mlp(x, batch)
+-                        for amplitude in (0, 0.1, 3):
+-                            x.normal_().mul_(amplitude)
+-                            graph.replay()
+-                            torch.testing.assert_close(actual, mlp(x), rtol=0, atol=0)
++                            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
++                            graph = torch.cuda.CUDAGraph()
++                            with torch.cuda.graph(graph):
++                                actual = mlp(x, batch)
++                            for amplitude in (0, 0.1, 3):
++                                x.normal_().mul_(amplitude)
++                                graph.replay()
++                                torch.testing.assert_close(
++                                    actual, mlp(x), rtol=0, atol=0
++                                )
+ 
+     @torch.inference_mode()
+-    def test_non_decode_bypass(self):
+-        """Every non-decode mode must avoid the helper and preserve MLP output."""
++    def test_non_decode_extend_bypass(self):
++        """Unsupported forward modes must avoid the helper and preserve MLP output."""
+         for model in ("llama", "qwen"):
+             mlp = self._make_mlp(model)
+             x = torch.randn(1, 512, device="cuda", dtype=torch.bfloat16)
+             expected = mlp(x)
+             with mock.patch.object(
+                 type(mlp.activation_quant),
+-                "forward_decode",
+-                side_effect=AssertionError("non-decode entered fusion dispatch"),
++                "forward",
++                side_effect=AssertionError("unsupported mode entered fusion dispatch"),
+             ):
+                 for mode in (None, *ForwardMode):
+-                    if mode == ForwardMode.DECODE:
++                    if mode is not None and (mode.is_decode() or mode.is_extend()):
+                         continue
+                     with self.subTest(model=model, mode=mode):
+                         batch = (
+@@ -246,15 +263,188 @@ def test_constructor_gates(self):
+                     helper.forward_decode(x, act, layer), expected, rtol=0, atol=0
+                 )
+         mlp = self._make_mlp("llama")
+-        for scope in (
+-            parallel_scope(tp_size=2, attn_tp_size=2, moe_tp_size=2),
+-            override_platform(is_sm100=False),
+-        ):
+-            with scope:
+-                helper = DenseSiluAndMulQuant(mlp.down_proj)
+-            torch.testing.assert_close(
+-                helper.forward_decode(x, act, mlp.down_proj), expected, rtol=0, atol=0
++        with parallel_scope(tp_size=2, attn_tp_size=2, moe_tp_size=2):
++            tp2_helper = DenseSiluAndMulQuant(mlp.down_proj)
++        self.assertTrue(tp2_helper.enabled)
++        self.assertIsInstance(tp2_helper.forward(x, act, mlp.down_proj), tuple)
++        with override_platform(is_sm100=False):
++            non_sm100_helper = DenseSiluAndMulQuant(mlp.down_proj)
++        self.assertFalse(non_sm100_helper.enabled)
++        torch.testing.assert_close(
++            non_sm100_helper.forward_decode(x, act, mlp.down_proj),
++            expected,
++            rtol=0,
++            atol=0,
++        )
++
++    @torch.inference_mode()
++    def test_small_m_w8a16_bypass(self):
++        """small_m_w8a16 layers must keep BF16 for M <= 16 and fuse for M > 16."""
++        from sglang.srt.layers.quantization.fp8_activation import (
++            deepgemm_prefers_bf16_input,
++        )
++
++        mlp = self._make_mlp("qwen")
++        x_small = torch.randn(16, 1536, device="cuda", dtype=torch.bfloat16)
++        x_large = torch.randn(17, 1536, device="cuda", dtype=torch.bfloat16)
++        with mock.patch.object(mlp.down_proj, "small_m_w8a16", True):
++            self.assertTrue(deepgemm_prefers_bf16_input(mlp.down_proj, 16))
++            self.assertFalse(deepgemm_prefers_bf16_input(mlp.down_proj, 17))
++            out_small = mlp.activation_quant.forward(
++                x_small, mlp.act_fn, mlp.down_proj, is_decode=True
+             )
++            out_large = mlp.activation_quant.forward(
++                x_large, mlp.act_fn, mlp.down_proj, is_decode=True
++            )
++            self.assertIsInstance(out_small, torch.Tensor)
++            self.assertIsInstance(out_large, tuple)
++            torch.testing.assert_close(out_small, mlp.act_fn(x_small), rtol=0, atol=0)
++
++    @torch.inference_mode()
++    def test_tri_fusion_decoder_layer_parity(self):
++        """Real Qwen3/Qwen2/Llama decoder layers must fuse both norms and SwiGLU bit-for-bit."""
++        from types import SimpleNamespace as NS
++
++        from sglang.srt.layers.layer_boundary import layer_stack
++        from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
++        from sglang.srt.models.llama import LlamaDecoderLayer
++        from sglang.srt.models.qwen2 import Qwen2DecoderLayer
++        from sglang.srt.models.qwen3 import Qwen3DecoderLayer
++
++        config = Fp8Config(
++            is_checkpoint_fp8_serialized=True,
++            activation_scheme="dynamic",
++            weight_block_size=[128, 128],
++        )
++        model_cfg = NS(
++            hidden_size=512,
++            intermediate_size=768,
++            num_attention_heads=8,
++            num_key_value_heads=8,
++            head_dim=64,
++            hidden_act="silu",
++            rms_norm_eps=1e-6,
++            max_position_embeddings=2048,
++            rope_theta=10000.0,
++            rope_scaling=None,
++            attention_bias=False,
++            bias=False,
++            model_type="qwen3",
++        )
++        torch.manual_seed(321)
++        for name, layer_cls in (
++            ("qwen3", Qwen3DecoderLayer),
++            ("qwen2", Qwen2DecoderLayer),
++            ("llama", LlamaDecoderLayer),
++        ):
++            # Two-layer stack exercises both layer-0 (no prior residual) and layer-1 (fused residual add).
++            with set_default_torch_dtype(torch.bfloat16), layer_stack():
++                layers = [
++                    layer_cls(model_cfg, layer_id=i, quant_config=config).cuda()
++                    for i in range(2)
++                ]
++            seen_types = {}
++
++            def _wrap_linear(tag, mod):
++                orig = mod.forward
++
++                def wrapped(inp, *args, **kwargs):
++                    seen_types[tag] = type(inp)
++                    return orig(inp, *args, **kwargs)
++
++                mod.forward = wrapped
++
++            for i, layer in enumerate(layers):
++                with torch.no_grad():
++                    for lin in (
++                        layer.self_attn.qkv_proj,
++                        layer.self_attn.o_proj,
++                        layer.mlp.gate_up_proj,
++                        layer.mlp.down_proj,
++                    ):
++                        w = (
++                            torch.randn(
++                                lin.weight.shape, device="cuda", dtype=torch.bfloat16
++                            )
++                            * 0.02
++                        )
++                        lin.weight.copy_(w.to(torch.float8_e4m3fn))
++                        lin.weight_scale_inv.fill_(1.0)
++                        lin.quant_method.process_weights_after_loading(lin)
++                # Stub only RadixAttention forward so real qkv_proj, o_proj, norms, and MLP run.
++                layer.self_attn.attn.forward = lambda q, k, v, fb, **kw: q.contiguous()
++                _wrap_linear(f"l{i}_qkv", layer.self_attn.qkv_proj)
++                _wrap_linear(f"l{i}_gate_up", layer.mlp.gate_up_proj)
++                _wrap_linear(f"l{i}_down", layer.mlp.down_proj)
++
++            for mode in (ForwardMode.DECODE, ForwardMode.EXTEND):
++                for m in (4, 32):
++                    with self.subTest(model=name, mode=mode, m=m):
++                        x = torch.randn(m, 512, device="cuda", dtype=torch.bfloat16)
++                        pos = torch.arange(m, device="cuda", dtype=torch.long)
++
++                        # Unfused reference (disable fusion via deterministic flag).
++                        from sglang.srt.runtime_context import get_exec
++
++                        cg_cfg = NS(prefill=NS(tc_compiler="none"))
++                        fb_ref = NS(
++                            forward_mode=mode,
++                            attn_cp_metadata=None,
++                            residual_stream=ResidualStream(),
++                        )
++                        with (
++                            get_exec().graph.override(cuda_graph_config=cg_cfg),
++                            get_exec().deterministic.override(
++                                enable_deterministic_inference=True
++                            ),
++                        ):
++                            seen_types.clear()
++                            h_ref = x.clone()
++                            for layer in layers:
++                                h_ref = layer(pos, h_ref, fb_ref)
++                            r_ref = fb_ref.residual_stream.residual
++                        for tag in (
++                            "l0_qkv",
++                            "l0_gate_up",
++                            "l0_down",
++                            "l1_qkv",
++                            "l1_gate_up",
++                            "l1_down",
++                        ):
++                            self.assertEqual(seen_types[tag], torch.Tensor, tag)
++
++                        # Fused Blackwell tri-fusion path (SP off must never call runs_sp).
++                        from sglang.srt.layers import layernorm_sp
++
++                        fb_fused = NS(
++                            forward_mode=mode,
++                            attn_cp_metadata=None,
++                            residual_stream=ResidualStream(),
++                        )
++                        seen_types.clear()
++                        with (
++                            get_exec().graph.override(cuda_graph_config=cg_cfg),
++                            mock.patch.object(
++                                layernorm_sp,
++                                "runs_sp",
++                                side_effect=AssertionError("unexpected runs_sp"),
++                            ),
++                        ):
++                            h_fused = x.clone()
++                            for layer in layers:
++                                h_fused = layer(pos, h_fused, fb_fused)
++                        r_fused = fb_fused.residual_stream.residual
++                        for tag in (
++                            "l0_qkv",
++                            "l0_gate_up",
++                            "l0_down",
++                            "l1_qkv",
++                            "l1_gate_up",
++                            "l1_down",
++                        ):
++                            self.assertEqual(seen_types[tag], tuple, tag)
++                        torch.testing.assert_close(h_fused, h_ref, rtol=0, atol=0)
++                        torch.testing.assert_close(r_fused, r_ref, rtol=0, atol=0)
+ 
+     @torch.inference_mode()
+     def test_fixed_geometry_and_live_projection_guards(self):
+@@ -307,6 +497,464 @@ def test_fixed_geometry_and_live_projection_guards(self):
+                     atol=0,
+                 )
+ 
++    @torch.inference_mode()
++    def test_qwen3_tp2_layernorm_sp_first_prefill(self):
++        """TP2 Qwen3 with --enable-layernorm-sp must keep both norm reads in BF16 on the first EXTEND."""
++        from types import SimpleNamespace as NS
++
++        from sglang.srt.layers.layer_boundary import layer_stack
++        from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
++        from sglang.srt.models.qwen3 import Qwen3DecoderLayer
++        from sglang.srt.runtime_context import get_exec, get_flags, get_forward
++        from sglang.test.parallel_groups import parallel_scope
++
++        config = Fp8Config(
++            is_checkpoint_fp8_serialized=True,
++            activation_scheme="dynamic",
++            weight_block_size=[128, 128],
++        )
++        model_cfg = NS(
++            hidden_size=512,
++            intermediate_size=768,
++            num_attention_heads=8,
++            num_key_value_heads=8,
++            head_dim=64,
++            hidden_act="silu",
++            rms_norm_eps=1e-6,
++            max_position_embeddings=2048,
++            rope_theta=10000.0,
++            rope_scaling=None,
++            attention_bias=False,
++            bias=False,
++            model_type="qwen3",
++        )
++
++        def _all_gather_into_tensor(output, local):
++            output.copy_(torch.cat([local, local], dim=0))
++
++        def _reduce_scatter_tensor(output, full):
++            output.copy_(full.tensor_split(2, dim=0)[0])
++
++        tp_group = NS(
++            world_size=2,
++            rank_in_group=0,
++            rank=0,
++            all_gather_into_tensor=_all_gather_into_tensor,
++            reduce_scatter_tensor=_reduce_scatter_tensor,
++            all_reduce=lambda tensor: tensor,
++            device_group=None,
++        )
++        cg_cfg = NS(prefill=NS(tc_compiler="none"))
++        torch.manual_seed(456)
++
++        with (
++            parallel_scope(
++                tp_size=2,
++                tp_rank=0,
++                tp_group=tp_group,
++                attn_tp_size=2,
++                attn_tp_rank=0,
++                attn_tp_group=tp_group,
++                moe_tp_size=2,
++                moe_tp_rank=0,
++                enable_layernorm_sp=True,
++                layernorm_sp_min_tokens=0,
++            ),
++            get_flags().sp.override(enabled=True),
++            get_exec().graph.override(cuda_graph_config=cg_cfg),
++        ):
++            with set_default_torch_dtype(torch.bfloat16), layer_stack():
++                layers = [
++                    Qwen3DecoderLayer(model_cfg, layer_id=i, quant_config=config).cuda()
++                    for i in range(2)
++                ]
++            seen_types = {}
++
++            def _wrap_linear(tag, mod):
++                orig = mod.forward
++
++                def wrapped(inp, *args, **kwargs):
++                    seen_types[tag] = type(inp)
++                    return orig(inp, *args, **kwargs)
++
++                mod.forward = wrapped
++
++            for i, layer in enumerate(layers):
++                with torch.no_grad():
++                    for lin in (
++                        layer.self_attn.qkv_proj,
++                        layer.self_attn.o_proj,
++                        layer.mlp.gate_up_proj,
++                        layer.mlp.down_proj,
++                    ):
++                        w = (
++                            torch.randn(
++                                lin.weight.shape, device="cuda", dtype=torch.bfloat16
++                            )
++                            * 0.02
++                        )
++                        lin.weight.copy_(w.to(torch.float8_e4m3fn))
++                        lin.weight_scale_inv.fill_(1.0)
++                        lin.quant_method.process_weights_after_loading(lin)
++                layer.self_attn.attn.forward = lambda q, k, v, fb, **kw: q.contiguous()
++                _wrap_linear(f"l{i}_qkv", layer.self_attn.qkv_proj)
++                _wrap_linear(f"l{i}_gate_up", layer.mlp.gate_up_proj)
++                _wrap_linear(f"l{i}_down", layer.mlp.down_proj)
++
++            m = 32
++            x = torch.randn(m, 512, device="cuda", dtype=torch.bfloat16)
++            pos = torch.arange(m, device="cuda", dtype=torch.long)
++
++            # First EXTEND enters layer 0 with sp_active=False before StageBoundary._select sets it.
++            fb_ref = NS(
++                forward_mode=ForwardMode.EXTEND,
++                attn_cp_metadata=None,
++                residual_stream=ResidualStream(),
++            )
++            with (
++                get_forward().scoped(sp_active=False),
++                get_exec().deterministic.override(enable_deterministic_inference=True),
++            ):
++                h_ref = x.clone()
++                for layer in layers:
++                    h_ref = layer(pos, h_ref, fb_ref)
++                r_ref = fb_ref.residual_stream.residual
++
++            from sglang.srt.layers import layernorm_sp
++
++            fb_sp = NS(
++                forward_mode=ForwardMode.EXTEND,
++                attn_cp_metadata=None,
++                residual_stream=ResidualStream(),
++            )
++            seen_types.clear()
++            with (
++                get_forward().scoped(sp_active=False),
++                mock.patch.object(
++                    layernorm_sp, "runs_sp", wraps=layernorm_sp.runs_sp
++                ) as runs_sp_spy,
++            ):
++                h_sp = x.clone()
++                for layer in layers:
++                    h_sp = layer(pos, h_sp, fb_sp)
++                sp_after_extend = get_forward().sp_active
++            r_sp = fb_sp.residual_stream.residual
++
++            # Layer 0 checks runs_sp once in _quant_formats and once in StageBoundary._select;
++            # layer 1 reuses sp_active without calling runs_sp again.
++            self.assertEqual(runs_sp_spy.call_count, 2)
++            self.assertTrue(sp_after_extend)
++            for tag in (
++                "l0_qkv",
++                "l0_gate_up",
++                "l0_down",
++                "l1_qkv",
++                "l1_gate_up",
++                "l1_down",
++            ):
++                self.assertEqual(seen_types[tag], torch.Tensor, tag)
++            torch.testing.assert_close(h_sp, h_ref, rtol=0, atol=0)
++            torch.testing.assert_close(r_sp, r_ref, rtol=0, atol=0)
++
++            # Subsequent DECODE (after exit gather resets sp_active=False) still fuses all three sites
++            # without calling runs_sp from _quant_formats (only StageBoundary._select checks layer 0).
++            fb_dec = NS(
++                forward_mode=ForwardMode.DECODE,
++                attn_cp_metadata=None,
++                residual_stream=ResidualStream(),
++            )
++            seen_types.clear()
++            with (
++                get_forward().scoped(sp_active=False),
++                mock.patch.object(
++                    layernorm_sp, "runs_sp", wraps=layernorm_sp.runs_sp
++                ) as runs_sp_dec_spy,
++            ):
++                h_dec = x[:4].clone()
++                for layer in layers:
++                    h_dec = layer(pos[:4], h_dec, fb_dec)
++            self.assertEqual(runs_sp_dec_spy.call_count, 1)
++            for tag in (
++                "l0_qkv",
++                "l0_gate_up",
++                "l0_down",
++                "l1_qkv",
++                "l1_gate_up",
++                "l1_down",
++            ):
++                self.assertEqual(seen_types[tag], tuple, tag)
++
++            # EXTEND at or below --layernorm-sp-min-tokens does not engage SP and still fuses.
++            fb_short = NS(
++                forward_mode=ForwardMode.EXTEND,
++                attn_cp_metadata=None,
++                residual_stream=ResidualStream(),
++            )
++            seen_types.clear()
++            with (
++                parallel_scope(layernorm_sp_min_tokens=m),
++                get_forward().scoped(sp_active=False),
++            ):
++                h_short = x.clone()
++                for layer in layers:
++                    h_short = layer(pos, h_short, fb_short)
++            for tag in (
++                "l0_qkv",
++                "l0_gate_up",
++                "l0_down",
++                "l1_qkv",
++                "l1_gate_up",
++                "l1_down",
++            ):
++                self.assertEqual(seen_types[tag], tuple, tag)
++
++    @torch.inference_mode()
++    def test_unfused_norm_read_skips_platform_lookup(self):
++        """Empty quant_format norm reads and cached BF16 Qwen3 layers must skip get_platform()."""
++        from types import SimpleNamespace as NS
++
++        from sglang.srt.layers.layer_boundary import layer_stack
++        from sglang.srt.layers.layer_boundary.residual import add_norm
++        from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
++        from sglang.srt.models import qwen3
++        from sglang.srt.models.qwen3 import Qwen3DecoderLayer
++        from sglang.srt.runtime_context import get_exec
++
++        with mock.patch.object(
++            add_norm, "get_platform", side_effect=AssertionError("unexpected lookup")
++        ):
++            self.assertIs(
++                add_norm._norm_quant_kernel(""),
++                add_norm._update_and_read_residual_plain,
++            )
++            self.assertIs(
++                add_norm._norm_quant_kernel("fp8_ue8m0"),
++                add_norm._update_and_read_residual_cuda_fp8_group,
++            )
++
++        model_cfg = NS(
++            hidden_size=512,
++            intermediate_size=768,
++            num_attention_heads=8,
++            num_key_value_heads=8,
++            head_dim=64,
++            hidden_act="silu",
++            rms_norm_eps=1e-6,
++            max_position_embeddings=2048,
++            rope_theta=10000.0,
++            rope_scaling=None,
++            attention_bias=False,
++            bias=False,
++            model_type="qwen3",
++        )
++        cg_cfg = NS(prefill=NS(tc_compiler="none"))
++        with set_default_torch_dtype(torch.bfloat16), layer_stack():
++            layer = Qwen3DecoderLayer(model_cfg, layer_id=0, quant_config=None).cuda()
++        layer.self_attn.attn.forward = lambda q, k, v, fb, **kw: q.contiguous()
++        x = torch.randn(4, 512, device="cuda", dtype=torch.bfloat16)
++        pos = torch.arange(4, device="cuda", dtype=torch.long)
++
++        # Warm first call populates _decode_quant_formats = ("", "").
++        with get_exec().graph.override(cuda_graph_config=cg_cfg):
++            layer(
++                pos,
++                x.clone(),
++                NS(
++                    forward_mode=ForwardMode.EXTEND,
++                    attn_cp_metadata=None,
++                    residual_stream=ResidualStream(),
++                ),
++            )
++            self.assertEqual(layer._decode_quant_formats, ("", ""))
++            with (
++                mock.patch.object(
++                    qwen3,
++                    "get_platform",
++                    side_effect=AssertionError("unexpected lookup"),
++                ),
++                mock.patch.object(
++                    add_norm,
++                    "get_platform",
++                    side_effect=AssertionError("unexpected lookup"),
++                ),
++            ):
++                layer(
++                    pos,
++                    x.clone(),
++                    NS(
++                        forward_mode=ForwardMode.EXTEND,
++                        attn_cp_metadata=None,
++                        residual_stream=ResidualStream(),
++                    ),
++                )
++
++    @torch.inference_mode()
++    def test_forward_hooks_bypass_fusion_in_eager_extend(self):
++        """Post-warmup PyTorch forward hooks on RMSNorm and SiluAndMul must run
++        and preserve hook output modifications instead of being bypassed by fusion."""
++        from types import SimpleNamespace as NS
++
++        from sglang.srt.layers.layer_boundary import layer_stack
++        from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
++        from sglang.srt.models.qwen3 import Qwen3DecoderLayer
++        from sglang.srt.runtime_context import get_exec
++
++        config = Fp8Config(
++            is_checkpoint_fp8_serialized=True,
++            activation_scheme="dynamic",
++            weight_block_size=[128, 128],
++        )
++        model_cfg = NS(
++            hidden_size=512,
++            intermediate_size=768,
++            num_attention_heads=8,
++            num_key_value_heads=8,
++            head_dim=64,
++            hidden_act="silu",
++            rms_norm_eps=1e-6,
++            max_position_embeddings=2048,
++            rope_theta=10000.0,
++            rope_scaling=None,
++            attention_bias=False,
++            bias=False,
++            model_type="qwen3",
++        )
++        cg_cfg = NS(prefill=NS(tc_compiler="none"))
++        torch.manual_seed(77)
++        with set_default_torch_dtype(torch.bfloat16), layer_stack():
++            layer = Qwen3DecoderLayer(model_cfg, layer_id=0, quant_config=config).cuda()
++        with torch.no_grad():
++            for lin in (
++                layer.self_attn.qkv_proj,
++                layer.self_attn.o_proj,
++                layer.mlp.gate_up_proj,
++                layer.mlp.down_proj,
++            ):
++                w = (
++                    torch.randn(lin.weight.shape, device="cuda", dtype=torch.bfloat16)
++                    * 0.02
++                )
++                lin.weight.copy_(w.to(torch.float8_e4m3fn))
++                lin.weight_scale_inv.fill_(1.0)
++                lin.quant_method.process_weights_after_loading(lin)
++        layer.self_attn.attn.forward = lambda q, k, v, fb, **kw: q.contiguous()
++
++        seen_types = {}
++        for tag, mod in (
++            ("qkv", layer.self_attn.qkv_proj),
++            ("gate_up", layer.mlp.gate_up_proj),
++            ("down", layer.mlp.down_proj),
++        ):
++            orig = mod.forward
++
++            def _make_wrap(name, fn):
++                def _wrapped(inp, *args, **kwargs):
++                    seen_types[name] = type(inp)
++                    return fn(inp, *args, **kwargs)
++
++                return _wrapped
++
++            mod.forward = _make_wrap(tag, orig)
++
++        x = torch.randn(32, 512, device="cuda", dtype=torch.bfloat16)
++        pos = torch.arange(32, device="cuda", dtype=torch.long)
++
++        def _run(det: bool = False):
++            fb = NS(
++                forward_mode=ForwardMode.EXTEND,
++                attn_cp_metadata=None,
++                residual_stream=ResidualStream(),
++            )
++            with (
++                get_exec().graph.override(cuda_graph_config=cg_cfg),
++                get_exec().deterministic.override(enable_deterministic_inference=det),
++            ):
++                out = layer(pos, x.clone(), fb)
++            return out, fb.residual_stream.residual
++
++        # 1. Warm pass confirms all 3 sites fuse when no hooks are attached.
++        seen_types.clear()
++        _run(det=False)
++        for tag in ("qkv", "gate_up", "down"):
++            self.assertEqual(seen_types[tag], tuple, tag)
++
++        # 2. Register forward hooks after warmup (matching --forward-hooks lifecycle).
++        hook_calls = {"in_norm": 0, "post_norm": 0, "act": 0}
++
++        def _scale_hook(name, factor):
++            def _hook(_mod, _inp, out):
++                hook_calls[name] += 1
++                if isinstance(out, tuple):
++                    return (out[0] * factor, *out[1:])
++                return out * factor
++
++            return _hook
++
++        handles = [
++            layer.input_layernorm.register_forward_hook(_scale_hook("in_norm", 0.5)),
++            layer.post_attention_layernorm.register_forward_hook(
++                _scale_hook("post_norm", 0.5)
++            ),
++            layer.mlp.act_fn.register_forward_hook(_scale_hook("act", 0.5)),
++        ]
++        try:
++            out_ref, res_ref = _run(det=True)
++            hook_calls = {k: 0 for k in hook_calls}
++            seen_types.clear()
++            out_hooked, res_hooked = _run(det=False)
++            self.assertEqual(hook_calls, {"in_norm": 1, "post_norm": 1, "act": 1})
++            for tag in ("qkv", "gate_up", "down"):
++                self.assertEqual(seen_types[tag], torch.Tensor, tag)
++            torch.testing.assert_close(out_hooked, out_ref, rtol=0, atol=0)
++            torch.testing.assert_close(res_hooked, res_ref, rtol=0, atol=0)
++        finally:
++            for h in handles:
++                h.remove()
++
++        # 3. Removing hooks resumes fusion cleanly.
++        seen_types.clear()
++        _run(det=False)
++        for tag in ("qkv", "gate_up", "down"):
++            self.assertEqual(seen_types[tag], tuple, tag)
++
++        # 4. Global PyTorch forward hooks must also bypass fusion and fire on all 3 modules.
++        target_mods = {
++            layer.input_layernorm: "in_norm",
++            layer.post_attention_layernorm: "post_norm",
++            layer.mlp.act_fn: "act",
++        }
++        global_calls = {"in_norm": 0, "post_norm": 0, "act": 0}
++
++        def _global_hook(mod, _inp, out):
++            tag = target_mods.get(mod)
++            if tag is None:
++                return out
++            global_calls[tag] += 1
++            if isinstance(out, tuple):
++                return (out[0] * 0.5, *out[1:])
++            return out * 0.5
++
++        global_handle = torch.nn.modules.module.register_module_forward_hook(
++            _global_hook
++        )
++        try:
++            out_gref, res_gref = _run(det=True)
++            global_calls = {k: 0 for k in global_calls}
++            seen_types.clear()
++            out_ghooked, res_ghooked = _run(det=False)
++            self.assertEqual(global_calls, {"in_norm": 1, "post_norm": 1, "act": 1})
++            for tag in ("qkv", "gate_up", "down"):
++                self.assertEqual(seen_types[tag], torch.Tensor, tag)
++            torch.testing.assert_close(out_ghooked, out_gref, rtol=0, atol=0)
++            torch.testing.assert_close(res_ghooked, res_gref, rtol=0, atol=0)
++        finally:
++            global_handle.remove()
++
++        seen_types.clear()
++        _run(det=False)
++        for tag in ("qkv", "gate_up", "down"):
++            self.assertEqual(seen_types[tag], tuple, tag)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

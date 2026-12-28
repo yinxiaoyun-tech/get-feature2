@@ -1,0 +1,1269 @@
+diff --git a/python/sglang/kernels/ops/layernorm/inkling2_attn_res_1pass_hip.py b/python/sglang/kernels/ops/layernorm/inkling2_attn_res_1pass_hip.py
+new file mode 100644
+index 000000000000..23e31726d68e
+--- /dev/null
++++ b/python/sglang/kernels/ops/layernorm/inkling2_attn_res_1pass_hip.py
+@@ -0,0 +1,302 @@
++"""Single-read ROCm block attention residual (inkling2_norm_hip.attn_res, up to 3 queries).
++
++inkling2_norm_hip's kernels read every source row twice (the logits pass, then the
++weighted sum). Here one program per token row loads each source once and keeps it
++in registers for both passes: the kernel is generated per source count, with each
++source a named value, so the compiler cannot re-issue the loads. The row splits
++into a power-of-two main part and a tail (4096 + 512 at hidden 4608). With three
++queries and many sources (or few rows), one program per (query, row) on a
++(queries, rows) grid keeps the registers per program at the one-query level; the
++programs of one row run back to back, so its sources come from L2 after the first.
++Math and output layout follow inkling2_norm_hip._attn_res_kernel (FP32, one
++final rounding); the reduction order differs, so results are not bitwise.
++Coverage: 1-3 queries and 1-9 sources (inkling2_norm_hip.attn_res dispatches the rest
++elsewhere); any hidden size. One-query calls of 3-9 sources and up to 64 rows at hidden
++4608 on gfx950 run inkling2_attn_res_decode_hip's HIP kernel instead."""
++
++import functools
++import linecache
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.layernorm import inkling2_attn_res_decode_hip
++
++_ROW_TEMPLATE = """
++@triton.jit
++def {NAME}(
++    {SRC_ARGS}, addend, queries, out, norm_w0, norm_w1, norm_w2, norm_pw0, norm_pw1,
++    norm_pw2, normed, norm_eps, tokens,
++    H: tl.constexpr, MAIN: tl.constexpr, TAIL: tl.constexpr, Q: tl.constexpr,
++    HAS_ADDEND: tl.constexpr, NORMALIZE: tl.constexpr, NORM: tl.constexpr,
++    HAS_W: tl.constexpr, HAS_PW: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    cm = tl.arange(0, MAIN)
++    ct = MAIN + tl.arange(0, TAIL)
++    mt = ct < H
++    base = row * H
++{LOADS}{QUERIES}{LOGITS}{SOFTMAX}{OUTPUTS}"""
++
++_QSPLIT_TEMPLATE = """
++@triton.jit
++def {NAME}(
++    {SRC_ARGS}, addend, queries, norm_w, norm_pw, normed, norm_eps, tokens,
++    H: tl.constexpr, MAIN: tl.constexpr, TAIL: tl.constexpr,
++    HAS_ADDEND: tl.constexpr, NORMALIZE: tl.constexpr, HAS_W: tl.constexpr,
++    HAS_PW: tl.constexpr,
++):
++    qi = tl.program_id(0)
++    row = tl.program_id(1).to(tl.int64)
++    cm = tl.arange(0, MAIN)
++    ct = MAIN + tl.arange(0, TAIL)
++    mt = ct < H
++    base = row * H
++{LOADS}    q0m = tl.load(queries + qi * H + cm)
++    q0t = tl.load(queries + qi * H + ct, mt, other=0)
++{LOGITS}{SOFTMAX}{ACC}    out_main = (qi * tokens + row) * H + cm
++    out_tail = (qi * tokens + row) * H + ct
++{NORM}    tl.store(normed + out_main, ym.to(normed.dtype.element_ty))
++    tl.store(normed + out_tail, yt.to(normed.dtype.element_ty), mt)
++"""
++
++
++def _loads(n_sources):
++    code = ""
++    for n in range(n_sources):
++        code += (
++            f"    a{n}m = tl.load(src{n} + base + cm).to(tl.float32)\n"
++            f"    a{n}t = tl.load(src{n} + base + ct, mt, other=0).to(tl.float32)\n"
++        )
++    last = n_sources - 1
++    code += (
++        "    if HAS_ADDEND:\n"
++        f"        a{last}m += tl.load(addend + base + cm).to(tl.float32)\n"
++        f"        a{last}t += tl.load(addend + base + ct, mt, other=0).to(tl.float32)\n"
++    )
++    return code
++
++
++def _logits(n_sources, queries, indent="    "):
++    code = ""
++    for n in range(n_sources):
++        code += (
++            f"{indent}inv{n} = tl.math.rsqrt((tl.sum(a{n}m * a{n}m, 0)"
++            f" + tl.sum(a{n}t * a{n}t, 0)) / H + 1e-6)\n"
++        )
++        for q in queries:
++            code += (
++                f"{indent}l{q}_{n} = (tl.sum(q{q}m * a{n}m, 0)"
++                f" + tl.sum(q{q}t * a{n}t, 0)) * inv{n}\n"
++            )
++    return code
++
++
++def _softmax(n_sources, q, indent="    "):
++    mx = f"l{q}_0"
++    for n in range(1, n_sources):
++        mx = f"tl.maximum({mx}, l{q}_{n})"
++    code = f"{indent}m{q} = {mx}\n"
++    code += "".join(
++        f"{indent}e{q}_{n} = tl.exp(l{q}_{n} - m{q})\n" for n in range(n_sources)
++    )
++    code += (
++        f"{indent}s{q} = " + " + ".join(f"e{q}_{n}" for n in range(n_sources)) + "\n"
++    )
++    for n in range(n_sources):
++        # normalized values: the source's RMS inverse folds into its weight
++        code += (
++            f"{indent}p{q}_{n} = e{q}_{n} / s{q}\n"
++            f"{indent}if NORMALIZE:\n{indent}    p{q}_{n} = p{q}_{n} * inv{n}\n"
++        )
++    return code
++
++
++def _acc(n_sources, q, indent="    "):
++    return (
++        f"{indent}accm = "
++        + " + ".join(f"p{q}_{n} * a{n}m" for n in range(n_sources))
++        + "\n"
++        f"{indent}acct = "
++        + " + ".join(f"p{q}_{n} * a{n}t" for n in range(n_sources))
++        + "\n"
++    )
++
++
++def _norm(pw_m, pw_t, w_m, w_t, indent="    "):
++    return (
++        f"{indent}um = accm\n{indent}ut = acct\n"
++        f"{indent}if HAS_PW:\n"
++        f"{indent}    um = um * tl.load({pw_m}).to(tl.float32)\n"
++        f"{indent}    ut = ut * tl.load({pw_t}, mt, other=0).to(tl.float32)\n"
++        f"{indent}r = tl.math.rsqrt((tl.sum(um * um, 0) + tl.sum(ut * ut, 0)) / H + norm_eps)\n"
++        f"{indent}ym = um * r\n{indent}yt = ut * r\n"
++        f"{indent}if HAS_W:\n"
++        f"{indent}    ym = ym * tl.load({w_m}).to(tl.float32)\n"
++        f"{indent}    yt = yt * tl.load({w_t}, mt, other=0).to(tl.float32)\n"
++    )
++
++
++def _row_source(n_sources):
++    queries, softmax, outputs = "", "", ""
++    for q in range(3):
++        guard = "" if q == 0 else f"    if Q > {q}:\n"
++        ind = "    " if q == 0 else "        "
++        queries += guard + (
++            f"{ind}q{q}m = tl.load(queries + {q} * H + cm)\n"
++            f"{ind}q{q}t = tl.load(queries + {q} * H + ct, mt, other=0)\n"
++        )
++    # logits per query (Q is constexpr: the guarded branches resolve at compile time)
++    logits = _logits(n_sources, [0])
++    for q in (1, 2):
++        logits += f"    if Q > {q}:\n" + "".join(
++            f"        l{q}_{n} = (tl.sum(q{q}m * a{n}m, 0) + tl.sum(q{q}t * a{n}t, 0)) * inv{n}\n"
++            for n in range(n_sources)
++        )
++    for q in range(3):
++        guard = "" if q == 0 else f"    if Q > {q}:\n"
++        ind = "    " if q == 0 else "        "
++        softmax += guard + _softmax(n_sources, q, ind)
++        body = (
++            _acc(n_sources, q, ind)
++            + f"{ind}out_main = ({q} * tokens + row) * H + cm\n{ind}out_tail = ({q} * tokens + row) * H + ct\n"
++            + f"{ind}if NORM:\n"
++            + _norm(
++                f"norm_pw{q} + cm",
++                f"norm_pw{q} + ct",
++                f"norm_w{q} + cm",
++                f"norm_w{q} + ct",
++                ind + "    ",
++            )
++            + f"{ind}    tl.store(normed + out_main, ym.to(normed.dtype.element_ty))\n"
++            + f"{ind}    tl.store(normed + out_tail, yt.to(normed.dtype.element_ty), mt)\n"
++            + f"{ind}else:\n{ind}    tl.store(out + out_main, accm)\n{ind}    tl.store(out + out_tail, acct, mt)\n"
++        )
++        outputs += guard + body
++    return _ROW_TEMPLATE.format(
++        NAME=f"_attn_res_1pass_n{n_sources}",
++        SRC_ARGS=", ".join(f"src{n}" for n in range(n_sources)),
++        LOADS=_loads(n_sources),
++        QUERIES=queries,
++        LOGITS=logits,
++        SOFTMAX=softmax,
++        OUTPUTS=outputs,
++    )
++
++
++def _qsplit_source(n_sources):
++    return _QSPLIT_TEMPLATE.format(
++        NAME=f"_attn_res_1pass_qsplit_n{n_sources}",
++        SRC_ARGS=", ".join(f"src{n}" for n in range(n_sources)),
++        LOADS=_loads(n_sources), LOGITS=_logits(n_sources, [0]),
++        SOFTMAX=_softmax(n_sources, 0), ACC=_acc(n_sources, 0),
++        NORM=_norm("norm_pw + qi * H + cm", "norm_pw + qi * H + ct",
++                   "norm_w + qi * H + cm", "norm_w + qi * H + ct"),
++    )  # fmt: skip
++
++
++def _compile(source, name):
++    filename = f"<{name}>"
++    # Triton reads the kernel's source text back through linecache
++    linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
++    namespace = {"triton": triton, "tl": tl}
++    exec(compile(source, filename, "exec"), namespace)
++    return namespace[name]
++
++
++@functools.cache
++def _row_kernel(n_sources):
++    return _compile(_row_source(n_sources), f"_attn_res_1pass_n{n_sources}")
++
++
++@functools.cache
++def _qsplit_kernel(n_sources):
++    return _compile(_qsplit_source(n_sources), f"_attn_res_1pass_qsplit_n{n_sources}")
++
++
++def _parts(hidden):
++    main = 1 << (hidden.bit_length() - 1)
++    tail = triton.next_power_of_2(hidden - main) if hidden > main else 1
++    return main, tail
++
++
++def _stacked_norms(tensors):
++    """The (Q, H) stack of per-query norm weights. Free when they are consecutive rows
++    of one tensor (Inkling2's prepare_loop stacks the q / k / v norms that way): a view,
++    which a reload into the rows updates and a captured graph keeps pointing at;
++    otherwise torch.stack per call."""
++    first = tensors[0]
++    n = first.numel()
++    rows = all(
++        t.dim() == 1
++        and t.is_contiguous()
++        and t.dtype == first.dtype
++        and t.untyped_storage().data_ptr() == first.untyped_storage().data_ptr()
++        and t.storage_offset() == first.storage_offset() + i * n
++        for i, t in enumerate(tensors)
++    )
++    if rows:
++        return first.as_strided((len(tensors), n), (n, 1))
++    return torch.stack(tensors)
++
++
++def _takes_qsplit(tokens, n_sources, n_queries):
++    """Swept on MI350X over a forward's calls: three-query calls with many sources, or
++    few rows, run better as one program per (query, row)."""
++    return n_queries == 3 and (n_sources >= 8 or (tokens <= 64 and n_sources >= 4))
++
++
++def attn_res_1pass(
++    *, sources, addend, queries, scratch, norm_w, norm_pw, normed, eps, normalize_values
++):
++    """The one-CTA attention residual of inkling2_norm_hip.attn_res (same arguments
++    after its preparation): fills scratch (Q, T, H) FP32, or normed (Q, T, H) when
++    norm parameters are given (norm_w / norm_pw: tuples of Q tensors or None)."""
++    # gfx950, one query, 3-9 sources, hidden 4608, up to 64 rows: the HIP kernel reduces
++    # a row's 2N sums together; the Triton kernels run 4N + 2 serial tl.sum calls
++    if inkling2_attn_res_decode_hip.takes(
++        sources=sources,
++        addend=addend,
++        queries=queries,
++        scratch=scratch,
++        norm_w=norm_w,
++        norm_pw=norm_pw,
++        normed=normed,
++    ):
++        inkling2_attn_res_decode_hip.attn_res_decode(
++            sources=sources, addend=addend, queries=queries, scratch=scratch,
++            norm_w=norm_w, norm_pw=norm_pw, normed=normed, eps=eps,
++            normalize_values=normalize_values,
++        )  # fmt: skip
++        return
++    n_sources = len(sources)
++    tokens, hidden = sources[0].shape
++    n_queries = queries.shape[0]
++    main, tail = _parts(hidden)
++    if normed is not None and _takes_qsplit(tokens, n_sources, n_queries):
++        _qsplit_kernel(n_sources)[(n_queries, tokens)](
++            *sources,
++            addend if addend is not None else queries,
++            queries,
++            _stacked_norms(norm_w) if norm_w is not None else queries,
++            _stacked_norms(norm_pw) if norm_pw is not None else queries,
++            normed, eps, tokens,
++            H=hidden, MAIN=main, TAIL=tail, HAS_ADDEND=addend is not None,
++            NORMALIZE=normalize_values, HAS_W=norm_w is not None,
++            HAS_PW=norm_pw is not None, num_warps=4,
++        )  # fmt: skip
++        return
++    weights = list(norm_w) if norm_w is not None else []
++    pre_weights = list(norm_pw) if norm_pw is not None else []
++    w3 = (weights + [queries] * 3)[:3]
++    pw3 = (pre_weights + [queries] * 3)[:3]
++    _row_kernel(n_sources)[(tokens,)](
++        *sources,
++        addend if addend is not None else queries,
++        queries, scratch if scratch is not None else normed, *w3, *pw3,
++        normed if normed is not None else scratch, eps, tokens,
++        H=hidden, MAIN=main, TAIL=tail, Q=n_queries, HAS_ADDEND=addend is not None,
++        NORMALIZE=normalize_values, NORM=normed is not None,
++        HAS_W=norm_w is not None, HAS_PW=norm_pw is not None, num_warps=4,
++    )  # fmt: skip
+diff --git a/python/sglang/kernels/ops/layernorm/inkling2_attn_res_decode.hip b/python/sglang/kernels/ops/layernorm/inkling2_attn_res_decode.hip
+new file mode 100644
+index 000000000000..d3380ca91ee2
+--- /dev/null
++++ b/python/sglang/kernels/ops/layernorm/inkling2_attn_res_decode.hip
+@@ -0,0 +1,296 @@
++// Decode block attention residual of Inkling-2-Small (one query, hidden 4608): one block of 256 threads per token
++// row, with every block-wide sum of the row reduced together. It stands in for inkling2_attn_res_1pass_hip's
++// _attn_res_1pass_n{N} (one query), whose 4N + 2 serial tl.sum calls become one multi-value reduction of the 2N
++// source sums and, with the norm, one reduction of a single sum.
++//
++// Thread t holds elements [8t, 8t + 8), [2048 + 8t, 2048 + 8t + 8) and [4096 + 2t, 4096 + 2t + 2) of each row. It sums
++// x^2 and q.x per source over them (2N partials). A wave halves its 2N values (padded to KP) at each exchange level
++// (permlane swaps at lane distances 32 and 16, DPP at 8 to 1), so a lane ends with one value's wave sum; the four
++// waves meet in LDS behind one barrier and every thread adds them in wave order. The softmax and the weighted sum
++// follow, and with the norm one more block reduction for the output RMS. Math is FP32; the summation order differs
++// from the Triton kernel's, so results are not bitwise equal to it.
++#include <hip/hip_runtime.h>
++#include <stdint.h>
++
++typedef unsigned u32x4 __attribute__((ext_vector_type(4)));
++typedef float f32x4 __attribute__((ext_vector_type(4)));
++typedef float f32x2 __attribute__((ext_vector_type(2)));
++
++// Natural alignment (no padding: 14 pointers, then two 4-byte fields): the kernel reads it with scalar loads.
++struct Args {
++    const uint16_t* src[9];
++    const uint16_t* addend;
++    const float* query;
++    void* out;
++    const uint16_t* norm_w;
++    const uint16_t* norm_pw;
++    float eps;
++    int32_t flags;
++};
++static_assert(sizeof(Args) == 120, "kernarg ABI drift: keep in sync with _Args in inkling2_attn_res_decode_hip.py");
++
++enum { F_NORMALIZE = 1, F_NORM = 2, F_HAS_W = 4, F_HAS_PW = 8 };
++
++static constexpr int H = 4608, THREADS = 256, WAVES = THREADS / 64, E = 18;
++
++__device__ __forceinline__ float lo16(uint32_t v) { return __uint_as_float(v << 16); }
++__device__ __forceinline__ float hi16(uint32_t v) { return __uint_as_float(v & 0xffff0000u); }
++
++// the 18 FP32 elements of thread t in a row
++__device__ __forceinline__ void load18f(const float* __restrict__ r, int t, float (&x)[E]) {
++    const f32x4 a0 = *reinterpret_cast<const f32x4*>(r + 8 * t);
++    const f32x4 a1 = *reinterpret_cast<const f32x4*>(r + 8 * t + 4);
++    const f32x4 b0 = *reinterpret_cast<const f32x4*>(r + 2048 + 8 * t);
++    const f32x4 b1 = *reinterpret_cast<const f32x4*>(r + 2048 + 8 * t + 4);
++    const f32x2 c = *reinterpret_cast<const f32x2*>(r + 4096 + 2 * t);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        x[i] = a0[i];
++        x[4 + i] = a1[i];
++        x[8 + i] = b0[i];
++        x[12 + i] = b1[i];
++    }
++    x[16] = c[0];
++    x[17] = c[1];
++}
++
++__device__ __forceinline__ uint32_t bf16_bits(float f) {
++    uint32_t u = __float_as_uint(f);
++    if ((u & 0x7fffffffu) > 0x7f800000u) return (u >> 16) | 0x40u;  // quiet NaN
++    u += 0x7fffu + ((u >> 16) & 1u);
++    return u >> 16;
++}
++
++__device__ __forceinline__ void store18_bf16(uint16_t* __restrict__ r, int t, const float (&y)[E]) {
++    u32x4 a, b;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        a[i] = bf16_bits(y[2 * i]) | (bf16_bits(y[2 * i + 1]) << 16);
++        b[i] = bf16_bits(y[8 + 2 * i]) | (bf16_bits(y[8 + 2 * i + 1]) << 16);
++    }
++    *reinterpret_cast<u32x4*>(r + 8 * t) = a;
++    *reinterpret_cast<u32x4*>(r + 2048 + 8 * t) = b;
++    *reinterpret_cast<uint32_t*>(r + 4096 + 2 * t) = bf16_bits(y[16]) | (bf16_bits(y[17]) << 16);
++}
++
++__device__ __forceinline__ void store18_f32(float* __restrict__ r, int t, const float (&y)[E]) {
++    f32x4 a0, a1, b0, b1;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        a0[i] = y[i];
++        a1[i] = y[4 + i];
++        b0[i] = y[8 + i];
++        b1[i] = y[12 + i];
++    }
++    *reinterpret_cast<f32x4*>(r + 8 * t) = a0;
++    *reinterpret_cast<f32x4*>(r + 8 * t + 4) = a1;
++    *reinterpret_cast<f32x4*>(r + 2048 + 8 * t) = b0;
++    *reinterpret_cast<f32x4*>(r + 2048 + 8 * t + 4) = b1;
++    f32x2 c;
++    c[0] = y[16];
++    c[1] = y[17];
++    *reinterpret_cast<f32x2*>(r + 4096 + 2 * t) = c;
++}
++
++// The value of lane (lane ^ S)'s partner at distance S = 1, 2, 4, 8 inside its row of 16 lanes: DPP quad
++// permutations [1,0,3,2] and [2,3,0,1], the half-row and row mirrors (each pairs lanes that differ in bit S).
++template <int S>
++__device__ __forceinline__ float dpp_partner(float x) {
++    constexpr int CTRL = S == 1 ? 0xb1 : S == 2 ? 0x4e : S == 4 ? 0x141 : 0x140;
++    static_assert(S == 1 || S == 2 || S == 4 || S == 8, "DPP distances 1-8");
++    return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), CTRL, 0xf, 0xf, false));
++}
++
++// v_permlane16_swap / v_permlane32_swap of (a, b) at S = 16 / 32: f + s is, in a lane with bit S clear, a + the
++// partner's a; with bit S set, the partner's b + b.
++template <int S>
++__device__ __forceinline__ float swap_sum(float a, float b) {
++    static_assert(S == 16 || S == 32, "permlane swaps at 16 and 32");
++    if constexpr (S == 32) {
++        const auto r = __builtin_amdgcn_permlane32_swap(__float_as_uint(a), __float_as_uint(b), false, false);
++        return __uint_as_float(r[0]) + __uint_as_float(r[1]);
++    } else {
++        const auto r = __builtin_amdgcn_permlane16_swap(__float_as_uint(a), __float_as_uint(b), false, false);
++        return __uint_as_float(r[0]) + __uint_as_float(r[1]);
++    }
++}
++
++// One halving level of the multi-value wave reduction: C values per lane, exchanged at lane distance S. Lanes with
++// bit S set keep the upper half; afterwards v[0, C/2) hold the kept half's pairwise sums.
++template <int C, int S>
++__device__ __forceinline__ void halve(float* v, int lane) {
++    if constexpr (S >= 16) {
++#pragma unroll
++        for (int j = 0; j < C / 2; ++j) v[j] = swap_sum<S>(v[j], v[j + C / 2]);
++    } else {
++        const bool up = (lane & S) != 0;
++#pragma unroll
++        for (int j = 0; j < C / 2; ++j) {
++            const float keep = up ? v[j + C / 2] : v[j];
++            const float send = up ? v[j] : v[j + C / 2];
++            v[j] = keep + dpp_partner<S>(send);
++        }
++    }
++}
++
++// Levels at distances S, S/2, ..., 1: halving while C > 1, then plain sums of the one value left.
++template <int C, int S>
++__device__ __forceinline__ void levels(float* v, int lane) {
++    if constexpr (S >= 1) {
++        if constexpr (C >= 2) {
++            halve<C, S>(v, lane);
++        } else if constexpr (S >= 16) {
++            v[0] = swap_sum<S>(v[0], v[0]);
++        } else {
++            v[0] += dpp_partner<S>(v[0]);
++        }
++        levels<(C >= 2 ? C / 2 : 1), S / 2>(v, lane);
++    }
++}
++
++// Wave sums of KP (2..32) values: lane `lane` ends with value (lane >> (6 - log2 KP)) & (KP - 1) in v[0].
++template <int KP>
++__device__ __forceinline__ void wave_multi_sum(float* v, int lane) {
++    static_assert(KP >= 2 && KP <= 32 && (KP & (KP - 1)) == 0, "2 to 32 values, a power of two");
++    levels<KP, 32>(v, lane);
++}
++
++// element i (0..17) of a thread's packed row: words 0-3 hold [8t, 8t + 8), 4-7 [2048 + 8t, ...), 8 the tail pair
++__device__ __forceinline__ float elem(const uint32_t* w, int i) { return (i & 1) ? hi16(w[i >> 1]) : lo16(w[i >> 1]); }
++
++__device__ __forceinline__ void load9(const uint16_t* __restrict__ p, int64_t row, int t, uint32_t (&w)[9]) {
++    const uint16_t* r = p + row * H;
++    const u32x4 a = *reinterpret_cast<const u32x4*>(r + 8 * t);
++    const u32x4 b = *reinterpret_cast<const u32x4*>(r + 2048 + 8 * t);
++    w[8] = *reinterpret_cast<const uint32_t*>(r + 4096 + 2 * t);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        w[i] = a[i];
++        w[4 + i] = b[i];
++    }
++}
++
++// Sources 0..N-1 packed bf16; with ADDEND the last one is held in FP32 (source + addend) instead.
++template <int N, bool ADDEND>
++__device__ __forceinline__ float xval(const uint32_t (&xr)[N][9], const float (&xl)[E], int n, int i) {
++    if (ADDEND && n == N - 1) return xl[i];
++    return elem(xr[n], i);
++}
++
++template <int N, bool ADDEND>
++__device__ __forceinline__ void attn_res_decode(const Args& a) {
++    constexpr int K = 2 * N;
++    constexpr int KP = K <= 8 ? 8 : K <= 16 ? 16 : 32;
++    constexpr int SHIFT = KP == 8 ? 3 : KP == 16 ? 2 : 1;
++    __shared__ float red[WAVES][KP];
++    __shared__ float red2[WAVES];
++    const int t = threadIdx.x, lane = t & 63, wave = t >> 6;
++    const int64_t row = blockIdx.x;
++    const int flags = a.flags;
++
++    uint32_t xr[N][9];
++#pragma unroll
++    for (int n = 0; n < N; ++n) load9(a.src[n], row, t, xr[n]);
++    float xl[E];
++    if constexpr (ADDEND) {
++        uint32_t d[9];
++        load9(a.addend, row, t, d);
++#pragma unroll
++        for (int i = 0; i < E; ++i) xl[i] = elem(xr[N - 1], i) + elem(d, i);
++    }
++    float q[E];
++    load18f(a.query, t, q);
++    // the norm's weights with the other loads, so a cold call waits for memory once
++    uint32_t wr[9], pwr[9];
++    if (flags & F_HAS_W) load9(a.norm_w, 0, t, wr);
++    if (flags & F_HAS_PW) load9(a.norm_pw, 0, t, pwr);
++
++    // 2N partials: sum x^2 (even slots) and q.x (odd slots) per source
++    float v[KP];
++#pragma unroll
++    for (int n = 0; n < N; ++n) {
++        float ss = 0.f, qd = 0.f;
++#pragma unroll
++        for (int i = 0; i < E; ++i) {
++            const float xi = xval<N, ADDEND>(xr, xl, n, i);
++            ss = __builtin_fmaf(xi, xi, ss);
++            qd = __builtin_fmaf(q[i], xi, qd);
++        }
++        v[2 * n] = ss;
++        v[2 * n + 1] = qd;
++    }
++#pragma unroll
++    for (int k = K; k < KP; ++k) v[k] = 0.f;
++    wave_multi_sum<KP>(v, lane);
++    if ((lane & ((1 << SHIFT) - 1)) == 0) red[wave][(lane >> SHIFT) & (KP - 1)] = v[0];
++    __syncthreads();
++
++    float inv[N], l[N];
++#pragma unroll
++    for (int n = 0; n < N; ++n) {
++        const float ss = ((red[0][2 * n] + red[1][2 * n]) + red[2][2 * n]) + red[3][2 * n];
++        const float qd = ((red[0][2 * n + 1] + red[1][2 * n + 1]) + red[2][2 * n + 1]) + red[3][2 * n + 1];
++        inv[n] = rsqrtf(ss / (float)H + 1e-6f);
++        l[n] = qd * inv[n];
++    }
++    float m = l[0];
++#pragma unroll
++    for (int n = 1; n < N; ++n) m = fmaxf(m, l[n]);
++    float e[N], s = 0.f;
++#pragma unroll
++    for (int n = 0; n < N; ++n) {
++        e[n] = expf(l[n] - m);
++        s += e[n];
++    }
++    float p[N];
++#pragma unroll
++    for (int n = 0; n < N; ++n) {
++        p[n] = e[n] / s;
++        if (flags & F_NORMALIZE) p[n] *= inv[n];
++    }
++    float acc[E];
++#pragma unroll
++    for (int i = 0; i < E; ++i) {
++        float u = p[0] * xval<N, ADDEND>(xr, xl, 0, i);
++#pragma unroll
++        for (int n = 1; n < N; ++n) u = __builtin_fmaf(p[n], xval<N, ADDEND>(xr, xl, n, i), u);
++        acc[i] = u;
++    }
++
++    if (!(flags & F_NORM)) {
++        store18_f32(reinterpret_cast<float*>(a.out) + row * H, t, acc);
++        return;
++    }
++    if (flags & F_HAS_PW) {
++#pragma unroll
++        for (int i = 0; i < E; ++i) acc[i] *= elem(pwr, i);
++    }
++    float ss = 0.f;
++#pragma unroll
++    for (int i = 0; i < E; ++i) ss = __builtin_fmaf(acc[i], acc[i], ss);
++    levels<1, 32>(&ss, lane);
++    if (lane == 0) red2[wave] = ss;
++    __syncthreads();
++    const float tot = ((red2[0] + red2[1]) + red2[2]) + red2[3];
++    const float r = rsqrtf(tot / (float)H + a.eps);
++    float y[E];
++#pragma unroll
++    for (int i = 0; i < E; ++i) {
++        y[i] = acc[i] * r;
++        if (flags & F_HAS_W) y[i] *= elem(wr, i);
++    }
++    store18_bf16(reinterpret_cast<uint16_t*>(a.out) + row * H, t, y);
++}
++
++#define DECODE_KERNEL(N) \
++    extern "C" __global__ void __launch_bounds__(THREADS) attn_res_decode_n##N(Args a) { attn_res_decode<N, false>(a); } \
++    extern "C" __global__ void __launch_bounds__(THREADS) attn_res_decode_n##N##_addend(Args a) { \
++        attn_res_decode<N, true>(a); \
++    }
++DECODE_KERNEL(3)
++DECODE_KERNEL(4)
++DECODE_KERNEL(5)
++DECODE_KERNEL(6)
++DECODE_KERNEL(7)
++DECODE_KERNEL(8)
++DECODE_KERNEL(9)
+diff --git a/python/sglang/kernels/ops/layernorm/inkling2_attn_res_decode_hip.py b/python/sglang/kernels/ops/layernorm/inkling2_attn_res_decode_hip.py
+new file mode 100644
+index 000000000000..c8cdca462fff
+--- /dev/null
++++ b/python/sglang/kernels/ops/layernorm/inkling2_attn_res_decode_hip.py
+@@ -0,0 +1,135 @@
++"""Decode block attention residual with one multi-value reduction per row (gfx950, HIP):
++the one-query calls of inkling2_attn_res_1pass_hip.attn_res_1pass at hidden 4608, up to
++_MAX_TOKENS rows and from _MIN_SOURCES sources (inkling2_attn_res_decode.hip). Same math
++in FP32 as the single-read Triton kernel; the summation order differs, so results are
++not bitwise equal to it. A build or load failure disables it, and attn_res_1pass keeps
++its Triton kernels."""
++
++import ctypes
++import logging
++import os
++import subprocess
++
++import torch
++
++from sglang.kernels.arch import current_arch
++
++_SRC = os.path.join(
++    os.path.dirname(os.path.abspath(__file__)), "inkling2_attn_res_decode.hip"
++)
++# Inkling-2-Small's hidden_size, which the kernel's thread layout is written for.
++_HIDDEN = 4608
++# Graph replay on MI350X: at the median HIP is slower than Triton with one source, and
++# with two for a normed output without the addend; with three or more it is not.
++_MIN_SOURCES = 3
++_MAX_SOURCES = 9
++# Speed was measured on decode batches of 1-64 rows; larger calls (most prefill steps)
++# were not, and keep the Triton kernels.
++_MAX_TOKENS = 64
++_THREADS = 256
++# The bits of Args.flags in inkling2_attn_res_decode.hip.
++_F_NORMALIZE, _F_NORM, _F_HAS_W, _F_HAS_PW = 1, 2, 4, 8
++_kernels: dict = {}
++_disabled = False
++logger = logging.getLogger(__name__)
++
++
++class _Args(ctypes.Structure):
++    _fields_ = [
++        *((f"src{i}", ctypes.c_void_p) for i in range(_MAX_SOURCES)),
++        ("addend", ctypes.c_void_p),
++        ("query", ctypes.c_void_p),
++        ("out", ctypes.c_void_p),
++        ("norm_w", ctypes.c_void_p),
++        ("norm_pw", ctypes.c_void_p),
++        ("eps", ctypes.c_float),
++        ("flags", ctypes.c_int32),
++    ]
++
++
++assert ctypes.sizeof(_Args) == 120  # sizeof(Args) in inkling2_attn_res_decode.hip
++
++
++def _load() -> bool:
++    global _disabled
++    if _kernels:
++        return True
++    # Never build inside a graph capture: that call keeps the Triton kernels.
++    if torch.cuda.is_current_stream_capturing():
++        return False
++    try:
++        from sglang.kernels.jit.utils.hipcc import HipKernel, build_hip_module
++
++        mod = build_hip_module(_SRC, "sglang_inkling2_attn_res_decode_", "gfx950")
++        kernels = {}
++        for n in range(_MIN_SOURCES, _MAX_SOURCES + 1):
++            kernels[(n, False)] = HipKernel(mod, f"attn_res_decode_n{n}")
++            kernels[(n, True)] = HipKernel(mod, f"attn_res_decode_n{n}_addend")
++    except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
++        logger.warning("inkling2 attn_res_decode disabled: %s", e)
++        _disabled = True
++        return False
++    _kernels.update(kernels)
++    return True
++
++
++def _fits(t, dtype, shape):
++    return (
++        t.dtype == dtype
++        and tuple(t.shape) == shape
++        and t.is_contiguous()
++        and t.data_ptr() % 16 == 0
++    )
++
++
++def takes(sources, addend, queries, scratch, norm_w, norm_pw, normed):
++    """Whether attn_res_decode serves this attn_res_1pass call: one query, hidden 4608,
++    up to _MAX_TOKENS rows, 3-9 bf16 sources (and addend), FP32 queries, a bf16 normed
++    output (or the FP32 scratch without norm), gfx950, kernels built."""
++    if queries.shape[0] != 1:
++        return False
++    tokens, hidden = sources[0].shape
++    if hidden != _HIDDEN or not 1 <= tokens <= _MAX_TOKENS:
++        return False
++    hip = current_arch().hip
++    if hip is None or hip.gcn_arch != "gfx950" or _disabled:
++        return False
++    if not _MIN_SOURCES <= len(sources) <= _MAX_SOURCES:
++        return False
++    bf16, rows = torch.bfloat16, (tokens, _HIDDEN)
++    out, out_dtype = (scratch, torch.float32) if normed is None else (normed, bf16)
++    return (
++        all(_fits(s, bf16, rows) for s in sources)
++        and (addend is None or _fits(addend, bf16, rows))
++        and _fits(queries, torch.float32, (1, _HIDDEN))
++        and _fits(out, out_dtype, (1, tokens, _HIDDEN))
++        and all(_fits(w, bf16, (_HIDDEN,)) for w in (norm_w or ()) + (norm_pw or ()))
++        and _load()
++    )
++
++
++def attn_res_decode(
++    *, sources, addend, queries, scratch, norm_w, norm_pw, normed, eps, normalize_values
++):
++    """The one-query call of attn_res_1pass once takes() holds: fills normed (1, T, H)
++    in bf16 when norm parameters are given, else scratch (1, T, H) in FP32."""
++    n = len(sources)
++    tokens = sources[0].shape[0]
++    flags = (
++        (_F_NORMALIZE if normalize_values else 0)
++        | (_F_NORM if normed is not None else 0)
++        | (_F_HAS_W if norm_w is not None else 0)
++        | (_F_HAS_PW if norm_pw is not None else 0)
++    )
++    args = _Args(
++        *([s.data_ptr() for s in sources] + [0] * (_MAX_SOURCES - n)),
++        addend.data_ptr() if addend is not None else 0,
++        queries.data_ptr(),
++        (normed if normed is not None else scratch).data_ptr(),
++        norm_w[0].data_ptr() if norm_w is not None else 0,
++        norm_pw[0].data_ptr() if norm_pw is not None else 0,
++        float(eps),
++        flags,
++    )
++    stream = torch.cuda.current_stream(sources[0].device).cuda_stream
++    _kernels[(n, addend is not None)].launch(tokens, args, stream, block=_THREADS)
+diff --git a/python/sglang/kernels/ops/layernorm/inkling2_norm_hip.py b/python/sglang/kernels/ops/layernorm/inkling2_norm_hip.py
+index 773ce5e4b3ff..ba0e52c24fea 100644
+--- a/python/sglang/kernels/ops/layernorm/inkling2_norm_hip.py
++++ b/python/sglang/kernels/ops/layernorm/inkling2_norm_hip.py
+@@ -8,6 +8,9 @@
+ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+ 
+ ATTN_RES_MAX_SOURCES = 16
++# The single-read kernel holds every source in registers; past 9 it loses to the chunked
++# and split kernels (MI350X: +5..+87% per call at 13-16 sources).
++ATTN_RES_1PASS_MAX_SOURCES = 9
+ 
+ 
+ @triton.jit
+@@ -353,10 +356,12 @@ def _attn_res_split_kernel(
+ 
+ 
+ def _split_chunk(tokens, n, n_queries):
+-    """Chunk width for the split kernel, or 0 for the one-CTA kernel. Swept on
+-    MI350X (idle, hidden 4608, fused RMSNorm): the split wins with more sources
+-    and queries, the one-CTA kernel with more rows (each split barrier writes back
+-    and invalidates the XCD L2 once per CTA); wider chunks mean fewer CTAs."""
++    """Chunk width for the split kernel, or 0 for the one-CTA kernel, for the calls
++    the single-read kernel leaves (10+ sources, or more than 3 queries). From an
++    MI350X sweep over all source counts (idle, hidden 4608, fused RMSNorm), not
++    re-swept for this range: the split wins with more sources and queries, the
++    one-CTA kernel with more rows (each split barrier writes back and invalidates
++    the XCD L2 once per CTA); wider chunks mean fewer CTAs."""
+     if tokens <= 8:
+         return 512 if n_queries > 1 or n >= 5 else 0
+     min_sources = (2, 3, 6) if n_queries > 1 else (7, 9, n + 1)
+@@ -399,7 +404,9 @@ def attn_res(
+     partial_addend) for each row of queries (n_queries, hidden; already scaled by
+     hidden**-0.5). Returns one FP32 (tokens, hidden) tensor per query, or with norms
+     (one (weight, pre_weight, eps, dtype) per query) those tensors RMS-normalized in
+-    dtype, written into out (n_queries, tokens, hidden) when given."""
++    dtype, written into out (n_queries, tokens, hidden) when given. split / split_chunk
++    steer the chunked and split kernels only, which serve calls beyond the single-read
++    kernel's 3 queries and 9 sources, and batch-invariant mode."""
+     n, (tokens, hidden) = len(sources), sources[0].shape
+     if n > ATTN_RES_MAX_SOURCES:
+         raise ValueError(f"attn_res supports at most {ATTN_RES_MAX_SOURCES} sources")
+@@ -409,8 +416,19 @@ def attn_res(
+     queries = queries.float().contiguous()
+     n_queries = queries.shape[0]
+     device = sources[0].device
+-    scratch = torch.empty(
+-        (n_queries, tokens, hidden), dtype=torch.float32, device=device
++    single_read = (
++        tokens > 0
++        and n_queries <= 3
++        and n <= ATTN_RES_1PASS_MAX_SOURCES
++        and not is_batch_invariant_mode_enabled()
++    )
++    # FP32 per query; the normalized single-read path writes normed directly
++    scratch = (
++        None
++        if single_read and norms is not None
++        else torch.empty(
++            (n_queries, tokens, hidden), dtype=torch.float32, device=device
++        )
+     )
+     norm_w = norm_pw = normed = None
+     eps = 0.0
+@@ -431,6 +449,26 @@ def attn_res(
+             )
+         )
+         assert normed.shape == (n_queries, tokens, hidden) and normed.is_contiguous()
++    # The single-read kernel takes up to 3 queries and 9 sources; the chunked and split
++    # kernels below serve the rest. Batch-invariant mode also takes them: the single-read
++    # grid layout (and so the reduction order) changes with the row count.
++    if single_read:
++        from sglang.kernels.ops.layernorm.inkling2_attn_res_1pass_hip import (
++            attn_res_1pass,
++        )
++
++        attn_res_1pass(
++            sources=sources,
++            addend=partial_addend,
++            queries=queries,
++            scratch=scratch,
++            norm_w=norm_w,
++            norm_pw=norm_pw,
++            normed=normed,
++            eps=eps,
++            normalize_values=normalize_values,
++        )
++        return tuple((normed if norms is not None else scratch).unbind(0))
+     # the split kernel and the wide chunk follow the batch size
+     invariant = is_batch_invariant_mode_enabled()
+     split = split and not invariant
+@@ -476,7 +514,7 @@ def attn_res(
+         return tuple((normed if norms is not None else scratch).unbind(0))
+     # Swept on MI350X (idle, hidden 4608): small batches with few sources take the
+     # whole hidden row in one 8192-wide chunk; otherwise 1024-wide chunks.
+-    if tokens <= 64 and (n <= 5 or (n <= 9 and n_queries == 1)) and not invariant:
++    if tokens <= 64 and n <= 5 and not invariant:
+         block, num_warps = 8192, 16
+     else:
+         block, num_warps = 1024, 4
+diff --git a/python/sglang/srt/models/inkling2.py b/python/sglang/srt/models/inkling2.py
+index 16f54c5643a2..ed6f6f1bad7a 100644
+--- a/python/sglang/srt/models/inkling2.py
++++ b/python/sglang/srt/models/inkling2.py
+@@ -412,6 +412,15 @@ def _compute_lm_head(
+         return logits
+ 
+ 
++def _stack_into_rows(params):
++    """Stack parameters into one tensor and make each parameter its row, so a reload
++    (param.data.copy_) updates the stack in place."""
++    stacked = torch.stack([p.data for p in params])
++    for param, row in zip(params, stacked):
++        param.data = row
++    return stacked
++
++
+ class Inkling2CausalLLM(nn.Module):
+     def __init__(self, config: Inkling2ModelConfig, quant_config, prefix):
+         super().__init__()
+@@ -531,18 +540,15 @@ def forward(self, input_ids, positions, forward_batch, input_embeds=None):
+     def prepare_loop(self) -> None:
+         """Stack the message controllers and scale their queries after loading,
+         updating in place on reload so captured graphs keep their pointers."""
+-        if get_platform().is_sm120:
++        platform = get_platform()
++        if platform.is_sm120 or platform.is_hip:
+             for layer in self.layers:
+                 if not layer.is_local and layer._qkv_norm_weight is None:
+-                    params = (
+-                        layer.q_input_norm.weight,
+-                        layer.k_input_norm.weight,
+-                        layer.v_input_norm.weight,
+-                    )
+-                    stacked_w = torch.stack([p.data for p in params])
+-                    for param, row in zip(params, stacked_w):
+-                        param.data = row
+-                    layer._qkv_norm_weight = stacked_w
++                    norms = (layer.q_input_norm, layer.k_input_norm, layer.v_input_norm)
++                    layer._qkv_norm_weight = _stack_into_rows([n.weight for n in norms])
++                    # ROCm's attention residual reads the pre-weights stacked too
++                    if platform.is_hip and norms[0].pre_weight is not None:
++                        _stack_into_rows([n.pre_weight for n in norms])
+         if self.config.loop_config is None:
+             return
+         scaled = scaled_loop_queries(
+diff --git a/test/registered/kernels/ops/speculative/test_inkling2_norm_spec_rocm.py b/test/registered/kernels/ops/speculative/test_inkling2_norm_spec_rocm.py
+index d50a94ac6fa2..ec16e0dad9a6 100644
+--- a/test/registered/kernels/ops/speculative/test_inkling2_norm_spec_rocm.py
++++ b/test/registered/kernels/ops/speculative/test_inkling2_norm_spec_rocm.py
+@@ -9,7 +9,7 @@
+ from sglang.test.ci.ci_register import register_amd_ci
+ 
+ # backend-specific: the ROCm kernels and dispatch Inkling2 runs on MI35x
+-register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
++register_amd_ci(est_time=75, suite="base-b-test-1-gpu-small-amd-mi35x")
+ 
+ pytestmark = pytest.mark.skipif(
+     not torch.cuda.is_available() or torch.version.hip is None,
+@@ -42,9 +42,10 @@ def _attn_res_reference(sources, addend, queries, normalize):
+ 
+ @pytest.mark.parametrize("split", [False, 512, 1024])
+ @pytest.mark.parametrize("tokens", [1, 64, 300])
+-@pytest.mark.parametrize("n,nq", [(1, 1), (5, 1), (12, 3)])
++@pytest.mark.parametrize("n,nq", [(12, 1), (10, 3), (1, 4), (5, 4)])
+ def test_block_attention_residual(tokens, n, nq, split):
+-    """One-CTA kernel and the split kernel at both chunk widths (300 rows take the
++    """One-CTA kernel and the split kernel at both chunk widths, on the calls the
++    single-read kernel leaves (10+ sources, or more than 3 queries; 300 rows take the
+     one-CTA kernel either way)."""
+     from functools import partial
+ 
+@@ -90,14 +91,16 @@ def test_block_attention_residual(tokens, n, nq, split):
+ 
+ def test_split_attention_residual_graph_replay_is_deterministic():
+     """The split kernel's row counters persist across launches and graph replays. A
+-    graph mixing rows, sources, chunk widths and one or two barriers per launch
+-    (without and with the fused norm) replays bitwise equal to its eager run."""
++    graph mixing rows, sources, queries, chunk widths and one or two barriers per launch
++    (without and with the fused norm) replays bitwise equal to its eager run. Sources
++    (10-16) or queries (4) beyond the single-read kernel keep every call on it."""
+     from sglang.kernels.ops.layernorm import inkling2_norm_hip as norm_hip
+ 
+     torch.manual_seed(0)
+     calls = []
+     for i in range(24):
+-        tokens, n, nq = (1, 2, 8, 16, 64)[i % 5], 1 + i % 10, 3 if i % 4 == 0 else 1
++        tokens, nq = (1, 2, 8, 16, 64)[i % 5], (1, 3, 4)[i % 3]
++        n = 2 + i % 4 if nq == 4 else 10 + i % 7
+         srcs = [
+             torch.randn(tokens, 4608, device="cuda", dtype=torch.bfloat16)
+             for _ in range(n)
+@@ -322,5 +325,265 @@ def test_markov_step_fold_matches_addmm_bias(rows):
+     assert diff <= 0.25  # one BF16 step at |logit| < 30
+ 
+ 
++def _normed_reference(ref, norms):
++    """RMS-normalize the float64 attention residual per query as inkling2_norm_hip's
++    norm epilogue does: (x * pre_weight) * rsqrt(mean(.^2) + eps) * weight."""
++    out = []
++    for q, (w, pw, eps, _) in enumerate(norms):
++        u = ref[q] * (pw.double() if pw is not None else 1)
++        y = u * torch.rsqrt(u.square().mean(-1, keepdim=True) + eps)
++        out.append(y * (w.double() if w is not None else 1))
++    return out
++
++
++def _attn_res_problem(tokens, n, n_queries, addend, norm, seed):
++    torch.manual_seed(seed)
++    hidden = 4608
++    sources = [
++        torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16) * (1 + i)
++        for i in range(n)
++    ]
++    add = (
++        torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
++        if addend
++        else None
++    )
++    queries = torch.randn(n_queries, hidden, device="cuda") * 4 * hidden**-0.5
++    norms = None
++    if norm != "none":
++        norms = [
++            (
++                torch.rand(hidden, device="cuda", dtype=torch.bfloat16) + 0.5,
++                torch.rand(hidden, device="cuda", dtype=torch.bfloat16) + 0.5
++                if norm == "w_pw"
++                else None,
++                1e-6,
++                torch.bfloat16,
++            )
++            for _ in range(n_queries)
++        ]
++    return sources, add, queries, norms
++
++
++@pytest.mark.parametrize("tokens", [1, 64, 203])
++@pytest.mark.parametrize(
++    "n, n_queries", [(1, 1), (2, 1), (5, 1), (9, 1), (2, 3), (5, 3), (9, 3)]
++)
++@pytest.mark.parametrize("addend", [False, True])
++@pytest.mark.parametrize("norm", ["w", "w_pw"])
++def test_attn_res_normed_matches_reference(tokens, n, n_queries, addend, norm):
++    """The normalized outputs (the single-read kernel on both grid layouts: one
++    program per row, or per query and row) match float64 to one BF16 rounding."""
++    from sglang.kernels.ops.layernorm.inkling2_norm_hip import attn_res
++
++    sources, add, queries, norms = _attn_res_problem(
++        tokens, n, n_queries, addend, norm, seed=tokens + n * 10 + n_queries
++    )
++    got = attn_res(sources, add, queries, normalize_values=True, norms=norms)
++    ref = _normed_reference(_attn_res_reference(sources, add, queries, True), norms)
++    for a, b in zip(got, ref):
++        assert a.dtype == torch.bfloat16 and not a.isnan().any()
++        assert _rel(a, b) < 4e-3, _rel(a, b)
++
++
++def test_attn_res_beyond_three_queries():
++    """More queries than the single-read kernel holds (3) take the chunked kernel;
++    every query's output is computed."""
++    from sglang.kernels.ops.layernorm.inkling2_norm_hip import attn_res
++
++    sources, add, queries, _ = _attn_res_problem(64, 5, 4, True, "none", seed=4)
++    got = attn_res(sources, add, queries, normalize_values=True)
++    ref = _attn_res_reference(sources, add, queries, True)
++    assert len(got) == 4
++    for q in range(4):
++        assert _rel(got[q], ref[q]) < 1e-5, (q, _rel(got[q], ref[q]))
++
++
++def test_stacked_norms_view_follows_reloads():
++    """Norm weights that are rows of one tensor (as Inkling2 stacks its q / k / v norms)
++    are read through a view: a reload into the rows (param.data.copy_) reaches the
++    3-query kernel. Separate weights are stacked per call."""
++    from sglang.kernels.ops.layernorm.inkling2_attn_res_1pass_hip import _stacked_norms
++    from sglang.kernels.ops.layernorm.inkling2_norm_hip import attn_res
++
++    hidden = 4608
++    stacked = torch.rand(3, hidden, device="cuda", dtype=torch.bfloat16) + 0.5
++    rows = tuple(stacked)
++    view = _stacked_norms(rows)
++    assert view.data_ptr() == stacked.data_ptr() and torch.equal(view, stacked)
++    separate = tuple(r.clone() for r in rows)
++    assert torch.equal(_stacked_norms(separate), stacked)
++
++    sources, add, queries, _ = _attn_res_problem(64, 8, 3, True, "none", seed=11)
++
++    def normed():
++        norms = [(w, None, 1e-6, torch.bfloat16) for w in rows]
++        return attn_res(sources, add, queries, normalize_values=True, norms=norms)
++
++    before = [x.clone() for x in normed()]
++    rows[1].data.copy_(torch.full_like(rows[1], 5.0))
++    after = normed()
++    want = _normed_reference(
++        _attn_res_reference(sources, add, queries, True),
++        [(w, None, 1e-6, torch.bfloat16) for w in rows],
++    )
++    assert torch.equal(after[0], before[0]) and not torch.equal(after[1], before[1])
++    assert _rel(after[1], want[1]) < 4e-3
++
++
++@pytest.mark.parametrize(
++    "n, n_queries, invariant, single_read",
++    [
++        (9, 3, False, True),
++        (10, 3, False, False),
++        (5, 4, False, False),
++        (5, 3, True, False),
++    ],
++)
++def test_attn_res_single_read_dispatch(
++    n, n_queries, invariant, single_read, monkeypatch
++):
++    """The single-read kernel serves up to 3 queries and 9 sources outside batch-
++    invariant mode; the chunked / split kernels serve the rest, matching float64."""
++    from sglang.kernels.ops.layernorm import inkling2_attn_res_1pass_hip as one_pass
++    from sglang.kernels.ops.layernorm import inkling2_norm_hip as norm_hip
++
++    calls = []
++    real = one_pass.attn_res_1pass
++    monkeypatch.setattr(
++        one_pass, "attn_res_1pass", lambda **kw: calls.append(1) or real(**kw)
++    )
++    monkeypatch.setattr(norm_hip, "is_batch_invariant_mode_enabled", lambda: invariant)
++    sources, add, queries, _ = _attn_res_problem(16, n, n_queries, True, "none", seed=n)
++    got = norm_hip.attn_res(sources, add, queries, normalize_values=True)
++    ref = _attn_res_reference(sources, add, queries, True)
++    assert bool(calls) is single_read
++    for q in range(n_queries):
++        assert _rel(got[q], ref[q]) < 1e-5
++
++
++@pytest.mark.parametrize(
++    "n, tokens, addend, norm",
++    [(3, 1, False, "w"), (9, 64, True, "w_pw"), (5, 64, True, "none")],
++)
++def test_attn_res_one_query_decode_dispatch(n, tokens, addend, norm, monkeypatch):
++    """A one-query call of up to 64 rows at hidden 4608 runs the HIP kernel on gfx950,
++    not the Triton row kernel (which serves other arches); the output matches float64
++    and repeats bitwise. Rows: 3 sources, 9 sources with the addend and both norm
++    weights, and the FP32 output."""
++    from sglang.kernels.arch import current_arch
++    from sglang.kernels.ops.layernorm import inkling2_attn_res_1pass_hip as one_pass
++    from sglang.kernels.ops.layernorm import inkling2_norm_hip as norm_hip
++
++    launches = []
++    real = one_pass._row_kernel
++    monkeypatch.setattr(
++        one_pass, "_row_kernel", lambda count: launches.append(count) or real(count)
++    )
++    sources, add, queries, norms = _attn_res_problem(
++        tokens, n, 1, addend, norm, seed=n + tokens
++    )
++    ref = _attn_res_reference(sources, add, queries, True)
++    want = ref[0] if norms is None else _normed_reference(ref, norms)[0]
++
++    def run():
++        out = None
++        if norms is not None:
++            # NaN, so that a kernel that writes nothing fails
++            out = torch.full(
++                (1, tokens, 4608), float("nan"), device="cuda", dtype=torch.bfloat16
++            )
++        return norm_hip.attn_res(
++            sources, add, queries, normalize_values=True, norms=norms, out=out
++        )[0]
++
++    first = run()
++    on_gfx950 = current_arch().hip.gcn_arch == "gfx950"
++    assert bool(launches) is not on_gfx950
++    dtype, bound = (torch.float32, 1e-5) if norms is None else (torch.bfloat16, 4e-3)
++    assert first.dtype == dtype and not first.isnan().any()
++    assert _rel(first, want) < bound, _rel(first, want)
++    assert torch.equal(run(), first)
++
++
++@pytest.mark.parametrize(
++    "tokens, n, n_queries", [(1, 8, 3), (64, 8, 3), (128, 3, 3), (64, 8, 1)]
++)
++def test_attn_res_normed_graph_replay_follows_row_norms(tokens, n, n_queries):
++    """The normalized 3-query path, on both layouts (one program per query and row at
++    8 sources, per row at 3), and the one-query path (the HIP kernel on gfx950), with
++    the norm weights as rows of one tensor (as Inkling2 stacks them): a captured graph
++    replays bit for bit, and after a reload into a row (.data.copy_) it replays the new
++    weights, like an eager run."""
++    from sglang.kernels.ops.layernorm.inkling2_norm_hip import attn_res
++
++    sources, add, queries, _ = _attn_res_problem(
++        tokens, n, n_queries, True, "none", seed=5
++    )
++    stacked = torch.rand(n_queries, 4608, device="cuda", dtype=torch.bfloat16) + 0.5
++    norms = [(w, None, 1e-6, torch.bfloat16) for w in stacked]
++    out = torch.empty(n_queries, tokens, 4608, device="cuda", dtype=torch.bfloat16)
++
++    def run(o):
++        return attn_res(
++            sources, add, queries, normalize_values=True, norms=norms, out=o
++        )
++
++    stream = torch.cuda.Stream()
++    stream.wait_stream(torch.cuda.current_stream())
++    with torch.cuda.stream(stream):
++        run(out)
++    torch.cuda.current_stream().wait_stream(stream)
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        run(out)
++    row = n_queries // 2
++    for reload in (False, True):
++        if reload:
++            norms[row][0].data.copy_(torch.full((4608,), 3.0, device="cuda"))
++        eager = torch.stack(run(torch.empty_like(out)))
++        for _ in range(2):
++            graph.replay()
++            torch.cuda.synchronize()
++            assert torch.equal(out, eager)
++    want = _normed_reference(_attn_res_reference(sources, add, queries, True), norms)
++    assert _rel(out[row], want[row]) < 4e-3
++
++
++@pytest.mark.parametrize("hidden", [2048, 4608])
++@pytest.mark.parametrize("n, n_queries, tokens", [(5, 1, 64), (8, 3, 64), (3, 3, 128)])
++def test_attn_res_raw_values_and_widths(hidden, n, n_queries, tokens):
++    """normalize_values=False (the sources weighted as they are), and another hidden
++    width, on the single-read layouts against float64."""
++    from sglang.kernels.ops.layernorm.inkling2_norm_hip import attn_res
++
++    torch.manual_seed(hidden + n)
++    sources = [
++        torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16) * (1 + i)
++        for i in range(n)
++    ]
++    add = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
++    queries = torch.randn(n_queries, hidden, device="cuda") * 4 * hidden**-0.5
++    norms = [
++        (
++            torch.rand(hidden, device="cuda", dtype=torch.bfloat16) + 0.5,
++            None,
++            1e-6,
++            torch.bfloat16,
++        )
++        for _ in range(n_queries)
++    ]
++    for normalize in (False, True):
++        ref = _attn_res_reference(sources, add, queries, normalize)
++        got = attn_res(sources, add, queries, normalize_values=normalize)
++        for q in range(n_queries):
++            assert _rel(got[q], ref[q]) < 1e-5
++        normed = attn_res(
++            sources, add, queries, normalize_values=normalize, norms=norms
++        )
++        for a, b in zip(normed, _normed_reference(ref, norms)):
++            assert _rel(a, b) < 4e-3
++
++
+ if __name__ == "__main__":
+     sys.exit(pytest.main([__file__, "-v", "-s"]))
+diff --git a/test/registered/unit/models/test_inkling2.py b/test/registered/unit/models/test_inkling2.py
+index 5d6ae9fe5a92..0a4c4b04acb3 100644
+--- a/test/registered/unit/models/test_inkling2.py
++++ b/test/registered/unit/models/test_inkling2.py
+@@ -1467,5 +1467,55 @@ def batch_transfer_sync_read(self, *args):
+                 )
+ 
+ 
++def test_stack_into_rows_keeps_reloads_visible():
++    """Norm weights stacked after loading stay rows of the stack: a reload into a
++    parameter (param.data.copy_) updates the stack, which captured graphs read."""
++    from sglang.srt.models.inkling2 import _stack_into_rows
++
++    params = [nn.Parameter(torch.full((4,), float(i))) for i in range(3)]
++    stacked = _stack_into_rows(params)
++    assert torch.equal(stacked, torch.arange(3.0)[:, None].expand(3, 4))
++    params[2].data.copy_(torch.full((4,), 7.0))
++    assert torch.equal(stacked[2], torch.full((4,), 7.0))
++    assert params[1].data_ptr() == stacked[1].data_ptr()
++
++
++@pytest.mark.parametrize("pre_affine", [False, True])
++def test_rocm_prepare_loop_stacks_qkv_norms(pre_affine):
++    """On ROCm, prepare_loop makes each global layer's q / k / v norm weights (and
++    pre-weights) rows of one tensor, which the attention residual reads as a view;
++    local layers are left alone."""
++    from sglang.srt.models.inkling2 import Inkling2CausalLLM
++
++    def norm(i):
++        return SimpleNamespace(
++            weight=nn.Parameter(torch.full((4,), float(i))),
++            pre_weight=nn.Parameter(torch.full((4,), 10.0 + i)) if pre_affine else None,
++        )
++
++    glob = SimpleNamespace(
++        is_local=False,
++        q_input_norm=norm(0),
++        k_input_norm=norm(1),
++        v_input_norm=norm(2),
++        _qkv_norm_weight=None,
++    )
++    local = SimpleNamespace(is_local=True, _qkv_norm_weight=None)
++    llm = SimpleNamespace(
++        layers=[local, glob], config=SimpleNamespace(loop_config=None)
++    )
++    with override_platform(is_hip=True, is_sm120=False):
++        Inkling2CausalLLM.prepare_loop(llm)
++    norms = (glob.q_input_norm, glob.k_input_norm, glob.v_input_norm)
++    stacked = glob._qkv_norm_weight
++    assert [n.weight.data_ptr() for n in norms] == [r.data_ptr() for r in stacked]
++    if pre_affine:
++        base = norms[0].pre_weight
++        assert [n.pre_weight.data_ptr() for n in norms] == [
++            base.data_ptr() + i * 4 * base.element_size() for i in range(3)
++        ]
++    assert local._qkv_norm_weight is None
++
++
+ if __name__ == "__main__":
+     sys.exit(pytest.main([__file__, "-v"]))

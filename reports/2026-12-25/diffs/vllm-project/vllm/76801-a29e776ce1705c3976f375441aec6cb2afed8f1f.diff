@@ -1,0 +1,581 @@
+diff --git a/vllm/_custom_ops.py b/vllm/_custom_ops.py
+index 259ee852439e..2739bfd2d224 100644
+--- a/vllm/_custom_ops.py
++++ b/vllm/_custom_ops.py
+@@ -2379,6 +2379,7 @@ def ihc_boundary_supported(hc_mult: int, hidden_size: int) -> bool:
+         and hidden_size % 64 == 0
+         and hidden_size <= 8192
+         and hasattr(torch.ops._C, "ihc_boundary")
++        and current_platform.has_device_capability(90)
+     )
+ 
+ 
+diff --git a/vllm/envs.py b/vllm/envs.py
+index 23e07303ad26..c4b65c9c1ab3 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -2559,14 +2559,10 @@ def _resolve_rust_cli_path() -> str | None:
+     # Each entry is VAR_NAME or VAR_NAME:<suffix> (suffix appended to
+     # RDMA device name). Must be set together with VLLM_GPU_NIC_PCIE_MAPPING.
+     "VLLM_NIC_SELECTION_VARS": lambda: os.getenv("VLLM_NIC_SELECTION_VARS", ""),
+-    # If set to 1, enable the HPC fused kernels (requires the hpc package
+-    # (.so) and an sm100/sm103 device). Covers:
+-    #   * the HY V4 iHC ops -- each of the eager HYV4HCPreLayer /
+-    #     HYV4HCPostLayer / HYV4HCHeadLayer bodies becomes one kernel launch;
+-    #   * the gated-MLA output gating (attn_out * sigmoid(gate projection)),
+-    #     fused into gated_mla_gemm; elementwise gating only.
+-    # Each op additionally checks its own shape / dtype constraints and falls
+-    # back to the eager path when they do not hold.
++    # If set to 1, fuse the HY V4 gated-MLA output gating
++    # (attn_out * sigmoid(gate projection)) into HPC's gated_mla_gemm. Requires
++    # the hpc package and an sm100/sm103 device; elementwise gating only. Falls
++    # back to the eager path when its shape / dtype constraints do not hold.
+     "VLLM_ENABLE_HPC_OPS": lambda: bool(int(os.getenv("VLLM_ENABLE_HPC_OPS", "0"))),
+     # Whether to skip version suffix when building package
+     "VLLM_SKIP_VERSION_SUFFIX": lambda: bool(
+diff --git a/vllm/model_executor/layers/hpc/__init__.py b/vllm/model_executor/layers/hpc/__init__.py
+index ac349578ad39..d80daf66bd3a 100644
+--- a/vllm/model_executor/layers/hpc/__init__.py
++++ b/vllm/model_executor/layers/hpc/__init__.py
+@@ -5,19 +5,9 @@
+     hpc_gated_mla_gemm,
+     hpc_gated_mla_supported,
+ )
+-from vllm.model_executor.layers.hpc.hpc_ihc import (
+-    HpcIHCHead,
+-    HpcIHCPost,
+-    HpcIHCPre,
+-)
+-from vllm.model_executor.layers.hpc.hpc_module import HpcModule
+ from vllm.model_executor.layers.hpc.rope_norm import HpcRopeNorm, QkNormPolicy
+ 
+ __all__ = [
+-    "HpcIHCHead",
+-    "HpcIHCPost",
+-    "HpcIHCPre",
+-    "HpcModule",
+     "HpcRopeNorm",
+     "QkNormPolicy",
+     "hpc_gated_mla_gemm",
+diff --git a/vllm/model_executor/layers/hpc/hpc_ihc.py b/vllm/model_executor/layers/hpc/hpc_ihc.py
+deleted file mode 100644
+index c3c9a2e32d1d..000000000000
+--- a/vllm/model_executor/layers/hpc/hpc_ihc.py
++++ /dev/null
+@@ -1,237 +0,0 @@
+-# SPDX-License-Identifier: Apache-2.0
+-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""HPC fused iHC (independent Hyper-Connections) kernels for HY V4.
+-
+-Replaces the eager HYV4HCPreLayer / HYV4HCPostLayer / HYV4HCHeadLayer bodies
+-with single-kernel HPC implementations:
+-
+-  pre  : rms square sum + w projection + sigmoid gates + hc-dim weighted sum
+-  post : y[n, i, :] = H_post[n, i] * x[n, :] + residual[n, i, :]
+-  head : same as pre but hc_mult projection rows and no H_post output
+-
+-The eager path issues 20 / 5 / 15 kernels for pre / post / head; each HPC op is
+-a single kernel.
+-
+-Constraints:
+-  - Requires VLLM_ENABLE_HPC_OPS=1
+-  - Requires the hpc package (.so) built for the current arch
+-  - Only sm100 / sm103 (compute capability 100, 103)
+-  - Only hc_mult == 4 and hidden_size in {4096, 6144}
+-  - x / residual must be bfloat16; hc_fn weights stay float32 (the checkpoint
+-    keeps them out of fp8 quantization via modules_to_not_convert)
+-
+-The fused modules own no parameters: their forwards read the weights of the
+-eager layer they replace directly via the captured owner reference.
+-
+-NOTE: The reference implementation also offers a cross-layer post+pre fusion
+-(`HpcIHCPostPre`) that folds one segment's post into the next segment's pre.
+-It requires reworking the decoder-layer forward scheduling and is not ported
+-here. TODO: add it once the decoder dataflow is restructured for it.
+-"""
+-
+-import torch
+-
+-from vllm import envs
+-from vllm.logger import init_logger
+-from vllm.model_executor.layers.hpc.hpc_module import HpcModule
+-from vllm.utils.hpc import has_hpc
+-
+-logger = init_logger(__name__)
+-
+-# Shapes the HPC kernels are instantiated for. Other shapes launch nothing,
+-# so gate on this rather than relying on a silent no-op.
+-_SUPPORTED_HIDDEN_SIZES: frozenset[int] = frozenset({4096, 6144})
+-_SUPPORTED_HC_MULTS: frozenset[int] = frozenset({4})
+-_SUPPORTED_CAPABILITIES: frozenset[int] = frozenset({100, 103})
+-
+-
+-def _ihc_supported(hc_mult: int, hidden_size: int) -> bool:
+-    """Shared gate for all three iHC ops."""
+-    if not envs.VLLM_ENABLE_HPC_OPS:
+-        return False
+-
+-    if not has_hpc():
+-        logger.warning_once(
+-            "HPC iHC disabled: 'hpc' package is not installed. "
+-            "Please install the HPC library (.so) to enable fused kernels."
+-        )
+-        return False
+-
+-    from vllm.platforms import current_platform
+-
+-    if not current_platform.is_cuda():
+-        logger.warning_once("HPC iHC disabled: only CUDA is supported.")
+-        return False
+-
+-    capability = current_platform.get_device_capability()
+-    if capability is None or capability.to_int() not in _SUPPORTED_CAPABILITIES:
+-        logger.warning_once(
+-            "HPC iHC disabled: compute capability %s not in %s.",
+-            capability,
+-            _SUPPORTED_CAPABILITIES,
+-        )
+-        return False
+-
+-    if hc_mult not in _SUPPORTED_HC_MULTS:
+-        logger.warning_once(
+-            "HPC iHC disabled: hc_mult=%d not in %s.", hc_mult, _SUPPORTED_HC_MULTS
+-        )
+-        return False
+-
+-    if hidden_size not in _SUPPORTED_HIDDEN_SIZES:
+-        logger.warning_once(
+-            "HPC iHC disabled: hidden_size=%d not in %s.",
+-            hidden_size,
+-            _SUPPORTED_HIDDEN_SIZES,
+-        )
+-        return False
+-
+-    if envs.VLLM_BATCH_INVARIANT:
+-        # Batch-invariant mode relies on torch's deterministic reductions; the
+-        # HPC kernel reduces in a different order, so keep the two regimes
+-        # apart.
+-        logger.warning_once(
+-            "HPC iHC disabled: not supported under VLLM_BATCH_INVARIANT."
+-        )
+-        return False
+-
+-    logger.info_once("HPC iHC enabled by set VLLM_ENABLE_HPC_OPS.")
+-    return True
+-
+-
+-class HpcIHCPre(HpcModule):
+-    """Fused iHC pre block.
+-
+-    Computes, in one kernel:
+-        x_flat = x.flatten(1)
+-        r      = rsqrt(x_flat.square().mean(-1) + rms_norm_eps)
+-        mixes  = (x_flat @ w.T) * r
+-        H_pre  = sigmoid(mixes[:, :hc] * hc_scale[0] + hc_base[:hc]) + hc_eps
+-        H_post = magnitude * sigmoid(
+-                     mixes[:, hc:] * hc_scale[1] + hc_base[hc:]) + hc_eps
+-        y      = sum_i H_pre[:, i] * x[:, i, :]
+-
+-    Args:
+-        hc_mult: HC expand ratio.
+-        hidden_size: Model hidden dimension.
+-        magnitude: H_post multiplier (config.hc_magnitude).
+-        hc_eps: Epsilon added to both gates (config.hc_eps).
+-        norm_eps: Epsilon inside the rsqrt (config.rms_norm_eps).
+-        fallback_op: The eager HYV4HCPreLayer to source weights from.
+-        norm_owner: Optional RMSNorm that immediately follows this pre block.
+-            When given, its weight/eps are folded into the kernel so a single
+-            launch covers pre + RMSNorm (the caller then skips the separate
+-            layernorm). None keeps the original pre-only behaviour.
+-
+-    """
+-
+-    def __init__(
+-        self,
+-        hc_mult: int,
+-        hidden_size: int,
+-        magnitude: float,
+-        hc_eps: float,
+-        norm_eps: float,
+-        fallback_op: torch.nn.Module,
+-        norm_owner: torch.nn.Module | None = None,
+-    ) -> None:
+-        super().__init__()
+-        self.hc_mult = hc_mult
+-        self.hidden_size = hidden_size
+-        self.magnitude = magnitude
+-        self.hc_eps = hc_eps
+-        self.norm_eps = norm_eps
+-        # Stash the owner outside nn.Module's attribute machinery: callers pass
+-        # their own `self` here, and registering that as a submodule would make
+-        # the module tree cyclic (state_dict() then hits RecursionError).
+-        object.__setattr__(self, "_fallback_op", fallback_op)
+-        # Same anti-cycle idiom for the fused RMSNorm owner (a sibling module).
+-        object.__setattr__(self, "_norm_owner", norm_owner)
+-
+-    @classmethod
+-    def support(cls, hc_mult: int, hidden_size: int) -> bool:
+-        return _ihc_supported(hc_mult, hidden_size)
+-
+-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+-        import hpc
+-
+-        owner = self._fallback_op
+-        norm_owner = self._norm_owner
+-        return hpc.fuse_ihc_pre(
+-            x,
+-            owner.hc_fn.weight,
+-            owner.hc_scale,
+-            owner.hc_base,
+-            self.norm_eps,
+-            self.hc_eps,
+-            self.magnitude,
+-            norm_owner.weight if norm_owner is not None else None,
+-            norm_owner.variance_epsilon if norm_owner is not None else 0.0,
+-        )
+-
+-
+-class HpcIHCPost(HpcModule):
+-    """Fused iHC post block: H_post gating plus multi-channel residual add.
+-
+-    Unlike mHC there is no comb matrix, so each output channel only needs its
+-    own residual channel and the whole thing is one fused multiply-add per
+-    element.
+-    """
+-
+-    def __init__(self, hc_mult: int, hidden_size: int) -> None:
+-        super().__init__()
+-        self.hc_mult = hc_mult
+-        self.hidden_size = hidden_size
+-
+-    @classmethod
+-    def support(cls, hc_mult: int, hidden_size: int) -> bool:
+-        return _ihc_supported(hc_mult, hidden_size)
+-
+-    def forward(
+-        self, x: torch.Tensor, residual: torch.Tensor, H_post: torch.Tensor
+-    ) -> torch.Tensor:
+-        import hpc
+-
+-        return hpc.fuse_ihc_post(x, residual, H_post)
+-
+-
+-class HpcIHCHead(HpcModule):
+-    """Fused iHC head block: merge the hc channels back into one hidden state.
+-
+-    Same structure as HpcIHCPre but the projection emits only hc_mult gate
+-    logits and there is no H_post output. Called once per forward, after the
+-    last decoder layer.
+-    """
+-
+-    def __init__(
+-        self,
+-        hc_mult: int,
+-        hidden_size: int,
+-        hc_eps: float,
+-        norm_eps: float,
+-        fallback_op: torch.nn.Module,
+-    ) -> None:
+-        super().__init__()
+-        self.hc_mult = hc_mult
+-        self.hidden_size = hidden_size
+-        self.hc_eps = hc_eps
+-        self.norm_eps = norm_eps
+-        # See HpcIHCPre: keep the owner out of the module tree.
+-        object.__setattr__(self, "_fallback_op", fallback_op)
+-
+-    @classmethod
+-    def support(cls, hc_mult: int, hidden_size: int) -> bool:
+-        return _ihc_supported(hc_mult, hidden_size)
+-
+-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        import hpc
+-
+-        owner = self._fallback_op
+-        return hpc.fuse_ihc_head(
+-            x,
+-            owner.hc_head_fn.weight,
+-            owner.hc_head_scale,
+-            owner.hc_head_base,
+-            self.norm_eps,
+-            self.hc_eps,
+-        )
+diff --git a/vllm/model_executor/layers/hpc/hpc_module.py b/vllm/model_executor/layers/hpc/hpc_module.py
+deleted file mode 100644
+index c3a0dab676a1..000000000000
+--- a/vllm/model_executor/layers/hpc/hpc_module.py
++++ /dev/null
+@@ -1,15 +0,0 @@
+-# SPDX-License-Identifier: Apache-2.0
+-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-import torch.nn as nn
+-
+-
+-class HpcModule(nn.Module):
+-    def __init__(self):
+-        super().__init__()
+-
+-    @classmethod
+-    def support(cls, *args, **kwargs):
+-        return True
+-
+-    def forward(self, *args, **kwargs):
+-        pass
+diff --git a/vllm/model_executor/layers/hpc/rope_norm.py b/vllm/model_executor/layers/hpc/rope_norm.py
+index a184efbb2159..4df9a41f9ad7 100644
+--- a/vllm/model_executor/layers/hpc/rope_norm.py
++++ b/vllm/model_executor/layers/hpc/rope_norm.py
+@@ -17,7 +17,6 @@
+ from vllm.forward_context import ForwardContext, get_forward_context
+ from vllm.logger import init_logger
+ from vllm.model_executor.custom_op import CustomOp
+-from vllm.model_executor.layers.hpc.hpc_module import HpcModule
+ from vllm.utils.torch_utils import direct_register_custom_op
+ from vllm.v1.attention.backends.hpc_attn import HpcAttnMetadata
+ from vllm.v1.attention.backends.registry import AttentionBackendEnum
+@@ -86,7 +85,7 @@ def hpc_rope_norm_forward(
+ 
+ 
+ @CustomOp.register("hpc_rope_norm")
+-class HpcRopeNorm(CustomOp, HpcModule):
++class HpcRopeNorm(CustomOp):
+     """HPC fused RoPE + QK-Norm + KV-Cache-Write (+ optional FP8 Q quant).
+ 
+     Registered as a sub-module in model layers (e.g. HunYuanAttention).
+diff --git a/vllm/models/hy_v4/amd/hc.py b/vllm/models/hy_v4/amd/hc.py
+index 6a990e050c06..6bfd2eda0db4 100644
+--- a/vllm/models/hy_v4/amd/hc.py
++++ b/vllm/models/hy_v4/amd/hc.py
+@@ -8,17 +8,14 @@
+ scatters the result back over the channels (`HYV4HCPostLayer`). The final
+ `HYV4HCHeadLayer` merges the channels before the model's output norm.
+ 
+-NOTE: Each of the three steps has an optional single-kernel HPC replacement
+-(`HpcIHCPre` / `HpcIHCPost` / `HpcIHCHead`). Pre and post fall back to
+-in-tree Triton kernels on ROCm when HPC is unavailable, then to the eager path.
+-The AMD Triton implementation also provides a fused cross-layer post+pre path.
++NOTE: Pre and post run in-tree Triton kernels when available, else the eager
++path. The Triton implementation also provides a fused cross-layer post+pre path.
+ """
+ 
+ import torch
+ from torch import nn
+ from transformers.configuration_utils import PreTrainedConfig
+ 
+-from vllm.model_executor.layers.hpc import HpcIHCHead, HpcIHCPost, HpcIHCPre
+ from vllm.model_executor.layers.linear import ReplicatedLinear
+ 
+ from .triton_ihc import (
+@@ -72,20 +69,6 @@ def __init__(
+ 
+         self.reset_parameters(init_std, base_noise_std)
+ 
+-        # Optional single-kernel HPC replacement for the whole forward below.
+-        # ``norm_owner`` is left unset: the RMSNorm that follows the pre block
+-        # lives in the decoder layer and is not folded in yet.
+-        self.hpc_op: HpcIHCPre | None = None
+-        if HpcIHCPre.support(hc_mult, hidden_dim):
+-            self.hpc_op = HpcIHCPre(
+-                hc_mult=hc_mult,
+-                hidden_size=hidden_dim,
+-                magnitude=magnitude,
+-                hc_eps=hc_eps,
+-                norm_eps=layernorm_epsilon,
+-                fallback_op=self,
+-            )
+-
+     def reset_parameters(self, init_std: float, base_noise_std: float = 0.0) -> None:
+         """Initialize the gate scale and per-channel gate bias."""
+         del init_std  # hc_fn is initialized by ReplicatedLinear
+@@ -109,8 +92,6 @@ def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+             gates `[num_tokens, hc]` consumed by `HYV4HCPostLayer`.
+ 
+         """
+-        if self.hpc_op is not None:
+-            return self.hpc_op(x)
+         if triton_ihc_supported(x):
+             return triton_ihc_pre(
+                 x,
+@@ -167,14 +148,6 @@ def __init__(self, config: PreTrainedConfig):
+         super().__init__()
+         self.config = config
+ 
+-        # Optional single-kernel HPC replacement for the whole forward below.
+-        # Only constructed under enable_ihc (see HYV4HCLayer), so hc_mult is
+-        # present; getattr keeps this robust if that ever changes.
+-        self.hpc_op: HpcIHCPost | None = None
+-        hc_mult = getattr(config, "hc_mult", 0)
+-        if HpcIHCPost.support(hc_mult, config.hidden_size):
+-            self.hpc_op = HpcIHCPost(hc_mult=hc_mult, hidden_size=config.hidden_size)
+-
+     def forward(
+         self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor
+     ) -> torch.Tensor:
+@@ -189,8 +162,6 @@ def forward(
+             The updated residual channels `[num_tokens, hc, d]`.
+ 
+         """
+-        if self.hpc_op is not None:
+-            return self.hpc_op(x, residual, post)
+         if triton_ihc_supported(x):
+             return triton_ihc_post(x, residual, post)
+ 
+@@ -238,17 +209,6 @@ def __init__(
+ 
+         self.reset_parameters(init_std, base_noise_std)
+ 
+-        # Optional single-kernel HPC replacement for the whole forward below.
+-        self.hpc_op: HpcIHCHead | None = None
+-        if HpcIHCHead.support(hc_mult, hidden_size):
+-            self.hpc_op = HpcIHCHead(
+-                hc_mult=hc_mult,
+-                hidden_size=hidden_size,
+-                hc_eps=hc_eps,
+-                norm_eps=config.rms_norm_eps,
+-                fallback_op=self,
+-            )
+-
+     def reset_parameters(
+         self, init_std: float = 6e-3, base_noise_std: float = 0.0
+     ) -> None:
+@@ -276,9 +236,6 @@ def forward(self, x: torch.Tensor) -> torch.Tensor:
+             The merged hidden state `[num_tokens, d]`.
+ 
+         """
+-        if self.hpc_op is not None:
+-            return self.hpc_op(x)
+-
+         shape, x_dtype = x.size(), x.dtype
+ 
+         x = x.flatten(1).float()  # [num_tokens, hc*d]
+diff --git a/vllm/models/hy_v4/amd/model.py b/vllm/models/hy_v4/amd/model.py
+index ed6ee98f87b5..da5dec6dd6d9 100644
+--- a/vllm/models/hy_v4/amd/model.py
++++ b/vllm/models/hy_v4/amd/model.py
+@@ -235,12 +235,7 @@ def _forward_ihc(
+                 if use_ihc_sequence_parallel
+                 else tensor_model_parallel_all_reduce(attention_output)
+             )
+-        can_fuse_ihc_post_pre_rms_norm = (
+-            triton_ihc_supported(attention_output)
+-            and self.hc_attn_layer.hc_post.hpc_op is None
+-            and self.hc_mlp_layer.hc_pre.hpc_op is None
+-        )
+-        if can_fuse_ihc_post_pre_rms_norm:
++        if triton_ihc_supported(attention_output):
+             hidden_states, post_gates, residual = triton_ihc_post_pre_rms_norm(
+                 attention_output,
+                 residual,
+diff --git a/vllm/models/hy_v4/nvidia/hc.py b/vllm/models/hy_v4/nvidia/hc.py
+index 9e8623a1f390..ff5f6ccad75a 100644
+--- a/vllm/models/hy_v4/nvidia/hc.py
++++ b/vllm/models/hy_v4/nvidia/hc.py
+@@ -8,13 +8,11 @@
+ scatters the result back over the channels (`HYV4HCPostLayer`). The final
+ `HYV4HCHeadLayer` merges the channels before the model's output norm.
+ 
+-NOTE: Each of the three steps has an optional single-kernel HPC replacement
+-(`HpcIHCPre` / `HpcIHCPost` / `HpcIHCHead`). Pre and post fall back to
+-in-tree Triton kernels on CUDA when HPC is unavailable, then to the eager path.
+-`IHCBoundary` fuses a sub-block's post, the next pre and its RMSNorm into one
+-CUDA op; `HYV4DecoderLayer` uses it across layers when it is available. The
+-same op also runs a lone post step and the last post with the head and the
+-final norm.
++NOTE: Pre and post run in-tree Triton kernels on CUDA when available, else the
++eager path. `IHCBoundary` fuses a sub-block's post, the next pre and its RMSNorm
++into one CUDA op; `HYV4DecoderLayer` uses it across layers when it is
++available. The same op also runs a lone post step and the last post with the
++head and the final norm.
+ """
+ 
+ import torch
+@@ -22,7 +20,6 @@
+ from transformers import PreTrainedConfig
+ 
+ from vllm import _custom_ops as ops
+-from vllm.model_executor.layers.hpc import HpcIHCHead, HpcIHCPost, HpcIHCPre
+ from vllm.model_executor.layers.linear import ReplicatedLinear
+ from vllm.models.hy_v4.nvidia.triton_ihc import (
+     triton_ihc_post,
+@@ -75,20 +72,6 @@ def __init__(
+ 
+         self.reset_parameters(init_std, base_noise_std)
+ 
+-        # Optional single-kernel HPC replacement for the whole forward below.
+-        # ``norm_owner`` is left unset: the RMSNorm that follows the pre block
+-        # lives in the decoder layer and is not folded in yet.
+-        self.hpc_op: HpcIHCPre | None = None
+-        if HpcIHCPre.support(hc_mult, hidden_dim):
+-            self.hpc_op = HpcIHCPre(
+-                hc_mult=hc_mult,
+-                hidden_size=hidden_dim,
+-                magnitude=magnitude,
+-                hc_eps=hc_eps,
+-                norm_eps=layernorm_epsilon,
+-                fallback_op=self,
+-            )
+-
+     def reset_parameters(self, init_std: float, base_noise_std: float = 0.0) -> None:
+         """Initialize the gate scale and per-channel gate bias."""
+         del init_std  # hc_fn is initialized by ReplicatedLinear
+@@ -112,8 +95,6 @@ def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+             gates `[num_tokens, hc]` consumed by `HYV4HCPostLayer`.
+ 
+         """
+-        if self.hpc_op is not None:
+-            return self.hpc_op(x)
+         if triton_ihc_supported(x):
+             return triton_ihc_pre(
+                 x,
+@@ -170,14 +151,6 @@ def __init__(self, config: PreTrainedConfig):
+         super().__init__()
+         self.config = config
+ 
+-        # Optional single-kernel HPC replacement for the whole forward below.
+-        # Only constructed under enable_ihc (see HYV4HCLayer), so hc_mult is
+-        # present; getattr keeps this robust if that ever changes.
+-        self.hpc_op: HpcIHCPost | None = None
+-        hc_mult = getattr(config, "hc_mult", 0)
+-        if HpcIHCPost.support(hc_mult, config.hidden_size):
+-            self.hpc_op = HpcIHCPost(hc_mult=hc_mult, hidden_size=config.hidden_size)
+-
+     def forward(
+         self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor
+     ) -> torch.Tensor:
+@@ -192,8 +165,6 @@ def forward(
+             The updated residual channels `[num_tokens, hc, d]`.
+ 
+         """
+-        if self.hpc_op is not None:
+-            return self.hpc_op(x, residual, post)
+         if triton_ihc_supported(x):
+             return triton_ihc_post(x, residual, post)
+ 
+@@ -244,17 +215,6 @@ def __init__(
+ 
+         self.reset_parameters(init_std, base_noise_std)
+ 
+-        # Optional single-kernel HPC replacement for the whole forward below.
+-        self.hpc_op: HpcIHCHead | None = None
+-        if HpcIHCHead.support(hc_mult, hidden_size):
+-            self.hpc_op = HpcIHCHead(
+-                hc_mult=hc_mult,
+-                hidden_size=hidden_size,
+-                hc_eps=hc_eps,
+-                norm_eps=config.rms_norm_eps,
+-                fallback_op=self,
+-            )
+-
+     def reset_parameters(
+         self, init_std: float = 6e-3, base_noise_std: float = 0.0
+     ) -> None:
+@@ -336,9 +296,6 @@ def forward(self, x: torch.Tensor) -> torch.Tensor:
+             The merged hidden state `[num_tokens, d]`.
+ 
+         """
+-        if self.hpc_op is not None:
+-            return self.hpc_op(x)
+-
+         shape, x_dtype = x.size(), x.dtype
+ 
+         x = x.flatten(1).float()  # [num_tokens, hc*d]

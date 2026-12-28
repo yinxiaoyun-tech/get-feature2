@@ -1,0 +1,4516 @@
+diff --git a/python/sglang/kernels/jit/utils/tlx_runtime.py b/python/sglang/kernels/jit/utils/tlx_runtime.py
+index 9cdb112919a1..00c9c1cb1e86 100644
+--- a/python/sglang/kernels/jit/utils/tlx_runtime.py
++++ b/python/sglang/kernels/jit/utils/tlx_runtime.py
+@@ -28,6 +28,7 @@
+ import inspect
+ 
+ import triton
++import triton.language as tl
+ 
+ # uTLX's HIPOptions fields and their LLVM flags, as in fbtriton's _get_codegen_flags.
+ _CODEGEN_FLAGS = {
+@@ -48,6 +49,42 @@ class InvalidInput(ValueError):
+     """Upstream ``tlx.ops`` ``InvalidInput``: inputs outside the vendored TLX kernel's contract."""
+ 
+ 
++_TLX_MODULE = "triton.language.extra.tlx"
++
++
++def tlx_missing(error: ImportError) -> bool:
++    """Whether ``error`` means this Triton has no TLX (neither fbtriton nor uTLX), so a TLX path may quietly fall back;
++    any other import failure, such as a stale SGLang module path, is a bug the caller should re-raise."""
++    return error.name is not None and (
++        error.name == _TLX_MODULE or _TLX_MODULE.startswith(error.name + ".")
++    )
++
++
++@triton.jit
++def _volatile_spin_probe(flags, out, N: tl.constexpr):
++    lanes = tl.arange(0, N)
++    while (
++        tl.min(tl.load(flags + lanes, cache_modifier=".cv", volatile=True), axis=0) < 1
++    ):
++        pass
++    tl.store(out + lanes, lanes)
++
++
++@functools.cache
++def volatile_spin_loops_kept() -> bool:
++    """Whether this Triton keeps a spin-wait on a volatile tensor load, the per-program barrier of the ``tlx.ops``
++    collectives. Stock triton-rocm 3.9's ConvertToBufferOps makes that load a side-effect-free buffer load and erases
++    the loop; uTLX works around it from 3.9.0.post8 (triton-lang/triton-ext#201), but only once TLX is imported, and
++    fbtriton never converts volatile loads. Compiles a probe kernel for the current device without launching it;
++    raises ImportError when there is no TLX."""
++    import torch
++    import triton.language.extra.tlx  # noqa: F401
++
++    buf = torch.zeros(8, dtype=torch.int32, device="cuda")
++    compiled = _volatile_spin_probe.warmup(buf, buf, N=8, grid=(1,))
++    return "scf.while" in compiled.asm["ttgir"]
++
++
+ class UnsupportedBackward(UnsupportedOp):
+     """Upstream ``tlx.ops`` ``UnsupportedBackward``: the vendored TLX kernel has no autograd support."""
+ 
+diff --git a/python/sglang/kernels/ops/attention/__init__.py b/python/sglang/kernels/ops/attention/__init__.py
+index 893f96f21055..b44a387fd9ba 100644
+--- a/python/sglang/kernels/ops/attention/__init__.py
++++ b/python/sglang/kernels/ops/attention/__init__.py
+@@ -540,6 +540,24 @@ def qwen38_qsa_sm121_varlen(
+     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.HIP_ONLY, module=_mod)
+ del _mod, _fn
+ 
++# Muse Spark on gfx950 (MI355X): TLX kernels of the same backends, each under the op of the
++# Triton kernel whose arguments and results it shares.
++for _op, _target in (
++    (
++        "qkv_proj_qk_norm_rope_cache",
++        "qkv_proj_qk_norm_rope_cache_fused:qkv_proj_qk_norm_rope_cache_fused_tlx",
++    ),
++    ("gqa_verify_splitkv_2kv", "muse_verify_tlx:muse_verify_tlx"),
++    ("muse_extend_attention", "muse_extend_tlx:muse_extend_attention_tlx"),
++):
++    register_op(
++        f"attention.{_op}",
++        KernelBackend.TLX,
++        spec.HIP_ONLY,
++        target=f"sglang.kernels.ops.attention.{_target}",
++    )
++del _op, _target
++
+ # Muse Spark on gfx950 (MI355X): FlyDSL kernels of the same backends.
+ for _mod, _fn in (
+     # 8-token full-attention verify, one wave per KV head, exact BF16, split-KV
+diff --git a/python/sglang/kernels/ops/attention/muse_extend_tlx.py b/python/sglang/kernels/ops/attention/muse_extend_tlx.py
+new file mode 100644
+index 000000000000..866a35472076
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/muse_extend_tlx.py
+@@ -0,0 +1,658 @@
++"""Muse Spark full-attention extend (prefill) on gfx950 in TLX: FP8 Q (per-tensor descale) over the paged FP8 KV cache
++``[pages, 16, kv_heads, 64]``, causal, BF16 output. Same API as ``muse_extend_gluon.muse_extend_attention`` and the
++FlyDSL ``muse_extend_attention_fly``; a port of the Gluon kernel's algorithm.
++
++One program per (16-token query block, KV head) = 128 query columns (16 tokens x GQA 8), 4 warps splitting the
++columns. Transposed form S^T = K Q^T and O^T = V^T P^T on 32x32x64 FP8 MFMAs (``tl.dot_scaled`` without scales on
++pinned layouts, the f8f6f4 instruction): the softmax statistics reduce over keys inside a warp, and P^T's accumulator
++registers are the B operand of the PV MFMA once its key rows are relabelled, so V rows are copied into LDS in that
++relabelled key order and P never round-trips through LDS. The softmax denominator is summed on the matrix core
++(ones @ P), as the FlyDSL kernel does: no VALU adds over keys, and the output agrees with FlyDSL to ~2e-5 rel-L2. K / V tiles of 128 keys are async-copied into two LDS
++buffers (one barrier per tile) with page ids fetched two tiles ahead. P = 448 * exp2(.) keeps probabilities in the FP8
++E4M3 range; the factor cancels in the final normalization.
++
++As in FlyDSL: the running max is rescaled lazily (only when a score of the wave's columns exceeds it, through a
++wave-local ``tlx.warp_any`` branch), the longest causal blocks launch first, MFMA operands stay out of AGPRs, and with
++a wave-local warp_any (fbtriton, or a uTLX with tlx.wave_vote) the kernel runs at 3 waves / SIMD; older uTLX builds
++vote across the program and run at 2 waves.
++"""
++
++import torch
++import triton
++import triton.language as tl
++import triton.language.extra.tlx as tlx
++
++BLOCK_Q = 16
++TILE = 128
++NUM_WARPS = 4
++LOG2_448 = 8.807354922057604
++
++
++@triton.jit
++def _find_seq(cu_q, q_block, num_seqs, BLOCK_Q: tl.constexpr):
++    # Request owning q-block q_block in the grid's upper-bound numbering (cu_q[s] // BLOCK_Q + s).
++    lo = 0
++    hi = num_seqs
++    while lo < hi:
++        mid = (lo + hi) // 2
++        if tl.load(cu_q + mid) // BLOCK_Q + mid <= q_block:
++            lo = mid + 1
++        else:
++            hi = mid
++    return lo - 1
++
++
++@triton.jit
++def _relabel(x, TILE: tl.constexpr, N: tl.constexpr):
++    # Key rows 64 c + 32 t + 8 i + 4 h + j of the 32x32 accumulator -> 64 c + 32 h + 16 t + 4 i + j, the order the
++    # k_width-32 B operand holds them in.
++    y = tl.permute(tl.reshape(x, [TILE // 64, 2, 4, 2, 4, N]), [0, 3, 1, 2, 4, 5])
++    return tl.reshape(y, [TILE, N])
++
++
++@triton.jit
++def _relabelled_keys(TILE: tl.constexpr):
++    # vr[p]: the key held at B-operand position p (the inverse view of _relabel on an index vector).
++    p = tl.arange(0, TILE)
++    return (
++        64 * (p // 64)
++        + 32 * ((p // 16) % 2)
++        + 8 * ((p // 4) % 4)
++        + 4 * ((p // 32) % 2)
++        + p % 4
++    )
++
++
++@triton.jit
++def _pages(bt, j, kr, vr, seq_len, n_tiles, lo, PAGE: tl.constexpr, TILE: tl.constexpr):
++    # Page ids of tile j's K rows (key order) and V rows (relabelled order); 0 past the end and below lo.
++    key = j * TILE + kr
++    key_v = j * TILE + vr
++    live = j < n_tiles
++    page = tl.load(bt + key // PAGE, mask=live & (key < seq_len) & (key >= lo), other=0)
++    page_v = tl.load(
++        bt + key_v // PAGE, mask=live & (key_v < seq_len) & (key_v >= lo), other=0
++    )
++    return page, page_v
++
++
++@triton.jit
++def _issue(
++    K,
++    V,
++    j,
++    page,
++    page_v,
++    kr,
++    vr,
++    kd,
++    seq_len,
++    kvh,
++    k_s0,
++    k_s1,
++    k_s2,
++    v_s0,
++    v_s1,
++    v_s2,
++    k_dst,
++    v_dst,
++    n_tiles,
++    lo,
++    PAGE: tl.constexpr,
++    TILE: tl.constexpr,
++    MASKED: tl.constexpr,
++):
++    key = j * TILE + kr
++    key_v = j * TILE + vr
++    k_ptr = (
++        K
++        + page.to(tl.int64)[:, None] * k_s0
++        + (key % PAGE)[:, None] * k_s1
++        + kvh * k_s2
++        + kd[None, :]
++    )
++    v_ptr = (
++        V
++        + page_v.to(tl.int64)[:, None] * v_s0
++        + (key_v % PAGE)[:, None] * v_s1
++        + kvh * v_s2
++        + kd[None, :]
++    )
++    if MASKED:
++        live = j < n_tiles
++        tk = tlx.async_load(
++            k_ptr,
++            k_dst,
++            mask=(live & (key < seq_len) & (key >= lo))[:, None],
++            other=0.0,
++        )
++        tv = tlx.async_load(
++            v_ptr,
++            v_dst,
++            mask=(live & (key_v < seq_len) & (key_v >= lo))[:, None],
++            other=0.0,
++        )
++    else:
++        tk = tlx.async_load(k_ptr, k_dst)
++        tv = tlx.async_load(v_ptr, v_dst)
++    tlx.async_load_commit_group([tk, tv])
++
++
++@triton.jit
++def _step(
++    j,
++    pg,
++    pg_v,
++    k_bufs,
++    v_bufs,
++    qt,
++    m_i,
++    l_i,
++    acc,
++    c,
++    q_pos,
++    seq_len,
++    K,
++    V,
++    bt,
++    kr,
++    vr,
++    kd,
++    kvh,
++    k_s0,
++    k_s1,
++    k_s2,
++    v_s0,
++    v_s1,
++    v_s2,
++    n_tiles,
++    lo,
++    PAGE: tl.constexpr,
++    TILE: tl.constexpr,
++    BM: tl.constexpr,
++    NW: tl.constexpr,
++    MASKED: tl.constexpr,
++    NEXT_MASKED: tl.constexpr,
++    WINDOW: tl.constexpr,
++    SUM_MFMA: tl.constexpr,
++    LAZY: tl.constexpr,
++):
++    # pg / pg_v: page ids of tile j + 1, loaded one iteration earlier. One barrier: tile j's copies (the only group in
++    # flight) are visible to every warp, and every warp is done with tile j - 1's buffer, which takes tile j + 1 while
++    # tile j computes.
++    mma: tl.constexpr = tlx.amd_mfma_layout(
++        version=4, instr_shape=[32, 32, 64], transposed=False, warps_per_cta=[1, NW]
++    )
++    a_op: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=32)
++    b_op: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=32)
++    tlx.async_load_wait_group(0)
++    tl.debug_barrier()
++    nb = (j + 1) % 2
++    _issue(
++        K,
++        V,
++        j + 1,
++        pg,
++        pg_v,
++        kr,
++        vr,
++        kd,
++        seq_len,
++        kvh,
++        k_s0,
++        k_s1,
++        k_s2,
++        v_s0,
++        v_s1,
++        v_s2,
++        tlx.local_view(k_bufs, nb),
++        tlx.local_view(v_bufs, nb),
++        n_tiles,
++        lo,
++        PAGE,
++        TILE,
++        NEXT_MASKED,
++    )
++    pg, pg_v = _pages(bt, j + 2, kr, vr, seq_len, n_tiles, lo, PAGE, TILE)
++    cb = j % 2
++    ka = tlx.require_layout(
++        tlx.local_load(tlx.local_view(k_bufs, cb), relaxed=True), a_op
++    )
++    s = tl.dot_scaled(
++        ka,
++        None,
++        "e4m3",
++        qt,
++        None,
++        "e4m3",
++        tlx.zeros((TILE, BM), tl.float32, layout=mma),
++    )
++    if MASKED:
++        kpos = j * TILE + tl.arange(0, TILE)
++        ok = (kpos[:, None] <= q_pos[None, :]) & (kpos < seq_len)[:, None]
++        if WINDOW > 0:
++            ok = ok & (kpos[:, None] > q_pos[None, :] - WINDOW)
++        s = tl.where(ok, s, float("-inf"))
++    m_tile = tl.max(s, axis=0) * c
++    if LAZY:
++        # FlyDSL's lazy rescale: rescale only when a score of this wave's columns exceeds the running max. warp_any is
++        # a wave-local ballot, so each wave takes or skips the branch on its own (no cross-wave sync in it); most
++        # tiles skip it.
++        if tlx.warp_any(m_tile > m_i):
++            m_new = tl.maximum(m_i, m_tile)
++            alpha = tl.math.exp2(m_i - m_new)
++            acc = acc * alpha[None, :]
++            l_i = l_i * alpha
++            m_i = m_new
++    else:
++        m_new = tl.maximum(m_i, m_tile)
++        alpha = tl.math.exp2(m_i - m_new)
++        acc = acc * alpha[None, :]
++        l_i = l_i * alpha
++        m_i = m_new
++    p = tl.math.exp2(s * c - (m_i - 8.807354922057604)[None, :])
++    pb = tlx.require_layout(_relabel(p.to(tl.float8e4nv), TILE, BM), b_op, pin=False)
++    if SUM_MFMA:
++        # Row sums of the FP8 P on the matrix core (every row of ones @ P is the column sum): no VALU adds over keys,
++        # and the denominator sums exactly the P the PV MFMA uses. As in FlyDSL, the sums land in a fresh
++        # accumulator and one value per column is carried, not the 32-row accumulator.
++        ones = tlx.require_layout(
++            tl.full((32, TILE), 1.0, tl.float8e4nv), a_op, pin=False
++        )
++        lt = tl.dot_scaled(
++            ones,
++            None,
++            "e4m3",
++            pb,
++            None,
++            "e4m3",
++            tlx.zeros((32, BM), tl.float32, layout=mma),
++        )
++        l_i = l_i + tl.max(lt, axis=0)
++    else:
++        l_i = l_i + tl.sum(p, axis=0)
++    vt = tlx.require_layout(
++        tlx.local_load(tlx.local_trans(tlx.local_view(v_bufs, cb)), relaxed=True), a_op
++    )
++    acc = tl.dot_scaled(vt, None, "e4m3", pb, None, "e4m3", acc)
++    return pg, pg_v, m_i, l_i, acc
++
++
++@triton.jit
++def _muse_extend_tlx_kernel(
++    OUT,
++    Q,
++    K,
++    V,
++    BT,
++    SEQ_LENS,
++    CU_Q,
++    QD,
++    KD,
++    VD,
++    scale,
++    num_seqs,
++    bt_stride,
++    q_stride0,
++    o_stride0,
++    k_s0,
++    k_s1,
++    k_s2,
++    v_s0,
++    v_s1,
++    v_s2,
++    GQA: tl.constexpr,
++    D: tl.constexpr,
++    PAGE: tl.constexpr,
++    BLOCK_Q: tl.constexpr,
++    TILE: tl.constexpr,
++    NW: tl.constexpr,
++    WINDOW: tl.constexpr,
++    SUM_MFMA: tl.constexpr,
++    LAZY: tl.constexpr,
++):
++    BM: tl.constexpr = BLOCK_Q * GQA
++    mma: tl.constexpr = tlx.amd_mfma_layout(
++        version=4, instr_shape=[32, 32, 64], transposed=False, warps_per_cta=[1, NW]
++    )
++    b_op: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=32)
++
++    kvh = tl.program_id(0)
++    # Longest causal blocks first (as FlyDSL), so they do not form the tail of the grid.
++    qb = tl.num_programs(1) - 1 - tl.program_id(1)
++    seq = _find_seq(CU_Q, qb, num_seqs, BLOCK_Q)
++    q_start = tl.load(CU_Q + seq)
++    q_len = tl.load(CU_Q + seq + 1) - q_start
++    local = qb - (q_start // BLOCK_Q + seq)
++    if local * BLOCK_Q < q_len:
++        # int32 loop bounds: the LDS buffer index must be int32 (seq_lens may be int64).
++        seq_len = tl.load(SEQ_LENS + seq).to(tl.int32)
++        ctx = seq_len - q_len
++        c = scale * 1.4426950408889634 * tl.load(QD) * tl.load(KD)
++
++        # Q^T [D, BM]: column r = (token local * BLOCK_Q + r // GQA, head kvh * GQA + r % GQA)
++        qr = tl.arange(0, BM)
++        qdim = tl.arange(0, D)
++        q_tok = local * BLOCK_Q + qr // GQA
++        qt = tl.load(
++            Q
++            + (q_start + q_tok)[None, :].to(tl.int64) * q_stride0
++            + (kvh * GQA + qr % GQA)[None, :] * D
++            + qdim[:, None],
++            mask=(q_tok < q_len)[None, :],
++            other=0.0,
++        )
++        qt = tlx.require_layout(qt, b_op, pin=False)
++
++        k_bufs = tlx.local_alloc((TILE, D), K.dtype.element_ty, 2)
++        v_bufs = tlx.local_alloc((TILE, D), V.dtype.element_ty, 2)
++        kr = tl.arange(0, TILE)
++        kd = tl.arange(0, D)
++        vr = _relabelled_keys(TILE)
++        bt = BT + seq * bt_stride
++
++        q_pos = ctx + local * BLOCK_Q + tl.arange(0, BM) // GQA
++        # sliding: a query can see none of the window's first tile, so the running max starts finite.
++        m_i = tl.full([BM], -1.0e30 if WINDOW > 0 else float("-inf"), tl.float32)
++        l_i = tl.zeros([BM], tl.float32)
++        acc = tlx.zeros((D, BM), tl.float32, layout=mma)
++        # Tiles below `interior` are seen in full by every query of the block.
++        interior = (ctx + local * BLOCK_Q + 1) // TILE
++        n_tiles = tl.cdiv(ctx + tl.minimum(local * BLOCK_Q + BLOCK_Q, q_len), TILE)
++        if WINDOW > 0:
++            lo = tl.maximum(ctx + local * BLOCK_Q - WINDOW + 1, 0)
++            j0 = lo // TILE
++            q_hi = ctx + tl.minimum(local * BLOCK_Q + BLOCK_Q, q_len) - 1
++            full_lo = tl.minimum(
++                tl.cdiv(tl.maximum(q_hi - WINDOW + 1, 0), TILE), interior
++            )
++            full_lo = tl.maximum(full_lo, j0)
++        else:
++            lo = 0
++            j0 = 0
++            full_lo = 0
++        pg, pg_v = _pages(bt, j0, kr, vr, seq_len, n_tiles, lo, PAGE, TILE)
++        _issue(
++            K,
++            V,
++            j0,
++            pg,
++            pg_v,
++            kr,
++            vr,
++            kd,
++            seq_len,
++            kvh,
++            k_s0,
++            k_s1,
++            k_s2,
++            v_s0,
++            v_s1,
++            v_s2,
++            tlx.local_view(k_bufs, j0 % 2),
++            tlx.local_view(v_bufs, j0 % 2),
++            n_tiles,
++            lo,
++            PAGE,
++            TILE,
++            True,
++        )
++        pg, pg_v = _pages(bt, j0 + 1, kr, vr, seq_len, n_tiles, lo, PAGE, TILE)
++        if WINDOW > 0:
++            for j in range(j0, full_lo):
++                pg, pg_v, m_i, l_i, acc = _step(
++                    j,
++                    pg,
++                    pg_v,
++                    k_bufs,
++                    v_bufs,
++                    qt,
++                    m_i,
++                    l_i,
++                    acc,
++                    c,
++                    q_pos,
++                    seq_len,
++                    K,
++                    V,
++                    bt,
++                    kr,
++                    vr,
++                    kd,
++                    kvh,
++                    k_s0,
++                    k_s1,
++                    k_s2,
++                    v_s0,
++                    v_s1,
++                    v_s2,
++                    n_tiles,
++                    lo,
++                    PAGE,
++                    TILE,
++                    BM,
++                    NW,
++                    True,
++                    True,
++                    WINDOW,
++                    SUM_MFMA,
++                    LAZY,
++                )
++        for j in range(full_lo, interior - 1):
++            pg, pg_v, m_i, l_i, acc = _step(
++                j,
++                pg,
++                pg_v,
++                k_bufs,
++                v_bufs,
++                qt,
++                m_i,
++                l_i,
++                acc,
++                c,
++                q_pos,
++                seq_len,
++                K,
++                V,
++                bt,
++                kr,
++                vr,
++                kd,
++                kvh,
++                k_s0,
++                k_s1,
++                k_s2,
++                v_s0,
++                v_s1,
++                v_s2,
++                n_tiles,
++                lo,
++                PAGE,
++                TILE,
++                BM,
++                NW,
++                False,
++                False,
++                WINDOW,
++                SUM_MFMA,
++                LAZY,
++            )
++        for j in range(tl.maximum(interior - 1, full_lo), interior):
++            pg, pg_v, m_i, l_i, acc = _step(
++                j,
++                pg,
++                pg_v,
++                k_bufs,
++                v_bufs,
++                qt,
++                m_i,
++                l_i,
++                acc,
++                c,
++                q_pos,
++                seq_len,
++                K,
++                V,
++                bt,
++                kr,
++                vr,
++                kd,
++                kvh,
++                k_s0,
++                k_s1,
++                k_s2,
++                v_s0,
++                v_s1,
++                v_s2,
++                n_tiles,
++                lo,
++                PAGE,
++                TILE,
++                BM,
++                NW,
++                False,
++                True,
++                WINDOW,
++                SUM_MFMA,
++                LAZY,
++            )
++        for j in range(interior, n_tiles):
++            pg, pg_v, m_i, l_i, acc = _step(
++                j,
++                pg,
++                pg_v,
++                k_bufs,
++                v_bufs,
++                qt,
++                m_i,
++                l_i,
++                acc,
++                c,
++                q_pos,
++                seq_len,
++                K,
++                V,
++                bt,
++                kr,
++                vr,
++                kd,
++                kvh,
++                k_s0,
++                k_s1,
++                k_s2,
++                v_s0,
++                v_s1,
++                v_s2,
++                n_tiles,
++                lo,
++                PAGE,
++                TILE,
++                BM,
++                NW,
++                True,
++                True,
++                WINDOW,
++                SUM_MFMA,
++                LAZY,
++            )
++        tlx.async_load_wait_group(0)
++        o = acc * (tl.load(VD) / l_i)[None, :]
++        od = tl.arange(0, D)
++        orr = tl.arange(0, BM)
++        o_tok = local * BLOCK_Q + orr // GQA
++        tl.store(
++            OUT
++            + (q_start + o_tok)[None, :].to(tl.int64) * o_stride0
++            + (kvh * GQA + orr % GQA)[None, :] * D
++            + od[:, None],
++            tlx.release_layout(o.to(OUT.dtype.element_ty)),
++            mask=(o_tok < q_len)[None, :],
++        )
++
++
++# A wave-local warp_any (fbtriton TLX, or a uTLX with tlx.wave_vote; both also define warp_all) makes the lazy rescale
++# a branch each wave takes or skips on its own, and frees enough registers for 3 waves / SIMD. Older uTLX builds vote
++# across the whole program (an LDS reduction and a barrier per tile); the lazy rescale still beats the eager one there
++# (MI355X: 3-5% at 80K-160K prefixes), but only at 2 waves.
++WAVE_LOCAL_VOTE = getattr(tlx, "warp_all", None) is not None
++# MFMA operands and accumulators in VGPRs: with the AGPR file in play the allocator caps VGPRs at 128 and shuttles
++# values through AGPRs (~100 v_accvgpr moves per tile).
++NO_AGPRS = (("amdgpu-agpr-alloc", "0,0"),)
++
++
++def muse_extend_tlx_applies(q: torch.Tensor, k_cache: torch.Tensor) -> bool:
++    """FP8 Q [tokens, 8 * KV heads, 64] over an FP8 KV cache [pages, 16 | 32 | 64 | 128, KV heads, 64]."""
++    return (
++        q.dim() == 3
++        and k_cache.dim() == 4
++        and q.shape[2] == k_cache.shape[3] == 64
++        and k_cache.shape[1] in (16, 32, 64, 128)
++        and q.shape[1] == 8 * k_cache.shape[2]
++        and q.dtype == k_cache.dtype == torch.float8_e4m3fn
++    )
++
++
++def muse_extend_attention_tlx(
++    q,
++    k_cache,
++    v_cache,
++    out,
++    cu_seqlens_q,
++    seq_lens,
++    block_table,
++    q_descale,
++    k_descale,
++    v_descale,
++    scale,
++    window=0,
++    tile=TILE,
++    waves_per_eu=None,
++    num_warps=NUM_WARPS,
++    sum_mfma=True,
++    lazy=None,
++):
++    """Causal extend: ``out [tokens, heads, 64]`` (BF16) from FP8 ``q`` and the paged FP8 cache; ``seq_lens`` are the
++    KV lengths including the new tokens, ``cu_seqlens_q`` the query offsets, the descales per-tensor ``[1]`` FP32."""
++    n = q.shape[0]
++    hk = k_cache.shape[2]
++    bs = seq_lens.numel()
++    if lazy is None:
++        lazy = True
++    if waves_per_eu is None:
++        waves_per_eu = 3 if lazy and WAVE_LOCAL_VOTE else 2
++    _muse_extend_tlx_kernel[(hk, n // BLOCK_Q + bs)](
++        out,
++        q,
++        k_cache,
++        v_cache,
++        block_table,
++        seq_lens,
++        cu_seqlens_q,
++        q_descale,
++        k_descale,
++        v_descale,
++        scale,
++        bs,
++        block_table.stride(0),
++        q.stride(0),
++        out.stride(0),
++        k_cache.stride(0),
++        k_cache.stride(1),
++        k_cache.stride(2),
++        v_cache.stride(0),
++        v_cache.stride(1),
++        v_cache.stride(2),
++        GQA=q.shape[1] // hk,
++        D=q.shape[2],
++        PAGE=k_cache.shape[1],
++        BLOCK_Q=BLOCK_Q,
++        TILE=tile,
++        NW=num_warps,
++        WINDOW=window,
++        SUM_MFMA=sum_mfma,
++        LAZY=lazy,
++        num_warps=num_warps,
++        waves_per_eu=waves_per_eu,
++        llvm_fn_attrs=NO_AGPRS,
++    )
++    return out
+diff --git a/python/sglang/kernels/ops/attention/muse_verify_tlx.py b/python/sglang/kernels/ops/attention/muse_verify_tlx.py
+new file mode 100644
+index 000000000000..3f66ff0b04c5
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/muse_verify_tlx.py
+@@ -0,0 +1,116 @@
++"""Muse Spark full-layer target verify on gfx950 with the vendored ``tlx.ops`` paged decode
++(``sglang.kernels.ops.attention.tlx_paged_attn_decode``), the TLX side of ``SGLANG_ROCM_MUSE_VERIFY_TLX``.
++
++Shape: 8 verify tokens per request, GQA 8, head_dim 64, FP8 e4m3 KV in the page-major token pool
++``[pages, 16, kv_heads, 64]`` with per-tensor descales, BF16 Q and output; causal across the 8 query positions.
++Two launches: split-KV partials, then the LSE merge into ``out``. The K and V bytes are dequantized to the MFMA type, so
++the results are close to, not bitwise equal to, the exact-BF16 FlyDSL kernel (both within ~5e-5 of an FP32 reference).
++
++The upstream plan takes the LDS pipeline for query_length 8; this module picks the direct-to-register K/V plan with
++256-key tiles, 4 warps and ~512 split programs, which was best at 1x190K, 4x131K and 8x32K contexts (2 KV heads,
++MI355X) and is within 0.80-1.20x of the FlyDSL kernel from 1 to 8 requests and 2K to 190K keys.
++"""
++
++import functools
++
++import torch
++import triton
++
++from sglang.kernels.jit.utils.tlx_runtime import tlx_missing
++
++QL = 8
++GQA = 8
++HEAD_DIM = 64
++BLOCK_N = 256
++TARGET_PROGRAMS = 512
++
++
++def _kernels():
++    from sglang.kernels.ops.attention import tlx_paged_attn_decode as gfx950_decode
++
++    return gfx950_decode
++
++
++@functools.cache
++def available() -> bool:
++    try:
++        _kernels()
++    except ImportError as e:
++        # No TLX: the FlyDSL / Triton verify kernels stay in charge.
++        if not tlx_missing(e):
++            raise
++        return False
++    return True
++
++
++def applies(q, k, v, block_table) -> bool:
++    return (
++        q.dim() == 3
++        and q.shape[2] == HEAD_DIM
++        and k.dim() == 4
++        and k.shape[1] == 16
++        and k.shape[3] == HEAD_DIM
++        and q.shape[1] == GQA * k.shape[2]
++        and k.dtype == v.dtype == torch.float8_e4m3fn
++        and q.dtype == torch.bfloat16
++        and block_table.dim() == 2
++    )
++
++
++@functools.lru_cache(maxsize=256)
++def _plan(num_seqs, kv_heads, max_pages, page_size):
++    progs = num_seqs * kv_heads
++    tiles = triton.cdiv(max_pages * page_size, BLOCK_N)
++    return max(
++        1,
++        min(256, triton.next_power_of_2(max(1, TARGET_PROGRAMS // progs)), tiles),
++    )
++
++
++@functools.cache
++def _unit_descale(device) -> torch.Tensor:
++    return torch.ones(1, dtype=torch.float32, device=device)
++
++
++def muse_verify_tlx(
++    q, k, v, out, seqused_k, block_table, softmax_scale, k_descale, v_descale
++):
++    """``out[t, h] = attention`` for the ``num_seqs * 8`` verify tokens of ``q``; ``seqused_k`` holds each request's
++    context length including its 8 verify tokens."""
++    pa = _kernels()
++    if block_table.dtype != torch.int32:
++        block_table = block_table.to(torch.int32)
++    kd = k_descale if k_descale is not None else _unit_descale(q.device)
++    vd = v_descale if v_descale is not None else _unit_descale(q.device)
++    num_seqs = q.shape[0] // QL
++    splits = _plan(num_seqs, k.shape[2], block_table.shape[1], k.shape[1])
++    config = pa.get_pa_decode_config(
++        q,
++        k,
++        v,
++        block_table,
++        query_length=QL,
++        kv_layout="NHD",
++        direct_kv=True,
++        kv_stages=1,
++        block_n=BLOCK_N,
++        num_warps=4,
++        num_splits=splits,
++    )
++    workspace = pa.allocate_pa_decode_workspace(q, k, config)
++    pa.pa_decode_tlx(
++        out,
++        q,
++        k,
++        v,
++        seqused_k,
++        block_table,
++        softmax_scale,
++        query_length=QL,
++        workspace=workspace,
++        config=config,
++        kv_layout="NHD",
++        k_descale=kd,
++        v_descale=vd,
++    )
++    return out
+diff --git a/python/sglang/kernels/ops/attention/qk_norm_rope_cache.py b/python/sglang/kernels/ops/attention/qk_norm_rope_cache.py
+index 1c24019fa927..03be0cf03d3d 100644
+--- a/python/sglang/kernels/ops/attention/qk_norm_rope_cache.py
++++ b/python/sglang/kernels/ops/attention/qk_norm_rope_cache.py
+@@ -264,6 +264,29 @@ def qkv_proj_qk_norm_rope_cache(
+     assert x.is_contiguous() and weight.is_contiguous()
+     assert cache_k.dtype == cache_v.dtype == torch.float8_e4m3fn
+     assert cache_k.is_contiguous() and cache_v.is_contiguous()
++    from sglang.kernels.ops.gemm.splitk_tile import fused_splitk_enabled
++
++    if fused_splitk_enabled(x):
++        from sglang.kernels.ops.attention.qkv_proj_qk_norm_rope_cache_fused import (
++            qkv_proj_qk_norm_rope_cache_fused,
++        )
++
++        return qkv_proj_qk_norm_rope_cache_fused(
++            x,
++            weight,
++            positions,
++            cos_sin,
++            cache_k,
++            cache_v,
++            locations,
++            mapping,
++            eps,
++            q_scale,
++            k_scale,
++            v_scale,
++            num_heads=num_heads,
++            num_kv_heads=num_kv_heads,
++        )
+     # Tuned at N 2304 (TP8); not re-tuned for N 4608.
+     block_n, block_k, split_k, warps, stages = next(
+         cfg for rows, cfg in QKV_BF16_LAUNCH if m <= rows
+diff --git a/python/sglang/kernels/ops/attention/qkv_proj_qk_norm_rope_cache_fused.py b/python/sglang/kernels/ops/attention/qkv_proj_qk_norm_rope_cache_fused.py
+new file mode 100644
+index 000000000000..2f909e66e475
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/qkv_proj_qk_norm_rope_cache_fused.py
+@@ -0,0 +1,328 @@
++"""``qkv_proj_qk_norm_rope_cache`` in one launch (gfx950): the QKV + gate split-K projection fused with the
++QK-norm / RoPE / FP8-cache epilogue, bitwise equal to ``_dense_partial`` + ``_qkv_epilogue``.
++
++Every program computes one split-K partial of a ``BM x 64`` tile (64 columns = one head of Q, K, V or the gate) with
++the main loop ``SGLANG_USE_TLX_SPLITK_LOOP`` selects, stores it, and takes the tile's ticket (``splitk_tile``); the last
++of the tile's ``SK`` programs sums the partials in ``_qkv_epilogue``'s order and runs that head's epilogue. No program
++waits for another.
++
++Bitwise equality with the two-launch path rests on reproducing its FP32 summation orders on gfx950, which depend on
++``_qkv_epilogue``'s one-wave layouts rather than on anything this kernel does; the helpers below state each order
++explicitly as chains of size-2 reductions (exactly one add each), so they do not depend on this kernel's layouts.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.jit.utils.tlx_runtime import tlx_missing
++from sglang.kernels.ops.gemm.splitk_tile import (
++    lds_bases,
++    tile_counters,
++    triton_splitk_partial,
++    use_tlx_loop,
++    wait_stores,
++)
++
++try:
++    from sglang.kernels.ops.gemm.splitk_tlx import tlx_splitk_partial
++except ImportError as e:  # no TLX: only the Triton loop is compiled
++    if not tlx_missing(e):
++        raise
++    tlx_splitk_partial = None
++
++D = 64
++SK = 8  # = _qkv_epilogue's split count, whose summation order _sum_partials reproduces
++# max rows -> (BM, BK, warps, stages): ``stages`` is num_stages for the Triton loop and the LDS buffer count for
++# the TLX loop. Measured on MI355X at N 2304 (TP8), graph replay, weights not cached; every entry is bitwise equal.
++TRITON_LAUNCH = ((16, (16, 64, 4, 4)), (32, (32, 128, 8, 2)))
++TLX_LAUNCH = ((16, (16, 128, 4, 3)), (32, (32, 128, 4, 3)))
++
++
++@triton.jit
++def _sum_partials(part, BM: tl.constexpr, D: tl.constexpr):
++    """Sum of ``part [8, BM, D]`` over the splits in ``_qkv_epilogue``'s order. Its ``[8, 64]`` one-wave layout holds
++    splits s and s + 4 in one thread, then shuffles across lane rows with xor 2 and xor 1:
++    ``((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7))``."""
++    a = tl.sum(tl.reshape(part, (2, 4 * BM * D)), axis=0)
++    b = tl.sum(tl.reshape(a, (2, 2 * BM * D)), axis=0)
++    c = tl.sum(tl.reshape(b, (2, BM * D)), axis=0)
++    return tl.reshape(c, (BM, D))
++
++
++@triton.jit
++def _sum_squares_rows(f, BM: tl.constexpr, D: tl.constexpr):
++    """``tl.sum(f * f)`` of each row of ``f [BM, 64]`` in the order of ``_qkv_epilogue``'s norm: 16 lanes of 4
++    consecutive elements, each lane ``(e0 + e2) + (e1 + e3)``, then lanes xor 8, 4, 2, 1. ``f`` is BF16-rounded, so the
++    squares are exact and FMA contraction cannot change them."""
++    tl.static_assert(D == 64)
++    x = f * f
++    x = tl.sum(tl.reshape(x, (BM, 16, 2, 2)), axis=2)
++    x = tl.sum(x, axis=2)
++    x = tl.sum(tl.reshape(x, (BM, 2, 8)), axis=1)
++    x = tl.sum(tl.reshape(x, (BM, 2, 4)), axis=1)
++    x = tl.sum(tl.reshape(x, (BM, 2, 2)), axis=1)
++    return tl.sum(x, axis=1)
++
++
++@triton.jit
++def _norm_rope_rows(
++    x,
++    rows,
++    rmask,
++    COS,
++    POS,
++    eps,
++    scale,
++    BM: tl.constexpr,
++    D: tl.constexpr,
++    ROPE: tl.constexpr,
++    Q_SCALE: tl.constexpr,
++    COS_STRIDE: tl.constexpr,
++):
++    """``qk_norm_rope_cache._norm_rope`` on ``BM`` rows (row ``i`` at position ``POS[rows[i]]``)."""
++    d = tl.arange(0, D)
++    f = x.to(tl.float32)
++    inv = tl.rsqrt(_sum_squares_rows(f, BM, D) / D + eps)
++    value = (f * inv[:, None]).to(tl.bfloat16).to(tl.float32)
++    if Q_SCALE:
++        value = (value * scale).to(tl.bfloat16).to(tl.float32)
++    if ROPE:
++        pos = tl.load(POS + rows, mask=rmask, other=0)
++        base = COS + pos[:, None] * COS_STRIDE + d[None, :] // 2
++        cosine = tl.load(base).to(tl.bfloat16).to(tl.float32)
++        sine = tl.load(base + D // 2).to(tl.bfloat16).to(tl.float32)
++        other = tl.reshape(tl.flip(tl.reshape(value, (BM, D // 2, 2)), 2), (BM, D))
++        rotated = tl.where(d[None, :] % 2 == 0, -other, other)
++        first = (value * cosine).to(tl.bfloat16).to(tl.float32)
++        second = (rotated * sine).to(tl.bfloat16).to(tl.float32)
++        value = first + second
++    return value.to(tl.bfloat16)
++
++
++@triton.jit
++def _cache_rows(
++    VAL,
++    C,
++    SCALE_PTR,
++    LOC,
++    MAP,
++    rows,
++    rmask,
++    kh,
++    HK: tl.constexpr,
++    D: tl.constexpr,
++    HAS_MAP: tl.constexpr,
++):
++    """``VAL / SCALE`` (FP8) into the paged cache rows ``LOC[rows]`` (through ``MAP``); slot < 0 is skipped."""
++    d = tl.arange(0, D)
++    slot = tl.load(LOC + rows, mask=rmask, other=-1).to(tl.int64)
++    if HAS_MAP:
++        slot = tl.where(
++            slot >= 0, tl.load(MAP + slot, mask=slot >= 0, other=-1).to(tl.int64), -1
++        )
++    tl.store(
++        C + slot[:, None] * HK * D + kh * D + d[None, :],
++        VAL.to(tl.float32) / tl.load(SCALE_PTR),
++        mask=(slot >= 0)[:, None],
++    )
++
++
++@triton.jit
++def _qkv_fused_kernel(
++    X,
++    W,
++    P,
++    CNT,
++    POS,
++    COS,
++    LOC,
++    MAP,
++    KC,
++    VC,
++    QO,
++    KO,
++    VO,
++    GO,
++    KS,
++    VS,
++    M: tl.constexpr,
++    N: tl.constexpr,
++    K: tl.constexpr,
++    BM: tl.constexpr,
++    BK: tl.constexpr,
++    SK: tl.constexpr,
++    HQ: tl.constexpr,
++    HK: tl.constexpr,
++    D: tl.constexpr,
++    EPS: tl.constexpr,
++    SCALE: tl.constexpr,
++    ROPE: tl.constexpr,
++    HAS_MAP: tl.constexpr,
++    COS_STRIDE: tl.constexpr,
++    TLX: tl.constexpr,
++    NB: tl.constexpr,
++    A_BASES: tl.constexpr,
++    B_BASES: tl.constexpr,
++):
++    pn, pm, pk = tl.program_id(0), tl.program_id(1), tl.program_id(2)
++    m = pm * BM + tl.arange(0, BM)
++    n = pn * D + tl.arange(0, D)
++    if TLX:
++        acc = tlx_splitk_partial(
++            X,
++            W,
++            m,
++            n,
++            pk * (K // SK),
++            M,
++            K,
++            BM,
++            D,
++            BK,
++            K // SK // BK,
++            NB,
++            A_BASES,
++            B_BASES,
++            ".cg",
++        )
++    else:
++        acc = triton_splitk_partial(
++            X, W, m, n, pk * (K // SK), M, K, BM, D, BK, K // SK // BK, ".cg"
++        )
++    rmask = m < M
++    tl.store(
++        P + pk * M * N + m[:, None] * N + n[None, :],
++        acc,
++        rmask[:, None],
++        cache_modifier=".wt",
++    )
++    wait_stores(pk)
++    tl.debug_barrier()
++    tile = pm * (N // D) + pn
++    ticket = tl.atomic_add(CNT + tile, 1, sem="relaxed", scope="gpu")
++    if ticket == SK - 1:
++        d = tl.arange(0, D)
++        s = tl.arange(0, SK)
++        part = tl.load(
++            P + s[:, None, None] * M * N + m[None, :, None] * N + n[None, None, :],
++            rmask[None, :, None],
++            other=0,
++            cache_modifier=".cv",
++        )
++        value = _sum_partials(part, BM, D).to(tl.bfloat16)
++        if pn < HQ:
++            q = _norm_rope_rows(
++                value, m, rmask, COS, POS, EPS, SCALE, BM, D, ROPE, True, COS_STRIDE
++            )
++            tl.store(QO + m[:, None] * HQ * D + pn * D + d[None, :], q, rmask[:, None])
++        elif pn < HQ + HK:
++            kh = pn - HQ
++            k = _norm_rope_rows(
++                value, m, rmask, COS, POS, EPS, 1.0, BM, D, ROPE, False, COS_STRIDE
++            )
++            tl.store(KO + m[:, None] * HK * D + kh * D + d[None, :], k, rmask[:, None])
++            _cache_rows(k, KC, KS, LOC, MAP, m, rmask, kh, HK, D, HAS_MAP)
++        elif pn < HQ + 2 * HK:
++            kh = pn - HQ - HK
++            tl.store(
++                VO + m[:, None] * HK * D + kh * D + d[None, :], value, rmask[:, None]
++            )
++            _cache_rows(value, VC, VS, LOC, MAP, m, rmask, kh, HK, D, HAS_MAP)
++        else:
++            tl.store(
++                GO + m[:, None] * HQ * D + (pn - HQ - 2 * HK) * D + d[None, :],
++                value,
++                rmask[:, None],
++            )
++        tl.store(CNT + tile, 0)
++
++
++def qkv_proj_qk_norm_rope_cache_fused(
++    x,
++    weight,
++    positions,
++    cos_sin,
++    cache_k,
++    cache_v,
++    locations,
++    mapping,
++    eps,
++    q_scale,
++    k_scale,
++    v_scale,
++    *,
++    num_heads,
++    num_kv_heads,
++    use_tlx=None,
++    partials=None,
++):
++    """``qk_norm_rope_cache.qkv_proj_qk_norm_rope_cache`` (same arguments and results) in one launch. ``use_tlx``
++    (default ``use_tlx_loop()``) picks the main loop; ``partials`` (FP32 ``[8, M, N]``) is a test hook."""
++    m, k = x.shape
++    hq, hk = num_heads, num_kv_heads
++    n = (2 * hq + 2 * hk) * D
++    assert 0 < m <= 32 and k == 8192 and weight.shape == (n, k)
++    assert (
++        x.dtype == weight.dtype == torch.bfloat16
++        and x.is_contiguous()
++        and weight.is_contiguous()
++    )
++    use_tlx = use_tlx_loop() if use_tlx is None else use_tlx
++    bm, bk, warps, stages = next(
++        cfg for rows, cfg in (TLX_LAUNCH if use_tlx else TRITON_LAUNCH) if m <= rows
++    )
++    grid_m = triton.cdiv(m, bm)
++    dev = x.device
++    if partials is None:
++        partials = torch.empty((SK, m, n), device=dev, dtype=torch.float32)
++    qo = torch.empty((m, hq * D), device=dev, dtype=torch.bfloat16)
++    ko = torch.empty((m, hk * D), device=dev, dtype=torch.bfloat16)
++    vo = torch.empty_like(ko)
++    go = torch.empty_like(qo)
++    a_bases, b_bases = lds_bases(bm, D, bk) if use_tlx else ((), ())
++    _qkv_fused_kernel[(n // D, grid_m, SK)](
++        x,
++        weight,
++        partials,
++        tile_counters(dev, grid_m * (n // D)),
++        positions,
++        cos_sin,
++        locations,
++        mapping,
++        cache_k,
++        cache_v,
++        qo,
++        ko,
++        vo,
++        go,
++        k_scale,
++        v_scale,
++        m,
++        n,
++        k,
++        bm,
++        bk,
++        SK,
++        hq,
++        hk,
++        D,
++        float(eps),
++        float(q_scale),
++        cos_sin is not None,
++        mapping is not None,
++        cos_sin.stride(0) if cos_sin is not None else D,
++        use_tlx,
++        stages,
++        a_bases,
++        b_bases,
++        num_warps=warps,
++        num_stages=1 if use_tlx else stages,
++        matrix_instr_nonkdim=16,
++    )
++    return qo, ko, vo, go
++
++
++def qkv_proj_qk_norm_rope_cache_fused_tlx(*args, **kwargs):
++    """``qkv_proj_qk_norm_rope_cache_fused`` on the TLX split-K main loop (needs uTLX or fbtriton)."""
++    return qkv_proj_qk_norm_rope_cache_fused(*args, use_tlx=True, **kwargs)
+diff --git a/python/sglang/kernels/ops/communication/__init__.py b/python/sglang/kernels/ops/communication/__init__.py
+index b2d859372dea..f3b76b69910c 100644
+--- a/python/sglang/kernels/ops/communication/__init__.py
++++ b/python/sglang/kernels/ops/communication/__init__.py
+@@ -115,11 +115,17 @@
+     )
+ del _fn
+ 
+-# gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.
++# gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md. one_stage_all_reduce is the TP
++# all-reduce of SGLANG_USE_TLX_ALLREDUCE; all_gather, reduce_scatter and all_to_all are the Muse Spark
++# sequence-parallel prefill collectives (SGLANG_USE_TLX_SP_COLLECTIVES).
+ for _fn in (
+     "all_reduce",
+     "all_reduce_norm_residual_norm",
+     "mm_all_reduce_norm_residual_norm",
++    "one_stage_all_reduce",
++    "all_gather",
++    "reduce_scatter",
++    "all_to_all",
+ ):
+     register_op(
+         f"communication.tlx_{_fn}",
+diff --git a/python/sglang/kernels/ops/communication/tlx.py b/python/sglang/kernels/ops/communication/tlx.py
+index 0517bf8eb1f7..2b5eb745ae5d 100644
+--- a/python/sglang/kernels/ops/communication/tlx.py
++++ b/python/sglang/kernels/ops/communication/tlx.py
+@@ -1,7 +1,8 @@
+ """gfx950 intra-node collectives from upstream ``tlx.ops``, vendored as ``tlx_all_reduce``,
+-``tlx_all_reduce_norm_residual_norm`` and ``tlx_mm_all_reduce_norm_residual_norm``.
++``tlx_all_reduce_norm_residual_norm``, ``tlx_mm_all_reduce_norm_residual_norm``, ``tlx_all_gather``,
++``tlx_reduce_scatter`` and ``tlx_all_to_all`` (over ``tlx_pull``), and the older ``tlx_allreduce``.
+ 
+-Every rank reads its peers' buffers over xGMI (HIP IPC). All three ops add the ranks' BF16 values in FP32 in rank
++Every rank reads its peers' buffers over xGMI (HIP IPC). The reducing ops add the ranks' BF16 values in FP32 in rank
+ order and round once, so every rank and every op gets the same bits for an element whatever the token count.
+ 
+ - ``all_reduce``: the input must be ``workspace.input(*shape)`` of an ``all_reduce_workspace``.
+@@ -10,16 +11,27 @@
+ - ``mm_all_reduce_norm_residual_norm``: a row-parallel projection (``x @ weight.T``), its all-reduce and the
+   boundary in one persistent launch; with ``route`` also the MoE routing front end that follows (FP8 pooler slice per
+   rank, router, sigmoid top-8, pre-expert norm) with the bits of the FP8 joint router / pooler kernel.
++- ``all_gather``, ``reduce_scatter``, ``all_to_all``: the pulled collectives, which read every peer's copy of ``x``
++  from an ``all_reduce_workspace`` (``make_workspace``); ``x`` must lie in that workspace's input
++  (``workspace.offset(x)`` is not None), at the same offset on every rank. ``all_gather`` and ``all_to_all`` move
++  bytes of any dtype. ``srt/rocm_muse_spark/sequence_parallel.py`` owns their workspace
++  (``SGLANG_USE_TLX_SP_COLLECTIVES``).
++- ``one_stage_all_reduce``: the one-stage kernel of ``tlx_allreduce`` on BF16 messages, reading the caller's tensor
++  where it is instead of from a workspace input; ``OneStageAllReduceState`` holds its peer-mapped staging banks. The
++  communicator in ``srt/distributed/device_communicators/tlx_all_reduce.py`` (``SGLANG_USE_TLX_ALLREDUCE``) owns it
++  and decides which messages come here.
+ 
+-Workspaces are collective over a CPU (Gloo) group of 2, 4 or 8 ranks, one GPU each, and allocate peer-mapped memory:
+-make them once after loading, outside graph capture. Calls on one workspace must not overlap. Waits for other ranks
+-are bounded (``timeout_s``), except in the plain ``all_reduce``, which ``all_reduce_norm_residual_norm`` also runs
+-for calls larger than its fused kernels; a wait that gives up sets ``workspace.err`` on every rank and traps. Triton
+-with the uTLX plugin needs triton-utlx-rocm 3.9.0.post8 or later (earlier builds drop the barriers' spin loops);
+-fbtriton works.
++Workspaces are collective over a group of 2, 4 or 8 ranks, one GPU each (a CPU (Gloo) group, except the
++sequence-parallel workspace, which ``sequence_parallel.py`` makes over the device group), and allocate peer-mapped
++memory: make them once after loading, outside graph capture. Calls on one workspace must not overlap. Waits for other
++ranks are bounded (``timeout_s``), except in the plain ``all_reduce``, which ``all_reduce_norm_residual_norm`` also
++runs for calls larger than its fused kernels, in the pulled collectives and in ``one_stage_all_reduce``; a wait that
++gives up sets ``workspace.err`` on every rank and traps. Triton with the uTLX plugin needs triton-utlx-rocm
++3.9.0.post8 or later (earlier builds drop the barriers' spin loops); fbtriton works.
+ ``mm_all_reduce_norm_residual_norm`` with a residual gate (``alpha`` / ``beta``) needs fbtriton: uTLX through post8
+ rejects the gate's ``tl.fma`` on operands of different layouts.
+-The caller gates the architecture. Runtime requirements are in ``sglang/kernels/jit/utils/tlx_runtime.py``.
++The caller gates the architecture (``collectives_supported`` checks it and the spin loops for the pulled
++collectives and ``one_stage_all_reduce``). Runtime requirements are in ``sglang/kernels/jit/utils/tlx_runtime.py``.
+ """
+ 
+ import torch
+@@ -156,3 +168,182 @@ def mm_all_reduce_norm_residual_norm(x, weight, stream, workspace, **kwargs):
+     )
+ 
+     return _fused(x, weight, stream, workspace, **kwargs)
++
++
++# The pulled collectives (SGLANG_USE_TLX_SP_COLLECTIVES) and the one-stage all-reduce (SGLANG_USE_TLX_ALLREDUCE).
++ONE_STAGE_ALL_REDUCE_WORLD_SIZES = (2, 4, 8)
++
++
++def collectives_supported(device: torch.device) -> bool:
++    """Whether ``one_stage_all_reduce`` / ``all_gather`` / ``reduce_scatter`` / ``all_to_all`` run correctly here:
++    gfx950, TLX present, and a Triton that keeps their barriers' volatile spin loops (uTLX 3.9.0.post8 or later, or
++    fbtriton).
++    Identical on every rank of one installation, so ranks agree without communicating."""
++    from sglang.kernels.jit.utils.tlx_runtime import (
++        tlx_missing,
++        volatile_spin_loops_kept,
++    )
++
++    if "gfx950" not in torch.cuda.get_device_properties(device).gcnArchName:
++        return False
++    try:
++        return volatile_spin_loops_kept()
++    except ImportError as e:
++        if not tlx_missing(e):
++            raise
++        return False
++
++
++class OneStageAllReduceState:
++    """The peer-mapped buffers of ``tlx_allreduce._one_stage_kernel``: a signal block and two staging banks of
++    ``max_bytes`` per rank, both uncached. ``tlx_allreduce.CustomAllReduce`` also maps the input and scratch
++    buffers of its two-stage kernel, which this path never runs.
++
++    Setup is collective and all-or-nothing: each rank's outcome is exchanged after the local allocations and again
++    after the peer mappings, and a failure on any rank frees every rank's partial setup and raises on every rank, so
++    no rank keeps a state whose peers fell back. A failure inside the exchange itself (the process group) is not
++    covered.
++    """
++
++    def __init__(self, group, max_bytes: int):
++        import torch.distributed as dist
++
++        from sglang.kernels.ops.communication import tlx_allreduce as kernels
++        from sglang.kernels.ops.communication.tlx_allreduce_ipc import DevicePtr
++        from sglang.kernels.ops.communication.tlx_hip_ipc import (
++            HipIpcWorkspace,
++            _check,
++        )
++
++        self.group = group
++        self.rank = dist.get_rank(group)
++        self.world_size = dist.get_world_size(group)
++        self.max_bytes = max_bytes
++        self._kernel = kernels._one_stage_kernel
++        self._max_programs = kernels.ONE_STAGE_PROGRAMS
++        self._block = 2 * 64 * kernels.PACK
++        self._ipc = None
++        device = torch.device("cuda", torch.cuda.current_device())
++        local = error = None
++        try:
++            self._ipc = HipIpcWorkspace(device, self.rank)
++            sig = self._ipc._uncached_alloc(kernels.SIGNAL_BYTES)
++            stage = self._ipc._uncached_alloc(2 * max_bytes)
++            _check(self._ipc._hip.hipDeviceSynchronize(), "hipDeviceSynchronize")
++            local = (self._ipc._ipc_handle(sig), self._ipc._ipc_handle(stage))
++        except Exception as exc:
++            error = exc
++        handles = self._agree(local, error)
++        try:
++            sigs = self._ipc._open_peers(sig, [h[0] for h in handles]).tolist()
++            stages = self._ipc._open_peers(stage, [h[1] for h in handles]).tolist()
++            self._sigs = tuple(DevicePtr(p, torch.uint32) for p in sigs)
++            self._stages = tuple(DevicePtr(p, torch.bfloat16) for p in stages)
++            # Per-program flag counters, in cached memory: every program starts with this load.
++            self._ctr = torch.zeros(
++                self._max_programs, dtype=torch.int32, device=device
++            ).view(torch.uint32)
++            torch.cuda.synchronize(device)
++        except Exception as exc:
++            error = exc
++        self._agree(True, error)
++
++    def _agree(self, value, error):
++        """Every rank's ``value``, or, when any rank failed, this rank's setup freed and an error raised."""
++        import torch.distributed as dist
++
++        gathered = [None] * self.world_size
++        dist.all_gather_object(
++            gathered, None if error is not None else value, group=self.group
++        )
++        failed = [rank for rank, item in enumerate(gathered) if item is None]
++        if failed:
++            self.close()
++            if error is not None:
++                raise error
++            raise RuntimeError(f"TLX all-reduce setup failed on rank(s) {failed}")
++        return gathered
++
++    def one_stage(self, inp: torch.Tensor, out: torch.Tensor) -> None:
++        """Launched as ``tlx_allreduce.CustomAllReduce.one_stage`` launches it, but on ``inp`` with no registered
++        input: the kernel stages this rank's input itself and peers read only the staging banks."""
++        n = inp.numel()
++        grid = (min(self._max_programs, (n + self._block - 1) // self._block),)
++        self._kernel[grid](
++            inp,
++            self._stages,
++            self._sigs,
++            self._sigs[self.rank],
++            self._ctr,
++            out,
++            self.rank,
++            n,
++            STAGE=self.max_bytes // 2,
++            NGPUS=self.world_size,
++            BLOCK=self._block,
++            num_warps=2,
++        )
++
++    def close(self):
++        """Free the mappings and allocations. Barrier-free: the caller ensures no rank's kernel still uses them."""
++        if self._ipc is not None:
++            self._ipc._free()
++
++
++def make_one_stage_all_reduce_state(group, max_bytes: int) -> OneStageAllReduceState:
++    """Peer-mapped staging buffers for ``one_stage_all_reduce`` of up to ``max_bytes`` per call. Collective over
++    ``group``: returns on every rank or raises on every rank."""
++    return OneStageAllReduceState(group, max_bytes=max_bytes)
++
++
++def one_stage_all_reduce_supported(x: torch.Tensor, max_bytes: int) -> bool:
++    """Whether ``one_stage_all_reduce`` takes ``x``: contiguous bf16, a multiple of 8 elements, 1 to ``max_bytes``
++    bytes."""
++    n = x.numel()
++    return (
++        x.dtype == torch.bfloat16
++        and x.is_contiguous()
++        and n % 8 == 0
++        and 0 < n * 2 <= max_bytes
++    )
++
++
++def one_stage_all_reduce(state, x: torch.Tensor) -> torch.Tensor:
++    """The sum of ``x`` over the ranks of ``state``'s group, into a new tensor (fp32 sum in rank order, so every
++    rank's result is bitwise equal)."""
++    out = torch.empty_like(x)
++    state.one_stage(x.view(-1), out.view(-1))
++    return out
++
++
++def make_workspace(max_numel: int, group):
++    """The symmetric workspace of the pulled collectives, ``max_numel`` bf16 elements of input per rank. Collective
++    over ``group``; allocate it at load time, never inside a forward or a graph capture."""
++    return all_reduce_workspace(max_numel, group)
++
++
++def all_gather(x: torch.Tensor, workspace, out: torch.Tensor) -> None:
++    """``out [world * rows, ...]`` = every rank's ``x [rows, ...]`` in rank order."""
++    from sglang.kernels.ops.communication.tlx_all_gather import (
++        all_gather as _all_gather,
++    )
++
++    _all_gather(x, workspace, out)
++
++
++def reduce_scatter(x: torch.Tensor, workspace, out: torch.Tensor) -> None:
++    """``out`` = this rank's ``1 / world`` slice of the sum of every rank's bf16 ``x``."""
++    from sglang.kernels.ops.communication.tlx_reduce_scatter import (
++        reduce_scatter as _reduce_scatter,
++    )
++
++    _reduce_scatter(x, workspace, out)
++
++
++def all_to_all(x: torch.Tensor, workspace, out: torch.Tensor) -> None:
++    """``out[r]`` = rank ``r``'s ``x[rank]``, for ``x`` and ``out`` of shape ``[world, ...]``."""
++    from sglang.kernels.ops.communication.tlx_all_to_all import (
++        all_to_all as _all_to_all,
++    )
++
++    _all_to_all(x, workspace, out)
+diff --git a/python/sglang/kernels/ops/communication/tlx_all_gather.py b/python/sglang/kernels/ops/communication/tlx_all_gather.py
+new file mode 100644
+index 000000000000..5aaf180ffdd8
+--- /dev/null
++++ b/python/sglang/kernels/ops/communication/tlx_all_gather.py
+@@ -0,0 +1,17 @@
++# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/collectives/all_gather/gfx950.py at f1fbbeaaf, on the unmerged facebookexperimental/triton#5744 branch (MIT); see kernels/README.md.
++"""Intra-node all-gather over xGMI peer pointers on gfx950: every rank pulls each peer's block (``_pull``)."""
++
++from __future__ import annotations
++
++import torch
++
++from sglang.kernels.ops.communication.tlx_pull import pull
++
++
++def all_gather(x, workspace, out):
++    if out is None:
++        out = x.new_empty((workspace.world * x.shape[0], *x.shape[1:]))
++    words = x.numel() * x.element_size() // 4
++    if words:
++        pull(workspace, out.view(-1).view(torch.int32), words, workspace.offset(x) // 4, words)
++    return out
+diff --git a/python/sglang/kernels/ops/communication/tlx_all_reduce.py b/python/sglang/kernels/ops/communication/tlx_all_reduce.py
+index fe369907f282..45d368645c47 100644
+--- a/python/sglang/kernels/ops/communication/tlx_all_reduce.py
++++ b/python/sglang/kernels/ops/communication/tlx_all_reduce.py
+@@ -334,7 +334,7 @@ class _Raw:
+ 
+ class Workspace(HipIpcWorkspace):
+     """Peer-mapped buffers for one process group: a symmetric BF16 input of ``max_numel`` elements that callers
+-    write the local partial into, plus uncached scratch, signal and word buffers, the uncached receive buffer of
++    write the local partial (or, for the byte collectives, a block of any dtype: ``input(*shape, dtype=)``) into, plus uncached scratch, signal and word buffers, the uncached receive buffer of
+     ``moe_mxfp4_mids_all_gather`` (``2 * world * gather_bytes`` bytes), and an error word (``err``, int32) in uncached
+     memory that a timed-out wait of any rank sets on every rank. After a timeout, ``reset()`` (collective) clears the
+     buffers the timed-out ops use and the error word.
+@@ -418,18 +418,33 @@ def _agree(self, value, error):
+     def closed(self) -> bool:
+         return self._closed
+ 
+-    def input(self, *shape):
++    def input(self, *shape, dtype=torch.bfloat16):
++        """A view of the symmetric input buffer. ``dtype`` other than BF16 is for the byte collectives
++        (``all_gather``, ``all_to_all``); the buffer holds ``2 * max_numel`` bytes."""
+         if self._closed:
+             raise ValueError("workspace is closed")
+         numel = 1
+         for dim in shape:
+             numel *= dim
+-        if numel > self.max_numel:
+-            raise ValueError(f"workspace holds {self.max_numel} elements, asked for {numel}")
+-        return self._input[:numel].view(*shape)
++        nbytes = numel * dtype.itemsize
++        if nbytes > 2 * self.max_numel:
++            raise ValueError(f"workspace holds {2 * self.max_numel} bytes, asked for {nbytes}")
++        return self._input.view(torch.uint8)[:nbytes].view(dtype).view(*shape)
++
++    def offset(self, x):
++        """Byte offset of ``x`` inside the symmetric input buffer, or None when ``x`` does not lie in it. The byte
++        collectives read the peers' buffers at the same offset, so every rank must pass the same view."""
++        if self._closed or x.numel() == 0:
++            return None
++        start = x.data_ptr() - self._input.data_ptr()
++        span = sum((size - 1) * stride for size, stride in zip(x.shape, x.stride())) + 1
++        if start < 0 or start + span * x.element_size() > 2 * self.max_numel:
++            return None
++        return start
+ 
+     def holds(self, x) -> bool:
+-        return not self._closed and x.data_ptr() == self._input.data_ptr() and x.numel() <= self.max_numel
++        return (not self._closed and x.data_ptr() == self._input.data_ptr()
++                and x.numel() * x.element_size() <= 2 * self.max_numel)
+ 
+     def reset(self):
+         """After a timeout (``err`` set): clear the word buffers, the per-token tags, the gather flags and call counts,
+diff --git a/python/sglang/kernels/ops/communication/tlx_all_to_all.py b/python/sglang/kernels/ops/communication/tlx_all_to_all.py
+new file mode 100644
+index 000000000000..5d882f102427
+--- /dev/null
++++ b/python/sglang/kernels/ops/communication/tlx_all_to_all.py
+@@ -0,0 +1,21 @@
++# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/collectives/all_to_all/gfx950.py at f1fbbeaaf, on the unmerged facebookexperimental/triton#5744 branch (MIT); see kernels/README.md.
++"""Intra-node all-to-all over xGMI peer pointers on gfx950: rank ``r`` pulls block ``r`` of every peer's input into
++its output block ``p`` (``_pull``). Input and output blocks may each sit at any 16-byte multiple of each other, so a
++caller can send a row range of a larger symmetric tensor and receive straight into a row range of another."""
++
++from __future__ import annotations
++
++import torch
++
++from sglang.kernels.ops.communication.tlx_pull import pull
++
++
++def all_to_all(x, workspace, out):
++    if out is None:
++        out = torch.empty_like(x)
++    words = x[0].numel() * x.element_size() // 4
++    if words:
++        out_words = out.flatten(1).view(torch.int32)
++        src = (workspace.offset(x) + workspace.rank * x.stride(0) * x.element_size()) // 4
++        pull(workspace, out_words, words, src, out_words.stride(0))
++    return out
+diff --git a/python/sglang/kernels/ops/communication/tlx_allreduce.py b/python/sglang/kernels/ops/communication/tlx_allreduce.py
+new file mode 100644
+index 000000000000..2351d5de6a12
+--- /dev/null
++++ b/python/sglang/kernels/ops/communication/tlx_allreduce.py
+@@ -0,0 +1,272 @@
++# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/allreduce/gfx950.py at cd4203881 (MIT); see kernels/README.md.
++"""Single-node BF16 all-reduce over peer-mapped (IPC) memory, on gfx950.
++
++All-reduce kernels for SGLang-style tensor-parallel all-reduce on MI350X, measured against aiter's custom all-reduce:
++
++- ``one_stage`` replaces ``aiter::cross_device_reduce_1stage`` for small messages. Every rank copies its input into an
++  uncached staging buffer, passes one barrier, and reads the whole message from every peer's staging buffer.
++- ``two_stage`` replaces ``aiter::cross_device_reduce_2stage`` for larger messages: a reduce-scatter, where rank ``r``
++  sums its ``1/world_size`` slice from every peer into a scratch buffer, then an all-gather, where every rank copies
++  each peer's reduced slice. Each rank moves about twice the message instead of ``world_size`` times it.
++
++Both use per-program barriers. A barrier writes a flag into every peer's signal block and waits until every peer's
++flag has arrived in its own. Program ``i`` of every rank always covers the same elements, which is what lets a barrier
++between programs ``i`` stand in for a barrier between kernels.
++
++Note: the flag counter advances by 1 per call here (aiter's ``start_sync``/``end_sync`` each advance ``_flag`` by 1,
++i.e. 2 per call), so this signal block cannot be shared with aiter's kernels: sharing it would deadlock or pass
++through a barrier early. Like aiter's, the uint32 counter wraps after 2**32 calls, past which the barriers would pass
++spuriously; a process never makes that many calls between restarts, so this is documented, not handled.
++
++Peer buffers are passed as tuples of pointers, one per rank, so every load is a 16-byte vector access. The sum is
++taken in fp32 in rank order, so every rank produces bitwise identical output.
++"""
++
++from __future__ import annotations
++
++import torch
++import torch.distributed as dist
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.communication.tlx_allreduce_ipc import DevicePtr, HIP_DEVICE_MALLOC_DEFAULT, HIP_DEVICE_MALLOC_UNCACHED, IpcBuffer
++
++MAX_RANKS = 8
++_MAX_RANKS = tl.constexpr(MAX_RANKS)
++# Signal block layout, in uint32 words. Every flag has its own 128-byte line (a stride of _PAD words): packing a
++# program's flags into one line, as aiter does, serializes the remote writes to it.
++#   one_stage: start[ONE_STAGE_PROGRAMS][MAX_RANKS]
++#   two_stage: start[TWO_STAGE_PROGRAMS][MAX_RANKS], mid[TWO_STAGE_PROGRAMS][MAX_RANKS]
++ONE_STAGE_PROGRAMS = 80
++TWO_STAGE_PROGRAMS = 512
++_PAD = tl.constexpr(32)
++_ONE_START_OFF = tl.constexpr(0)
++_TWO_START_OFF = tl.constexpr(32768)
++_TWO_MID_OFF = tl.constexpr(32768 + TWO_STAGE_PROGRAMS * MAX_RANKS * 32)
++# The signal block is followed by the two-stage scratch buffer in the same allocation, as in aiter.
++SIGNAL_BYTES = 2 * 1024 * 1024
++# The measured one-stage / two-stage crossover at world size 8 (aiter's is 80 KiB).
++ONE_STAGE_MAX_BYTES = 64 * 1024
++PACK = 8  # bf16 elements per 16-byte access
++_PACK = tl.constexpr(PACK)
++# two_stage elements per program step: one wave, 4 bytes per lane.
++TWO_STAGE_BLOCK = 128
++
++
++@triton.jit
++def _select(ptrs, idx, NGPUS: tl.constexpr):
++    ptr = ptrs[0]
++    for p in tl.static_range(1, NGPUS):
++        ptr = tl.where(idx == p, ptrs[p], ptr)
++    return ptr
++
++
++@triton.jit
++def _signal(sigs, ARRAY_OFF: tl.constexpr, pid, rank, flag, NGPUS: tl.constexpr, STRIDE: tl.constexpr = 1,
++            SCM: tl.constexpr = ""):
++    # One lane per peer, so the NGPUS remote writes are in flight together.
++    lanes = tl.arange(0, NGPUS)
++    dst = _select(sigs, lanes, NGPUS) + ARRAY_OFF + (pid * _MAX_RANKS + rank) * STRIDE
++    tl.store(dst, tl.full([NGPUS], 0, tl.uint32) + flag, cache_modifier=SCM)
++
++
++@triton.jit
++def _wait(self_sig, ARRAY_OFF: tl.constexpr, pid, flag, NGPUS: tl.constexpr, STRIDE: tl.constexpr = 1):
++    # volatile: without it the load is hoisted out of the loop, and the loop out of the kernel.
++    mine = self_sig + ARRAY_OFF + (pid * _MAX_RANKS + tl.arange(0, NGPUS)) * STRIDE
++    while tl.min(tl.load(mine, cache_modifier=".cv", volatile=True), axis=0) < flag:
++        pass
++
++
++@triton.jit
++def _wait_and_clear(self_sig, ARRAY_OFF: tl.constexpr, pid, NGPUS: tl.constexpr, STRIDE: tl.constexpr):
++    """Waits for every peer's flag to be set, then clears them for the next call."""
++    mine = self_sig + ARRAY_OFF + (pid * _MAX_RANKS + tl.arange(0, NGPUS)) * STRIDE
++    while tl.min(tl.load(mine, cache_modifier=".cv", volatile=True), axis=0) == 0:
++        pass
++    tl.store(mine, tl.zeros([NGPUS], tl.uint32))
++
++
++@triton.jit
++def _one_stage_kernel(inp, stages, sigs, self_sig, ctr, out, rank, N, STAGE: tl.constexpr, NGPUS: tl.constexpr,
++                      BLOCK: tl.constexpr):
++    """One barrier. Program b copies its tiles of the input into this rank's staging bank ``flag & 1``, publishes
++    ``flag``, waits for program b of every peer, and reads the same tiles from every peer's bank. A bank is rewritten
++    two calls later, after every peer has passed the next call's barrier and so has finished reading it, which is what
++    makes an end barrier unnecessary."""
++    pid = tl.program_id(0)
++    nprog = tl.num_programs(0)
++    flag = tl.load(ctr + pid) + 1
++    bank = (flag & 1).to(tl.int32) * STAGE
++    cols = tl.arange(0, BLOCK)
++    mine = _select(stages, rank, NGPUS) + bank
++    for start in range(pid * BLOCK, N, nprog * BLOCK):
++        offs = start + cols
++        mask = offs < N
++        tl.store(mine + offs, tl.load(inp + offs, mask=mask), mask=mask)
++    # The staging buffer is uncached, so once the stores complete they are visible to peers: no release fence (an
++    # L2 writeback) is needed, only the wait for completion before the flag.
++    tl.debug_barrier()
++    _signal(sigs, _ONE_START_OFF, pid, rank, flag, NGPUS, _PAD)
++    _wait(self_sig, _ONE_START_OFF, pid, flag, NGPUS, _PAD)
++    for start in range(pid * BLOCK, N, nprog * BLOCK):
++        offs = start + cols
++        mask = offs < N
++        acc = tl.load(stages[0] + bank + offs, mask=mask, other=0.0).to(tl.float32)
++        for p in tl.static_range(1, NGPUS):
++            acc += tl.load(stages[p] + bank + offs, mask=mask, other=0.0).to(tl.float32)
++        tl.store(out + offs, acc.to(tl.bfloat16), mask=mask)
++    tl.store(ctr + pid, flag)
++
++
++@triton.jit
++def _two_stage_kernel(inps, sigs, scratches, self_sig, out, rank, N, NGPUS: tl.constexpr, BLOCK: tl.constexpr):
++    """A flag is set to 1 by its writer and cleared by its reader once seen. The next call's write cannot overtake the
++    clear: a peer sets this rank's next start flag only after it has seen this rank's mid flag, and its next mid flag
++    only after it has seen this rank's next start flag, and this rank's clear of each flag completes before it sends
++    the following one. So there is no per-call counter to load, a memory round trip that would otherwise start every
++    program."""
++    pid = tl.program_id(0)
++    nprog = tl.num_programs(0)
++    # Rank r reduces elements [r * part, r * part + part); the last rank also takes the remainder.
++    part = (N // _PACK // NGPUS) * _PACK
++    largest = N - (NGPUS - 1) * part
++    lo = rank * part
++    mine = tl.where(rank == NGPUS - 1, largest, part)
++    my_scratch = _select(scratches, rank, NGPUS)
++    # Write-through flags: a default store can sit in this GPU's L2 for microseconds before the peer sees it.
++    _signal(sigs, _TWO_START_OFF, pid, rank, 1, NGPUS, _PAD, ".wt")
++    _wait_and_clear(self_sig, _TWO_START_OFF, pid, NGPUS, _PAD)
++
++    # Reduce-scatter into this rank's scratch. Scratch element j belongs to program (j // BLOCK) % nprog in both
++    # stages, so the all-gather below only depends on the matching program of every peer.
++    cols = tl.arange(0, BLOCK)
++    for start in range(pid * BLOCK, mine, nprog * BLOCK):
++        offs = start + cols
++        mask = offs < mine
++        acc = tl.load(inps[0] + lo + offs, mask=mask, other=0.0).to(tl.float32)
++        for p in tl.static_range(1, NGPUS):
++            acc += tl.load(inps[p] + lo + offs, mask=mask, other=0.0).to(tl.float32)
++        tl.store(my_scratch + offs, acc.to(tl.bfloat16), mask=mask)
++
++    # The scratch buffer is uncached, so once the stores complete they are visible to peers: no system-scope release
++    # (an L2 writeback, 0.75-3.5 us here) is needed, only the wait for completion before the flag.
++    tl.debug_barrier()
++    _signal(sigs, _TWO_MID_OFF, pid, rank, 1, NGPUS, _PAD, ".wt")
++    _wait_and_clear(self_sig, _TWO_MID_OFF, pid, NGPUS, _PAD)
++
++    for start in range(pid * BLOCK, largest, nprog * BLOCK):
++        offs = start + cols
++        # Issue every peer's load before any store, so the reads overlap.
++        ys = ()
++        for p in tl.static_range(NGPUS):
++            ys = ys + (tl.load(scratches[p] + offs, mask=offs < (largest if p == NGPUS - 1 else part)), )
++        for p in tl.static_range(NGPUS):
++            tl.store(out + p * part + offs, ys[p], mask=offs < (largest if p == NGPUS - 1 else part))
++
++    # No end barrier: a peer's next start barrier orders its next scratch write after this read.
++
++
++class CustomAllReduce:
++    """Peer-mapped buffers and launchers for one tensor-parallel group.
++
++    ``input_buffer(numel)`` returns this rank's registered input; an all-reduce reads every rank's registered input,
++    so callers write the value to reduce there (or pass any tensor to ``all_reduce`` to have it copied in). Collective
++    over ``group``.
++    """
++
++    def __init__(self, group, *, max_bytes: int = 8 * 1024 * 1024, one_stage_max_bytes: int = ONE_STAGE_MAX_BYTES):
++        self.rank = dist.get_rank(group)
++        self.world_size = dist.get_world_size(group)
++        if self.world_size not in (2, 4, 8):
++            raise ValueError(f"all-reduce supports 2, 4 or 8 ranks; got {self.world_size}")
++        self.max_bytes = max_bytes
++        self.one_stage_max_bytes = one_stage_max_bytes
++        self.group = group
++        kw = dict(rank=self.rank, world_size=self.world_size, group=group)
++        self._signal = IpcBuffer(SIGNAL_BYTES + max_bytes, flags=HIP_DEVICE_MALLOC_UNCACHED, **kw)
++        self._input = IpcBuffer(max_bytes, flags=HIP_DEVICE_MALLOC_DEFAULT, **kw)
++        self._inps = tuple(DevicePtr(p, torch.bfloat16) for p in self._input.ptrs)
++        self._sigs = tuple(DevicePtr(p, torch.uint32) for p in self._signal.ptrs)
++        self._scratches = tuple(DevicePtr(p + SIGNAL_BYTES, torch.bfloat16) for p in self._signal.ptrs)
++        # Two banks of max_bytes each.
++        self._stage = IpcBuffer(2 * max_bytes, flags=HIP_DEVICE_MALLOC_UNCACHED, **kw)
++        self._stages = tuple(DevicePtr(p, torch.bfloat16) for p in self._stage.ptrs)
++        # Per-program flag counters live in ordinary device memory, allocated up front: every program starts with
++        # this load, and from the uncached signal block it is a round trip to HBM.
++        self._one_ctr = torch.zeros(ONE_STAGE_PROGRAMS, dtype=torch.int32, device="cuda").view(torch.uint32)
++        self._self_sig = self._sigs[self.rank]
++
++    def close(self):
++        """Free the IPC mappings and allocations.
++
++        Collective like the rest of the class, and deliberately barrier-free: callers must ensure every rank's kernels
++        have completed (device synchronize plus a barrier over ``group``) before closing, otherwise a peer still
++        reading this rank's input or waiting on its signal block can fault on unmapped memory or spin in ``_wait``.
++        """
++        self._signal.close()
++        self._input.close()
++        self._stage.close()
++
++    def input_buffer(self, numel: int) -> torch.Tensor:
++        return self._input.local_tensor(numel, torch.bfloat16)
++
++    def all_reduce(self, x: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
++        n = x.numel()
++        if x.dtype != torch.bfloat16 or n % PACK != 0 or n * 2 > self.max_bytes:
++            raise ValueError("all_reduce expects bf16, numel % 8 == 0 and fits max_bytes")
++        if x.data_ptr() != self._input.ptrs[self.rank] or not x.is_contiguous():
++            self.input_buffer(n).copy_(x.reshape(-1))
++        if out is None:
++            out = torch.empty(x.shape, dtype=torch.bfloat16, device=x.device)
++        if out.dtype != torch.bfloat16 or out.numel() != n:
++            raise ValueError("all_reduce needs out with the same bf16 numel as x")
++        if not out.is_contiguous():
++            raise ValueError("all_reduce needs a contiguous out; the kernel writes it as a flat buffer")
++        if n * 2 < self.one_stage_max_bytes or self.world_size == 2:
++            self.one_stage(n, out.view(-1))
++        else:
++            self.two_stage(n, out.view(-1))
++        return out
++
++    def one_stage(self, n: int, out: torch.Tensor, *, max_blocks: int = ONE_STAGE_PROGRAMS):
++        """All-reduce the first ``n`` elements of every rank's input buffer into ``out``."""
++        if n % PACK != 0 or n * 2 > self.max_bytes:
++            raise ValueError("one_stage expects numel % 8 == 0 and fits max_bytes")
++        if out.dtype != torch.bfloat16 or out.numel() < n or not out.is_contiguous():
++            raise ValueError("one_stage needs a contiguous bf16 out holding at least n elements")
++        out_ptr, in_ptr = out.data_ptr(), self._input.ptrs[self.rank]
++        if out_ptr < in_ptr + n * 2 and in_ptr < out_ptr + n * 2:
++            raise ValueError("one_stage cannot write into this rank's input buffer: "
++                             "peers may still be reading it")
++        if not 1 <= max_blocks <= ONE_STAGE_PROGRAMS:
++            raise ValueError(f"one_stage supports 1 to {ONE_STAGE_PROGRAMS} programs; got {max_blocks}")
++        # Every launched program advances its own counter, and every rank launches the same grid on a given
++        # call, so same-pid barriers and bank alternation stay in step. Two waves per program.
++        grid = (min(max_blocks, triton.cdiv(n, 2 * 64 * PACK)), )
++        _one_stage_kernel[grid](self._input.local_tensor(n, torch.bfloat16), self._stages, self._sigs, self._self_sig,
++                                self._one_ctr, out, self.rank, n, STAGE=self.max_bytes // 2, NGPUS=self.world_size,
++                                BLOCK=2 * 64 * PACK, num_warps=2)
++
++    def two_stage(self, n: int, out: torch.Tensor, *, max_programs: int = TWO_STAGE_PROGRAMS,
++                  block: int = TWO_STAGE_BLOCK):
++        """Same as ``one_stage``, as a reduce-scatter and an all-gather."""
++        if n % PACK != 0 or n * 2 > self.max_bytes:
++            raise ValueError("two_stage expects numel % 8 == 0 and fits max_bytes")
++        if out.dtype != torch.bfloat16 or out.numel() < n or not out.is_contiguous():
++            raise ValueError("two_stage needs a contiguous bf16 out holding at least n elements")
++        out_ptr, in_ptr = out.data_ptr(), self._input.ptrs[self.rank]
++        if out_ptr < in_ptr + n * 2 and in_ptr < out_ptr + n * 2:
++            raise ValueError("two_stage cannot write into this rank's input buffer: "
++                             "peers may still be reading it")
++        if not 1 <= max_programs <= TWO_STAGE_PROGRAMS:
++            raise ValueError(f"two_stage supports 1 to {TWO_STAGE_PROGRAMS} programs; got {max_programs}")
++        if block <= 0 or block % PACK != 0:
++            raise ValueError(f"two_stage needs block a positive multiple of {PACK}; got {block}")
++        part = (n // PACK // self.world_size) * PACK
++        largest = n - (self.world_size - 1) * part
++        # Many small programs: a wave's remote accesses are issued and retired slowly, so latency falls with
++        # the number of waves sharing the slice rather than with wider accesses.
++        grid = (min(max_programs, triton.cdiv(largest, block)), )
++        _two_stage_kernel[grid](self._inps, self._sigs, self._scratches, self._self_sig, out, self.rank, n,
++                                NGPUS=self.world_size, BLOCK=block, num_warps=1)
+diff --git a/python/sglang/kernels/ops/communication/tlx_allreduce_ipc.py b/python/sglang/kernels/ops/communication/tlx_allreduce_ipc.py
+new file mode 100644
+index 000000000000..412780db2ddc
+--- /dev/null
++++ b/python/sglang/kernels/ops/communication/tlx_allreduce_ipc.py
+@@ -0,0 +1,132 @@
++# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/allreduce/_ipc.py at cd4203881 (MIT); see kernels/README.md.
++"""HIP inter-process memory for the all-reduce kernels.
++
++Each rank allocates one buffer with ``hipExtMallocWithFlags``, exports it with ``hipIpcGetMemHandle``, and opens the
++other ranks' buffers with ``hipIpcOpenMemHandle``. Buffers that carry cross-GPU flags or are read by a peer after a
++flag are allocated uncached (``hipDeviceMallocUncached``), so a poll never hits a stale L2 line.
++"""
++
++from __future__ import annotations
++
++import ctypes
++import functools
++
++import torch
++import torch.distributed as dist
++
++HIP_DEVICE_MALLOC_DEFAULT = 0x0
++HIP_DEVICE_MALLOC_UNCACHED = 0x3
++_HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 0x1
++_HIP_IPC_HANDLE_BYTES = 64
++
++
++class _IpcHandle(ctypes.Structure):
++    _fields_ = [("reserved", ctypes.c_char * _HIP_IPC_HANDLE_BYTES)]
++
++
++def _loaded_hip_path():
++    """The HIP runtime torch already loaded; a second copy would have its own device context."""
++    torch.cuda.init()
++    with open("/proc/self/maps") as maps:
++        for line in maps:
++            path = line.split()[-1]
++            if "libamdhip64.so" in path:
++                return path
++    return "libamdhip64.so"
++
++
++@functools.cache
++def _hip():
++    lib = ctypes.CDLL(_loaded_hip_path())
++    lib.hipExtMallocWithFlags.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint]
++    lib.hipIpcGetMemHandle.argtypes = [ctypes.POINTER(_IpcHandle), ctypes.c_void_p]
++    lib.hipIpcOpenMemHandle.argtypes = [ctypes.POINTER(ctypes.c_void_p), _IpcHandle, ctypes.c_uint]
++    lib.hipIpcCloseMemHandle.argtypes = [ctypes.c_void_p]
++    lib.hipFree.argtypes = [ctypes.c_void_p]
++    lib.hipMemset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
++    lib.hipDeviceSynchronize.argtypes = []
++    for name in ("hipExtMallocWithFlags", "hipIpcGetMemHandle", "hipIpcOpenMemHandle", "hipIpcCloseMemHandle",
++                 "hipFree", "hipMemset", "hipDeviceSynchronize"):
++        getattr(lib, name).restype = ctypes.c_int
++    return lib
++
++
++def _check(err, what):
++    if err != 0:
++        raise RuntimeError(f"{what} failed with hipError {err}")
++
++
++class DevicePtr:
++    """A raw device address that Triton accepts as a pointer argument."""
++
++    def __init__(self, ptr: int, dtype: torch.dtype):
++        self.ptr = int(ptr)
++        self.dtype = dtype
++
++    def data_ptr(self) -> int:
++        return self.ptr
++
++
++class IpcBuffer:
++    """One buffer per rank, mapped into every rank's address space.
++
++    ``ptrs[r]`` is rank ``r``'s buffer as seen from this rank; ``ptrs[rank]`` is the local allocation. Collective over
++    ``group``: every rank must construct it with the same ``nbytes`` and ``flags``.
++    """
++
++    def __init__(self, nbytes: int, *, rank: int, world_size: int, group, flags: int = HIP_DEVICE_MALLOC_UNCACHED):
++        hip = _hip()
++        self.nbytes = nbytes
++        self.rank = rank
++        local = ctypes.c_void_p()
++        _check(hip.hipExtMallocWithFlags(ctypes.byref(local), nbytes, flags), "hipExtMallocWithFlags")
++        _check(hip.hipMemset(local, 0, nbytes), "hipMemset")
++        _check(hip.hipDeviceSynchronize(), "hipDeviceSynchronize")
++        handle = _IpcHandle()
++        _check(hip.hipIpcGetMemHandle(ctypes.byref(handle), local), "hipIpcGetMemHandle")
++        handles = [None] * world_size
++        dist.all_gather_object(handles, ctypes.string_at(ctypes.addressof(handle), _HIP_IPC_HANDLE_BYTES), group=group)
++        self._opened = []
++        self.ptrs = []
++        for r, raw in enumerate(handles):
++            if r == rank:
++                self.ptrs.append(local.value)
++                continue
++            peer = ctypes.c_void_p()
++            h = _IpcHandle()
++            ctypes.memmove(ctypes.byref(h), raw, _HIP_IPC_HANDLE_BYTES)
++            _check(hip.hipIpcOpenMemHandle(ctypes.byref(peer), h, _HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS),
++                   "hipIpcOpenMemHandle")
++            self._opened.append(peer.value)
++            self.ptrs.append(peer.value)
++        self._local = local.value
++
++    def close(self):
++        hip = _hip()
++        for p in self._opened:
++            hip.hipIpcCloseMemHandle(ctypes.c_void_p(p))
++        self._opened = []
++        if self._local is not None:
++            hip.hipFree(ctypes.c_void_p(self._local))
++            self._local = None
++
++    def local_tensor(self, numel: int, dtype: torch.dtype, offset_bytes: int = 0) -> torch.Tensor:
++        """A torch view of the local allocation (no copy, not owned by the caching allocator)."""
++        elem = torch.empty((), dtype=dtype).element_size()
++        if numel < 0 or offset_bytes < 0 or offset_bytes + numel * elem > self.nbytes:
++            raise ValueError(f"local_tensor {numel}x{dtype} @ {offset_bytes} exceeds the {self.nbytes}-byte buffer")
++        return _wrap(self.ptrs[self.rank] + offset_bytes, numel, dtype, torch.cuda.current_device())
++
++
++def _wrap(ptr: int, numel: int, dtype: torch.dtype, device: int) -> torch.Tensor:
++    elem = torch.empty((), dtype=dtype).element_size()
++
++    class _Arr:
++        __cuda_array_interface__ = {
++            "shape": (numel, ),
++            "typestr": {1: "|u1", 2: "<u2", 4: "<u4", 8: "<u8"}[elem],
++            "data": (ptr, False),
++            "version": 3,
++        }
++
++    return torch.as_tensor(_Arr(), device=torch.device("cuda", device)).view(dtype)
+diff --git a/python/sglang/kernels/ops/communication/tlx_pull.py b/python/sglang/kernels/ops/communication/tlx_pull.py
+new file mode 100644
+index 000000000000..ba4bb032f913
+--- /dev/null
++++ b/python/sglang/kernels/ops/communication/tlx_pull.py
+@@ -0,0 +1,65 @@
++# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/collectives/_pull.py at f1fbbeaaf, on the unmerged facebookexperimental/triton#5744 branch (MIT); see kernels/README.md.
++"""Pull copy over xGMI peer pointers on gfx950, shared by ``all_gather`` and ``all_to_all``.
++
++Every rank reads its blocks straight out of the peers' symmetric input buffers. Each lane owns a 16-byte slice of a
++chunk and loads it from all ``W`` peers at once (the pinned layout of ``all_reduce`` keeps the ``W`` copies in one
++lane's registers, so a lane has ``W`` remote reads in flight), then stores peer ``p``'s slice into output block ``p``.
++The data moves as 32-bit words, so any dtype works as long as a rank's block is a whole number of 16-byte slices.
++
++Barriers are those of ``all_reduce``: the first tells every rank that the peers' inputs are complete, the second keeps
++a rank from returning (and its caller from overwriting the input) while a peer may still read it. The per-program
++counters live in the workspace's ``flags``, which every collective of the workspace advances the same way.
++"""
++
++from __future__ import annotations
++
++import triton
++import triton.language as tl
++import triton.language.extra.tlx as tlx
++
++from sglang.kernels.ops.communication.tlx_all_reduce import MAX_PROGRAMS, _barrier, _lane_layout, _signals
++
++# 16 bytes per lane and peer per iteration, as int32 words.
++VEC = 4
++# One wave per program, as in ``all_reduce``: remote reads are latency bound, so programs (each with W reads in
++# flight per lane) are spread over the CUs rather than made wider.
++NW = 1
++BLOCK = 64 * VEC * NW
++
++
++@triton.jit
++def _peer_words(ptrs, W: tl.constexpr):
++    base = tl.load(ptrs + tl.arange(0, W)).to(tl.pointer_type(tl.int32))
++    return tl.multiple_of(base, [16])[:, None]
++
++
++@triton.jit
++def _pull_kernel(BUF_PTRS, SIG_PTRS, FLAGS, OUT, words, src_off, out_stride, rank, W: tl.constexpr, BLOCK: tl.constexpr,
++                 NW: tl.constexpr, VEC: tl.constexpr):
++    """``OUT[p * out_stride + i] = peer_p[src_off + i]`` for ``i < words``, all in 32-bit words."""
++    pid = tl.program_id(0)
++    count = tl.load(FLAGS + pid)
++    peers = _peer_words(BUF_PTRS, W)
++    peer_sig, own = _signals(SIG_PTRS, rank, W)
++    _barrier(peer_sig, own, rank, 0, count + 1, W, False)
++    layout: tl.constexpr = _lane_layout(W, BLOCK, NW, VEC)
++    rows = tl.arange(0, W)[:, None]
++    for start in range(pid * BLOCK, words, tl.num_programs(0) * BLOCK):
++        offs = start + tl.arange(0, BLOCK)[None, :]
++        mask = tlx.require_layout((offs < words) & (rows >= 0), layout)
++        src = tl.max_contiguous(tl.multiple_of(tlx.require_layout(peers + src_off + offs, layout), [1, 4 * VEC]),
++                                [1, VEC])
++        dst = tl.max_contiguous(
++            tl.multiple_of(tlx.require_layout(OUT + rows * out_stride + offs, layout), [1, 4 * VEC]), [1, VEC])
++        tl.store(dst, tl.load(src, mask=mask), mask=mask)
++    _barrier(peer_sig, own, rank, 1, count + 2, W, False)
++    tl.store(FLAGS + pid, count + 2)
++
++
++def pull(workspace, out_words, words, src_off, out_stride):
++    """Launch the pull copy: ``words`` 32-bit words per peer from ``src_off`` of each peer's input, into block
++    ``p`` of ``out_words`` (an int32 view) at ``p * out_stride``."""
++    programs = min(MAX_PROGRAMS, triton.cdiv(words, BLOCK))
++    _pull_kernel[(programs, )](workspace.buf_ptrs, workspace.sig_ptrs, workspace.flags, out_words, words, src_off,
++                               out_stride, workspace.rank, W=workspace.world, BLOCK=BLOCK, NW=NW, VEC=VEC, num_warps=NW,
++                               num_stages=1)
+diff --git a/python/sglang/kernels/ops/communication/tlx_reduce_scatter.py b/python/sglang/kernels/ops/communication/tlx_reduce_scatter.py
+new file mode 100644
+index 000000000000..52b8cc495ad2
+--- /dev/null
++++ b/python/sglang/kernels/ops/communication/tlx_reduce_scatter.py
+@@ -0,0 +1,47 @@
++# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/collectives/reduce_scatter/gfx950.py at f1fbbeaaf, on the unmerged facebookexperimental/triton#5744 branch (MIT); see kernels/README.md.
++"""Intra-node BF16 reduce-scatter over xGMI peer pointers on gfx950.
++
++Rank ``r`` reduces partition ``r`` of the peers' symmetric inputs, which is the first half of ``all_reduce``'s
++two-shot algorithm with the result written to the caller's output: the same FP32 sum (``_reduce``), rounded to BF16,
++so the result is bitwise equal to the matching rows of ``all_reduce`` of the same inputs. Chunk and program counts are
++the two-shot ones.
++"""
++
++from __future__ import annotations
++
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.communication.tlx_all_reduce import _barrier, _peer_bases, _reduce, _signals, two_shot_config
++
++
++@triton.jit
++def _reduce_scatter_kernel(BUF_PTRS, SIG_PTRS, FLAGS, OUT, part, src, rank, W: tl.constexpr, BLOCK: tl.constexpr,
++                           NW: tl.constexpr, VEC: tl.constexpr):
++    pid = tl.program_id(0)
++    count = tl.load(FLAGS + pid)
++    peers = _peer_bases(BUF_PTRS, W)
++    peer_sig, own = _signals(SIG_PTRS, rank, W)
++    _barrier(peer_sig, own, rank, 0, count + 1, W, False)
++    base = src + rank * part
++    for start in range(pid * BLOCK, part, tl.num_programs(0) * BLOCK):
++        offs = start + tl.arange(0, BLOCK)
++        mask = offs < part
++        tl.store(OUT + offs, _reduce(peers, base + offs, mask, W, BLOCK, NW, VEC), mask=mask)
++    # A peer may still read this rank's input: no rank returns before every rank finished its partition.
++    _barrier(peer_sig, own, rank, 1, count + 2, W, False)
++    tl.store(FLAGS + pid, count + 2)
++
++
++def reduce_scatter(x, workspace, out):
++    W = workspace.world
++    if out is None:
++        out = x.new_empty((x.shape[0] // W, *x.shape[1:]))
++    numel = x.numel()
++    if numel == 0:
++        return out
++    chunk, programs = two_shot_config(numel, W)
++    _reduce_scatter_kernel[(programs, )](workspace.buf_ptrs, workspace.sig_ptrs, workspace.flags, out, numel // W,
++                                         workspace.offset(x) // 2, workspace.rank, W=W, BLOCK=chunk, NW=1,
++                                         VEC=chunk // 64, num_warps=1, num_stages=1)
++    return out
+diff --git a/python/sglang/kernels/ops/gemm/splitk_tile.py b/python/sglang/kernels/ops/gemm/splitk_tile.py
+new file mode 100644
+index 000000000000..a76c6b3e0424
+--- /dev/null
++++ b/python/sglang/kernels/ops/gemm/splitk_tile.py
+@@ -0,0 +1,125 @@
++"""Shared pieces of the fused split-K projections of ROCm Muse Spark (gfx950): one launch that computes a small-M
++``x @ W.T`` as split-K partials and runs the consumer's epilogue in the program that finishes each tile.
++
++* ``triton_splitk_partial``: one program's split-K partial with ``_dense_partial``'s ``tl.dot`` loop (same bits).
++* ``use_tlx_loop``: whether the fused kernels compile the TLX main loop (``splitk_tlx.tlx_splitk_partial``, direct-to-LDS
++  loads) or ``triton_splitk_partial``, from ``SGLANG_USE_TLX_SPLITK_LOOP``. Both give the same bits, so the switch is a
++  pure A/B of the two loops.
++* Handoff between the programs of a tile: partials are stored write-through (``.wt``); each thread waits for its
++  stores (``wait_stores``) before the workgroup barrier and the tile's ticket, a device-scope atomic, which the hardware
++  performs past every XCD's L2; the program that finishes the tile reads the partials with ``.cv``. No L2 writeback or
++  invalidate is needed (an agent-scope ``buffer_wbl2`` per thread made the kernel 5x slower).
++* ``tile_counters``: the zeroed int32 tickets, one buffer per (device, stream), which the kernels reset after use.
++"""
++
++import functools
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.jit.utils.tlx_runtime import tlx_missing
++from sglang.srt.environ import envs
++
++
++@triton.jit
++def triton_splitk_partial(
++    X,
++    W,
++    rows,
++    cols,
++    k0,
++    M: tl.constexpr,
++    K: tl.constexpr,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++    BK: tl.constexpr,
++    KT: tl.constexpr,
++    CACHE: tl.constexpr,
++):
++    """FP32 ``[BM, BN]`` partial of ``X [M, K] @ W[N, K].T`` over ``KT`` K tiles from ``k0`` (``_dense_partial``'s
++    loop; ``num_stages`` software-pipelines it)."""
++    k = k0 + tl.arange(0, BK)
++    ap = X + rows[:, None] * K + k[None, :]
++    bp = W + cols[None, :] * K + k[:, None]
++    acc = tl.zeros((BM, BN), tl.float32)
++    for _ in range(KT):
++        a = tl.load(ap, rows[:, None] < M, other=0)
++        b = tl.load(bp, cache_modifier=CACHE)
++        acc = tl.dot(a, b, acc)
++        ap += BK
++        bp += BK
++    return acc
++
++
++@triton.jit
++def wait_stores(anchor):
++    """``s_waitcnt vmcnt(0)``: this thread's (write-through) stores have completed, so they are visible past L2."""
++    return tl.inline_asm_elementwise(
++        "s_waitcnt vmcnt(0)",
++        "=v,v,~{memory}",
++        [anchor],
++        dtype=tl.int32,
++        is_pure=False,
++        pack=1,
++    )
++
++
++@functools.cache
++def tlx_available() -> bool:
++    try:
++        from sglang.kernels.ops.gemm import splitk_tlx  # noqa: F401
++    except ImportError as e:
++        if not tlx_missing(e):
++            raise
++        return False
++    return True
++
++
++def use_tlx_loop() -> bool:
++    """``SGLANG_USE_TLX_SPLITK_LOOP``, unless this Triton has no TLX."""
++    return envs.SGLANG_USE_TLX_SPLITK_LOOP.get() and tlx_available()
++
++
++def lds_bases(bm: int, bn: int, bk: int):
++    """The TLX loop's LDS layout bases (hashable constexprs); placeholders for the Triton loop."""
++    if not tlx_available():
++        return (), ()
++    from sglang.kernels.ops.gemm.splitk_tlx import lds_bases as bases
++
++    return bases(bm, bn, bk)
++
++
++@functools.cache
++def fused_splitk_supported(device_index: int) -> bool:
++    """gfx950 only: the handoff relies on gfx9 ``s_waitcnt vmcnt`` and its sc0 / sc1 write-through semantics. At least
++    32 CUs, so the few programs that wait in the router front always leave room for the programs they wait for."""
++    props = torch.cuda.get_device_properties(device_index)
++    return "gfx950" in props.gcnArchName and props.multi_processor_count >= 32
++
++
++def fused_splitk_enabled(x: torch.Tensor) -> bool:
++    return (
++        envs.SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK.get()
++        and x.is_cuda
++        and torch.version.hip is not None
++        and fused_splitk_supported(
++            x.device.index
++            if x.device.index is not None
++            else torch.cuda.current_device()
++        )
++    )
++
++
++_counters: dict = {}
++
++
++def tile_counters(device: torch.device, count: int) -> torch.Tensor:
++    """At least ``count`` zeroed int32 tickets for launches on the current stream of ``device``. The kernels leave
++    them zeroed, so graph replays reuse them; a separate buffer per stream keeps concurrent streams apart."""
++    key = (device, torch.cuda.current_stream(device).cuda_stream)
++    buf = _counters.get(key)
++    if buf is None or buf.numel() < count:
++        buf = torch.zeros(max(count, 256), device=device, dtype=torch.int32)
++        _counters[key] = buf
++    return buf
+diff --git a/python/sglang/kernels/ops/gemm/splitk_tlx.py b/python/sglang/kernels/ops/gemm/splitk_tlx.py
+new file mode 100644
+index 000000000000..ae5e93fc4377
+--- /dev/null
++++ b/python/sglang/kernels/ops/gemm/splitk_tlx.py
+@@ -0,0 +1,101 @@
++"""TLX split-K main loop of the fused Muse Spark projections (gfx950), the TLX side of the
++``SGLANG_USE_TLX_SPLITK_LOOP`` A/B (``splitk_tile.triton_splitk_partial`` is the Triton side; both give the same
++bits).
++
++One program's split-K partial of a ``BM x BN`` tile of ``X [M, K] @ W[N, K].T``: the A rows and the K-contiguous
++``nn.Linear`` weight stream through ``NB`` padded, swizzled LDS buffers with direct-to-LDS buffer loads
++(``tlx.buffer_load_to_local``) and async commit / wait groups, ``NB - 2`` groups in flight while the MFMA consumes the
++oldest buffer (adapted from the vendored ``tlx.ops`` mm ``_row_major_direct_kernel``). The MFMA accumulates the K
++tiles in order, so the partial has the bits of ``_dense_partial``'s ``tl.dot`` loop.
++
++Each program has little MFMA work per K tile, so the loop is unrolled and refills lag one tile to need a single
++barrier per K tile. On MI355X it matches the Triton loop for the QKV projection and trails it by a few percent for the
++joint router / pooler GEMM; track the gap with ``test/manual/kernels/bench_muse_spark_fused_splitk.py``.
++"""
++
++import triton
++import triton.language as tl
++import triton.language.extra.tlx as tlx
++
++from sglang.kernels.ops.gemm.tlx_mm import _wg_swizzled_offset_bases
++
++
++def lds_bases(bm, bn, bk):
++    """(A bases, B bases) of the padded LDS layouts, as hashable constexprs: A ``[BM, BK]`` and B ``[BK, BN]``, both
++    K-contiguous."""
++
++    def hashable(bases):
++        return tuple(tuple(b) for b in bases)
++
++    return hashable(_wg_swizzled_offset_bases((bm, bk), 1)), hashable(
++        _wg_swizzled_offset_bases((bk, bn), 0)
++    )
++
++
++@triton.jit
++def tlx_splitk_partial(
++    X,
++    W,
++    rows,
++    cols,
++    k0,
++    M: tl.constexpr,
++    K: tl.constexpr,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++    BK: tl.constexpr,
++    KT: tl.constexpr,
++    NB: tl.constexpr,
++    A_BASES: tl.constexpr,
++    B_BASES: tl.constexpr,
++    CACHE: tl.constexpr,
++):
++    """FP32 ``[BM, BN]`` partial over ``KT`` K tiles from ``k0``. Rows past ``M`` read a valid row (``rows % M``) and
++    must not be stored. Launch with ``num_stages=1`` (the pipeline is explicit)."""
++    tl.static_assert(KT >= NB and NB >= 3)
++    a_local = tlx.local_alloc(
++        (BM, BK),
++        tlx.dtype_of(X),
++        NB,
++        layout=tlx.padded_shared_layout_encoding.with_bases(
++            [(512, 16)], [list(b) for b in A_BASES], [BM, BK]
++        ),
++    )
++    b_local = tlx.local_alloc(
++        (BK, BN),
++        tlx.dtype_of(W),
++        NB,
++        layout=tlx.padded_shared_layout_encoding.with_bases(
++            [(512, 16)], [list(b) for b in B_BASES], [BK, BN]
++        ),
++    )
++    rk = tl.arange(0, BK)
++    a_off = (rows % M)[:, None] * K + k0 + rk[None, :]
++    b_off = cols[None, :] * K + k0 + rk[:, None]
++    # Tile t lives in buffer t % NB; iteration kt refills tile kt - 1's buffer, whose local_load preceded the previous
++    # wait barrier, so that barrier orders the refill after every read and no write-after-read barrier is needed.
++    for stage in tl.static_range(0, NB - 1):
++        tlx.buffer_load_to_local(tlx.local_view(a_local, stage), X, a_off + stage * BK)
++        tlx.buffer_load_to_local(
++            tlx.local_view(b_local, stage), W, b_off + stage * BK, cache_modifier=CACHE
++        )
++        tlx.async_load_commit_group()
++    tlx.async_load_wait_group(NB - 2)
++    a = tlx.local_load(tlx.local_view(a_local, 0))
++    b = tlx.local_load(tlx.local_view(b_local, 0))
++    acc = tl.zeros((BM, BN), dtype=tl.float32)
++    for kt in tl.static_range(0, KT):
++        if kt + NB - 1 < KT:
++            t = kt + NB - 1
++            tlx.buffer_load_to_local(tlx.local_view(a_local, t % NB), X, a_off + t * BK)
++            tlx.buffer_load_to_local(
++                tlx.local_view(b_local, t % NB), W, b_off + t * BK, cache_modifier=CACHE
++            )
++            tlx.async_load_commit_group()
++        acc = tl.dot(a, b, acc)
++        if kt + 1 < KT:
++            # outstanding groups: tiles kt+1 .. min(kt+NB-1, KT-1); wait until tile kt+1 has landed
++            tlx.async_load_wait_group(min(NB - 2, KT - 2 - kt))
++            a = tlx.local_load(tlx.local_view(a_local, (kt + 1) % NB))
++            b = tlx.local_load(tlx.local_view(b_local, (kt + 1) % NB))
++    return acc
+diff --git a/python/sglang/kernels/ops/moe/__init__.py b/python/sglang/kernels/ops/moe/__init__.py
+index 3bed093f4cb4..c7497e6eff99 100644
+--- a/python/sglang/kernels/ops/moe/__init__.py
++++ b/python/sglang/kernels/ops/moe/__init__.py
+@@ -240,6 +240,13 @@ def topk_softmax(
+     spec.HIP_ONLY,
+     target="sglang.kernels.ops.moe.tlx_moe:moe",
+ )
++# Muse Spark: the fused split-K router/pooler on the TLX main loop, beside the Triton kernel below.
++register_op(
++    "moe.joint_router_pooler_topk",
++    KernelBackend.TLX,
++    spec.HIP_ONLY,
++    target="sglang.kernels.ops.moe.joint_router_pooler_topk_fused:joint_router_pooler_topk_fused_tlx",
++)
+ for _fn in ("moe_routing", "moe_router_topk_align", "tpmoe_mxfp4"):
+     register_op(
+         f"moe.tlx_{_fn}",
+diff --git a/python/sglang/kernels/ops/moe/joint_router_pooler_topk_fused.py b/python/sglang/kernels/ops/moe/joint_router_pooler_topk_fused.py
+new file mode 100644
+index 000000000000..9d4c37b87a79
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/joint_router_pooler_topk_fused.py
+@@ -0,0 +1,361 @@
++"""``joint_router_pooler_topk`` at 1-16 rows in one launch (gfx950): the joint ``[pooler; router_hi; router_lo]``
++split-K GEMM fused with ``_joint_epilogue``'s top-8 routing and the pooled expert input's RMSNorm / MXFP4
++quantization, bitwise equal to ``_dense_partial`` (block_n 64, block_k 128, split_k 8) + ``_joint_finish``.
++
++1. Every program computes one split-K partial of a ``BM x 64`` tile with the main loop
++   ``SGLANG_USE_TLX_SPLITK_LOOP`` selects and takes the tile's ticket (``splitk_tile``).
++2. The last of a tile's 8 programs sums the partials per element in ``_joint_epilogue``'s order into an FP32 row
++   buffer: pooler columns ``((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))`` (its ``[8, 4096]`` layout holds the
++   splits in one thread), router columns ``((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7))``.
++3. The last ``ceil(M / 4)`` router tiles each route 4 rows (one per wave) once the router tiles are summed, and the
++   last ``M`` pooler tiles each normalize one row once the pooler tiles are summed.
++
++Only the step-3 programs wait, at most 20, each after finishing its own tile, and every other program completes
++without waiting, so the waits cannot deadlock while the device can hold more than 20 programs
++(``splitk_tile.fused_splitk_supported``). The counters are reset by their last user.
++"""
++
++import torch
++import triton
++import triton.language as tl
++from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_quant_op
++
++from sglang.kernels.jit.utils.tlx_runtime import tlx_missing
++from sglang.kernels.ops.gemm.splitk_tile import (
++    lds_bases,
++    tile_counters,
++    triton_splitk_partial,
++    use_tlx_loop,
++    wait_stores,
++)
++
++try:
++    from sglang.kernels.ops.gemm.splitk_tlx import tlx_splitk_partial
++except ImportError as e:  # no TLX: only the Triton loop is compiled
++    if not tlx_missing(e):
++        raise
++    tlx_splitk_partial = None
++
++N = 4608
++K = 8192
++D = 64
++SK = 8
++TILES = N // D
++MAX_ROWS = 16
++# (BM, BK, warps, stages): the Triton entry is the reference launch, so its partials have the reference bits; both
++# need 4 warps, which give the row programs _joint_epilogue's layouts and one routed row per wave. ``stages`` is
++# num_stages for the Triton loop and the LDS buffer count for the TLX loop.
++TRITON_LAUNCH = (16, 128, 4, 2)
++TLX_LAUNCH = (16, 64, 4, 3)
++
++
++@triton.jit
++def _pairs01(part, BM: tl.constexpr, D: tl.constexpr):
++    """``((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))`` of ``part [8, BM, D]``."""
++    a = tl.sum(tl.reshape(part, (4, 2, BM * D)), axis=1)
++    b = tl.sum(tl.reshape(a, (2, 2, BM * D)), axis=1)
++    return tl.reshape(tl.sum(b, axis=0), (BM, D))
++
++
++@triton.jit
++def _pairs04(part, BM: tl.constexpr, D: tl.constexpr):
++    """``((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7))`` of ``part [8, BM, D]``."""
++    a = tl.sum(tl.reshape(part, (2, 4 * BM * D)), axis=0)
++    b = tl.sum(tl.reshape(a, (2, 2 * BM * D)), axis=0)
++    return tl.reshape(tl.sum(tl.reshape(b, (2, BM * D)), axis=0), (BM, D))
++
++
++_FLOAT32_MAX = tl.constexpr(3.4028234663852886e38)
++
++
++@triton.jit
++def _route_rows(
++    S,
++    BIAS,
++    SCORES,
++    IDS,
++    row0,
++    M: tl.constexpr,
++    BM: tl.constexpr,
++    MULT: tl.constexpr,
++    SCALE: tl.constexpr,
++):
++    """``_joint_epilogue``'s routing of rows ``row0 .. row0 + BM - 1`` from the summed router halves, one row per wave
++    (BM = num_warps). Every step after the logits is exact (elementwise sigmoid and bias, first maximum, a selected score
++    that sums one value and zeros, slots added in order), so the reference's bits do not depend on the layout."""
++    m = row0 + tl.arange(0, BM)
++    n = tl.arange(0, 256)
++    rmask = (m < M)[:, None]
++    base = S + m[:, None] * 4608 + n[None, :]
++    logits = tl.load(base + 4096, rmask, other=0, cache_modifier=".cv") + tl.load(
++        base + 4352, rmask, other=0, cache_modifier=".cv"
++    )
++    scores = tl.sigmoid(logits * MULT)
++    biased = scores + tl.load(BIAS + n)[None, :]
++    # NaN and -inf (a non-finite activation) rank as the lowest float, above the -inf that marks selected experts:
++    # every row gets 8 distinct ids in [0, 255], where tl.argmax repeats ids on such rows. NaN-free rows are unchanged.
++    biased = tl.where(biased >= -_FLOAT32_MAX, biased, -_FLOAT32_MAX)
++    slots = tl.arange(0, 8)[None, :]
++    ids = tl.full((BM, 8), 0, tl.int32)
++    selected = tl.full((BM, 8), 0, tl.float32)
++    denominator = tl.full((BM,), 0, tl.float32)
++    for j in tl.static_range(8):
++        # tl.argmax (first maximum) as two single-operand reductions, which lower to DPP; a (value, index) argmax
++        # reduction does not and costs about twice as much. Equal for NaN-free rows (-0.0 == 0.0 in both).
++        best = tl.max(biased, axis=1)
++        idx = tl.min(tl.where(biased == best[:, None], n[None, :], 256), axis=1)
++        hit = n[None, :] == idx[:, None]
++        score = tl.sum(tl.where(hit, scores, 0), axis=1)
++        denominator += score
++        biased = tl.where(hit, -float("inf"), biased)
++        ids = tl.where(slots == j, idx[:, None], ids)
++        selected = tl.where(slots == j, score[:, None], selected)
++    out = m[:, None] * 8 + slots
++    tl.store(IDS + out, ids, rmask)
++    tl.store(SCORES + out, selected * (SCALE / (denominator + 1e-15))[:, None], rmask)
++
++
++@triton.jit
++def _pool_row(
++    S,
++    NORM,
++    Y,
++    Q,
++    QS,
++    row,
++    M: tl.constexpr,
++    SK: tl.constexpr,
++    EPS: tl.constexpr,
++    QUANT: tl.constexpr,
++):
++    """``_joint_epilogue``'s normalization of ``row``. The summed row is loaded as the ``[SK, 4096]`` tile the reference
++    reduces, every split but the first masked to -0.0 (an exact additive identity, -0.0 included), so the compiler gives
++    the row the reference's layout and the norm's sum of squares the reference's order."""
++    s = tl.arange(0, SK)
++    dn = tl.arange(0, 4096)
++    partial = tl.load(
++        S + s[:, None] * M * 4608 + row * 4608 + dn[None, :],
++        mask=s[:, None] == 0,
++        other=-0.0,
++        cache_modifier=".cv",
++    )
++    value = tl.sum(partial, axis=0).to(tl.bfloat16).to(tl.float32)
++    rstd = tl.rsqrt(tl.sum(value * value, axis=0) / 4096 + EPS)
++    result = value * rstd * tl.load(NORM + dn).to(tl.float32)
++    tl.store(Y + row * 4096 + dn, result)
++    if QUANT:
++        q, qs = _mxfp4_quant_op(
++            result.to(tl.bfloat16).to(tl.float32)[None, :], 4096, 1, 32
++        )
++        tl.store(Q + row * 2048 + tl.arange(0, 2048), tl.reshape(q, (2048,)))
++        tl.store(QS + row * 128 + tl.arange(0, 128), tl.reshape(qs, (128,)))
++
++
++@triton.jit
++def _joint_fused_kernel(
++    X,
++    W,
++    P,
++    S,
++    CNT,
++    BIAS,
++    NORM,
++    SCORES,
++    IDS,
++    Y,
++    Q,
++    QS,
++    M: tl.constexpr,
++    BM: tl.constexpr,
++    BK: tl.constexpr,
++    SK: tl.constexpr,
++    MULT: tl.constexpr,
++    SCALE: tl.constexpr,
++    EPS: tl.constexpr,
++    QUANT: tl.constexpr,
++    TLX: tl.constexpr,
++    NB: tl.constexpr,
++    A_BASES: tl.constexpr,
++    B_BASES: tl.constexpr,
++):
++    N: tl.constexpr = 4608
++    K: tl.constexpr = 8192
++    D: tl.constexpr = 64
++    TILES: tl.constexpr = N // D
++    POOL_TILES: tl.constexpr = 4096 // D
++    ROUTE_ROWS: tl.constexpr = 4
++    ROUTERS: tl.constexpr = (M + ROUTE_ROWS - 1) // ROUTE_ROWS
++    # CNT: [0, TILES) tile tickets, then routed tiles, pooled tiles, pooled rows done, routers done.
++    ROUTED: tl.constexpr = TILES
++    POOLED: tl.constexpr = TILES + 1
++    POOL_DONE: tl.constexpr = TILES + 2
++    ROUTE_DONE: tl.constexpr = TILES + 3
++    pn, pk = tl.program_id(0), tl.program_id(1)
++    m = tl.arange(0, BM)
++    n = pn * D + tl.arange(0, D)
++    if TLX:
++        acc = tlx_splitk_partial(
++            X,
++            W,
++            m,
++            n,
++            pk * (K // SK),
++            M,
++            K,
++            BM,
++            D,
++            BK,
++            K // SK // BK,
++            NB,
++            A_BASES,
++            B_BASES,
++            ".cg",
++        )
++    else:
++        acc = triton_splitk_partial(
++            X, W, m, n, pk * (K // SK), M, K, BM, D, BK, K // SK // BK, ".cg"
++        )
++    rmask = m < M
++    tl.store(
++        P + pk * M * N + m[:, None] * N + n[None, :],
++        acc,
++        rmask[:, None],
++        cache_modifier=".wt",
++    )
++    wait_stores(pk)
++    tl.debug_barrier()
++    ticket = tl.atomic_add(CNT + pn, 1, sem="relaxed", scope="gpu")
++    if ticket == SK - 1:
++        sk = tl.arange(0, SK)
++        part = tl.load(
++            P + sk[:, None, None] * M * N + m[None, :, None] * N + n[None, None, :],
++            rmask[None, :, None],
++            other=0,
++            cache_modifier=".cv",
++        )
++        if pn < POOL_TILES:
++            total = _pairs01(part, BM, D)
++        else:
++            total = _pairs04(part, BM, D)
++        tl.store(
++            S + m[:, None] * N + n[None, :], total, rmask[:, None], cache_modifier=".wt"
++        )
++        tl.store(CNT + pn, 0)
++        wait_stores(pk)
++        tl.debug_barrier()
++        if pn >= POOL_TILES:
++            routed = tl.atomic_add(CNT + ROUTED, 1, sem="relaxed", scope="gpu")
++            if routed >= TILES - POOL_TILES - ROUTERS:
++                # Scalar volatile loads: stock ConvertToBufferOps rewrites only tensor loads (and so erases tensor
++                # spin-waits, triton-lang/triton-ext#201), so both waits survive on any Triton, uTLX or not.
++                while (
++                    tl.load(CNT + ROUTED, cache_modifier=".cv", volatile=True)
++                    < TILES - POOL_TILES
++                ):
++                    pass
++                _route_rows(
++                    S,
++                    BIAS,
++                    SCORES,
++                    IDS,
++                    (routed - (TILES - POOL_TILES - ROUTERS)) * ROUTE_ROWS,
++                    M,
++                    ROUTE_ROWS,
++                    MULT,
++                    SCALE,
++                )
++                if (
++                    tl.atomic_add(CNT + ROUTE_DONE, 1, sem="relaxed", scope="gpu")
++                    == ROUTERS - 1
++                ):
++                    tl.store(CNT + ROUTED, 0)
++                    tl.store(CNT + ROUTE_DONE, 0)
++        else:
++            pooled = tl.atomic_add(CNT + POOLED, 1, sem="relaxed", scope="gpu")
++            if pooled >= POOL_TILES - M:
++                while (
++                    tl.load(CNT + POOLED, cache_modifier=".cv", volatile=True)
++                    < POOL_TILES
++                ):
++                    pass
++                _pool_row(
++                    S, NORM, Y, Q, QS, pooled - (POOL_TILES - M), M, SK, EPS, QUANT
++                )
++                if (
++                    tl.atomic_add(CNT + POOL_DONE, 1, sem="relaxed", scope="gpu")
++                    == M - 1
++                ):
++                    tl.store(CNT + POOLED, 0)
++                    tl.store(CNT + POOL_DONE, 0)
++
++
++def joint_router_pooler_topk_fused(
++    x,
++    packed,
++    bias,
++    norm,
++    multiplier,
++    scale,
++    eps,
++    quant_out=None,
++    *,
++    use_tlx=None,
++    workspace=None,
++):
++    """``router_pooler_topk.joint_router_pooler_topk`` (same arguments and results) for 1-16 rows in one launch.
++    ``use_tlx`` (default ``use_tlx_loop()``) picks the main loop; ``workspace`` (FP32 partials ``[8, M, 4608]``, sums
++    ``[M, 4608]``) is a test hook."""
++    m, k = x.shape
++    assert 0 < m <= MAX_ROWS and k == K and packed.shape == (N, K)
++    assert (
++        x.dtype == packed.dtype == torch.bfloat16
++        and x.is_contiguous()
++        and packed.is_contiguous()
++    )
++    use_tlx = use_tlx_loop() if use_tlx is None else use_tlx
++    bm, bk, warps, stages = TLX_LAUNCH if use_tlx else TRITON_LAUNCH
++    dev = x.device
++    partials, sums = workspace or (
++        torch.empty((SK, m, N), device=dev, dtype=torch.float32),
++        torch.empty((m, N), device=dev, dtype=torch.float32),
++    )
++    scores = torch.empty((m, 8), device=dev, dtype=torch.float32)
++    ids = torch.empty((m, 8), device=dev, dtype=torch.int32)
++    expert_input = torch.empty((m, 4096), device=dev, dtype=torch.bfloat16)
++    q, qs = quant_out or (expert_input, expert_input)
++    a_bases, b_bases = lds_bases(bm, D, bk) if use_tlx else ((), ())
++    _joint_fused_kernel[(TILES, SK)](
++        x,
++        packed,
++        partials,
++        sums,
++        tile_counters(dev, TILES + 4),
++        bias,
++        norm,
++        scores,
++        ids,
++        expert_input,
++        q,
++        qs,
++        m,
++        bm,
++        bk,
++        SK,
++        multiplier,
++        scale,
++        eps,
++        quant_out is not None,
++        use_tlx,
++        stages,
++        a_bases,
++        b_bases,
++        num_warps=warps,
++        num_stages=1 if use_tlx else stages,
++        matrix_instr_nonkdim=16,
++    )
++    return scores, ids, expert_input
++
++
++def joint_router_pooler_topk_fused_tlx(*args, **kwargs):
++    """``joint_router_pooler_topk_fused`` on the TLX split-K main loop (needs uTLX or fbtriton)."""
++    return joint_router_pooler_topk_fused(*args, use_tlx=True, **kwargs)
+diff --git a/python/sglang/kernels/ops/moe/router_pooler_topk.py b/python/sglang/kernels/ops/moe/router_pooler_topk.py
+index 1252ed0819f5..f756c3de5da1 100644
+--- a/python/sglang/kernels/ops/moe/router_pooler_topk.py
++++ b/python/sglang/kernels/ops/moe/router_pooler_topk.py
+@@ -386,6 +386,16 @@ def joint_router_pooler_topk(
+         partial = gemm_a16w16(x, packed, dtype=torch.float32, skip_reduce=True)
+         sk = partial.shape[0] if partial.ndim == 3 else 1
+     else:
++        from sglang.kernels.ops.gemm.splitk_tile import fused_splitk_enabled
++
++        if fused_splitk_enabled(x):
++            from sglang.kernels.ops.moe.joint_router_pooler_topk_fused import (
++                joint_router_pooler_topk_fused,
++            )
++
++            return joint_router_pooler_topk_fused(
++                x, packed, bias, norm, multiplier, scale, eps, quant_out
++            )
+         sk = 8
+         partial = torch.empty((sk, m, 4608), device=x.device, dtype=torch.float32)
+         bf16_splitk_gemm_partials(
+diff --git a/python/sglang/srt/distributed/device_communicators/tlx_all_reduce.py b/python/sglang/srt/distributed/device_communicators/tlx_all_reduce.py
+new file mode 100644
+index 000000000000..0364fc1f09ca
+--- /dev/null
++++ b/python/sglang/srt/distributed/device_communicators/tlx_all_reduce.py
+@@ -0,0 +1,111 @@
++"""TLX one-stage all-reduce for gfx950 tensor-parallel groups (``SGLANG_USE_TLX_ALLREDUCE``).
++
++Runs ``sglang.kernels.ops.communication.tlx.one_stage_all_reduce`` (the vendored ``tlx.ops`` one-stage kernel) for bf16
++messages up to ``SGLANG_TLX_ALLREDUCE_MAX_BYTES``; larger messages stay on aiter's custom all-reduce. Every rank copies
++its input into its own uncached staging bank, passes one per-program barrier and reads the message from every peer's
++bank, so a rank only ever reads its own input: the caller's tensor is passed straight to the kernel, with no copy into
++a registered buffer and no graph-buffer registration. Graph replay is safe because the barrier counters and staging
++banks live in device memory and advance per call.
++"""
++
++import logging
++from typing import Optional
++
++import torch
++import torch.distributed as dist
++from torch.distributed import ProcessGroup
++
++from sglang.kernels.ops.communication import tlx as tlx_comm
++from sglang.srt.environ import envs
++
++logger = logging.getLogger(__name__)
++
++
++class TlxAllReduce:
++    def __init__(self, group: ProcessGroup, max_bytes: int):
++        self.max_bytes = max_bytes
++        self._group = group
++        # Two staging banks of at least 64 KiB, as tlx_allreduce.CustomAllReduce sizes them.
++        self._state = tlx_comm.make_one_stage_all_reduce_state(
++            group, max_bytes=max(max_bytes, 64 * 1024)
++        )
++        self.world_size = self._state.world_size
++        self.disabled = False
++
++    def should_all_reduce(self, inp: torch.Tensor) -> bool:
++        return not self.disabled and tlx_comm.one_stage_all_reduce_supported(
++            inp, self.max_bytes
++        )
++
++    def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
++        return tlx_comm.one_stage_all_reduce(self._state, inp)
++
++    def close(self):
++        """Unmap and free the buffers. Collective over the group, which must still exist: every rank's kernels finish
++        before any rank unmaps, since a peer's kernel reads this rank's staging banks and signal block."""
++        torch.cuda.synchronize()
++        dist.barrier(self._group)
++        self._state.close()
++
++
++def _local_blocker(device: torch.device) -> Optional[str]:
++    """Why this rank cannot run the kernel, or None. Never raises: a rank that raised here would leave its peers
++    waiting in the eligibility exchange."""
++    try:
++        if not tlx_comm.collectives_supported(device):
++            return (
++                "needs gfx950 and TLX that keeps volatile spin loops "
++                "(uTLX 3.9.0.post8 or later, or fbtriton)"
++            )
++    except Exception as e:  # noqa: BLE001
++        return f"support check failed: {e}"
++    return None
++
++
++def _group_blockers(
++    group: ProcessGroup, device: torch.device, max_bytes: int
++) -> list[str]:
++    """Why the group cannot run the kernel; the same list on every rank. Collective over ``group``."""
++    from sglang.srt.distributed.parallel_state import in_the_same_node_as
++
++    # Already agreed across the group: the result is all-reduced.
++    blockers = (
++        []
++        if all(in_the_same_node_as(group, source_rank=0))
++        else ["ranks span more than one node"]
++    )
++    views = [None] * dist.get_world_size(group)
++    dist.all_gather_object(views, (_local_blocker(device), max_bytes), group=group)
++    blockers += [f"rank {rank}: {why}" for rank, (why, _) in enumerate(views) if why]
++    if len({size for _, size in views}) > 1:
++        blockers.append("SGLANG_TLX_ALLREDUCE_MAX_BYTES differs across ranks")
++    return blockers
++
++
++def maybe_create_tlx_all_reduce(
++    group: ProcessGroup, device: torch.device, world_size: int
++) -> Optional[TlxAllReduce]:
++    """A TLX all-reduce on every rank of ``group``, or None on every rank. Collective over ``group`` (a CPU group)
++    when ``SGLANG_USE_TLX_ALLREDUCE`` is set, which every rank of one server inherits."""
++    if not envs.SGLANG_USE_TLX_ALLREDUCE.get():
++        return None
++    if world_size not in tlx_comm.ONE_STAGE_ALL_REDUCE_WORLD_SIZES:
++        return None
++    max_bytes = envs.SGLANG_TLX_ALLREDUCE_MAX_BYTES.get()
++    blockers = _group_blockers(group, device, max_bytes)
++    if blockers:
++        logger.warning(
++            f"[AR] SGLANG_USE_TLX_ALLREDUCE: using aiter on every rank: {'; '.join(blockers)}"
++        )
++        return None
++    try:
++        comm = TlxAllReduce(group, max_bytes)
++    except Exception as e:  # noqa: BLE001  (raised on every rank: the setup agrees on its outcome)
++        logger.warning(
++            f"[AR] TLX all-reduce setup failed on the group, using aiter on every rank: {e}"
++        )
++        return None
++    logger.info(
++        f"[AR] TLX one-stage all-reduce for bf16 messages up to {comm.max_bytes} bytes"
++    )
++    return comm
+diff --git a/python/sglang/srt/distributed/parallel_state.py b/python/sglang/srt/distributed/parallel_state.py
+index 672226ca8044..19ba1dbac0cf 100644
+--- a/python/sglang/srt/distributed/parallel_state.py
++++ b/python/sglang/srt/distributed/parallel_state.py
+@@ -621,6 +621,8 @@ def __init__(
+ 
+         self.ca_comm: Optional[Any] = None
+         self.qr_comm: Optional[QuickAllReduce] = None
++        self.tlx_ar_comm: Optional[Any] = None
++        self._on_destroy: List[Callable[[], None]] = []
+ 
+         self.pcie_ipc_comm: Optional[Any] = None
+         from sglang.srt.distributed.device_communicators.pcie_ipc_ar import (
+@@ -659,6 +661,14 @@ def __init__(
+                     f"Setup Custom allreduce failed with {e}. To silence this "
+                     "warning, specify --disable-custom-all-reduce explicitly."
+                 )
++            if is_hip():
++                from sglang.srt.distributed.device_communicators.tlx_all_reduce import (
++                    maybe_create_tlx_all_reduce,
++                )
++
++                self.tlx_ar_comm = maybe_create_tlx_all_reduce(
++                    group=self.cpu_group, device=self.device, world_size=self.world_size
++                )
+ 
+             if self.use_quick_allreduce and is_hip():
+                 try:
+@@ -890,6 +900,7 @@ def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+             # outplace custom op.
+             if (
+                 self.ca_comm is None
++                and self.tlx_ar_comm is None
+                 and self.qr_comm is None
+                 and self.pymscclpp_comm is None
+                 and self.torch_symm_mem_comm is None
+@@ -911,6 +922,8 @@ def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+             self.ca_comm is not None
+             and not self.ca_comm.disabled
+             and self.ca_comm.should_custom_ar(input_)
++        ) or (
++            self.tlx_ar_comm is not None and self.tlx_ar_comm.should_all_reduce(input_)
+         )
+         if (
+             pynccl_comm is not None
+@@ -1114,6 +1127,13 @@ def _resolve_outplace_all_reduce_method(
+                 self.pymscclpp_comm is not None
+                 and self.pymscclpp_comm.should_mscclpp_allreduce(input_)
+             )
++        # Ahead of ``ca``: SGLANG_USE_TLX_ALLREDUCE replaces aiter's kernels for the messages it accepts.
++        if (
++            self.tlx_ar_comm is not None
++            and not should_use_pymscclpp_allreduce
++            and self.tlx_ar_comm.should_all_reduce(input_)
++        ):
++            return "tlx"
+         if (
+             self.ca_comm is not None
+             and not self.ca_comm.disabled
+@@ -1202,6 +1222,8 @@ def _all_reduce_out_place(
+         qr_comm = self.qr_comm
+         pymscclpp_comm = self.pymscclpp_comm
+         torch_symm_mem_comm = self.torch_symm_mem_comm
++        if outplace_all_reduce_method == "tlx":
++            return self.tlx_ar_comm.all_reduce(input_)
+         assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, pynccl_comm])
+         if outplace_all_reduce_method == "ca":
+             assert not ca_comm.disabled
+@@ -2372,7 +2394,16 @@ def recv(
+             torch.distributed.recv(tensor, self.ranks[src], self.device_group)
+         return tensor
+ 
++    def on_destroy(self, close: Callable[[], None]) -> None:
++        """Run ``close`` at the start of ``destroy()``, while both process groups exist, latest first: for resources
++        bound to this group that its owner keeps outside it. ``close`` may be collective, so every rank registers the
++        same callbacks in the same order."""
++        self._on_destroy.append(close)
++
+     def destroy(self):
++        callbacks, self._on_destroy = self._on_destroy, []
++        for close in reversed(callbacks):
++            close()
+         # Must precede destroy_process_group(): FlashInfer's workspace
+         # teardown collectives on the group it was built with.
+         if self.pcie_ipc_comm is not None:
+@@ -2381,6 +2412,10 @@ def destroy(self):
+         # Also before destroy_process_group(): the symmetric workspace is released
+         # collectively on cpu_group, after the custom all-reduce drops its views.
+         self.ca_comm = None
++        # Also before destroy_process_group(): its raw HIP buffers are freed collectively on cpu_group.
++        if self.tlx_ar_comm is not None:
++            self.tlx_ar_comm.close()
++            self.tlx_ar_comm = None
+         if self.cpu_group is not None:
+             from sglang.srt.distributed.device_communicators.symm_workspace import (
+                 close_group_symm_workspaces,
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 9e4b1772539a..114744ac11cc 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1218,6 +1218,25 @@ class Envs:
+     # gfx950 ROCm Muse Spark: FP32 MoE router logits outside the shared router + pooler front run the vendored
+     # tlx.ops.router_gemm (plain Triton) on an [E, K] copy of each router weight, 8 MiB per MoE layer.
+     SGLANG_USE_TLX_ROUTER_GEMM = EnvBool(False)
++    # gfx950 ROCm Muse Spark fused split-K projections (SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK): the GEMM main loop on
++    # TLX direct-to-LDS loads; =0 runs the Triton tl.dot loop. Same bits either way, so this is a pure A/B switch.
++    # Falls back to Triton without TLX (uTLX or fbtriton).
++    SGLANG_USE_TLX_SPLITK_LOOP = EnvBool(True)
++    # gfx950 ROCm, 2/4/8-rank groups: bf16 out-of-place all-reduces up to SGLANG_TLX_ALLREDUCE_MAX_BYTES run the
++    # vendored tlx.ops one-stage all-reduce (srt/distributed/device_communicators/tlx_all_reduce.py) instead of
++    # aiter's custom all-reduce (ar_ll_gfx9 / cross_device_reduce_1stage / 2stage). Larger messages stay on aiter.
++    # Needs TLX that keeps volatile spin loops (uTLX 3.9.0.post8 or later, or fbtriton); otherwise aiter stays on.
++    SGLANG_USE_TLX_ALLREDUCE = EnvBool(False)
++    SGLANG_TLX_ALLREDUCE_MAX_BYTES = EnvInt(128 * 1024)
++    # gfx950 ROCm sequence-parallel prefill (rocm_muse_spark/sequence_parallel.py): the Ulysses all-to-alls, the expert
++    # output reduce-scatters and the token-shard all-gathers up to SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES per rank run the
++    # vendored tlx.ops collectives (kernels/ops/communication/tlx_{all_to_all,reduce_scatter,all_gather}.py) instead of
++    # RCCL / aiter. Their symmetric workspace holds SGLANG_TLX_SP_WORKSPACE_MB of input per rank (twice that
++    # allocated): 160 fits the reduce-scatter of a 16K-token chunk. Larger transfers stay on RCCL / aiter. Pulled
++    # reads are link-bound from about 8 MB per rank, where RCCL's all-gather is faster.
++    SGLANG_USE_TLX_SP_COLLECTIVES = EnvBool(False)
++    SGLANG_TLX_SP_WORKSPACE_MB = EnvInt(160)
++    SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES = EnvInt(4 << 20)
+     # gfx950 ROCm Muse Spark: the same router logits feed the vendored tlx.ops.moe_routing (sigmoid top-k with the
+     # correction bias), which sums router_gemm's split-K partials itself, in place of the fused routing op. Implies
+     # the TLX router GEMM. Plain Triton plus TLX layouts: needs TLX (uTLX 3.9.0.post6+ or fbtriton).
+@@ -2774,6 +2793,13 @@ class Envs:
+     # Target verify full layers on the FlyDSL kernel (exact BF16, 4.75 TB/s at TP4 n8) when flydsl is importable;
+     # =0 keeps the Triton pair kernel (SGLANG_ROCM_MUSE_VERIFY_FULL_V2 / _FP8).
+     SGLANG_ROCM_MUSE_VERIFY_FLYDSL = EnvBool(True)
++    # Target verify full layers on the vendored tlx.ops paged decode (kernels/ops/attention/muse_verify_tlx.py) ahead of
++    # the FlyDSL kernel; FP8 K / V dequantized to the MFMA type, so close to but not bitwise equal to exact BF16.
++    SGLANG_ROCM_MUSE_VERIFY_TLX = EnvBool(False)
++    # Full-layer extend (prefill) on kernels/ops/attention/muse_extend_tlx.py (TLX port of the Gluon kernel, FP8 Q / P)
++    # instead of the FlyDSL kernel; MI355X, per 16K chunk: 1.05-1.10x the FlyDSL time with a uTLX that has a wave-local
++    # warp_any (1.10-1.22x on older uTLX), same numerics to ~2e-5.
++    SGLANG_ROCM_MUSE_EXTEND_TLX = EnvBool(False)
+     # That FlyDSL full-layer verify with a length-balanced split-KV work list (equal KV chunks per program instead of
+     # equal splits per request), from 4 requests at 4 KV heads per rank and 8 at 2.
+     SGLANG_ROCM_MUSE_VERIFY_BALANCED = EnvBool(True)
+@@ -2801,6 +2827,10 @@ class Envs:
+     # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise
+     # the projection of the gathered captures; draft context only).
+     SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD = EnvBool(True)
++    # gfx950: the attention QKV + gate projection (1-32 rows) and the joint router / pooler front (8 and 16 rows) as
++    # one launch each, the split-K GEMM fused with its epilogue (sglang.kernels.ops.gemm.splitk_tile); bitwise equal
++    # to the two-launch path. Main loop: SGLANG_USE_TLX_SPLITK_LOOP.
++    SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK = EnvBool(True)
+     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
+     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
+     SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)
+diff --git a/python/sglang/srt/layers/attention/aiter_backend.py b/python/sglang/srt/layers/attention/aiter_backend.py
+index 960ece47a7ac..bb3340241107 100755
+--- a/python/sglang/srt/layers/attention/aiter_backend.py
++++ b/python/sglang/srt/layers/attention/aiter_backend.py
+@@ -16,6 +16,7 @@
+ import torch
+ import triton
+ 
++from sglang.kernels.jit.utils.tlx_runtime import tlx_missing
+ from sglang.kernels.ops.attention.aiter_unified_page_table import (
+     scatter_ragged_to_page_table_kernel,
+     scatter_req_to_token_to_page_table_kernel,
+@@ -126,7 +127,15 @@
+     from sglang.kernels.ops.attention import muse_verify_fly_gfx1250
+ except ImportError:
+     muse_verify_fly_gfx1250 = None
+-
++try:
++    from sglang.kernels.ops.attention import muse_extend_tlx
++except ImportError as e:
++    if not tlx_missing(e):
++        raise
++    muse_extend_tlx = None
++
++# Imports TLX only on first use, inside muse_verify_tlx.available().
++from sglang.kernels.ops.attention import muse_verify_tlx
+ from sglang.kernels.ops.attention.dcp_kernels import (
+     compact_dcp_verify_token_table_to_ragged,
+     create_mla_kv_page_table_for_dcp,
+@@ -492,6 +501,18 @@ def _muse_verify_attention(
+         return False
+     if sliding_window != 0:
+         return False
++    if (
++        "full_tlx" in kernels
++        and muse_verify_tlx.available()
++        and muse_verify_tlx.applies(q, k, v, block_table)
++    ):
++        if ("tlx", num_seqs) not in _muse_verify_v2_logged:
++            _muse_verify_v2_logged.add(("tlx", num_seqs))
++            logger.info("Muse verify TLX full layers: num_seqs=%d", num_seqs)
++        muse_verify_tlx.muse_verify_tlx(
++            q, k, v, out, seqused_k, block_table, softmax_scale, k_descale, v_descale
++        )
++        return True
+     if (
+         "full_fly" in kernels
+         and gqa_verify_flydsl is not None
+@@ -1176,6 +1197,7 @@ def __init__(
+             and envs.SGLANG_ROCM_MUSE_EXTEND_GLUON.get()
+         )
+         self._muse_extend_fp8_logged = False
++        self._muse_extend_tlx_logged = False
+         # sliding-layer extend on the Gluon kernel's window variant (FP8 Q like the full layers)
+         self.muse_extend_swa_gluon = (
+             bool(self.muse_extend_gluon)
+@@ -1199,8 +1221,15 @@ def __init__(
+             and muse_extend_attention_fly is not None
+             and envs.SGLANG_ROCM_MUSE_EXTEND_FLYDSL.get()
+         )
+-        # gfx950 FlyDSL kernels: on gfx1250 their compile stalls decode graph capture
+-        gfx950_only_verify = ("full_fly", "full_fly_bal", "swa_fly")
++        # full layers on the TLX extend kernel (ahead of FlyDSL)
++        self.muse_extend_tlx = (
++            bool(self.muse_extend_gluon)
++            and muse_extend_tlx is not None
++            and envs.SGLANG_ROCM_MUSE_EXTEND_TLX.get()
++        )
++        # gfx950-only kernels: on gfx1250 the FlyDSL compiles stall decode graph capture,
++        # and the vendored TLX decode targets gfx950
++        gfx950_only_verify = ("full_fly", "full_tlx", "full_fly_bal", "swa_fly")
+         self.muse_verify_kernels = frozenset(
+             name
+             for name, env in (
+@@ -1209,6 +1238,7 @@ def __init__(
+                 ("full_v2", envs.SGLANG_ROCM_MUSE_VERIFY_FULL_V2),
+                 ("full_v2_fp8", envs.SGLANG_ROCM_MUSE_VERIFY_FP8),
+                 ("full_fly", envs.SGLANG_ROCM_MUSE_VERIFY_FLYDSL),
++                ("full_tlx", envs.SGLANG_ROCM_MUSE_VERIFY_TLX),
+                 ("full_fly_bal", envs.SGLANG_ROCM_MUSE_VERIFY_BALANCED),
+                 ("swa_fly", envs.SGLANG_ROCM_MUSE_VERIFY_SWA_FLYDSL),
+                 ("full_gqa", envs.SGLANG_ROCM_MUSE_VERIFY_FULL_GQA),
+@@ -2184,11 +2214,20 @@ def _forward_extend_unified(
+             and self.muse_extend_gluon
+             and muse_extend_applies(q_u, k_paged)
+         ):
++            use_tlx = self.muse_extend_tlx and not swa_gluon
+             extend = (
+-                muse_extend_attention_fly
++                muse_extend_tlx.muse_extend_attention_tlx
++                if use_tlx
++                else muse_extend_attention_fly
+                 if self.muse_extend_fly and not swa_gluon
+                 else muse_extend_attention
+             )
++            if use_tlx and not self._muse_extend_tlx_logged:
++                self._muse_extend_tlx_logged = True
++                logger.info(
++                    "Muse extend TLX full layers (lazy rescale: %s)",
++                    muse_extend_tlx.WAVE_LOCAL_VOTE,
++                )
+             extend(
+                 q_u,
+                 k_paged,
+diff --git a/python/sglang/srt/rocm_muse_spark/sequence_parallel.py b/python/sglang/srt/rocm_muse_spark/sequence_parallel.py
+index 70c8c2834249..11c268fbb5f5 100644
+--- a/python/sglang/srt/rocm_muse_spark/sequence_parallel.py
++++ b/python/sglang/srt/rocm_muse_spark/sequence_parallel.py
+@@ -24,6 +24,7 @@
+ 
+ import functools
+ import logging
++import math
+ import os
+ from dataclasses import dataclass
+ 
+@@ -66,6 +67,9 @@
+ PREFILL_FP8_HIPBLASLT = envs.SGLANG_ROCM_MUSE_PREFILL_FP8_HIPBLASLT.get()
+ _ULYSSES_FP8_PRESHUFFLE = envs.SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE.get()
+ _comm_stream = None
++_TLX_SP = envs.SGLANG_USE_TLX_SP_COLLECTIVES.get()
++# The TP group's tlx.ops collectives workspace (SGLANG_USE_TLX_SP_COLLECTIVES), made at load by prepare_ulysses.
++_tlx_ws = None
+ _VERIFY_SP = os.environ.get("SGLANG_ROCM_MUSE_VERIFY_SP", "1") == "1"
+ # From 128-row verify widths; narrower ones keep the all-reduce path.
+ VERIFY_SP_MIN_ROWS = 128
+@@ -133,6 +137,19 @@ def sp_gather(shard: torch.Tensor, rows: int, push: bool = False) -> torch.Tenso
+         # only) carries them instead of RCCL; a gather copies bytes, the result is exact.
+         return sp_gather(shard.view(torch.bfloat16), rows).view(torch.uint8)
+     out = shard.new_empty((shard.shape[0] * group.world_size, *shard.shape[1:]))
++    nbytes = shard.numel() * shard.element_size()
++    if (
++        _tlx_ws is not None
++        and nbytes % 16 == 0
++        and nbytes <= envs.SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES.get()
++    ):
++        staged = _workspace_view(shard.shape, shard)
++        if staged is not None:
++            from sglang.kernels.ops.communication import tlx as tlx_comm
++
++            staged.copy_(shard)
++            tlx_comm.all_gather(staged, _tlx_ws, out)
++            return out[:rows]
+     group.all_gather_into_tensor(out, shard)
+     return out[:rows]
+ 
+@@ -247,6 +264,20 @@ def sp_reduce_scatter(
+                 tuning=spc.Tuning(*_push_tuning()),
+             )
+         return out
++    world = group.world_size
++    if (
++        _tlx_ws is not None
++        and full.dtype == torch.bfloat16
++        and full.numel() // world % 8 == 0
++    ):
++        # The expert output staged into the TLX workspace (one local copy) for the pulled reduce-scatter.
++        staged = _workspace_view(full.shape, full)
++        if staged is not None:
++            from sglang.kernels.ops.communication import tlx as tlx_comm
++
++            staged.copy_(full)
++            tlx_comm.reduce_scatter(staged, _tlx_ws, out)
++            return out
+     group.reduce_scatter_tensor(out, full.contiguous())
+     return out
+ 
+@@ -647,6 +678,84 @@ def _pad_rows(x: torch.Tensor, rows: int) -> torch.Tensor:
+     return x.contiguous()
+ 
+ 
++def _make_tlx_workspace() -> None:
++    """Create the TP group's symmetric workspace for the tlx.ops collectives, once. Collective: at load time, never
++    inside a forward or a graph capture."""
++    global _tlx_ws
++    if _TLX_SP and _tlx_ws is None and torch.version.hip:
++        from sglang.kernels.ops.communication import tlx as tlx_comm
++
++        group = get_parallel().tp_group
++        if not tlx_comm.collectives_supported(group.device):
++            logger.warning(
++                "SGLANG_USE_TLX_SP_COLLECTIVES needs gfx950 and TLX that keeps volatile spin loops "
++                "(uTLX 3.9.0.post8 or later, or fbtriton); using RCCL / aiter"
++            )
++            return
++        # The workspace counts BF16 elements: 2**19 per MB of input.
++        _tlx_ws = tlx_comm.make_workspace(
++            envs.SGLANG_TLX_SP_WORKSPACE_MB.get() << 19, group.device_group
++        )
++        group.on_destroy(_close_tlx_workspace)
++
++
++def _close_tlx_workspace() -> None:
++    """Release the TP group's workspace (raw HIP memory mapped into every peer). Collective, on the live group."""
++    global _tlx_ws
++    workspace, _tlx_ws = _tlx_ws, None
++    workspace.close()
++
++
++def _workspace_view(shape, like: torch.Tensor, offset: int = 0) -> torch.Tensor | None:
++    """An uninitialized ``like``-typed view of ``shape`` of the TLX workspace's symmetric input at byte ``offset``
++    (every rank picks the same view, as the pulled collectives need), or None when there is no workspace or the
++    view would be empty, misaligned or past its end."""
++    nbytes = math.prod(shape) * like.element_size()
++    if (
++        _tlx_ws is None
++        or nbytes == 0
++        or offset % 16
++        or offset + nbytes > 2 * _tlx_ws.max_numel
++    ):
++        return None
++    raw = _tlx_ws.input(2 * _tlx_ws.max_numel, dtype=torch.uint8)
++    return raw[offset : offset + nbytes].view(like.dtype).view(shape)
++
++
++def _symmetric_empty(shape, like: torch.Tensor, offset: int = 0) -> torch.Tensor:
++    """``_workspace_view``, else a fresh tensor: for a send buffer that every path fills."""
++    view = _workspace_view(shape, like, offset)
++    return like.new_empty(shape) if view is None else view
++
++
++def _pad_rows_symmetric(x: torch.Tensor, rows: int) -> torch.Tensor:
++    """``_pad_rows`` into the TLX workspace when it fits, so the all-to-all after it sends without another copy."""
++    out = _workspace_view((rows, *x.shape[1:]), x)
++    if out is None:
++        return _pad_rows(x, rows)
++    out[: x.shape[0]].copy_(x)
++    out[x.shape[0] :].zero_()
++    return out
++
++
++def _tlx_sendable(x: torch.Tensor) -> bool:
++    """``x`` [world, ...] can go through the TLX all-to-all as is: in the workspace, 16-byte blocks and offset."""
++    return (
++        _tlx_ws is not None
++        and _tlx_ws.offset(x) is not None
++        and _tlx_ws.offset(x) % 16 == 0
++        and x[0].is_contiguous()
++        and x[0].numel() * x.element_size() % 16 == 0
++        and x.stride(0) * x.element_size() % 16 == 0
++    )
++
++
++def _tlx_all_to_all(x: torch.Tensor, out: torch.Tensor) -> None:
++    from sglang.kernels.ops.communication import tlx as tlx_comm
++
++    tlx_comm.all_to_all(x, _tlx_ws, out)
++
++
+ def _sp_comm_stream() -> torch.cuda.Stream:
+     global _comm_stream
+     if _comm_stream is None:
+@@ -671,6 +780,7 @@ def prepare_ulysses(attention, fp8: bool) -> None:
+     attention.ulysses_o_weight = None if fp8 else o
+     attention.ulysses_qkv_fp8 = _ulysses_fp8_weight(qkv) if fp8 else None
+     attention.ulysses_o_fp8 = _ulysses_fp8_weight(o) if fp8 else None
++    _make_tlx_workspace()
+ 
+ 
+ def _ulysses_fp8_weight(weight: torch.Tensor):
+@@ -686,8 +796,14 @@ def ulysses_prepared(attention) -> bool:
+ 
+ 
+ def _all_to_all(x: torch.Tensor, group) -> torch.Tensor:
+-    out = torch.empty_like(x)
+-    dist.all_to_all_single(out, x, group=group.device_group)
++    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
++    # all_to_all_single splits dim 0 into world equal blocks; the TLX op takes those blocks as its dim 0.
++    world = group.world_size
++    blocks = x.view(world, x.shape[0] // world, *x.shape[1:])
++    if _tlx_sendable(blocks):
++        _tlx_all_to_all(blocks, out.view(blocks.shape))
++    else:
++        dist.all_to_all_single(out, x, group=group.device_group)
+     return out
+ 
+ 
+@@ -714,7 +830,9 @@ def ulysses_attention(
+             attention, qkv, positions, forward_batch, sp, group
+         )
+     # [rows, hidden] shard -> all-to-all -> [world * rows, q|k|v|gate of this rank's heads]
+-    qkv = _all_to_all(qkv.transpose(0, 1).contiguous(), group).view(world * rows, -1)
++    send = _symmetric_empty((world, rows, qkv.shape[2]), qkv)
++    send.copy_(qkv.transpose(0, 1))
++    qkv = _all_to_all(send, group).view(world * rows, -1)
+     q, k, v, o_gate = qkv[: sp.num_tokens].split(
+         [attention.q_size, attention.kv_size, attention.kv_size, attention.q_size],
+         dim=-1,
+@@ -723,7 +841,7 @@ def ulysses_attention(
+     out = attention.attn(q, k, v, forward_batch)
+     out = attention._fused_o_norm_gate.forward(out, o_gate)
+     # [tokens, this rank's heads] -> all-to-all -> full O projection of this rank's token shard
+-    out = _pad_rows(out, sp.padded)
++    out = _pad_rows_symmetric(out, sp.padded)
+     shard_rows = sp.padded // world
+     heads = _all_to_all(out, group).view(world, shard_rows, -1)
+     if attention.ulysses_o_fp8 is not None:
+@@ -781,7 +899,7 @@ def _ulysses_attention_local_gate(
+     qkv_width = attention.q_size + 2 * attention.kv_size
+     # [rows, world, q|k|v|gate] -> [world, rows, q|k|v] to send (one copy); the gate stays in place for the BF16 O
+     # projection, whose norm-gate reads it token-major, and is copied to [world, rows, gate] for the FP8 one.
+-    send = qkv.new_empty((world, rows, qkv_width))
++    send = _symmetric_empty((world, rows, qkv_width), qkv)
+     _copy_rows(send, qkv[:, :, :qkv_width].transpose(0, 1))
+     gate = qkv[:, :, qkv_width:]
+     if attention.ulysses_o_fp8 is not None:
+@@ -795,7 +913,7 @@ def _ulysses_attention_local_gate(
+     q, k = attention.qk_norm_rope(positions, q, k)
+     out = attention.attn(q, k, v, forward_batch)
+     # Padded rows enter the norm-gate as zeros and leave as zeros, as when they were padded after it.
+-    out = _pad_rows(out, sp.padded)
++    out = _pad_rows_symmetric(out, sp.padded)
+     heads = _all_to_all(out, group).view(world, rows, -1)
+     if attention.ulysses_o_fp8 is None:
+         return F.linear(
+@@ -854,7 +972,7 @@ def _ulysses_attention_pipelined(
+     )
+     q, k = attention.qk_norm_rope(positions, q, k)
+     out = attention.attn(q, k, v, forward_batch)
+-    out = _pad_rows(out, sp.padded)
++    out = _pad_rows_symmetric(out, sp.padded)
+     return _pipelined_o_projection(
+         attention, out, gates, group, o_chunks=o_chunks, hidden=x.shape[1]
+     )
+@@ -876,17 +994,27 @@ def _pipelined_qkv_all_to_all(attention, x, x_fp8, group, qkv_chunks, o_chunks):
+             xq[lo:hi], xs[lo:hi], attention.ulysses_qkv_fp8, PREFILL_FP8_HIPBLASLT
+         )
+         qkv = qkv.view(hi - lo, world, -1)
+-        send = qkv.new_empty((world, hi - lo, qkv_width))
++        # Each chunk has its own region of the TLX workspace: the main stream fills the next one while the side
++        # stream still sends this one.
++        send = _symmetric_empty(
++            (world, hi - lo, qkv_width),
++            qkv,
++            offset=world * lo * qkv_width * qkv.element_size(),
++        )
+         _copy_rows(send, qkv[:, :, :qkv_width].transpose(0, 1))
+         comm.wait_stream(main)
+         with torch.cuda.stream(comm):
+-            send.record_stream(comm)
+             # Sender s's chunk rows land at recv[s, lo:hi], each a contiguous block.
+-            dist.all_to_all(
+-                list(recv[:, lo:hi].unbind(0)),
+-                list(send.unbind(0)),
+-                group=group.device_group,
+-            )
++            if _tlx_sendable(send):
++                _tlx_all_to_all(send, recv[:, lo:hi])
++            else:
++                # A workspace view is not caching-allocator memory: only a fresh send is recorded.
++                send.record_stream(comm)
++                dist.all_to_all(
++                    list(recv[:, lo:hi].unbind(0)),
++                    list(send.unbind(0)),
++                    group=group.device_group,
++                )
+         for (a, b), gate in zip(o_chunks, gates):
+             if a < hi and lo < b:
+                 first, last = max(a, lo), min(b, hi)
+@@ -908,14 +1036,18 @@ def _pipelined_o_projection(attention, out, gates, group, o_chunks, hidden):
+     comm.wait_stream(main)
+     received = []
+     with torch.cuda.stream(comm):
+-        out.record_stream(comm)
++        if _tlx_ws is None or _tlx_ws.offset(out) is None:
++            out.record_stream(comm)
+         for lo, hi in o_chunks:
+             heads = out.new_empty((world, hi - lo, out.shape[-1]))
+-            dist.all_to_all(
+-                list(heads.unbind(0)),
+-                list(out[:, lo:hi].unbind(0)),
+-                group=group.device_group,
+-            )
++            if _tlx_sendable(out[:, lo:hi]):
++                _tlx_all_to_all(out[:, lo:hi], heads)
++            else:
++                dist.all_to_all(
++                    list(heads.unbind(0)),
++                    list(out[:, lo:hi].unbind(0)),
++                    group=group.device_group,
++                )
+             received.append((heads, comm.record_event()))
+     for (lo, hi), (heads, ready), gate in zip(o_chunks, received, gates):
+         main.wait_event(ready)
+diff --git a/test/manual/kernels/bench_muse_spark_fused_splitk.py b/test/manual/kernels/bench_muse_spark_fused_splitk.py
+new file mode 100644
+index 000000000000..612fbfdc976a
+--- /dev/null
++++ b/test/manual/kernels/bench_muse_spark_fused_splitk.py
+@@ -0,0 +1,164 @@
++"""A/B of the Muse Spark fused split-K projections on gfx950: the two-launch path vs the fused kernel with the Triton
++main loop vs the fused kernel with the TLX main loop (SGLANG_USE_TLX_SPLITK_LOOP), at decode / verify widths.
++
++Each call is timed in a HIP graph of 20 x 8 calls that rotate over 8 weight copies, so the weight stream (37.7 MB
++QKV, 75.5 MB router / pooler) comes from HBM rather than the 256 MB MALL, as in a full model.
++
++    python test/manual/kernels/bench_muse_spark_fused_splitk.py [--rows 1,4,8,16,24,32]
++"""
++
++import argparse
++
++import torch
++
++from sglang.kernels.ops.attention.qk_norm_rope_cache import qkv_proj_qk_norm_rope_cache
++from sglang.kernels.ops.attention.qkv_proj_qk_norm_rope_cache_fused import (
++    qkv_proj_qk_norm_rope_cache_fused,
++)
++from sglang.kernels.ops.gemm.splitk_tile import tlx_available
++from sglang.kernels.ops.moe.joint_router_pooler_topk_fused import (
++    joint_router_pooler_topk_fused,
++)
++from sglang.kernels.ops.moe.router_pooler_topk import joint_router_pooler_topk
++from sglang.srt.environ import envs
++
++_K = 8192
++_COPIES = 8
++
++
++def _graph_us(fns, iters=20):
++    """Best of 5 replays: mean us per call of a graph of ``iters`` rounds over ``fns``."""
++    stream = torch.cuda.Stream()
++    stream.wait_stream(torch.cuda.current_stream())
++    with torch.cuda.stream(stream):
++        for fn in fns:
++            fn()
++    torch.cuda.current_stream().wait_stream(stream)
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        for _ in range(iters):
++            for fn in fns:
++                fn()
++    graph.replay()
++    torch.cuda.synchronize()
++    best = float("inf")
++    for _ in range(5):
++        start, end = (
++            torch.cuda.Event(enable_timing=True),
++            torch.cuda.Event(enable_timing=True),
++        )
++        start.record()
++        graph.replay()
++        end.record()
++        torch.cuda.synchronize()
++        best = min(best, start.elapsed_time(end) * 1e3 / (iters * len(fns)))
++    return best
++
++
++def _qkv_calls(m, hq=16, hk=2):
++    n = (2 * hq + 2 * hk) * 64
++    x = torch.randn(m, _K, device="cuda", dtype=torch.bfloat16)
++    weights = [
++        (torch.randn(n, _K, device="cuda") * 0.02).to(torch.bfloat16)
++        for _ in range(_COPIES)
++    ]
++    positions = torch.randint(0, 4096, (m,), device="cuda")
++    cos_sin = torch.randn(8192, 64, device="cuda")
++    cache_k = torch.zeros(4096, hk, 64, device="cuda", dtype=torch.float8_e4m3fn)
++    cache_v = torch.zeros_like(cache_k)
++    locations = torch.randperm(4096, device="cuda")[:m]
++    k_scale, v_scale = (
++        torch.tensor([0.5], device="cuda"),
++        torch.tensor([0.25], device="cuda"),
++    )
++
++    def calls(fn, **kwargs):
++        return [
++            lambda w=w: fn(
++                x,
++                w,
++                positions,
++                cos_sin,
++                cache_k,
++                cache_v,
++                locations,
++                None,
++                1e-6,
++                0.125,
++                k_scale,
++                v_scale,
++                num_heads=hq,
++                num_kv_heads=hk,
++                **kwargs,
++            )
++            for w in weights
++        ]
++
++    return {
++        "two-launch": calls(qkv_proj_qk_norm_rope_cache),
++        "fused triton": calls(qkv_proj_qk_norm_rope_cache_fused, use_tlx=False),
++        "fused tlx": calls(qkv_proj_qk_norm_rope_cache_fused, use_tlx=True),
++    }
++
++
++def _joint_calls(m):
++    x = torch.randn(m, _K, device="cuda", dtype=torch.bfloat16)
++    weights = [
++        (torch.randn(4608, _K, device="cuda") * 0.02).to(torch.bfloat16)
++        for _ in range(_COPIES)
++    ]
++    bias = torch.randn(256, device="cuda")
++    norm = torch.randn(4096, device="cuda").to(torch.bfloat16)
++
++    def calls(fn, **kwargs):
++        return [
++            lambda w=w: fn(x, w, bias, norm, 1.0, 2.5, 1e-6, **kwargs) for w in weights
++        ]
++
++    return {
++        "two-launch": calls(joint_router_pooler_topk),
++        "fused triton": calls(joint_router_pooler_topk_fused, use_tlx=False),
++        "fused tlx": calls(joint_router_pooler_topk_fused, use_tlx=True),
++    }
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--rows", default="1,4,8,16,24,32")
++    args = parser.parse_args()
++    variants = ["two-launch", "fused triton"] + (
++        ["fused tlx"] if tlx_available() else []
++    )
++    print(
++        f"{'site':6} {'rows':>4} "
++        + " ".join(f"{v:>13}" for v in variants)
++        + f" {'tlx/triton':>10}"
++    )
++    for m in map(int, args.rows.split(",")):
++        for site, make in (("qkv", _qkv_calls), ("joint", _joint_calls)):
++            if site == "joint" and m not in (
++                8,
++                16,
++            ):  # the rows the joint split-K branch serves
++                continue
++            calls = make(m)
++            times = {}
++            for variant in variants:
++                with envs.SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK.override(
++                    variant != "two-launch"
++                ):
++                    times[variant] = _graph_us(calls[variant])
++            ratio = (
++                times["fused tlx"] / times["fused triton"]
++                if "fused tlx" in times
++                else float("nan")
++            )
++            print(
++                f"{site:6} {m:4d} "
++                + " ".join(f"{times[v]:11.2f}us" for v in variants)
++                + f" {ratio:10.3f}"
++            )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/test/manual/kernels/bench_tlx_allreduce.py b/test/manual/kernels/bench_tlx_allreduce.py
+new file mode 100644
+index 000000000000..ed693e732cc1
+--- /dev/null
++++ b/test/manual/kernels/bench_tlx_allreduce.py
+@@ -0,0 +1,175 @@
++"""TLX all-reduce (vendored fbtriton tlx.ops allreduce, SGLANG_USE_TLX_ALLREDUCE) vs aiter's CustomAllreduce as sglang
++drives it, on all visible GPUs (gfx950; 2, 4 or 8 of them).
++
++aiter: ``custom_all_reduce`` under ``ca.capture()`` + graph capture (registered input, no copy), so it dispatches like
++sglang's decode graphs do: ``ar_ll_gfx9`` up to 64 KiB at TP8, ``cross_device_reduce_2stage`` from 80 KiB.
++TLX variants:
++  one_stage_zc   one_stage reading the caller's tensor directly (it only reads its own input, so no copy is needed)
++  two_stage_reg  two_stage on inputs already in the registered IPC input buffer (ideal: no copy)
++  two_stage_cp   copy into the registered input buffer, then two_stage (what a drop-in needs without registration)
++Timing: a HIP graph of ITERS back-to-back calls, median over TRIALS replays of the slowest rank, us per call.
++    python test/manual/kernels/bench_tlx_allreduce.py [SHAPES]   e.g. 8x4096,8x8192   (ITERS / TRIALS env vars)
++"""
++
++import os
++import socket
++import statistics
++import sys
++
++import torch
++import torch.distributed as dist
++import torch.multiprocessing as mp
++
++ITERS, TRIALS = int(os.environ.get("ITERS", 50)), int(os.environ.get("TRIALS", 15))
++SHAPES = (
++    sys.argv[1]
++    if len(sys.argv) > 1
++    else "1x4096,4x4096,8x4096,16x4096,1x8192,4x8192,8x8192,16x8192,32x8192"
++)
++
++
++def _time(fn, group):
++    torch.cuda.synchronize()
++    for _ in range(3):
++        fn()
++    torch.cuda.synchronize()
++    g = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(g):
++        for _ in range(ITERS):
++            fn()
++    torch.cuda.synchronize()
++    g.replay()
++    torch.cuda.synchronize()
++    ts = []
++    for _ in range(TRIALS):
++        dist.barrier(group=group)
++        torch.cuda._sleep(20000)
++        fn()
++        s, e = (
++            torch.cuda.Event(enable_timing=True),
++            torch.cuda.Event(enable_timing=True),
++        )
++        s.record()
++        g.replay()
++        e.record()
++        e.synchronize()
++        ts.append(s.elapsed_time(e) * 1e3 / ITERS)
++    del g
++    return statistics.median(ts)
++
++
++def _time_aiter(ca, x, group):
++    torch.cuda.synchronize()
++    for _ in range(3):
++        ca.custom_all_reduce(x)
++    torch.cuda.synchronize()
++    g = torch.cuda.CUDAGraph()
++    with ca.capture():
++        with torch.cuda.graph(g):
++            outs = [ca.custom_all_reduce(x) for _ in range(ITERS)]
++    torch.cuda.synchronize()
++    g.replay()
++    torch.cuda.synchronize()
++    ts = []
++    for _ in range(TRIALS):
++        dist.barrier(group=group)
++        torch.cuda._sleep(20000)
++        ca.custom_all_reduce(x)
++        s, e = (
++            torch.cuda.Event(enable_timing=True),
++            torch.cuda.Event(enable_timing=True),
++        )
++        s.record()
++        g.replay()
++        e.record()
++        e.synchronize()
++        ts.append(s.elapsed_time(e) * 1e3 / ITERS)
++    out = outs[-1].clone()
++    del g
++    return statistics.median(ts), out
++
++
++def _worker(rank, world, port):
++    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
++    torch.cuda.set_device(rank)
++    dist.init_process_group("gloo", rank=rank, world_size=world)
++    group = dist.group.WORLD
++    from aiter.dist.device_communicators.custom_all_reduce import (
++        CustomAllreduce as AiterCA,
++    )
++
++    from sglang.kernels.ops.communication import tlx_allreduce as tlx_ar
++
++    ca = AiterCA(group, torch.device("cuda", rank), max_size=64 * 1024 * 1024)
++    tlx = tlx_ar.CustomAllReduce(group, max_bytes=8 * 1024 * 1024)
++
++    def one_stage_zc(x, out):
++        tlx.one_stage(x.numel(), out.view(-1), inp=x.view(-1))
++
++    def two_stage_cp(x, out):
++        tlx.input_buffer(x.numel()).copy_(x.view(-1))
++        tlx.two_stage(x.numel(), out)
++
++    rows = []
++    for shape in SHAPES.split(","):
++        t, h = map(int, shape.split("x"))
++        n = t * h
++        gen = torch.Generator(device="cuda").manual_seed(n)
++        xs = torch.randn(world, t, h, generator=gen, device="cuda").to(torch.bfloat16)
++        ref = xs.float().sum(0)
++        tol = 2**-7 * ref.abs().max().item() + 1e-2
++        x = xs[rank].clone()
++        row = {}
++        us, out = _time_aiter(ca, x, group)
++        row["aiter"] = (us, (out.float() - ref).abs().max().item() <= tol)
++        variants = {
++            "one_stage_zc": lambda out: one_stage_zc(x, out.view(-1)),
++            "two_stage_reg": lambda out: tlx.two_stage(n, out.view(-1)),
++            "two_stage_cp": lambda out: two_stage_cp(x, out.view(-1)),
++        }
++        for name, fn in variants.items():
++            tlx.input_buffer(n).copy_(x.view(-1))
++            out = torch.full_like(x, float("nan"))
++            us = _time(lambda: fn(out), group)
++            ok = (out.float() - ref).abs().max().item() <= tol
++            gathered = [None] * world
++            dist.all_gather_object(gathered, out.view(torch.int16).cpu(), group=group)
++            ok = ok and all(torch.equal(gathered[0], o) for o in gathered)
++            row[name] = (us, ok)
++        res = [None] * world
++        dist.all_gather_object(res, row, group=group)
++        rows.append(
++            (
++                shape,
++                n * 2 / 1024,
++                {
++                    k: (max(r[k][0] for r in res), all(r[k][1] for r in res))
++                    for k in row
++                },
++            )
++        )
++    if rank == 0:
++        names = list(rows[0][2])
++        print(
++            f"world={world} iters={ITERS} trials={TRIALS}  us/call, slowest rank, X = wrong"
++        )
++        print(f"{'shape':>8} {'KiB':>6} " + " ".join(f"{k:>14}" for k in names))
++        for shape, kib, row in rows:
++            print(
++                f"{shape:>8} {kib:>6.0f} "
++                + " ".join(
++                    f"{row[k][0]:>13.2f}{' ' if row[k][1] else 'X'}" for k in names
++                )
++            )
++    torch.cuda.synchronize()
++    dist.barrier(group=group)
++    tlx.close()
++    dist.destroy_process_group()
++
++
++if __name__ == "__main__":
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        port = s.getsockname()[1]
++    world = torch.cuda.device_count()
++    mp.spawn(_worker, args=(world, port), nprocs=world)
+diff --git a/test/registered/amd/test_muse_spark_sp_workspace_views.py b/test/registered/amd/test_muse_spark_sp_workspace_views.py
+new file mode 100644
+index 000000000000..6d35be9e22a6
+--- /dev/null
++++ b/test/registered/amd/test_muse_spark_sp_workspace_views.py
+@@ -0,0 +1,117 @@
++"""Muse Spark sequence-parallel prefill: staging into the TLX workspace allocates nothing when it cannot be used.
++
++Without a workspace (the default), or with one too small for the rows, padding the attention output for the
++Ulysses all-to-all and staging the reduce-scatter input must allocate only what the fallback path itself needs:
++nothing for rows that are already padded and contiguous, one tensor when padding is needed, and only the output
++shard for the reduce-scatter. A fitting workspace takes the padded rows with no allocation.
++"""
++
++import types
++import unittest
++from unittest import mock
++
++import torch
++
++from sglang.srt.rocm_muse_spark import sequence_parallel
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd-mi35x")
++
++COLS = 1024
++ROWS = 512
++
++
++class _Workspace:
++    """The part of ``tlx_all_reduce.Workspace`` the staging helpers use, over ``max_numel`` BF16."""
++
++    def __init__(self, max_numel):
++        self.max_numel = max_numel
++        self._input = torch.zeros(max_numel, dtype=torch.bfloat16, device="cuda")
++
++    def input(self, numel, dtype):
++        return self._input.view(torch.uint8)[: numel * dtype.itemsize].view(dtype)
++
++    def offset(self, x):
++        start = x.data_ptr() - self._input.data_ptr()
++        end = start + x.numel() * x.element_size()
++        return start if 0 <= start and end <= 2 * self.max_numel else None
++
++
++def _allocations(fn):
++    torch.cuda.synchronize()
++    before = torch.cuda.memory_stats()["allocation.all.allocated"]
++    result = fn()
++    torch.cuda.synchronize()
++    return result, torch.cuda.memory_stats()["allocation.all.allocated"] - before
++
++
++def _rows(n):
++    return torch.randn(n, COLS, device="cuda").to(torch.bfloat16)
++
++
++@unittest.skipUnless(torch.cuda.is_available(), "counts caching-allocator allocations")
++class TestWorkspaceStagingAllocations(unittest.TestCase):
++    def _with_workspace(self, workspace):
++        patch = mock.patch.object(sequence_parallel, "_tlx_ws", workspace)
++        patch.start()
++        self.addCleanup(patch.stop)
++
++    def _check_fallback_padding(self):
++        padded = _rows(ROWS)
++        out, count = _allocations(
++            lambda: sequence_parallel._pad_rows_symmetric(padded, ROWS)
++        )
++        self.assertEqual(count, 0)
++        self.assertEqual(out.data_ptr(), padded.data_ptr())
++
++        short = _rows(ROWS - 3)
++        out, count = _allocations(
++            lambda: sequence_parallel._pad_rows_symmetric(short, ROWS)
++        )
++        self.assertEqual(count, 1)
++        self.assertTrue(torch.equal(out[: ROWS - 3], short))
++        self.assertFalse(out[ROWS - 3 :].any())
++
++    def test_padding_without_workspace(self):
++        self._with_workspace(None)
++        self._check_fallback_padding()
++
++    def test_padding_with_undersized_workspace(self):
++        self._with_workspace(_Workspace(ROWS * COLS // 2))
++        self._check_fallback_padding()
++
++    def test_padding_into_workspace(self):
++        workspace = _Workspace(ROWS * COLS)
++        self._with_workspace(workspace)
++        for n in (ROWS, ROWS - 3):
++            x = _rows(n)
++            out, count = _allocations(
++                lambda: sequence_parallel._pad_rows_symmetric(x, ROWS)
++            )
++            self.assertEqual(count, 0)
++            self.assertIsNotNone(workspace.offset(out))
++            self.assertTrue(torch.equal(out[:n], x))
++            self.assertFalse(out[n:].any())
++
++    def test_reduce_scatter_with_undersized_workspace(self):
++        world = 8
++        self._with_workspace(_Workspace(ROWS * COLS // 2))
++        group = types.SimpleNamespace(
++            world_size=world,
++            reduce_scatter_tensor=lambda out, full: out.copy_(full[: out.shape[0]]),
++        )
++        full = _rows(ROWS)
++        with mock.patch.object(
++            sequence_parallel,
++            "get_parallel",
++            return_value=types.SimpleNamespace(tp_group=group),
++        ):
++            out, count = _allocations(
++                lambda: sequence_parallel.sp_reduce_scatter(full, ROWS)
++            )
++        self.assertEqual(count, 1)
++        self.assertTrue(torch.equal(out, full[: ROWS // world]))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/kernels/ops/gemm/test_muse_spark_fused_splitk.py b/test/registered/kernels/ops/gemm/test_muse_spark_fused_splitk.py
+new file mode 100644
+index 000000000000..3782d1966140
+--- /dev/null
++++ b/test/registered/kernels/ops/gemm/test_muse_spark_fused_splitk.py
+@@ -0,0 +1,247 @@
++"""Muse Spark fused split-K projections (gfx950): bitwise equal to the two-launch paths with either main loop.
++
++The fused kernels reproduce the reference epilogues' FP32 summation orders, which depend on the reference kernels'
++one-wave layouts on gfx950; a rewrite of either side that changes an order, or a broken handoff between the programs
++of a tile, shows up here as a bit mismatch. Partials are pre-filled with NaN, so a program that reads a partial
++before it is visible poisons the output.
++"""
++
++import sys
++
++import pytest
++import torch
++
++from sglang.kernels.ops.attention.qk_norm_rope_cache import (  # noqa: E402
++    qkv_proj_qk_norm_rope_cache,
++)
++from sglang.kernels.ops.attention.qkv_proj_qk_norm_rope_cache_fused import (  # noqa: E402
++    qkv_proj_qk_norm_rope_cache_fused,
++)
++from sglang.kernels.ops.gemm.bf16_splitk_gemm import (  # noqa: E402
++    bf16_splitk_gemm_partials,
++)
++from sglang.kernels.ops.gemm.splitk_tile import tlx_available  # noqa: E402
++from sglang.kernels.ops.moe.joint_router_pooler_topk_fused import (  # noqa: E402
++    joint_router_pooler_topk_fused,
++)
++from sglang.kernels.ops.moe.router_pooler_topk import _joint_finish  # noqa: E402
++from sglang.srt.environ import envs  # noqa: E402
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd-mi35x")
++
++if (
++    not torch.cuda.is_available()
++    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName
++):
++    pytest.skip("gfx950 only", allow_module_level=True)
++
++
++_K = 8192
++_SLOTS = 2048
++_LOOPS = [
++    False,
++    pytest.param(True, marks=pytest.mark.skipif(not tlx_available(), reason="no TLX")),
++]
++
++
++def _bits(t):
++    return (
++        t.view(torch.int16)
++        if t.dtype == torch.bfloat16
++        else t.view(torch.uint8)
++        if t.element_size() == 1
++        else t
++    )
++
++
++def _qkv_case(m, hq, hk, with_map):
++    g = torch.Generator(device="cuda").manual_seed(m * 100 + hq + with_map)
++    n = (2 * hq + 2 * hk) * 64
++    x = torch.randn(m, _K, device="cuda", dtype=torch.bfloat16, generator=g)
++    weight = (torch.randn(n, _K, device="cuda", generator=g) * 0.02).to(torch.bfloat16)
++    positions = torch.randint(0, 4096, (m,), device="cuda", generator=g)
++    cos_sin = torch.randn(8192, 64, device="cuda", generator=g)
++    locations = torch.randperm(_SLOTS, device="cuda", generator=g)[:m]
++    locations[::3] = -1  # padded rows skip the cache
++    mapping = None
++    if with_map:
++        mapping = torch.randperm(_SLOTS, device="cuda", generator=g)
++        mapping[::5] = -1
++    scales = torch.tensor([0.5], device="cuda"), torch.tensor([0.25], device="cuda")
++    return x, weight, positions, cos_sin, locations, mapping, scales
++
++
++def _run_qkv(fn, case, hq, hk, **kwargs):
++    x, weight, positions, cos_sin, locations, mapping, (k_scale, v_scale) = case
++    cache_k = torch.zeros(_SLOTS, hk, 64, device="cuda", dtype=torch.float8_e4m3fn)
++    cache_v = torch.zeros_like(cache_k)
++    outs = fn(
++        x,
++        weight,
++        positions,
++        cos_sin,
++        cache_k,
++        cache_v,
++        locations,
++        mapping,
++        1e-6,
++        0.125,
++        k_scale,
++        v_scale,
++        num_heads=hq,
++        num_kv_heads=hk,
++        **kwargs,
++    )
++    return (*outs, cache_k, cache_v)
++
++
++@pytest.mark.parametrize("use_tlx", _LOOPS)
++@pytest.mark.parametrize("hq,hk", [(16, 2), (32, 4)])
++@pytest.mark.parametrize("m", [1, 3, 8, 9, 16, 17, 24, 32])
++@pytest.mark.parametrize("with_map", [False, True])
++def test_qkv_fused_bitwise(use_tlx, hq, hk, m, with_map):
++    case = _qkv_case(m, hq, hk, with_map)
++    with envs.SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK.override(False):
++        ref = _run_qkv(qkv_proj_qk_norm_rope_cache, case, hq, hk)
++    n = (2 * hq + 2 * hk) * 64
++    for _ in range(2):  # the second call reuses the tile counters the first left zeroed
++        partials = torch.full((8, m, n), float("nan"), device="cuda")
++        got = _run_qkv(
++            qkv_proj_qk_norm_rope_cache_fused,
++            case,
++            hq,
++            hk,
++            use_tlx=use_tlx,
++            partials=partials,
++        )
++        for name, r, o in zip(("q", "k", "v", "gate", "k_cache", "v_cache"), ref, got):
++            assert torch.equal(_bits(r), _bits(o)), name
++
++
++def _joint_reference(x, packed, bias, norm, quant_out):
++    partial = torch.empty((8, x.shape[0], 4608), device="cuda", dtype=torch.float32)
++    bf16_splitk_gemm_partials(x, packed, partial, block_n=64, block_k=128, split_k=8)
++    return _joint_finish(partial, 8, x.shape[0], bias, norm, 1.7, 2.5, 1e-6, quant_out)
++
++
++@pytest.mark.parametrize("use_tlx", _LOOPS)
++@pytest.mark.parametrize("m", [1, 5, 8, 13, 16])
++@pytest.mark.parametrize("quant", [False, True])
++def test_joint_fused_bitwise(use_tlx, m, quant):
++    g = torch.Generator(device="cuda").manual_seed(m)
++    x = torch.randn(m, _K, device="cuda", dtype=torch.bfloat16, generator=g)
++    packed = (torch.randn(4608, _K, device="cuda", generator=g) * 0.02).to(
++        torch.bfloat16
++    )
++    bias = torch.randn(256, device="cuda", generator=g) * 0.1
++    norm = torch.randn(4096, device="cuda", generator=g).to(torch.bfloat16)
++
++    def quant_out():
++        if not quant:
++            return None
++        return (
++            torch.zeros(m, 2048, device="cuda", dtype=torch.uint8),
++            torch.zeros(m, 128, device="cuda", dtype=torch.uint8),
++        )
++
++    ref_q = quant_out()
++    ref = (*_joint_reference(x, packed, bias, norm, ref_q), *(ref_q or ()))
++    for _ in range(2):
++        q = quant_out()
++        workspace = (
++            torch.full((8, m, 4608), float("nan"), device="cuda"),
++            torch.full((m, 4608), float("nan"), device="cuda"),
++        )
++        got = (
++            *joint_router_pooler_topk_fused(
++                x,
++                packed,
++                bias,
++                norm,
++                1.7,
++                2.5,
++                1e-6,
++                q,
++                use_tlx=use_tlx,
++                workspace=workspace,
++            ),
++            *(q or ()),
++        )
++        for name, r, o in zip(
++            ("scores", "ids", "expert_input", "mxfp4", "mxfp4_scales"), ref, got
++        ):
++            assert torch.equal(_bits(r), _bits(o)), name
++
++
++@pytest.mark.parametrize("use_tlx", _LOOPS)
++@pytest.mark.parametrize("m", [8, 16])
++@pytest.mark.parametrize("case", ["ties", "nan_row", "nan_experts", "four_finite"])
++def test_joint_fused_routes_nonfinite_rows(use_tlx, m, case):
++    """Every row gets 8 distinct expert ids in [0, 255], a NaN biased score ranking below every number. tl.argmax in
++    the reference repeats ids on such rows, so they are compared against the reference with the NaNs made -inf;
++    finite rows, ties included, stay bitwise equal to it."""
++    g = torch.Generator(device="cuda").manual_seed(m)
++    x = torch.randn(m, _K, device="cuda", dtype=torch.bfloat16, generator=g)
++    packed = (torch.randn(4608, _K, device="cuda", generator=g) * 0.02).to(
++        torch.bfloat16
++    )
++    bias = torch.randn(256, device="cuda", generator=g) * 0.1
++    norm = torch.randn(4096, device="cuda", generator=g).to(torch.bfloat16)
++    if case == "ties":
++        # Experts 240-255 share a router row and a winning bias: equal scores, the lowest ids first.
++        for half in (4096, 4352):
++            packed[half + 240 : half + 256] = packed[half + 240]
++        bias[240:] = bias.max() + 1
++    elif case == "nan_row":
++        x[0] = float("nan")
++    elif case == "nan_experts":
++        bias[10:200] = float("nan")
++    else:
++        bias[:252] = float("nan")
++    ref_scores, ref_ids, ref_input = _joint_reference(
++        x, packed, torch.nan_to_num(bias, nan=-float("inf")), norm, None
++    )
++    scores, ids, expert_input = joint_router_pooler_topk_fused(
++        x, packed, bias, norm, 1.7, 2.5, 1e-6, None, use_tlx=use_tlx
++    )
++    assert int(ids.min()) >= 0 and int(ids.max()) <= 255
++    assert all(len(set(row)) == 8 for row in ids.tolist())
++    if case == "nan_row":
++        assert ids[0].tolist() == list(range(8))
++        ref_scores, ref_ids, ref_input = ref_scores[1:], ref_ids[1:], ref_input[1:]
++        scores, ids, expert_input = scores[1:], ids[1:], expert_input[1:]
++    if case == "four_finite":
++        # The four finite experts first, as ranked by the reference, then the lowest NaN ids.
++        assert torch.equal(ids[:, :4], ref_ids[:, :4])
++        assert ids[:, 4:].tolist() == [[0, 1, 2, 3]] * m
++        return
++    assert torch.equal(ids, ref_ids)
++    assert torch.equal(_bits(scores), _bits(ref_scores))
++    assert torch.equal(_bits(expert_input), _bits(ref_input))
++
++
++def test_joint_fused_waits_survive_compilation():
++    """The joint kernel's two spin-waits must stay in the compiled kernel on any Triton. Stock ConvertToBufferOps
++    erases a spin-wait on a volatile *tensor* load (triton-lang/triton-ext#201); these load scalars, which it keeps."""
++    import sglang.kernels.ops.moe.joint_router_pooler_topk_fused as joint
++
++    x = torch.randn(8, _K, device="cuda", dtype=torch.bfloat16)
++    packed = torch.zeros(4608, _K, device="cuda", dtype=torch.bfloat16)
++    bias = torch.zeros(256, device="cuda")
++    norm = torch.ones(4096, device="cuda", dtype=torch.bfloat16)
++    joint_router_pooler_topk_fused(
++        x, packed, bias, norm, 1.7, 2.5, 1e-6, None, use_tlx=False
++    )
++    compiled = [
++        c
++        for dev in joint._joint_fused_kernel.device_caches.values()
++        for c in dev[0].values()
++    ]
++    assert compiled
++    for c in compiled:
++        assert c.asm["ttgir"].count("scf.while") == 2
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/unit/distributed/test_tlx_collectives_lifecycle.py b/test/registered/unit/distributed/test_tlx_collectives_lifecycle.py
+new file mode 100644
+index 000000000000..094f314541fb
+--- /dev/null
++++ b/test/registered/unit/distributed/test_tlx_collectives_lifecycle.py
+@@ -0,0 +1,351 @@
++"""The TLX all-reduce (SGLANG_USE_TLX_ALLREDUCE) is set up on every rank of the group or on none: a setup failure
++or an unsupported device on one rank must make every rank fall back, in bounded time, with nothing left mapped,
++because a rank that kept TLX would spin forever waiting for a peer that fell back. Its buffers, and those of the
++sequence-parallel TLX workspace (SGLANG_USE_TLX_SP_COLLECTIVES), are raw HIP allocations outside PyTorch's
++allocator, so destroying the TP group must unmap and free them.
++"""
++
++import multiprocessing as mp
++import os
++import socket
++import sys
++import traceback
++import types
++from unittest import mock
++
++import pytest
++import torch
++import torch.distributed as dist
++
++from sglang.srt.utils import is_hip
++from sglang.test.ci.ci_register import register_amd_ci
++
++register_amd_ci(est_time=60, suite="base-c-test-large-8-gpu-amd-mi35x")
++
++WORLD = 2
++FAILING_RANK = 1
++# Setup is a few seconds; a hang is what this bounds.
++TIMEOUT_S = 300
++
++
++def _open_port():
++    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++def _inputs(rank):
++    # Small integers: every summation order gives the same bf16 sum, so the fallback can be compared exactly.
++    x = (torch.arange(4096, device="cuda") % 7 + rank).to(torch.bfloat16)
++    ref = sum((torch.arange(4096) % 7 + r) for r in range(WORLD)).to(torch.bfloat16)
++    return x, ref.cuda()
++
++
++def _scenario_patches(name, rank, workspaces):
++    from sglang.kernels.ops.communication import tlx as tlx_comm
++    from sglang.kernels.ops.communication.tlx_hip_ipc import (
++        HipIpcWorkspace,
++    )
++
++    init = HipIpcWorkspace.__init__
++
++    def recording_init(self, *args, **kwargs):
++        init(self, *args, **kwargs)
++        workspaces.append(self)
++
++    patches = [mock.patch.object(HipIpcWorkspace, "__init__", recording_init)]
++    if rank != FAILING_RANK:
++        return patches
++    if name == "unsupported":
++        patches.append(
++            mock.patch.object(tlx_comm, "collectives_supported", return_value=False)
++        )
++    elif name == "alloc":
++        # The second allocation fails, so a partial setup is left to free, before the handle exchange.
++        alloc = HipIpcWorkspace._uncached_alloc
++        calls = []
++
++        def failing_alloc(self, nbytes):
++            calls.append(nbytes)
++            if len(calls) == 2:
++                raise RuntimeError("injected allocation failure")
++            return alloc(self, nbytes)
++
++        patches.append(
++            mock.patch.object(HipIpcWorkspace, "_uncached_alloc", failing_alloc)
++        )
++    elif name == "map":
++        # After the handle exchange, with the peer's mapping of this rank's buffers already made.
++        patches.append(
++            mock.patch.object(
++                HipIpcWorkspace,
++                "_open_peers",
++                side_effect=RuntimeError("injected mapping failure"),
++                autospec=True,
++            )
++        )
++    return patches
++
++
++def _run_scenario(name, rank, cpu_group, failures):
++    from sglang.srt.distributed.device_communicators.tlx_all_reduce import (
++        maybe_create_tlx_all_reduce,
++    )
++
++    workspaces = []
++    patches = _scenario_patches(name, rank, workspaces)
++    for p in patches:
++        p.start()
++    try:
++        comm = maybe_create_tlx_all_reduce(
++            group=cpu_group, device=torch.device("cuda", rank), world_size=WORLD
++        )
++    finally:
++        for p in reversed(patches):
++            p.stop()
++    x, ref = _inputs(rank)
++    if name == "ok":
++        if comm is None:
++            failures.put(f"{name}, rank {rank}: no TLX all-reduce on a healthy group")
++            return
++        if not torch.equal(comm.all_reduce(x), ref):
++            failures.put(f"{name}, rank {rank}: wrong TLX sum")
++        comm.close()
++        return
++    if comm is not None:
++        failures.put(
++            f"{name}, rank {rank}: kept TLX after a failure on rank {FAILING_RANK}"
++        )
++    leaked = [w for w in workspaces if not w._closed or w._owned or w._opened]
++    if leaked:
++        failures.put(f"{name}, rank {rank}: partial setup not freed")
++    fallback = x.clone()
++    dist.all_reduce(fallback)
++    if not torch.equal(fallback, ref):
++        failures.put(f"{name}, rank {rank}: wrong fallback sum")
++
++
++def _worker(rank, port, failures):
++    try:
++        os.environ["SGLANG_USE_TLX_ALLREDUCE"] = "1"
++        torch.cuda.set_device(rank)
++        dist.init_process_group(
++            "nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=WORLD
++        )
++        cpu_group = dist.new_group(backend="gloo")
++        for name in ("ok", "unsupported", "alloc", "map", "ok"):
++            _run_scenario(name, rank, cpu_group, failures)
++        dist.destroy_process_group()
++    except Exception:
++        failures.put(f"rank {rank}: {traceback.format_exc()}")
++
++
++_HIP_COUNTED = (
++    "hipExtMallocWithFlags",
++    "hipFree",
++    "hipIpcOpenMemHandle",
++    "hipIpcCloseMemHandle",
++)
++
++
++class _CountingHip:
++    """The workspace's HIP library, counting the successful calls that allocate, free, map and unmap."""
++
++    def __init__(self, lib, counts):
++        self._lib, self._counts = lib, counts
++
++    def __getattr__(self, name):
++        fn = getattr(self._lib, name)
++        if name not in _HIP_COUNTED:
++            return fn
++
++        def call(*args):
++            status = fn(*args)
++            if status == 0:
++                self._counts[name] = self._counts.get(name, 0) + 1
++            return status
++
++        return call
++
++
++def _counting_hip(counts):
++    """Patch every HIP IPC workspace made inside it to count into ``counts``."""
++    from sglang.kernels.ops.communication.tlx_hip_ipc import (
++        HipIpcWorkspace,
++    )
++
++    init = HipIpcWorkspace.__init__
++
++    def counting_init(self, *args, **kwargs):
++        init(self, *args, **kwargs)
++        self._hip = _CountingHip(self._hip, counts)
++
++    return mock.patch.object(HipIpcWorkspace, "__init__", counting_init)
++
++
++def _check_balanced(rank, counts, failures):
++    allocs, frees = counts.get("hipExtMallocWithFlags", 0), counts.get("hipFree", 0)
++    opens = counts.get("hipIpcOpenMemHandle", 0)
++    closes = counts.get("hipIpcCloseMemHandle", 0)
++    if not (allocs == frees > 0 and opens == closes > 0):
++        failures.put(
++            f"rank {rank}: {allocs} allocations, {frees} frees, {opens} mappings, {closes} unmappings"
++        )
++
++
++def _init_world(rank, port):
++    torch.cuda.set_device(rank)
++    dist.init_process_group(
++        "nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=WORLD
++    )
++
++
++def _teardown_worker(rank, port, rounds, failures):
++    try:
++        os.environ["SGLANG_USE_TLX_ALLREDUCE"] = "1"
++        _init_world(rank, port)
++        from sglang.srt.distributed import parallel_state as ps
++
++        counts = {}
++        x, ref = _inputs(rank)
++        with _counting_hip(counts):
++            for i in range(rounds):
++                group = ps.init_model_parallel_group(
++                    [list(range(WORLD))],
++                    local_rank=rank,
++                    backend="nccl",
++                    use_custom_allreduce=True,
++                    use_quick_allreduce=False,
++                    group_name=f"tlx_teardown_{i}",
++                )
++                if group.tlx_ar_comm is None:
++                    failures.put(f"rank {rank}, round {i}: no TLX all-reduce")
++                    return
++                if not torch.equal(group.tlx_ar_comm.all_reduce(x), ref):
++                    failures.put(f"rank {rank}, round {i}: wrong TLX sum")
++                group.destroy()
++        _check_balanced(rank, counts, failures)
++        dist.destroy_process_group()
++    except Exception:
++        failures.put(f"rank {rank}: {traceback.format_exc()}")
++
++
++SP_WORLD = 4
++# Successive TP layouts of the same 4 processes: one group of 4, then two groups of 2, then two groups of 2 with
++# other members, so a workspace kept from a destroyed group would pull from the wrong peers or rank count.
++SP_LAYOUTS = ([[0, 1, 2, 3]], [[0, 1], [2, 3]], [[0, 2], [1, 3]])
++
++
++def _sp_teardown_worker(rank, port, failures):
++    try:
++        os.environ["SGLANG_USE_TLX_SP_COLLECTIVES"] = "1"
++        os.environ["SGLANG_TLX_SP_WORKSPACE_MB"] = "8"
++        torch.cuda.set_device(rank)
++        dist.init_process_group(
++            "nccl",
++            init_method=f"tcp://127.0.0.1:{port}",
++            rank=rank,
++            world_size=SP_WORLD,
++        )
++        from sglang.srt.distributed import parallel_state as ps
++        from sglang.srt.rocm_muse_spark import sequence_parallel as sp
++
++        counts = {}
++        # Tagged with the global rank, so the gather shows which processes it read.
++        shard = torch.full((64, 1024), rank + 1, device="cuda", dtype=torch.bfloat16)
++        with _counting_hip(counts):
++            for i, layout in enumerate(SP_LAYOUTS):
++                group = ps.init_model_parallel_group(
++                    layout,
++                    local_rank=rank,
++                    backend="nccl",
++                    use_custom_allreduce=False,
++                    group_name=f"tlx_sp_teardown_{i}",
++                )
++                parts = [torch.empty_like(shard) for _ in range(group.world_size)]
++                dist.all_gather(parts, shard, group=group.device_group)
++                ref = torch.cat(parts)
++                tp = types.SimpleNamespace(tp_group=group)
++                no_rccl = AssertionError("the gather fell back to RCCL")
++                with (
++                    mock.patch.object(sp, "get_parallel", return_value=tp),
++                    mock.patch.object(
++                        group, "all_gather_into_tensor", side_effect=no_rccl
++                    ),
++                ):
++                    sp._make_tlx_workspace()
++                    if sp._tlx_ws is None:
++                        failures.put(f"rank {rank}, layout {layout}: no SP workspace")
++                        return
++                    got = sp.sp_gather(shard, ref.shape[0])
++                if not torch.equal(got, ref):
++                    failures.put(f"rank {rank}, layout {layout}: TLX gather != RCCL")
++                group.destroy()
++                if sp._tlx_ws is not None:
++                    failures.put(f"rank {rank}, layout {layout}: SP workspace kept")
++        _check_balanced(rank, counts, failures)
++        dist.destroy_process_group()
++    except Exception:
++        failures.put(f"rank {rank}: {traceback.format_exc()}")
++
++
++def _run_ranks(target, *args, world=WORLD):
++    ctx = mp.get_context("spawn")
++    failures = ctx.Queue()
++    port = _open_port()
++    procs = [
++        ctx.Process(target=target, args=(rank, port, *args, failures))
++        for rank in range(world)
++    ]
++    for p in procs:
++        p.start()
++    for p in procs:
++        p.join(timeout=TIMEOUT_S)
++    hung = [rank for rank, p in enumerate(procs) if p.is_alive()]
++    for p in procs:
++        if p.is_alive():
++            p.kill()
++    found = []
++    while not failures.empty():
++        found.append(failures.get())
++    assert not hung, f"rank(s) {hung} did not finish in {TIMEOUT_S} s: {found}"
++    assert all(p.exitcode == 0 for p in procs), found
++    assert not found, "\n".join(found)
++
++
++def _tlx_collectives_supported():
++    from sglang.kernels.ops.communication import tlx as tlx_comm
++
++    return tlx_comm.collectives_supported(torch.device("cuda", 0))
++
++
++def _skip_unless_supported(world=WORLD):
++    if not is_hip():
++        pytest.skip("ROCm TLX collectives")
++    if torch.cuda.device_count() < world:
++        pytest.skip(f"needs {world} GPUs")
++    if not _tlx_collectives_supported():
++        pytest.skip("needs gfx950 and a TLX that keeps volatile spin loops")
++
++
++def test_setup_is_all_or_nothing():
++    _skip_unless_supported()
++    _run_ranks(_worker)
++
++
++def test_group_destroy_frees_the_buffers():
++    """Repeated create / reduce / destroy of a group in one process: every HIP allocation and peer mapping the TLX
++    all-reduce makes is freed and unmapped by GroupCoordinator.destroy."""
++    _skip_unless_supported()
++    _run_ranks(_teardown_worker, 3)
++
++
++def test_group_destroy_frees_the_sp_workspace():
++    """The same for the sequence-parallel TLX workspace that the TP group's model creates at load, and a TP group
++    re-created with another size or membership gathers from its own ranks, as RCCL does."""
++    _skip_unless_supported(SP_WORLD)
++    _run_ranks(_sp_teardown_worker, world=SP_WORLD)
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))
