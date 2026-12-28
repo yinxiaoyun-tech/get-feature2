@@ -417,7 +417,7 @@ class Offline(unittest.TestCase):
 
         self.outcomes = {V2: ("existing", "success"), S: ("closed", "success")}
         self.cli("submit", "--pr", V, V2, S)
-        initial = {"status": "评估中", "at": T0, "trackingStatus": "评估中", "closure": "适配中"}
+        initial = {"status": "评估中", "at": T0, "trackingStatus": "评估中", "closure": "未闭环"}
         self.assertEqual(statuses(), {V: initial})
         self.cli("sync")
         closed = {"closure": "已闭环"}
@@ -426,7 +426,7 @@ class Offline(unittest.TestCase):
         self.incoming = dict(schema_version=1, generated_at=T2, items={}, revoked_keys=[V])
         self.cli("sync")
         self.assertEqual(statuses(), {
-            V: {"trackingStatus": "评估中", "closure": "适配中"}, V2: closed, S: closed})
+            V: {"trackingStatus": "评估中", "closure": "未闭环"}, V2: closed, S: closed})
 
     def test_sync_marks_all_report_occurrences_using_only_the_snapshot(self):
         def row(key):
@@ -539,7 +539,7 @@ class Offline(unittest.TestCase):
         self.assertIn("适配记录同步：新增 2", self.cli("sync"))
         self.assertEqual(self.calls, [api.API + api.SNAPSHOT, api.API + api.RECORDS])
         self.assertEqual(read_overlay()[V], dict(closure="已闭环", actualRecord=note))
-        self.assertEqual(read_overlay()[SAME[0]], dict(actualRecord=note, closure="适配中"))
+        self.assertEqual(read_overlay()[SAME[0]], dict(actualRecord=note, closure="未闭环"))
         self.assertNotIn(SAME[1], read_overlay())
         self.assertFalse(self.sent.exists())
         row = jobs.read(report)["prs"][0]
@@ -552,7 +552,7 @@ class Offline(unittest.TestCase):
             V: dict(markdown="验证通过", status="适配中", updated_at=T1)})
         self.assertIn("适配记录同步：新增 0，更新 1", self.cli("sync"))
         self.assertEqual(read_overlay()[V], {
-            "actualRecord": self.notes["items"][V], "closure": "适配中"})
+            "actualRecord": self.notes["items"][V], "closure": "未闭环"})
         self.assertIn(SAME[0], read_overlay())
         self.notes.update(generated_at=T2, items={}, revoked_keys=[V])
         self.incoming.update(generated_at=T2, items={V: dict(status="已闭环", closed_at=T2, updated_at=T2)},
@@ -594,7 +594,7 @@ class Offline(unittest.TestCase):
                 self.assertEqual(jobs.read(self.records)["items"][key]["status"], status)
         self.assertEqual(read_overlay()[SAME[1]], {
             "actualRecord": {"markdown": "其他阶段的正文", "status": "适配中", "updated_at": T0},
-            "closure": "适配中"})
+            "closure": "未闭环"})
 
         self.incoming = dict(schema_version=1, generated_at=T1, revoked_keys=[], items={
             key: dict(status="已闭环", closed_at=T1, updated_at=T1) for key in active})
@@ -609,7 +609,7 @@ class Offline(unittest.TestCase):
         self.cli("sync")
         for key, status in active.items():
             with self.subTest(status=status, revoked=True):
-                self.assertEqual(read_overlay()[key]["closure"], "适配中")
+                self.assertEqual(read_overlay()[key]["closure"], "未闭环")
                 self.assertEqual(read_overlay()[key]["trackingStatus"], "评估中")
                 self.assertEqual(read_overlay()[key]["actualRecord"]["status"], status)
                 self.assertEqual(jobs.read(self.records)["items"][key]["status"], status)
@@ -623,7 +623,7 @@ class Offline(unittest.TestCase):
         self.cli("sync")
         observed = json.loads(overlay.read_text("utf8").split(" = ", 1)[1].rstrip(";\n"))
         self.assertEqual(observed[V], {
-            "status": "评估中", "at": T0, "trackingStatus": "评估中", "closure": "适配中"})
+            "status": "评估中", "at": T0, "trackingStatus": "评估中", "closure": "未闭环"})
 
     def test_tracking_status_syncs_with_actual_record(self):
         overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
@@ -664,7 +664,7 @@ class Offline(unittest.TestCase):
         self.incoming = dict(schema_version=1, generated_at=T0, items={}, revoked_keys=[])
         self.notes = dict(schema_version=1, generated_at=T0, items={V: note}, revoked_keys=[])
         self.cli("sync")
-        self.assertEqual(read_overlay()[V], {"actualRecord": note, "closure": "适配中"})
+        self.assertEqual(read_overlay()[V], {"actualRecord": note, "closure": "未闭环"})
         self.assertNotIn("trackingStatus", read_overlay()[V])
         self.assertEqual(jobs.read(self.records)["items"][V], note)
 
@@ -676,7 +676,7 @@ class Offline(unittest.TestCase):
 
         self.incoming = dict(schema_version=1, generated_at=T2, items={}, revoked_keys=[V])
         self.cli("sync")
-        self.assertEqual(read_overlay()[V], {"actualRecord": note, "closure": "适配中"})
+        self.assertEqual(read_overlay()[V], {"actualRecord": note, "closure": "未闭环"})
 
         self.incoming = dict(schema_version=1, generated_at=T3, revoked_keys=[],
                              items={V: dict(status="已闭环", closed_at=T3, updated_at=T3)})
@@ -688,24 +688,24 @@ class Offline(unittest.TestCase):
         self.cli("sync")
         self.assertEqual(read_overlay()[V], {"closure": "已闭环", "actualRecord": changed})
 
-    def test_closure_states_have_two_values(self):
-        for state in ("已闭环", "适配中"):
+    def test_closure_states_have_three_values(self):
+        for state in ("已闭环", "适配中", "未闭环"):
             item = dict(status=state, updated_at=T0)
             if state == "已闭环":
                 item["closed_at"] = T0
             with self.subTest(state=state):
                 p.validate_snapshot(dict(schema_version=1, generated_at=T0,
                                          items={V: item}, revoked_keys=[]))
-        for item in (dict(status="未闭环", updated_at=T0),
-                     dict(status="适配中", closed_at=T0, updated_at=T0),
-                     dict(status="已闭环", updated_at=T0),
+        p.validate_snapshot(dict(schema_version=1, generated_at=T0, items={
+            V: dict(status="适配中", closed_at=T0, updated_at=T0)}, revoked_keys=[]))
+        for item in (dict(status="已闭环", updated_at=T0),
                      dict(status="适配中"),
                      dict(status="待适配", updated_at=T0)):
             with self.subTest(item=item), self.assertRaises(p.Problem):
                 p.validate_snapshot(dict(schema_version=1, generated_at=T0,
                                          items={V: item}, revoked_keys=[]))
 
-    def test_dashboard_closure_has_two_states(self):
+    def test_dashboard_closure_has_three_states(self):
         overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
         overlay.parent.mkdir()
         jobs.save(self.sent, dict(schema_version=1, items={
@@ -728,7 +728,7 @@ class Offline(unittest.TestCase):
         self.assertEqual(observed[V]["actualRecord"]["status"], "不适配")
         self.assertEqual(observed[V2]["closure"], "适配中")
         self.assertEqual(observed[V2]["actualRecord"]["status"], "不适配")
-        self.assertEqual(observed[S]["closure"], "适配中")
+        self.assertEqual(observed[S]["closure"], "未闭环")
         self.assertEqual(observed[S]["trackingStatus"], "评估中")
         self.assertTrue(all("closed" not in entry for entry in observed.values()))
 
@@ -742,7 +742,7 @@ class Offline(unittest.TestCase):
         self.incoming = dict(schema_version=1, generated_at=T2, revoked_keys=[V2], items={})
         self.cli("sync")
         observed = read_overlay()
-        self.assertEqual(observed[V2]["closure"], "适配中")
+        self.assertEqual(observed[V2]["closure"], "未闭环")
         self.assertEqual(observed[V2]["actualRecord"]["status"], "不适配")
 
     def test_unrestricted_markdown_is_synced_as_text(self):

@@ -11,7 +11,7 @@ const categories = new Map([
   ["maintenance", "维护"], ["refactor", "重构"], ["removal", "移除"], ["uncertain", "待复核"],
 ]);
 const gradeOrder = ["低难度", "中难度", "高难度", "待复核"];
-const closureOrder = ["已闭环", "适配中"];
+const closureOrder = ["已闭环", "适配中", "未闭环"];
 const legacyPerformanceScores = new Map([
   ["高收益", 100], ["中收益", 75], ["低收益", 50], ["收益混合", 25], ["无直接收益", 10], ["负收益", 0],
 ]);
@@ -107,7 +107,7 @@ function textValues(values) {
 function trackingState(analysis) {
   const original = recorded(analysis.status);
   const update = globalThis.analysisDashboardTracking?.[`${analysis.repo}#${analysis.number}`];
-  const closure = closureOrder.includes(update?.closure) ? update.closure : "适配中";
+  const closure = closureOrder.includes(update?.closure) ? update.closure : "未闭环";
   const closed = closure === "已闭环";
   const eventTime = timestamp(update?.at);
   const reportTime = timestamp(analysis.status_updated_at);
@@ -791,11 +791,14 @@ function showDetail(record) {
 
 function appendTrackingStatus(container, record) {
   const closure = record.closure;
+  if (closure === "未闭环" && record.status === UNRECORDED) return;
   const section = element("section");
   const heading = element("h3", "追踪状态");
-  const badge = element("span", closure, "tag closure-badge");
-  badge.classList.add(closure === "已闭环" ? "tag-green" : "tag-blue");
-  heading.append(" ", badge);
+  if (closure !== "未闭环") {
+    const badge = element("span", closure, "tag closure-badge");
+    badge.classList.add(closure === "已闭环" ? "tag-green" : "tag-blue");
+    heading.append(" ", badge);
+  }
   section.append(heading);
   if (record.status !== UNRECORDED) section.append(element("p", record.status));
   container.append(section);

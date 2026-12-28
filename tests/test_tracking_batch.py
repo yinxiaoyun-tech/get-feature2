@@ -199,7 +199,7 @@ class Batch(unittest.TestCase):
         self.assertEqual(self.overlay.read_bytes(), before)
         data = json.loads(before.decode().split(" = ", 1)[1].strip().removesuffix(";"))
         self.assertEqual(data, {V: {"status": "评估中", "at": at, "trackingStatus": "评估中",
-                                    "closure": "适配中"}})
+                                    "closure": "未闭环"}})
         self.assertEqual(jobs.submitted()["items"][S], old[S])
 
     def test_failed_submission_save_keeps_overlap_protection(self):

@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from project_status import load_closed_snapshot
-from protocol import (ADAPTING_STATE, CLOSED_STATE, SUCCESS, fields, key_parts, loads, require,
+from protocol import (CLOSED_STATE, SUCCESS, UNCLOSED_STATE, fields, key_parts, loads, require,
                       timestamp, validate_snapshot)
 
 # Keep the legacy value for snapshots published before the organization split.
@@ -76,7 +76,7 @@ def write_dashboard_status(data_dir):
             statuses.setdefault(key, {})["trackingStatus"] = "评估中"
 
     for entry in statuses.values():
-        entry.setdefault("closure", ADAPTING_STATE)
+        entry.setdefault("closure", UNCLOSED_STATE)
 
     payload = json.dumps(statuses, ensure_ascii=False, sort_keys=True, indent=2)
     content = "globalThis.analysisDashboardTracking = " + payload + ";\n"
