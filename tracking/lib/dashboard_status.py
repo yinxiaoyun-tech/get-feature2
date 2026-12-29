@@ -7,9 +7,9 @@ from project_status import load_closed_snapshot
 from protocol import (CLOSED_STATE, SUCCESS, UNCLOSED_STATE, fields, key_parts, loads, require,
                       timestamp, validate_snapshot)
 
-# Keep legacy values for snapshots published before the split and rename.
+# Keep the legacy value for snapshots published before the organization split.
 EVALUATING_STATUSES = frozenset({
-    "评估中", "验证中", "待合入", "待前置", "不在本项目修改", "待进一步分析", "待分析", "暂缓追踪",
+    "评估中", "验证中", "待合入", "待前置", "不在本项目修改", "待进一步分析", "暂缓追踪",
 })
 
 
