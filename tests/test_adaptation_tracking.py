@@ -576,8 +576,8 @@ class Offline(unittest.TestCase):
         self.incoming = dict(schema_version=1, generated_at=T0, items={}, revoked_keys=[])
         active = dict(zip(
             (V, V2, S, SAME[0], "vllm-project/vllm#100001",
-             "vllm-project/vllm#100002", "sgl-project/sglang#100001"),
-            ("评估中", "验证中", "待合入", "暂缓追踪", "待前置", "不在本项目修改", "待分析"),
+             "vllm-project/vllm#100002", "sgl-project/sglang#100001", "sgl-project/sglang#100002"),
+            ("评估中", "验证中", "待合入", "暂缓追踪", "待前置", "不在本项目修改", "待分析", "待进一步分析"),
         ))
         notes = {
             key: dict(markdown="实际处理记录", status=status, updated_at=T0)
@@ -585,7 +585,7 @@ class Offline(unittest.TestCase):
         }
         notes[SAME[1]] = dict(markdown="其他阶段的正文", status="适配中", updated_at=T0)
         self.notes = dict(schema_version=1, generated_at=T0, items=notes, revoked_keys=[])
-        self.assertIn("适配记录同步：新增 8", self.cli("sync"))
+        self.assertIn("适配记录同步：新增 9", self.cli("sync"))
         for key, status in active.items():
             with self.subTest(status=status):
                 self.assertEqual(read_overlay()[key]["trackingStatus"], "评估中")
