@@ -169,7 +169,7 @@
 | [sgl-project/sglang#62110](https://github.com/sgl-project/sglang/pull/62110) | 移除 | 移除弃用的 /get_*_info HTTP 端点。 |
 | [sgl-project/sglang#61990](https://github.com/sgl-project/sglang/pull/61990) | 重构 | 把 packed 草稿 KV 与 Mamba 池改为由 HiCacheDraftPlan 返回（删除 ModelRunner.mtp_draft_device_pools / mtp_draft_mamba_pools），并把 PD decode cpu_tensor retraction 的草稿池注册集中到 kv_cache_builder.register_cpu_retraction_draft_pools；非环 DFlashWorkerV2、DSparkWorkerV2、DMTPWorkerV2 的独立草稿池现也注册，follows_target_swa_ids 的草稿池启动即报错。 |
 | [sgl-project/sglang#62123](https://github.com/sgl-project/sglang/pull/62123) | 重构 | UnifiedRadixCache 复用 PPSyncSendWindow。 |
-| [sgl-project/sglang#59021](https://github.com/sgl-project/sglang/pull/59021) | 修复 | 把 sglang-processor 的 thinking 默认值检测改为大小写敏感并按 Python 的 12 条 REASONING_MODE_RULES 顺序判定，新增 Jinja AST 检查 &#124; default(...) 与带守卫的 {% set %}。 |
+| [sgl-project/sglang#59021](https://github.com/sgl-project/sglang/pull/59021) | 修复 | 把 sglang-processor 的 thinking 默认值检测改为大小写敏感并按 Python 的 12 条 REASONING_MODE_RULES 顺序判定，新增 Jinja AST 检查 &#124; default(...) 与带守卫的 set 语句。 |
 | [sgl-project/sglang#60617](https://github.com/sgl-project/sglang/pull/60617) | 维护 | 授予 phphlio1 CI 权限。 |
 | [sgl-project/sglang#62109](https://github.com/sgl-project/sglang/pull/62109) | 重构 | 将 KV 设置从 ModelRunner 移到 KVCacheBuilder。 |
 | [sgl-project/sglang#62091](https://github.com/sgl-project/sglang/pull/62091) | 移除 | 删除 sglang-processor 中随 dynamo-renderer 11.4.0 失效的专用模型 guard（Declined 分支、xml_arguments 等），把原始数值与大整数精度处理抽到共享 template_context，并移除 18 条已通过的 parity 夹具。 |
