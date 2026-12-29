@@ -125,8 +125,8 @@ globalThis.analysisDashboardTracking = {
   "sgl-project/sglang#52402": {
     "actualRecord": {
       "markdown": "**结论**　暂缓追踪 Ascend Store 向 Dynamo 发布 DRAM 驻留清单的扩展。当前不能用写入成功事件向路由器承诺页面仍可读取。\n\n**暂缓原因**　[共享 KVCR](https://github.com/vllm-project/vllm/blob/99330f377dc502ffdfeec5a9912aa884f61cf871/vllm/v1/kv_offload/tiering/kvcr/manager.py#L731-L746) 根据实际驻留清单发出带所有权的事件。[Ascend Store](https://github.com/vllm-project/vllm-ascend/blob/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py#L2115-L2175) 则根据各键的 PUT 结果确认写入。即使当时所有分片都成功，后续任一分片被逐出，路由器仍可能把缺页的节点当成可用来源。目前缺少可核实的逐出、重放通知契约和 Dynamo 联调证据。\n\n**核验依据与范围**\n\n- [x] 已静态核对两条事件路径、所有权及存储介质的差异。尚未联调 Dynamo，不能据此确认逐出后的清单一致性。\n\n**恢复追踪条件**\n\n- [ ] 确认目标部署需要这项能力，且后端能报告分片逐出和重启后的驻留清单时，用两个分片联调 Dynamo。检查部分写入失败时不发布存储事件、全部分片到齐才发布、任一分片逐出即移除，并在重启后比对订阅清单和实际驻留页。\n\n[上游 SGLang #52402](https://github.com/sgl-project/sglang/pull/52402) · [vLLM-Ascend `fd1141f1`](https://github.com/vllm-project/vllm-ascend/commit/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb) · [配套 vLLM `99330f37`](https://github.com/vllm-project/vllm/commit/99330f377dc502ffdfeec5a9912aa884f61cf871)",
-      "status": "待分析",
-      "updated_at": "2026-12-26T18:44:42+08:00"
+      "status": "待进一步分析",
+      "updated_at": "2026-12-29T17:13:20+08:00"
     },
     "at": "2026-12-21T20:18:00+08:00",
     "closure": "适配中",
@@ -206,8 +206,8 @@ globalThis.analysisDashboardTracking = {
   "sgl-project/sglang#53821": {
     "actualRecord": {
       "markdown": "**结论：暂缓追踪。目标插件确实有 Prefill PP 的 P/D 支持（MooncakeConnectorV1，Decode PP1），但其 KV 拉取/PP 阶段实现与 SGLang `scheduler_pp_mixin` 的 early-send gate 不同；尚不能确认存在相同的“阶段末提前发送”缺口。**\n\n上游 #53821 删除 `_pp_pd_early_send_enabled` 中的 `not kv_mgr.is_mla_backend`，让 MLA 模型也在每个 PP prefill stage 的 forward 结束时发送该阶段最后 KV 块，依赖 `decode_pulls_last_pp_stage` 和 Mooncake MLA 分片规则。Ascend 文档说明 [P/D disaggregation](https://github.com/vllm-project/vllm-ascend/blob/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1/docs/source/user_guide/feature_guide/pipeline_parallel.md#L344) 仅 Prefill 节点支持 PP、Decode 必须 PP1；[MooncakeConnectorV1](https://github.com/vllm-project/vllm-ascend/blob/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py#L444-567) 通过 `_prefill_pp_size` / `pp_layer_indices` / `prefill_pp_rank` 组合各阶段 KV，但仓库中没有 `_pp_pd_early_send_enabled`、`decode_pulls_last_pp_stage` 或 `scheduler_pp_mixin`。`layerwise/pool_worker.py` 的 `_enable_early_tail_save` 是 KV pool layerwise tail save，不是该 PP P/D 路径。\n\n- [x] 静态核对上游 2 个文件、目标 PP/P/D 文档和 MooncakeConnectorV1；未发现同名 gate。\n- [ ] 尚未在 Ascend PP2/PP4 + MLA P/D 上测量 KV hold time/TTFT，也未确认 vLLM-Ascend 是否已有等效的阶段末发送。\n- 继续条件：若 PP prefill 的 KV hold/TTFT 实测显示各阶段等待后续阶段，先在该 connector/scheduler 上做独立设计；否则保持现状。查重未发现同实现。\n\n[上游 SGLang #53821](https://github.com/sgl-project/sglang/pull/53821) · [vLLM-Ascend `bfb72e0`](https://github.com/vllm-project/vllm-ascend/commit/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1) · [配套 vLLM `f990bbe`](https://github.com/vllm-project/vllm/commit/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1)",
-      "status": "待分析",
-      "updated_at": "2026-12-26T18:44:42+08:00"
+      "status": "待进一步分析",
+      "updated_at": "2026-12-29T17:13:20+08:00"
     },
     "closure": "适配中",
     "trackingStatus": "评估中"
@@ -235,8 +235,8 @@ globalThis.analysisDashboardTracking = {
   "sgl-project/sglang#54024": {
     "actualRecord": {
       "markdown": "<!-- batch-20261222-assessment -->\n**结论：暂缓追踪。** 暂缓原因：SGLang 的 ScheduleBatch 依据请求与 slot 不变来复用 sampling rows。Ascend 使用 vLLM InputBatch 和不同的采样元数据，尚无证据表明其每步重复相同 gather。\n\n**已验证与缺口：** 完成稳定 decode、slot 复用及失效条件的源码对照；未测带 penalties/logit_bias 的 Ascend 稳态 host 耗时。\n\n**继续追踪条件：** 若采样准备进入 NPU 服务 profile 热点，以相同请求和 slot 交换对照时延和采样结果。\n\n[上游变更](https://github.com/sgl-project/sglang/pull/54024) · [vllm_ascend/worker/v2/input_batch.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/worker/v2/input_batch.py) · [vllm_ascend/patch/worker/patch_input_batch.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/patch/worker/patch_input_batch.py)\n<!-- /batch-20261222-assessment -->",
-      "status": "待分析",
-      "updated_at": "2026-12-26T18:44:42+08:00"
+      "status": "待进一步分析",
+      "updated_at": "2026-12-29T17:13:20+08:00"
     },
     "at": "2026-12-22T20:59:54+08:00",
     "closure": "适配中",
@@ -353,8 +353,8 @@ globalThis.analysisDashboardTracking = {
   "sgl-project/sglang#55855": {
     "actualRecord": {
       "markdown": "<!-- batch-20261222-assessment -->\n**结论：暂缓追踪。** 暂缓原因：SGLang GLM4V 在 tokenizer manager、图像 processor 和 EPD 接收侧跳过重复 tokenization/mRoPE。Ascend GLM 多模态适配使用原生 processor，未证实存在相同的重复工作。\n\n**已验证与缺口：** 核对 processor 分派与上游输入条件。未验证图文混合请求的处理耗时或完整 GLM4V 输出等价。\n\n**继续追踪条件：** 发现目标 processor 重复编码时，对已有 token IDs、纯文本、含图三类输入验证。\n\n[上游变更](https://github.com/sgl-project/sglang/pull/55855) · [vllm_ascend/models/glm5next/processor.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/models/glm5next/processor.py) · [vllm_ascend/models/glm5next/multimodal.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/models/glm5next/multimodal.py)\n<!-- /batch-20261222-assessment -->",
-      "status": "待分析",
-      "updated_at": "2026-12-26T18:44:42+08:00"
+      "status": "待进一步分析",
+      "updated_at": "2026-12-29T17:13:20+08:00"
     },
     "at": "2026-12-22T21:00:14+08:00",
     "closure": "适配中",
@@ -399,8 +399,8 @@ globalThis.analysisDashboardTracking = {
   "sgl-project/sglang#56653": {
     "actualRecord": {
       "markdown": "<!-- batch-20261222-assessment -->\n**结论：暂缓追踪。** 暂缓原因：SGLang 在多步 DSA 草稿解码中让同 batch size 共享 CUDA graph metadata。Ascend DSA 使用自己的元数据和 ACL 图路径，所需可写区与跨步别名安全性尚未证明。\n\n**已验证与缺口：** 核对元数据生命周期与 draft 上下文，没有测得 Ascend 重复分配规模。\n\n**继续追踪条件：** 采集多步 MTP 图的地址、可写字段和峰值显存，再验证跨步共享与回退。\n\n[上游变更](https://github.com/sgl-project/sglang/pull/56653) · [vllm_ascend/attention/dsa_v41.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/attention/dsa_v41.py) · [vllm_ascend/attention/context_parallel/dsa_v41_dcp.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/attention/context_parallel/dsa_v41_dcp.py)\n<!-- /batch-20261222-assessment -->",
-      "status": "待分析",
-      "updated_at": "2026-12-26T18:44:42+08:00"
+      "status": "待进一步分析",
+      "updated_at": "2026-12-29T17:13:20+08:00"
     },
     "at": "2026-12-22T21:00:27+08:00",
     "closure": "适配中",
@@ -496,7 +496,7 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "at": "2026-12-22T20:59:15+08:00",
-    "closure": "适配中",
+    "closure": "已闭环",
     "status": "评估中",
     "trackingStatus": "评估中"
   },
@@ -755,8 +755,8 @@ globalThis.analysisDashboardTracking = {
   "vllm-project/vllm#74478": {
     "actualRecord": {
       "markdown": "<!-- batch-20261222-assessment -->\n**结论：暂缓追踪。** 暂缓原因：配套 vLLM 已包含 CUDA DSv4.1 PCP 与 Mooncake P/D 变更。Ascend layerwise connector 有独立的 KV 传输及 block 所有权契约。\n\n**已验证与缺口：** 静态核对平台门槛和目标 connector；未构建跨实例的 DSv4.1 PCP+P/D 测试拓扑，未证明该组合等价。\n\n**继续追踪条件：** 在可分配的 P、D 实例和匹配通信拓扑上验证 block 映射、传输与 logits，再决定独立开发范围。\n\n[上游变更](https://github.com/vllm-project/vllm/pull/74478) · [vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_layerwise_connector.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_layerwise_connector.py) · [vllm/models/deepseek_v41/nvidia/model.py](https://github.com/vllm-project/vllm/blob/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1/vllm/models/deepseek_v41/nvidia/model.py)\n<!-- /batch-20261222-assessment -->",
-      "status": "待分析",
-      "updated_at": "2026-12-26T18:44:42+08:00"
+      "status": "待进一步分析",
+      "updated_at": "2026-12-29T17:13:20+08:00"
     },
     "at": "2026-12-22T21:00:18+08:00",
     "closure": "适配中",
