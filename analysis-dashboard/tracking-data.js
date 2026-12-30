@@ -16,8 +16,12 @@ globalThis.analysisDashboardTracking = {
     "closure": "已闭环"
   },
   "sgl-project/sglang#37208": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#37806": {
     "actualRecord": {
@@ -44,8 +48,12 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "sgl-project/sglang#44702": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#46906": {
     "actualRecord": {
@@ -304,12 +312,20 @@ globalThis.analysisDashboardTracking = {
     "closure": "已闭环"
   },
   "sgl-project/sglang#54949": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#55084": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#55472": {
     "actualRecord": {
@@ -392,12 +408,20 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "sgl-project/sglang#56282": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#56503": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#56653": {
     "actualRecord": {
@@ -416,12 +440,20 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "sgl-project/sglang#57246": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#57254": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#57369": {
     "actualRecord": {
@@ -488,12 +520,20 @@ globalThis.analysisDashboardTracking = {
     "closure": "已闭环"
   },
   "sgl-project/sglang#58559": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#58809": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#58976": {
     "actualRecord": {
@@ -504,16 +544,28 @@ globalThis.analysisDashboardTracking = {
     "closure": "已闭环"
   },
   "sgl-project/sglang#59345": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#59570": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#60015": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#60117": {
     "actualRecord": {
@@ -540,8 +592,12 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "sgl-project/sglang#60182": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#60340": {
     "actualRecord": {
@@ -568,12 +624,20 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "sgl-project/sglang#60534": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#60901": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#61081": {
     "actualRecord": {
@@ -584,12 +648,20 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "sgl-project/sglang#61137": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "sgl-project/sglang#61144": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "vllm-project/vllm#57294": {
     "actualRecord": {
@@ -600,8 +672,12 @@ globalThis.analysisDashboardTracking = {
     "closure": "已闭环"
   },
   "vllm-project/vllm#58625": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "vllm-project/vllm#60779": {
     "actualRecord": {
@@ -628,8 +704,12 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "vllm-project/vllm#67300": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "vllm-project/vllm#67584": {
     "actualRecord": {
@@ -648,8 +728,12 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "vllm-project/vllm#68903": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "vllm-project/vllm#69678": {
     "actualRecord": {
@@ -716,8 +800,12 @@ globalThis.analysisDashboardTracking = {
     "closure": "已闭环"
   },
   "vllm-project/vllm#71660": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "vllm-project/vllm#72602": {
     "actualRecord": {
@@ -736,8 +824,12 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "vllm-project/vllm#73096": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   },
   "vllm-project/vllm#73112": {
     "actualRecord": {
@@ -828,7 +920,11 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "vllm-project/vllm#78024": {
-    "closure": "适配中",
-    "trackingStatus": "待评估"
+    "actualRecord": {
+      "markdown": "",
+      "status": "评估中",
+      "updated_at": "2026-12-30T18:48:16+08:00"
+    },
+    "closure": "适配中"
   }
 };
