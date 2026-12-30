@@ -16,7 +16,7 @@ globalThis.analysisDashboardTracking = {
     "closure": "已闭环"
   },
   "sgl-project/sglang#37208": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#37806": {
@@ -304,11 +304,11 @@ globalThis.analysisDashboardTracking = {
     "closure": "已闭环"
   },
   "sgl-project/sglang#54949": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#55084": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#55472": {
@@ -392,11 +392,11 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "sgl-project/sglang#56282": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#56503": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#56653": {
@@ -488,11 +488,11 @@ globalThis.analysisDashboardTracking = {
     "closure": "已闭环"
   },
   "sgl-project/sglang#58559": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#58809": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#58976": {
@@ -504,15 +504,15 @@ globalThis.analysisDashboardTracking = {
     "closure": "已闭环"
   },
   "sgl-project/sglang#59345": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#59570": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#60015": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#60117": {
@@ -540,7 +540,7 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "sgl-project/sglang#60182": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#60340": {
@@ -568,11 +568,11 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "sgl-project/sglang#60534": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#60901": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#61081": {
@@ -584,11 +584,11 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "sgl-project/sglang#61137": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#61144": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "vllm-project/vllm#57294": {
@@ -648,7 +648,7 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "vllm-project/vllm#68903": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "vllm-project/vllm#69678": {
@@ -828,7 +828,7 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "vllm-project/vllm#78024": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   }
 };
