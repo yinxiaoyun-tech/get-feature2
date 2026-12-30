@@ -59,13 +59,13 @@ def write_dashboard_status(data_dir):
     # Created and existing receipts confirm an active task. Until the closure
     # snapshot lists it, default its closure to adapting; an explicit snapshot
     # state or withdrawal still takes precedence. A created receipt without a
-    # published technical record keeps the radar's pending tracking state.
+    # published technical record shows the initial evaluating tracking state.
     for key, record in submitted.items():
         result = record.get("result")
         if result in ("created", "existing") and key not in revoked_keys:
             statuses.setdefault(key, {}).setdefault("closure", ADAPTING_STATE)
         if result == "created" and key not in closed_keys and key not in record_keys:
-            statuses.setdefault(key, {})["trackingStatus"] = "待评估"
+            statuses.setdefault(key, {})["trackingStatus"] = "评估中"
 
     for entry in statuses.values():
         entry.setdefault("closure", UNCLOSED_STATE)

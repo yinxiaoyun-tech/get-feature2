@@ -108,7 +108,7 @@ function trackingState(analysis) {
   const original = recorded(analysis.status);
   const update = globalThis.analysisDashboardTracking?.[`${analysis.repo}#${analysis.number}`];
   const closure = closureOrder.includes(update?.closure) ? update.closure : "未闭环";
-  // Only created receipts without a published record use the radar's pending state.
+  // Only created receipts without a published record use the radar's initial evaluating state.
   const normalized = recorded(update?.trackingStatus);
   // Actual records carry the organization project's Status and Markdown for every PR.
   const actual = recorded(update?.actualRecord?.status);
