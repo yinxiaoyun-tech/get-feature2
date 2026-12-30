@@ -111,6 +111,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "sgl-project/sglang#51060": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#51229": {
     "actualRecord": {
       "markdown": "**结论：当前不适用，无独立改动。**\n\n上游 [SGLang #51229](https://github.com/sgl-project/sglang/pull/51229) 只让 SGLang `SchedulePolicy` 支持 `enable_priority_scheduling + lpm`，按前缀命中/优先级排序并关闭 bounded LPM。目标基线 [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7) 与配套 vLLM [15ed2a49](https://github.com/vllm-project/vllm/commit/15ed2a49b51113cbb94e5f10b1c2ad35ef31a034) 的 `SchedulingPolicy` 只有 `FCFS`/`PRIORITY`，没有 LPM、`CacheAwarePolicy`、`enable_priority_scheduling` 或 SGLang `prefix_len` 排序契约；Ascend 自定义 scheduler 只处理 vLLM priority/FCFS。查重命中的 3 条是 HistoryReqLens/ShortRequestFirst/SJF 等其他策略，不是重复实现。无需修改代码或 NPU 验证。\n\n- [x] 静态核对上游 5 个文件、vLLM 队列策略与 Ascend 自定义 scheduler。\n- 复查条件：若目标引入 LPM/最长前缀匹配策略，再按同优先级前缀命中、aging、缓存所有权、抢占与 TTFT/公平性验证。\n\n[上游 SGLang #51229](https://github.com/sgl-project/sglang/pull/51229) · [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7)",
@@ -654,6 +658,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-30T18:48:16+08:00"
     },
     "closure": "适配中"
+  },
+  "sgl-project/sglang#61143": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#61144": {
     "actualRecord": {
