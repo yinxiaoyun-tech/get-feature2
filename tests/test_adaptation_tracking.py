@@ -516,6 +516,19 @@ class Offline(unittest.TestCase):
         self.cli("sync")
         self.assertEqual(read_overlay()[V], {"closure": "已闭环", "actualRecord": changed})
 
+    def test_empty_actual_record_still_carries_status(self):
+        overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
+        overlay.parent.mkdir()
+        note = dict(markdown="", status="评估中", updated_at=T0)
+        self.incoming = dict(schema_version=1, generated_at=T0, items={}, revoked_keys=[])
+        self.notes = dict(schema_version=1, generated_at=T0, items={V: note}, revoked_keys=[])
+        jobs.save(self.sent, dict(schema_version=1, items={
+            V: dict(submitted_at=T0, result="created")}))
+        self.cli("sync")
+        observed = json.loads(overlay.read_text("utf8").split(" = ", 1)[1].rstrip(";\n"))
+        self.assertEqual(observed[V], {"actualRecord": note, "closure": "适配中"})
+        self.assertNotIn("trackingStatus", observed[V])
+
     def test_closure_states_have_three_values(self):
         for state in ("已闭环", "适配中", "未闭环"):
             item = dict(status=state, updated_at=T0)
@@ -597,7 +610,7 @@ class Offline(unittest.TestCase):
         self.notes = dict(schema_version=1, generated_at=T1, items={V: good}, revoked_keys=[])
         self.cli("sync")
         previous = self.records.read_bytes(), overlay.read_bytes()
-        for bad in (dict(markdown=""), dict(markdown=" 前后 "), dict(markdown="文" * 16001),
+        for bad in (dict(markdown=" 前后 "), dict(markdown="文" * 16001),
                     dict(markdown="正文\x00附加"), dict(status=""), dict(status=" 适配中"),
                     dict(status="适配中\n其它"), dict(status="状" * 101), dict(status=1),
                     dict(owner="private"), dict(updated_at=T3)):
