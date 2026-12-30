@@ -16,11 +16,11 @@ globalThis.analysisDashboardTracking = {
     "closure": "已闭环"
   },
   "sgl-project/sglang#37806": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#39815": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#44321": {
@@ -116,7 +116,7 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "sgl-project/sglang#52719": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#52849": {
@@ -210,13 +210,13 @@ globalThis.analysisDashboardTracking = {
   "sgl-project/sglang#54029": {
     "actualRecord": {
       "markdown": "**实际适配方案**\n\n已提交 [Ascend #26890](https://github.com/vllm-project/vllm-ascend/pull/26890)，只覆盖整次启动图捕获的性能采集。复用 TorchNPUProfilerWrapper，在 [NPUWorker](https://github.com/vllm-project/vllm-ascend/blob/4a163b81fc664d2138303c575064322f6c8e3fc1/vllm_ascend/worker/worker.py#L1326) 为每个 worker 开独立窗口。通过 `additional_config.torch_npu_profile_graph_capture` 显式开启，默认关闭。普通推理采集的延迟设置保持不变。\n\n2026-12-21 决策：等待 [vLLM #54061](https://github.com/vllm-project/vllm/pull/54061) 合入并同步配套 vLLM 后，再适配其中关于 `capture_torch_profiler` 的启动图捕获 profiling 特性。#26890 保留为默认关闭的临时 opt-in 能力，已转为草稿；它未复用上游 `ProfilerConfig.capture_torch_profiler`（该字段在当前 vLLM main 中已废弃且无效果）。\n\n**关联的 Ascend 适配 PR**\n\n[Ascend #26890](https://github.com/vllm-project/vllm-ascend/pull/26890)（草稿） · [当前提交](https://github.com/vllm-project/vllm-ascend/commit/7ca3e0f4fd563992a6a9f709057747bcea17b975)\n\n**阻塞及依赖**\n\n需要维护者添加 `ready-precise` 并完成相关审核。已转为草稿，暂缓推进；等待 [vLLM #54061](https://github.com/vllm-project/vllm/pull/54061) 合入并同步配套 vLLM 后，再评估 `capture_torch_profiler` 的 NPU 适配与开关收敛。单独按形状导出依赖共享图捕获循环的安全边界，分配器快照还需确认内存历史开关及并发保护。上述两项不在本 PR 中，MLU 专用实现不直接移植。",
-      "status": "待合入",
-      "updated_at": "2026-12-24T16:15:25+08:00"
+      "status": "待前置",
+      "updated_at": "2026-12-30T16:23:57+08:00"
     },
     "closure": "适配中"
   },
   "sgl-project/sglang#54110": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#54294": {
@@ -413,9 +413,9 @@ globalThis.analysisDashboardTracking = {
   },
   "sgl-project/sglang#57701": {
     "actualRecord": {
-      "markdown": "<!-- batch-20261222-assessment -->\nAscend 没有 SGLang 的持久 real/imag 副本，但原始 DeepSeek V4/V4.1 构造器仍同时保留整表角度和三角函数中间张量。已改为分块写入连续输出，在目标设备构造频率表。\n\n单卡 64 维、1048576 个位置，构造器峰值分配增量从 788.00 降至 528.00 MiB。两个长度的完整表哈希与基线一致；最终修正另测 CPU 初始频率、YaRN 与 FlashMLA。未测整网吞吐。 最新源码的 17 项相关 UT 和格式检查通过。\n\n复查条件：跟踪 PR #27817 最新 HEAD 的社区 NPU CI 和维护者评审。\n\n[上游变更](https://github.com/sgl-project/sglang/pull/57701) · [vllm_ascend/ops/rope_dsv4.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/ops/rope_dsv4.py) · [vllm_ascend/models/deepseek_v41/model.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/models/deepseek_v41/model.py) · [关联社区 PR](https://github.com/vllm-project/vllm-ascend/pull/27817)。社区提交 70e348e6174a8a75d57d95cd6bbf7688a5d1bfce。\n<!-- /batch-20261222-assessment -->",
-      "status": "验证中",
-      "updated_at": "2026-12-24T16:15:25+08:00"
+      "markdown": "<!-- batch-20261222-assessment -->\n**结论：不适配。端到端整模验证没有观察到该修改带来的性能提升，不再推进适配。**\n\nvLLM-Ascend 对应实现没有 SGLang 的持久 real/imag 副本；候选将 RoPE 表改为分块写入连续输出，在目标设备构造频率表。单卡 64 维、1,048,576 个位置，构造器峰值分配增量从 788.00 降至 528.00 MiB；两个长度完整表的哈希一致，17 项相关 UT 和格式检查通过。\n\n端到端验证使用 A3 单机 DeepSeek-V4.1-Flash-1017-w4a8（DP4/TP4/EP16，16 个逻辑设备），候选 `70e348e6` 对比基线 `bfb72e00`，配套 vLLM `f990bbe3`。两轮反向顺序 A/B 中，基线和候选均能正常启动并返回 HTTP 200，但 KV cache 容量没有可复现的增加：\n\n- 第一轮：基线与候选的四个 DP engine 合计均为 10,689,759 tokens；16 rank KV 分配字节合计均为 401,375,067,136。\n- 第二轮（反向）：候选 10,689,241 tokens，基线 10,689,471 tokens，候选少 230 tokens；差值小于同版本重复波动（基线 288、候选 518 tokens）。\n- 两轮均值：基线 10,689,615 tokens，候选 10,689,500 tokens，候选低 0.0011%，处于运行时分配抖动范围。\n\n该修改只减少 RoPE 表构造期的临时张量峰值，不减少稳态非 KV 占用，因此不增加 KV cache 预算，也未观察到可归因于该修改的端到端性能提升。没有进行 tokens/s 或延迟压测，不把初始化期单算子收益当作端到端收益。\n\n[上游 SGLang #57701](https://github.com/sgl-project/sglang/pull/57701) · [关联社区草稿 PR #27817](https://github.com/vllm-project/vllm-ascend/pull/27817) · [vLLM-Ascend `bfb72e0`](https://github.com/vllm-project/vllm-ascend/commit/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1) · [配套 vLLM `f990bbe`](https://github.com/vllm-project/vllm/commit/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1)\n<!-- /batch-20261222-assessment -->",
+      "status": "不适配",
+      "updated_at": "2026-12-30T16:23:57+08:00"
     },
     "closure": "已闭环"
   },
@@ -444,7 +444,7 @@ globalThis.analysisDashboardTracking = {
     "closure": "已闭环"
   },
   "sgl-project/sglang#60167": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#60340": {
@@ -464,11 +464,11 @@ globalThis.analysisDashboardTracking = {
     "closure": "已闭环"
   },
   "sgl-project/sglang#60527": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "sgl-project/sglang#61081": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "vllm-project/vllm#57294": {
@@ -624,7 +624,7 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "vllm-project/vllm#73673": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "vllm-project/vllm#74259": {
@@ -676,11 +676,11 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中"
   },
   "vllm-project/vllm#76566": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   },
   "vllm-project/vllm#77720": {
-    "closure": "未闭环",
+    "closure": "适配中",
     "trackingStatus": "待评估"
   }
 };
