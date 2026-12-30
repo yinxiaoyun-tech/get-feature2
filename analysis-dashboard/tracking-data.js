@@ -95,6 +95,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "已闭环"
   },
+  "sgl-project/sglang#50958": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#51001": {
     "actualRecord": {
       "markdown": "<!-- batch-20261222-assessment -->\n**结论：不适配。** 原因：上游优化依赖 AMD gfx942 对 group32 FP8 dense 权重的 BF16 展开，涉及 ROCm 专有量化布局。Ascend 的 V4.1 dense 层走独立量化执行路径。无需在 vLLM-Ascend 单独提交改动。\n\n**依据与验证：** 核对平台门槛、权重展开与目标模型构造；未在 NPU 上运行 AMD kernel。\n\n**复查条件：** 若 Ascend 后端引入同类 group32 权重转换，再按其真实 scale 布局验证精度和常驻显存。\n\n[上游变更](https://github.com/sgl-project/sglang/pull/51001) · [vllm_ascend/models/deepseek_v41/model.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/models/deepseek_v41/model.py) · [vllm_ascend/quantization/methods/w8a8/w8a8_dynamic.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/quantization/methods/w8a8/w8a8_dynamic.py)\n<!-- /batch-20261222-assessment -->",
@@ -146,6 +150,14 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-29T17:13:20+08:00"
     },
     "closure": "适配中"
+  },
+  "sgl-project/sglang#52497": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
+  "sgl-project/sglang#52503": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#52719": {
     "actualRecord": {
@@ -267,6 +279,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "sgl-project/sglang#54128": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#54294": {
     "actualRecord": {
       "markdown": "**结论：当前不适用，无独立改动。**\n\n上游 [SGLang #54294](https://github.com/sgl-project/sglang/pull/54294) 只改 SGLang Mooncake `CommonKVManager`/`MooncakeKVManager` 与 `prefill.py` 的 optimistic prefill/bootstrap 协议：用 `SendRecord.held`/`TransferKVChunk` 暂存已 parked 请求的最后 KV send，在 decode transfer info 到达时提前入队，并加 `kv_sent_on_transfer_info`、去重与 PP/DCP 排除。目标 [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7) 的 `kv_transfer/` 使用 vLLM `KVConnectorBase_V1` 的 `MooncakeConnector`/自有 Mooncake connector 协议，无上述 SGLang 符号、队列或 `pending_bootstrap` 状态；不是同一调用链。无需修改代码或 NPU 验证。\n\n- [x] 静态核对上游 7 个文件与目标 `kv_transfer`/Mooncake 文件及符号。\n- 复查条件：若目标引入 SGLang 式 optimistic bootstrap/held last send 协议，再验证去重/只发送一次、abort/超时、PP/DCP 排除和 TTFT/尾延迟。\n\n[上游 SGLang #54294](https://github.com/sgl-project/sglang/pull/54294) · [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7)",
@@ -330,6 +346,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-30T18:48:16+08:00"
     },
     "closure": "适配中"
+  },
+  "sgl-project/sglang#55140": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#55472": {
     "actualRecord": {
@@ -434,6 +454,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-29T17:13:20+08:00"
     },
     "closure": "适配中"
+  },
+  "sgl-project/sglang#56661": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#56851": {
     "actualRecord": {
@@ -547,6 +571,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "已闭环"
   },
+  "sgl-project/sglang#59149": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#59345": {
     "actualRecord": {
       "markdown": "",
@@ -643,6 +671,18 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "sgl-project/sglang#60903": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
+  "sgl-project/sglang#60912": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
+  "sgl-project/sglang#60914": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#61081": {
     "actualRecord": {
       "markdown": "**结论：当前不适用，无独立改动。**\n\n上游 [SGLang #61081](https://github.com/sgl-project/sglang/pull/61081) 把 SGLang `multimodal_gen` 的 KL VAE `blend_h/v/t` 逐行循环改为 `common.py` 的 `blend_tile_overlap` 向量化切片，并新增逐位一致测试。目标基线 [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7) 与配套 vLLM 无 `multimodal_gen`、`AutoencoderKL`、`autoencoder_kl`、`blend_tile_overlap`、tiled blend 路径；目标中的 `DiffusionGemma` 是语言模型适配，不是 SGLang 扩散 VAE。无独立改动，不需要 NPU/模型。\n\n- [x] 静态核对上游 4 个文件与两仓库符号。\n- 复查条件：若目标引入 SGLang multimodal_gen VAE 或同类 tiled blend。\n\n[上游 SGLang #61081](https://github.com/sgl-project/sglang/pull/61081) · [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7)",
@@ -711,6 +751,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "vllm-project/vllm#66562": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "vllm-project/vllm#67300": {
     "actualRecord": {
       "markdown": "",
@@ -743,6 +787,14 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "vllm-project/vllm#68918": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
+  "vllm-project/vllm#69504": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "vllm-project/vllm#69678": {
     "actualRecord": {
       "markdown": "<!-- batch-20261222-assessment -->\n**结论：已覆盖。** 原因：配套 FireRedASR2 processor 按批内最长有效音频 padding，模型输入已接入变长维度。此次变更由共享模型和 processor 交付。无需在 vLLM-Ascend 单独提交改动。\n\n**依据与验证：** CPU 探针覆盖不同长度批次、padding 长度和特征一致性；未进行真实语音权重的 NPU WER 或吞吐测量。\n\n**复查条件：** 部署 FireRedASR2 时按长短音频混批复核 WER 和计算量。\n\n[上游变更](https://github.com/vllm-project/vllm/pull/69678) · [vllm/model_executor/models/fireredasr2.py](https://github.com/vllm-project/vllm/blob/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1/vllm/model_executor/models/fireredasr2.py) · [vllm/transformers_utils/processors/fireredasr2.py](https://github.com/vllm-project/vllm/blob/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1/vllm/transformers_utils/processors/fireredasr2.py)\n<!-- /batch-20261222-assessment -->",
@@ -750,6 +802,14 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "closure": "已闭环"
+  },
+  "vllm-project/vllm#70191": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
+  "vllm-project/vllm#70342": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#71228": {
     "actualRecord": {
@@ -863,6 +923,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "vllm-project/vllm#74254": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "vllm-project/vllm#74259": {
     "actualRecord": {
       "markdown": "<!-- batch-20261222-assessment -->\n**结论：已覆盖。** 原因：共享 vLLM 仅为 pynccl EPLB communicator 创建对应 device communicator。Ascend 自有 EPLB 通信通过 HIXL/进程组入口，未发现需要另建 pynccl communicator 的路径。无需在 vLLM-Ascend 单独提交改动。\n\n**依据与验证：** 配套基线包含上游提交，核对组创建条件与目标通信实现；未做多节点动态专家搬迁。 HIXL communicator 和 EPLB patch 的定向单测均通过。\n\n**复查条件：** EPLB 通信器注册或设备组策略变化时，复查建组和销毁。\n\n[上游变更](https://github.com/vllm-project/vllm/pull/74259) · [vllm/distributed/parallel_state.py](https://github.com/vllm-project/vllm/blob/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1/vllm/distributed/parallel_state.py) · [vllm_ascend/distributed/eplb/eplb_communicator.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/distributed/eplb/eplb_communicator.py)\n<!-- /batch-20261222-assessment -->",
@@ -911,6 +975,14 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "vllm-project/vllm#76086": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
+  "vllm-project/vllm#76311": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "vllm-project/vllm#76566": {
     "actualRecord": {
       "markdown": "**结论：当前不适用，无独立改动。**\n\n上游 [vLLM #76566](https://github.com/vllm-project/vllm/pull/76566) 只把 `NixlEplbCommunicator._post_read_barrier` 的异步 all_reduce+wait 改为 `cpu_all_reduce_`。提交 `de6c57b` 已在配套 vLLM [15ed2a49](https://github.com/vllm-project/vllm/commit/15ed2a49b51113cbb94e5f10b1c2ad35ef31a034) 中，但 Ascend `check_and_update_eplb_config` 只允许 `hixl`/`torch_gloo` EPLB communicator，并使用 Ascend 的 HIXL/Gloo 实现；上游 `create_eplb_communicator(\"nixl\")` 还要求 `current_platform.is_cuda_alike()`，NPU 为 False。目标没有 NIXL EPLB 后读屏障路径，无需代码或 NPU 验证。\n\n- [x] 核对上游提交祖先关系、NIXL 构造门控、Ascend EPLB 选择与补丁。\n- 复查条件：若 Ascend 支持 NIXL EPLB，再验证多 rank 后读屏障、超时及 ITL。\n\n[上游 vLLM #76566](https://github.com/vllm-project/vllm/pull/76566) · [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7)",
@@ -918,6 +990,14 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-30T17:32:32+08:00"
     },
     "closure": "适配中"
+  },
+  "vllm-project/vllm#76577": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
+  "vllm-project/vllm#77117": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#77720": {
     "actualRecord": {
