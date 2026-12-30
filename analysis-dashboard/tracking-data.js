@@ -314,8 +314,8 @@ globalThis.analysisDashboardTracking = {
   "sgl-project/sglang#55472": {
     "actualRecord": {
       "markdown": "**实际适配方案**\n\n[NPU 平台](https://github.com/vllm-project/vllm-ascend/blob/72a3fb8bd96d59768ef6d24b00a2b0deeb5d088c/vllm_ascend/platform.py#L241) 沿用 vLLM 的[准入与并发实现](https://github.com/vllm-project/vllm/blob/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51/vllm/v1/executor/multiproc_executor.py#L344)。普通多秩 spawn 在未启用 NUMA 绑定时可并行启动 worker。[CoreEngineProcManager](https://github.com/vllm-project/vllm/blob/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51/vllm/v1/engine/utils.py#L320) 逐秩修改共享设备映射，直接并行启动 DP 核心会引入配置竞争。\n\nCPU 隔离测试用四个真实 spawn 子进程，各携带 140 KiB 参数，退出码均为 0。另在启动函数中注入 rank 2 故障，成功句柄仍按 0、1、3 保留。fork、单秩、CPU 与 NUMA 绑定保护分支通过。\n\n**关联的 Ascend 适配 PR**\n\n无独立 Ascend PR。相关 [vLLM #39414](https://github.com/vllm-project/vllm/pull/39414) 已关闭未合入，[vLLM #67851](https://github.com/vllm-project/vllm/issues/67851) 记录 NUMA 启动竞争。\n\n**阻塞及依赖**\n\n未执行多卡端到端和启动时延对照。若继续优化 DP 启动，需先隔离各秩配置，再核对物理卡映射、NUMA 绑定和失败回收。",
-      "status": "不在本项目修改",
-      "updated_at": "2026-12-26T18:44:42+08:00"
+      "status": "待进一步分析",
+      "updated_at": "2026-12-30T18:34:23+08:00"
     },
     "closure": "未闭环"
   },
@@ -338,8 +338,8 @@ globalThis.analysisDashboardTracking = {
   "sgl-project/sglang#55646": {
     "actualRecord": {
       "markdown": "**实际适配方案**\n\n[Ascend 的 Qwen4 兼容入口](https://github.com/vllm-project/vllm-ascend/blob/72a3fb8bd96d59768ef6d24b00a2b0deeb5d088c/vllm_ascend/patch/platform/patch_qwen4_renderer.py#L229) 复用共享 [AsyncMultiModalItemTracker.resolve_items](https://github.com/vllm-project/vllm/blob/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51/vllm/renderers/chat_utils/item_tracker.py#L575)。它把各模态合并为一次 `gather`，等待所有子项退出后再报错。SGLang 的一次跨线程唤醒和失败提前返回涉及共享前端语义，暂不在插件内替换。\n\nCPU 隔离测试中，三图一音频的标记输入并发完成，内容和 UUID 顺序正确。四个挂起的线程任务触发 4 次完成回调。失败后慢任务正常退出，取消请求时两项等待协程都执行了清理。\n\n**关联的 Ascend 适配 PR**\n\n无独立 Ascend PR。共享前端已有 [vLLM #54537](https://github.com/vllm-project/vllm/pull/54537)、[vLLM #70166](https://github.com/vllm-project/vllm/pull/70166)。\n\n**阻塞及依赖**\n\n未执行真实多模态端到端和性能测试。若共享前端合并回调，需复测缓存争用、下载预算、取消与多图 TTFT。",
-      "status": "不在本项目修改",
-      "updated_at": "2026-12-26T18:44:42+08:00"
+      "status": "待进一步分析",
+      "updated_at": "2026-12-30T18:34:23+08:00"
     },
     "closure": "未闭环"
   },
@@ -362,8 +362,8 @@ globalThis.analysisDashboardTracking = {
   "sgl-project/sglang#55888": {
     "actualRecord": {
       "markdown": "**结论：当前不适用，无 Ascend 独立改动（共享 vLLM 前端机会）。**\n\n上游 [SGLang #55888](https://github.com/sgl-project/sglang/pull/55888) 混合三项改动：launcher 启动期本地 checkpoint 后台 page-cache 预读（显式 opt-in）、Qwen4 `expert_params_mapping` 线性扫描优化、NVIDIA Marlin FP4 scale 分块。目标基线 [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7) + 配套 vLLM [15ed2a49](https://github.com/vllm-project/vllm/commit/15ed2a49b51113cbb94e5f10b1c2ad35ef31a034) 无 SGLang launcher/该环境变量；vLLM 只有 loader 内的显式 `--safetensors-load-strategy prefetch` 与网络文件系统自动预取，不是启动早期后台预读。目标 Qwen4-Exp 沿用 vLLM `AutoWeightsLoader`/`WeightsMapper`，无 `expert_params_mapping` 扫描点；Ascend 无 Marlin FP4 路径。提前预读若要做应归 vLLM 前端/loader，非 Ascend 硬件插件独立缺口；本次不新增代码/env/启动钩子，未做 NPU/模型 A/B。\n\n- [x] 静态核对上游 6 个文件、vLLM prefetch/loader 与目标 Qwen4/Marlin 路径。\n- 复查条件：若 vLLM 前端新增同类启动期后台预读或目标改变 Qwen4 loader，再评估 Ascend 冷启动 A/B 与权重回归。\n\n[上游 SGLang #55888](https://github.com/sgl-project/sglang/pull/55888) · [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7)",
-      "status": "不在本项目修改",
-      "updated_at": "2026-12-30T17:32:32+08:00"
+      "status": "待进一步分析",
+      "updated_at": "2026-12-30T18:34:23+08:00"
     },
     "closure": "适配中"
   },
