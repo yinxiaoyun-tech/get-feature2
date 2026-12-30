@@ -1,0 +1,1192 @@
+diff --git a/docs/docs/advanced_features/server_arguments.mdx b/docs/docs/advanced_features/server_arguments.mdx
+index 64e2eadccb4c9..ca1d67225f8fc 100644
+--- a/docs/docs/advanced_features/server_arguments.mdx
++++ b/docs/docs/advanced_features/server_arguments.mdx
+@@ -874,6 +874,12 @@ The Python frontend keeps its legacy behavior for now: `--ssl-certfile` and `--s
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The async batch depth of pipeline parallelism.</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
++    </tr>
++        <tr>
++      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--pp-transport-backend`</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code> sends each stage's hidden states to the next with copy engines on a PD prefill server on NVIDIA CUDA with attention TP size 1 when every pipeline rank reaches the others over NVLink, and with NCCL otherwise. The copy engine takes a staging buffer the size of the largest prefill chunk's stage message on every rank, before the KV cache is sized. <code>nccl</code> turns it off.</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code>, <code>nccl</code></td>
+     </tr>
+         <tr>
+       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--stream-interval`</td>
+diff --git a/python/sglang/srt/arg_groups/field_order.py b/python/sglang/srt/arg_groups/field_order.py
+index 2269fd2dd5d8a..3f79caead6188 100644
+--- a/python/sglang/srt/arg_groups/field_order.py
++++ b/python/sglang/srt/arg_groups/field_order.py
+@@ -641,5 +641,6 @@
+     "shortest_prefill_small_bypass_tokens",
+     "shortest_prefill_age_cap_s",
+     "shortest_prefill_hard_age_cap_s",
++    "pp_transport_backend",
+ )
+ # fmt: on
+diff --git a/python/sglang/srt/arg_groups/fields/parallel.py b/python/sglang/srt/arg_groups/fields/parallel.py
+index ef43b17f8a95b..1b2cb81377be9 100644
+--- a/python/sglang/srt/arg_groups/fields/parallel.py
++++ b/python/sglang/srt/arg_groups/fields/parallel.py
+@@ -75,6 +75,18 @@ class Parallel(msgspec.Struct):
+         int,
+         "The async batch depth of pipeline parallelism.",
+     ] = 0
++    pp_transport_backend: A[
++        str,
++        Arg(
++            help="'auto' sends each stage's hidden states to the next with copy "
++            "engines on a PD prefill server on NVIDIA CUDA with attention TP size 1 "
++            "when every pipeline rank reaches the others over NVLink, and with NCCL "
++            "otherwise. The copy engine takes a staging buffer the size of the "
++            "largest prefill chunk's stage message on every rank, before the KV cache "
++            "is sized. 'nccl' turns it off.",
++            choices=["auto", "nccl"],
++        ),
++    ] = "auto"
+     dp_size: A[
+         int,
+         Arg(
+diff --git a/python/sglang/srt/distributed/pp_copy_engine.py b/python/sglang/srt/distributed/pp_copy_engine.py
+new file mode 100644
+index 0000000000000..0ab580c2093ac
+--- /dev/null
++++ b/python/sglang/srt/distributed/pp_copy_engine.py
+@@ -0,0 +1,460 @@
++"""Pipeline-parallel proxy transport over copy engines, without SM or CPU waits.
++
++Each PP rank owns one staging buffer and two flag words in symmetric memory, mapped
++by every rank of the PP group, and sends its proxies to the next rank. The
++small sampled outputs stay on NCCL.
++
++    sender, message n:   wait for its forward (event)
++                         wait own empty >= n - 1   (the previous message was pulled)
++                         copy the tensors into its staging buffer
++                         write the receiver's full = n
++    receiver, message n: wait own full >= n
++                         copy the sender's staging buffer into fresh tensors
++                         write the sender's empty = n
++
++Copies run on copy engines (cuMemcpyDtoDAsync), a flag write is a one-word memset and
++a wait is a stream memory operation, so a receive posted early holds no SM while the
++forward runs, unlike an NCCL receive kernel. A graph replay that reuses the sent tensors
++waits for their staging copy, so at most until the receiver pulled the message before.
++The metadata of every message (keys, shapes, dtypes, offsets) travels on the PP group's
++CPU channel, in send order.
++"""
++
++from __future__ import annotations
++
++import logging
++import os
++import socket
++from typing import Dict, List, Optional, Sequence, Tuple
++
++import msgspec
++import torch
++
++from sglang.srt.utils.cuda_vmm_utils import check_drv
++
++try:
++    from cuda.bindings import driver as _drv
++except ImportError:
++    _drv = None
++
++logger = logging.getLogger(__name__)
++
++_IMEX_CHANNELS = "/dev/nvidia-caps-imex-channels"
++# The staging layout aligns every tensor so copies stay on full transfer granules.
++_ALIGN_BYTES = 256
++# Flag words of a rank's int32 flag buffer.
++_FULL = 0  # written by the previous rank: last message it staged for us
++_EMPTY = 1  # written by the next rank: last message it pulled from us
++
++
++class CopyEngineEntry(msgspec.Struct, frozen=True, array_like=True):
++    key: str
++    shape: Tuple[int, ...]
++    dtype: torch.dtype
++    offset: int
++
++
++class CopyEngineDescriptor(msgspec.Struct, frozen=True, array_like=True):
++    """The CPU-side half of one message: sequence number and tensor layout."""
++
++    seq: int
++    entries: Tuple[CopyEngineEntry, ...]
++
++
++class _Driver:
++    """The three driver calls the transport issues; replaced by a recorder in tests."""
++
++    def create_stream(self, device: torch.device) -> torch.cuda.Stream:
++        """A stream of our own: a pooled torch stream may be one another component
++        takes later, which would then queue behind a flag wait. Never destroyed,
++        since torch may still record events on it (a freed block a copy used)."""
++        handle = check_drv(
++            _drv.cuStreamCreate(_drv.CUstream_flags.CU_STREAM_NON_BLOCKING),
++            "PP copy-engine stream creation",
++        )
++        return torch.cuda.ExternalStream(int(handle), device=device)
++
++    def copy(self, stream: torch.cuda.Stream, dst: int, src: int, nbytes: int) -> None:
++        check_drv(
++            _drv.cuMemcpyDtoDAsync(dst, src, nbytes, _drv.CUstream(stream.cuda_stream)),
++            "PP copy-engine copy",
++        )
++
++    def write(self, stream: torch.cuda.Stream, address: int, value: int) -> None:
++        # cuStreamWriteValue32 rejects memory mapped from another node. The memset runs
++        # after the stream's earlier copies, so the flag still follows the data.
++        check_drv(
++            _drv.cuMemsetD32Async(
++                _drv.CUdeviceptr(address),
++                value & 0xFFFFFFFF,
++                1,
++                _drv.CUstream(stream.cuda_stream),
++            ),
++            "PP copy-engine flag write",
++        )
++
++    def wait(self, stream: torch.cuda.Stream, address: int, value: int) -> None:
++        # GEQ compares cyclically, so the counters may wrap.
++        check_drv(
++            _drv.cuStreamWaitValue32(
++                _drv.CUstream(stream.cuda_stream),
++                _drv.CUdeviceptr(address),
++                value & 0xFFFFFFFF,
++                _drv.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ,
++            ),
++            "PP copy-engine flag wait",
++        )
++
++
++def plan_layout(
++    tensors: Sequence[Tuple[str, torch.Tensor]],
++) -> Tuple[Tuple[CopyEngineEntry, ...], int]:
++    """Aligned offset of each tensor in the staging buffer, and the bytes they span."""
++    entries: List[CopyEngineEntry] = []
++    offset = 0
++    for key, tensor in tensors:
++        offset = (offset + _ALIGN_BYTES - 1) // _ALIGN_BYTES * _ALIGN_BYTES
++        entries.append(
++            CopyEngineEntry(
++                key=key,
++                shape=tuple(tensor.shape),
++                dtype=tensor.dtype,
++                offset=offset,
++            )
++        )
++        offset += tensor.numel() * tensor.element_size()
++    return tuple(entries), offset
++
++
++def copy_engine_refusal(
++    *,
++    backend: str,
++    disaggregation_mode: str,
++    on_cuda: bool,
++    attn_tp_size: int,
++    enable_memory_saver: bool,
++    enable_pd_role_switch: bool,
++) -> Optional[str]:
++    """Why the configuration keeps the PP transport on NCCL, the same on every
++    rank; None when the copy engine may run if every rank can."""
++    reasons = (
++        (backend == "nccl", "--pp-transport-backend nccl"),
++        (disaggregation_mode != "prefill", "not a PD prefill server"),
++        (enable_memory_saver, "--enable-memory-saver"),
++        (enable_pd_role_switch, "--enable-pd-role-switch"),
++        (not on_cuda, "not on NVIDIA CUDA"),
++        # The NCCL path slices a message and all-gathers it over attention TP.
++        (attn_tp_size > 1, "attention TP size > 1"),
++    )
++    return next((reason for refused, reason in reasons if refused), None)
++
++
++def _vote(cpu_group, refusal: Optional[str]) -> Optional[str]:
++    """Collective over the PP group's CPU group: the first refusal of any rank, in
++    rank order, so every rank returns the same; None when none refuses."""
++    votes = [None] * torch.distributed.get_world_size(group=cpu_group)
++    torch.distributed.all_gather_object(votes, refusal, group=cpu_group)
++    return next((vote for vote in votes if vote is not None), None)
++
++
++def agree_on_copy_engine(
++    *, cpu_group, device: torch.device, staging_bytes: int
++) -> Tuple[Optional[str], int]:
++    """Collective over the PP group's CPU group, which every rank must enter: why
++    the ranks keep NCCL (None: they all can run the copy engine), and the largest
++    staging buffer any rank needs for its incoming messages."""
++    from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
++        in_one_nvlink_domain,
++    )
++
++    try:
++        reachable = in_one_nvlink_domain(cpu_group, device)
++    except Exception:
++        # The NVML link query runs after the probe's last collective.
++        logger.exception("PP copy-engine NVLink probe failed")
++        reachable = False
++    imex = os.path.isdir(_IMEX_CHANNELS) and bool(os.listdir(_IMEX_CHANNELS))
++    probe = (
++        reachable,
++        _drv is not None,
++        staging_bytes,
++        socket.gethostname(),
++        imex,
++    )
++    votes = [None] * torch.distributed.get_world_size(group=cpu_group)
++    torch.distributed.all_gather_object(votes, probe, group=cpu_group)
++    refusal = None
++    if not all(vote[0] for vote in votes):
++        refusal = "not every PP rank reaches the others over NVLink"
++    elif not all(vote[1] for vote in votes):
++        refusal = "cuda.bindings.driver is missing on a PP rank"
++    elif len({vote[3] for vote in votes}) > 1 and not all(vote[4] for vote in votes):
++        # Across hosts the rendezvous needs fabric handles; a rank failing inside it
++        # leaves its peers blocked there.
++        refusal = "a PP rank has no IMEX channel for cross-node memory handles"
++    return refusal, max(vote[2] for vote in votes)
++
++
++class PPCopyEngineTransport:
++    """Copy-engine sends to the next PP rank and receives from the previous one,
++    over this rank's staging and flags and every PP rank's, mapped here."""
++
++    def __init__(
++        self,
++        *,
++        staging: torch.Tensor,
++        flags: torch.Tensor,
++        peer_staging_ptrs: Tuple[int, ...],
++        peer_flag_ptrs: Tuple[int, ...],
++        rank: int,
++        world_size: int,
++        staging_bytes: int,
++        send_stream: torch.cuda.Stream,
++        recv_stream: torch.cuda.Stream,
++        device_module,
++        driver=None,
++    ):
++        self._staging = staging
++        self._flags = flags
++        self._staging_bytes = staging_bytes
++        self._send_stream = send_stream
++        self._recv_stream = recv_stream
++        self._device_module = device_module
++        self._driver = driver if driver is not None else _Driver()
++        next_rank = (rank + 1) % world_size
++        prev_rank = (rank - 1) % world_size
++        flag_bytes = flags.element_size()
++        self._own_full = flags.data_ptr() + _FULL * flag_bytes
++        self._own_empty = flags.data_ptr() + _EMPTY * flag_bytes
++        self._next_full = peer_flag_ptrs[next_rank] + _FULL * flag_bytes
++        self._prev_empty = peer_flag_ptrs[prev_rank] + _EMPTY * flag_bytes
++        self._prev_staging = peer_staging_ptrs[prev_rank]
++        self._send_seq = 0
++        self._recv_seq = 0
++
++    def send(
++        self,
++        tensors: Sequence[Tuple[str, torch.Tensor]],
++        *,
++        ready_event: torch.Event,
++    ) -> Optional[Tuple[CopyEngineDescriptor, torch.Event]]:
++        """Stage `tensors` for the next rank once `ready_event` fires. Returns the
++        descriptor to send on the CPU channel and the event after the staging copy
++        (the sources may be reused after it), or None when they do not fit."""
++        entries, end = plan_layout(tensors)
++        if end > self._staging_bytes:
++            return None
++        seq = self._send_seq + 1
++        base = self._staging.data_ptr()
++        stream = self._send_stream
++        with self._device_module.stream(stream):
++            stream.wait_event(ready_event)
++            if seq > 1:
++                self._driver.wait(stream, self._own_empty, seq - 1)
++            for (_, source), entry in zip(tensors, entries):
++                if source.numel() == 0:
++                    # An idle attention-DP rank's proxy has 0 rows; the flags still go.
++                    continue
++                tensor = source.contiguous()
++                for held in (source, tensor):
++                    if held.is_cuda:
++                        held.record_stream(stream)
++                self._driver.copy(
++                    stream,
++                    base + entry.offset,
++                    tensor.data_ptr(),
++                    tensor.numel() * tensor.element_size(),
++                )
++            self._driver.write(stream, self._next_full, seq)
++            done = self._device_module.Event()
++            done.record(stream)
++        self._send_seq = seq
++        return CopyEngineDescriptor(seq=seq, entries=entries), done
++
++    def recv(
++        self, descriptor: CopyEngineDescriptor, *, device
++    ) -> Tuple[Dict[str, torch.Tensor], torch.Event]:
++        """Pull one message staged by the previous rank into fresh tensors. Messages
++        must be received in the order they were sent."""
++        if descriptor.seq != self._recv_seq + 1:
++            raise RuntimeError(
++                f"PP copy-engine message {descriptor.seq} received after "
++                f"{self._recv_seq}; messages must arrive in send order"
++            )
++        stream = self._recv_stream
++        out: Dict[str, torch.Tensor] = {}
++        with self._device_module.stream(stream):
++            self._driver.wait(stream, self._own_full, descriptor.seq)
++            for entry in descriptor.entries:
++                tensor = torch.empty(entry.shape, dtype=entry.dtype, device=device)
++                if tensor.numel():
++                    self._driver.copy(
++                        stream,
++                        tensor.data_ptr(),
++                        self._prev_staging + entry.offset,
++                        tensor.numel() * tensor.element_size(),
++                    )
++                out[entry.key] = tensor
++            self._driver.write(stream, self._prev_empty, descriptor.seq)
++            done = self._device_module.Event()
++            done.record(stream)
++        self._recv_seq = descriptor.seq
++        return out, done
++
++
++def _connect_nccl_neighbours(group, rank: int, world_size: int, device) -> None:
++    """Create the PP ring's NCCL pair communicators now: NCCL creates one on first use
++    and blocks the host until the peer joins, which a fallback would otherwise do
++    mid-run, while the ring's gloo sends may wait on this host. One global pair order
++    keeps these blocking joins from forming a cycle."""
++    probe = torch.zeros(1, device=device)
++    pairs = sorted(
++        {tuple(sorted((r, (r + 1) % world_size))) for r in range(world_size)}
++    )
++    for low, high in pairs:
++        if rank == low:
++            torch.distributed.send(
++                probe, torch.distributed.get_global_rank(group, high), group=group
++            )
++        elif rank == high:
++            torch.distributed.recv(
++                probe, torch.distributed.get_global_rank(group, low), group=group
++            )
++
++
++def _allocate_staging(
++    *, rank: int, staging_bytes: int, device: torch.device
++) -> Tuple[Optional[Tuple[torch.Tensor, torch.Tensor]], Optional[str]]:
++    import torch.distributed._symmetric_memory as symm_mem
++
++    try:
++        staging = symm_mem.empty((staging_bytes,), dtype=torch.uint8, device=device)
++        flags = symm_mem.empty((2,), dtype=torch.int32, device=device)
++        flags.zero_()
++    except Exception as e:
++        return None, f"PP rank {rank} could not allocate the staging: {e!r}"
++    return (staging, flags), None
++
++
++def _rendezvous(
++    *,
++    staging: torch.Tensor,
++    flags: torch.Tensor,
++    group,
++    rank: int,
++    device: torch.device,
++) -> Tuple[Optional[Tuple[Tuple[int, ...], Tuple[int, ...]]], Optional[str]]:
++    import torch.distributed._symmetric_memory as symm_mem
++
++    try:
++        # A rank raising in here leaves its peers blocked inside the exchange;
++        # agree_on_copy_engine refuses the setups where only some ranks would.
++        staging_ptrs = tuple(symm_mem.rendezvous(staging, group).buffer_ptrs)
++        flag_ptrs = tuple(symm_mem.rendezvous(flags, group).buffer_ptrs)
++        # Peers write these flags only after the next vote, so they read zero.
++        torch.cuda.synchronize(device)
++    except Exception as e:
++        return None, f"PP rank {rank} could not map its peers' staging: {e!r}"
++    return (staging_ptrs, flag_ptrs), None
++
++
++def _check_ring(
++    *,
++    staging: torch.Tensor,
++    flags: torch.Tensor,
++    peer_ptrs: Tuple[Tuple[int, ...], Tuple[int, ...]],
++    staging_bytes: int,
++    cpu_group,
++    rank: int,
++    world_size: int,
++    device: torch.device,
++) -> Tuple[Optional[PPCopyEngineTransport], Optional[str]]:
++    """Send one small message around the ring through the real `send` / `recv` and
++    compare it by content. A peer write the driver rejects (cross-node) raises at
++    the send, and the ranks vote on the sends before any of them waits in `recv`."""
++
++    def message(sender: int) -> torch.Tensor:
++        return torch.arange(64, dtype=torch.int32, device=device) + ((sender + 1) << 16)
++
++    transport = descriptor = refusal = None
++    try:
++        driver = _Driver()
++        transport = PPCopyEngineTransport(
++            staging=staging,
++            flags=flags,
++            peer_staging_ptrs=peer_ptrs[0],
++            peer_flag_ptrs=peer_ptrs[1],
++            rank=rank,
++            world_size=world_size,
++            staging_bytes=staging_bytes,
++            send_stream=driver.create_stream(device),
++            recv_stream=driver.create_stream(device),
++            device_module=torch.cuda,
++            driver=driver,
++        )
++        values = message(rank)
++        ready = torch.cuda.Event()
++        ready.record()
++        descriptor, _ = transport.send([("ring_check", values)], ready_event=ready)
++    except Exception as e:
++        refusal = f"PP rank {rank} could not send the ring check: {e!r}"
++    sent = [None] * world_size
++    torch.distributed.all_gather_object(sent, (descriptor, refusal), group=cpu_group)
++    refusal = next((vote for _, vote in sent if vote is not None), None)
++    if refusal is not None:
++        return None, refusal
++    sender = (rank - 1) % world_size
++    try:
++        out, pulled = transport.recv(sent[sender][0], device=device)
++        pulled.synchronize()
++        if not torch.equal(out["ring_check"], message(sender)):
++            return None, f"PP rank {rank} got rank {sender}'s ring check corrupted"
++    except Exception as e:
++        return None, f"PP rank {rank} could not pull the ring check: {e!r}"
++    return transport, None
++
++
++def set_up_pp_copy_engine(
++    *,
++    cpu_group,
++    device_group,
++    rank: int,
++    world_size: int,
++    staging_bytes: int,
++    device: torch.device,
++) -> Tuple[Optional[PPCopyEngineTransport], Optional[str]]:
++    """Collective over the PP group: allocate, map and check every rank's staging
++    and flags, the ranks voting after each step. On a refusal every rank
++    drops what it allocated and returns the reason; otherwise the transport."""
++    allocated, refusal = _allocate_staging(
++        rank=rank, staging_bytes=staging_bytes, device=device
++    )
++    refusal = _vote(cpu_group, refusal)
++    if refusal is not None:
++        return None, refusal
++    staging, flags = allocated
++    peer_ptrs, refusal = _rendezvous(
++        staging=staging, flags=flags, group=device_group, rank=rank, device=device
++    )
++    refusal = _vote(cpu_group, refusal)
++    if refusal is not None:
++        return None, refusal
++    _connect_nccl_neighbours(
++        group=device_group, rank=rank, world_size=world_size, device=device
++    )
++    transport, refusal = _check_ring(
++        staging=staging,
++        flags=flags,
++        peer_ptrs=peer_ptrs,
++        staging_bytes=staging_bytes,
++        cpu_group=cpu_group,
++        rank=rank,
++        world_size=world_size,
++        device=device,
++    )
++    refusal = _vote(cpu_group, refusal)
++    if refusal is not None:
++        # Nothing may still copy into or out of the staging once it is freed.
++        torch.cuda.synchronize(device)
++        return None, refusal
++    return transport, None
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 58431be067585..5568ed2c35a38 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -1448,6 +1448,8 @@ def init_model_worker(self):
+             tp_worker=self.tp_worker,
+             draft_worker=self.draft_worker,
+         )
++        # Before KV sizing, whose free-memory reading must exclude the staging.
++        self.maybe_init_pp_copy_engine()
+         tic = time.perf_counter()
+         self.init_memory_pools(kv_cache_builder)
+         self.kv_cache_allocation_time = time.perf_counter() - tic
+diff --git a/python/sglang/srt/managers/scheduler_pp_mixin.py b/python/sglang/srt/managers/scheduler_pp_mixin.py
+index ddd763dd525c8..b59b2a481ba65 100644
+--- a/python/sglang/srt/managers/scheduler_pp_mixin.py
++++ b/python/sglang/srt/managers/scheduler_pp_mixin.py
+@@ -23,6 +23,13 @@
+ )
+ from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
+ from sglang.srt.distributed.parallel_state import P2PWork
++from sglang.srt.distributed.pp_copy_engine import (
++    PPCopyEngineTransport,
++    agree_on_copy_engine,
++    copy_engine_refusal,
++    plan_layout,
++    set_up_pp_copy_engine,
++)
+ from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
+ from sglang.srt.distributed.utils import get_last_pp_stage_layers, get_pp_indices
+ from sglang.srt.environ import InvariantCheckLevel, envs
+@@ -53,8 +60,15 @@
+ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+ from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+ from sglang.srt.model_executor.forward_mode import ForwardMode
++from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
+ from sglang.srt.observability.req_time_stats import set_time_batch
+-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
++from sglang.srt.runtime_context import (
++    get_disagg,
++    get_exec,
++    get_parallel,
++    get_schedule,
++    get_spec,
++)
+ from sglang.srt.sampling.sampling_observer_pp import (
+     add_auxiliary_output_to_pp_tensors,
+     pop_auxiliary_output_from_pp_tensors,
+@@ -64,7 +78,7 @@
+     returned_routed_experts_output,
+ )
+ from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
+-from sglang.srt.utils.device import async_d2h, is_npu
++from sglang.srt.utils.device import async_d2h, is_cuda, is_npu
+ from sglang.srt.utils.invariants import expect_host, resolve_level
+ 
+ _is_npu = is_npu()
+@@ -72,6 +86,8 @@
+ 
+ # Keeps verdicts apart from the untagged objects the stages exchange.
+ _VERDICT_TAG = 1
++# Message key of a copy-engine staging descriptor (pp_copy_engine.py).
++_COPY_ENGINE_KEY = "__copy_engine__"
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.managers.io_struct import (
+@@ -212,6 +228,10 @@ class SchedulerPPMixin:
+     disagg_metadata_buffers: Optional[MetadataBuffers] = None
+     # Side stream of `_pp_result_done_event`; made on first use.
+     _pp_skip_output_stream = None
++    # The copy-engine PP transport, when chosen (made before KV sizing, kept across
++    # loop re-entry), and the staging-done event of the proxy sent since the last commit.
++    pp_copy_engine: Optional[PPCopyEngineTransport] = None
++    _pp_copy_engine_proxy_staged: Optional[torch.Event] = None
+     # Unified memory under PP with invariant checks: the allocator whose decisions
+     # the stages compare, and their digest up to this iteration (`init_pp_loop_state`).
+     _pp_checked_allocator: Optional[ChainAllocator] = None
+@@ -1314,6 +1334,115 @@ def _pp_record_comm_event(self: Scheduler) -> Optional[torch.Event]:
+         event.record(self.pp_comm_stream)
+         return event
+ 
++    def maybe_init_pp_copy_engine(self: Scheduler) -> None:
++        """Choose the PP transport and set up the copy engine's staging, before KV
++        sizing measures free memory; collective over the PP group."""
++        parallel = get_parallel()
++        if parallel.pp_size == 1:
++            return
++        model_runner = self.tp_worker.model_runner
++        disaggregation_mode = get_disagg().disaggregation_mode
++        refusal = copy_engine_refusal(
++            backend=parallel.pp_transport_backend,
++            disaggregation_mode=disaggregation_mode,
++            on_cuda=is_cuda() and str(model_runner.device).startswith("cuda"),
++            attn_tp_size=parallel.attn_tp_size,
++            enable_memory_saver=get_exec().features.enable_memory_saver,
++            enable_pd_role_switch=get_disagg().enable_pd_role_switch,
++        )
++        if refusal is None:
++            device = torch.device(model_runner.device, model_runner.gpu_id)
++            refusal, staging_bytes = agree_on_copy_engine(
++                cpu_group=parallel.pp_group.cpu_group,
++                device=device,
++                staging_bytes=self._pp_copy_engine_staging_bytes(model_runner),
++            )
++        if refusal is None:
++            self.pp_copy_engine, refusal = set_up_pp_copy_engine(
++                cpu_group=parallel.pp_group.cpu_group,
++                device_group=parallel.pp_group.device_group,
++                rank=parallel.pp_group.rank_in_group,
++                world_size=parallel.pp_group.world_size,
++                staging_bytes=staging_bytes,
++                device=device,
++            )
++        if refusal is None:
++            logger.info(
++                "PP transport: copy_engine, %.1f MiB of staging",
++                staging_bytes / (1 << 20),
++            )
++        else:
++            reason = f" ({refusal})" if disaggregation_mode == "prefill" else ""
++            logger.info("PP transport: nccl%s", reason)
++
++    def _pp_copy_engine_staging_bytes(self: Scheduler, model_runner) -> int:
++        """Bytes of the largest proxy this stage receives: one prefill forward of
++        the chunk size, or of the prefill token budget that dynamic chunking may
++        reach or that bounds an unchunked prefill."""
++        schedule = get_schedule()
++        chunk = schedule.chunked_prefill_size
++        chunked = chunk is not None and chunk > 0
++        num_tokens = chunk if chunked else schedule.max_prefill_tokens
++        if chunked and schedule.enable_dynamic_chunking:
++            num_tokens = max(chunk, schedule.max_prefill_tokens)
++        model_config = model_runner.model_config
++        with torch.device("meta"):
++            tensors = allocate_pp_proxy_tensors(
++                max_num_tokens=num_tokens,
++                max_hidden_tokens=num_tokens,
++                hidden_size=model_config.hidden_size,
++                dtype=model_runner.dtype,
++                hc_hidden_size=model_config.hc_hidden_size,
++                pp_proxy_topk_size=model_runner.get_pp_proxy_topk_size(),
++                pp_proxy_residual_num_blocks=(
++                    model_runner.get_pp_proxy_residual_num_blocks()
++                ),
++                pp_proxy_dspark_hidden_size=(
++                    model_runner.get_pp_proxy_dspark_hidden_size()
++                ),
++            )
++        return plan_layout(list(tensors.items()))[1]
++
++    def _pp_send_proxy_by_copy_engine(
++        self: Scheduler,
++        tensor_dict: Dict[str, torch.Tensor],
++        *,
++        ready_event: torch.Event,
++    ) -> Optional[List[P2PWork]]:
++        """Stage the dict's device tensors for the next rank and send the rest, with
++        the staging descriptor, on the CPU channel; None to use the NCCL path."""
++        tensors = [
++            (key, value)
++            for key, value in tensor_dict.items()
++            if isinstance(value, torch.Tensor) and not value.is_cpu
++        ]
++        staged = self.pp_copy_engine.send(tensors, ready_event=ready_event)
++        if staged is None:
++            logger.warning_once(
++                "A PP proxy exceeds the copy-engine staging; sending it over NCCL."
++            )
++            return None
++        descriptor, self._pp_copy_engine_proxy_staged = staged
++        message = {
++            key: value
++            for key, value in tensor_dict.items()
++            if not (isinstance(value, torch.Tensor) and not value.is_cpu)
++        }
++        message[_COPY_ENGINE_KEY] = descriptor
++        return self.pp_group.send_tensor_dict(
++            tensor_dict=message, all_gather_group=None, async_send=True
++        )
++
++    def _pp_pull_copy_engine_message(
++        self: Scheduler, tensor_dict: Dict[str, torch.Tensor]
++    ) -> torch.Event:
++        """Replace the descriptor of a copy-engine message by its pulled tensors."""
++        tensors, pulled = self.pp_copy_engine.recv(
++            tensor_dict.pop(_COPY_ENGINE_KEY), device=self.device
++        )
++        tensor_dict.update(tensors)
++        return pulled
++
+     def _pp_commit_comm_work(
+         self: Scheduler,
+         work: List[P2PWork],
+@@ -1334,6 +1463,13 @@ def _pp_commit_proxy_send_work(self: Scheduler) -> None:
+             self.send_proxy_work,
+             fence_next_forward=self.send_proxy_requires_forward_fence,
+         )
++        if (
++            self.send_proxy_requires_forward_fence
++            and self._pp_copy_engine_proxy_staged is not None
++        ):
++            # The graph's output buffers are free once staged.
++            self.pp_send_done_event = self._pp_copy_engine_proxy_staged
++        self._pp_copy_engine_proxy_staged = None
+         self.send_proxy_requires_forward_fence = False
+ 
+     def _pp_wait_forward_dependencies(self: Scheduler) -> None:
+@@ -1546,6 +1682,12 @@ def _pp_send_dict_to_next_stage(
+                 "Consider adding msg_type='proxy' or 'output' to avoid recv conflicts."
+             )
+         tensor_dict["__msg_type__"] = msg_type
++        if self.pp_copy_engine is not None and msg_type == "proxy":
++            p2p_work = self._pp_send_proxy_by_copy_engine(
++                tensor_dict, ready_event=ready_event
++            )
++            if p2p_work is not None:
++                return p2p_work
+         p2p_work = []
+         with self.pp_comm_stream_ctx:
+             if ready_event is not None:
+@@ -1603,6 +1745,8 @@ def _pp_recv_typed_dict(
+                     all_gather_group=all_gather_group
+                 )
+                 recv_event = self._pp_record_comm_event()
++            if _COPY_ENGINE_KEY in tensor_dict:
++                recv_event = self._pp_pull_copy_engine_message(tensor_dict)
+             received_kind = tensor_dict.get("__msg_type__", "default")
+             if received_kind == expected_kind:
+                 if received_kind == "default":
+diff --git a/test/registered/unit/distributed/test_pp_copy_engine.py b/test/registered/unit/distributed/test_pp_copy_engine.py
+new file mode 100644
+index 0000000000000..2b17543183259
+--- /dev/null
++++ b/test/registered/unit/distributed/test_pp_copy_engine.py
+@@ -0,0 +1,440 @@
++import ctypes
++import os
++import tempfile
++import unittest
++from collections import defaultdict, deque
++from contextlib import contextmanager, nullcontext
++from datetime import timedelta
++from types import SimpleNamespace
++from unittest import mock
++
++import torch
++import torch.distributed as dist
++
++from sglang.srt.distributed import pp_copy_engine as ce
++from sglang.srt.managers import scheduler_pp_mixin as pp_mod
++from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
++from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase, fork_ranks
++
++register_cpu_ci(est_time=5, suite="base-a-test-cpu")
++
++
++class _Stream:
++    """A stream that queues its operations; `_run` executes them in stream order."""
++
++    def __init__(self, name):
++        self.name = name
++        self.cuda_stream = id(self)
++        self.ops = deque()
++
++    def wait_event(self, event):
++        self.ops.append(("wait_event", event))
++
++
++class _Event:
++    def __init__(self, done=False):
++        self.recorded_on = None
++        self.done = done
++
++    def record(self, stream):
++        self.recorded_on = stream
++        stream.ops.append(("record", self))
++
++
++class _DeviceModule:
++    Event = _Event
++
++    @staticmethod
++    @contextmanager
++    def stream(stream):
++        yield
++
++
++class _Driver:
++    """Queues the transport's driver calls on their stream, as the GPU front end would."""
++
++    def copy(self, stream, dst, src, nbytes):
++        stream.ops.append(("copy", dst, src, nbytes))
++
++    def write(self, stream, address, value):
++        stream.ops.append(("write", address, value))
++
++    def wait(self, stream, address, value):
++        stream.ops.append(("wait", address, value))
++
++
++def _flag(address):
++    return ctypes.c_int32.from_address(address)
++
++
++def _run(streams):
++    """Execute queued operations until none can advance; returns the blocked heads."""
++    progress = True
++    while progress:
++        progress = False
++        for stream in streams:
++            while stream.ops:
++                op = stream.ops[0]
++                if (
++                    op[0] == "wait"
++                    and (_flag(op[1]).value - op[2]) % (1 << 32) >= 1 << 31
++                ):
++                    break
++                if op[0] == "wait_event" and not op[1].done:
++                    break
++                if op[0] == "copy":
++                    ctypes.memmove(op[1], op[2], op[3])
++                elif op[0] == "write":
++                    _flag(op[1]).value = op[2]
++                elif op[0] == "record":
++                    op[1].done = True
++                stream.ops.popleft()
++                progress = True
++    return [(s.name, s.ops[0]) for s in streams if s.ops]
++
++
++def _ring(world_size, staging_bytes=4096):
++    staging = [torch.zeros(staging_bytes, dtype=torch.uint8) for _ in range(world_size)]
++    flags = [torch.zeros(2, dtype=torch.int32) for _ in range(world_size)]
++    return [
++        ce.PPCopyEngineTransport(
++            staging=staging[rank],
++            flags=flags[rank],
++            peer_staging_ptrs=tuple(t.data_ptr() for t in staging),
++            peer_flag_ptrs=tuple(t.data_ptr() for t in flags),
++            rank=rank,
++            world_size=world_size,
++            staging_bytes=staging_bytes,
++            send_stream=_Stream(f"send{rank}"),
++            recv_stream=_Stream(f"recv{rank}"),
++            device_module=_DeviceModule,
++            driver=_Driver(),
++        )
++        for rank in range(world_size)
++    ]
++
++
++def _message(i):
++    return [
++        (
++            "hidden_states",
++            torch.arange(6 * (i + 1), dtype=torch.bfloat16).reshape(-1, 6) + i,
++        ),
++        ("next_token_ids", torch.full((i + 2,), 100 + i, dtype=torch.int64)),
++    ]
++
++
++class TestCopyEngineProtocol(CustomTestCase):
++    def test_ring_delivers_messages_in_order_without_overwriting_unpulled_ones(self):
++        """A sender many messages ahead must wait until the receiver pulled the last
++        one before staging the next; otherwise the receiver reads a later message's
++        bytes for an earlier one."""
++        sender, receiver = _ring(2)
++        sent = []
++        for i in range(5):
++            tensors = _message(i)
++            descriptor, _ = sender.send(tensors, ready_event=_Event(done=True))
++            sent.append((descriptor, tensors))
++        # The sender's stream runs ahead first, as far as its flags allow.
++        blocked = _run([sender._send_stream])
++        self.assertEqual(
++            [op[0] for _, op in blocked],
++            ["wait"],
++            "message 2 must wait until message 1 was pulled",
++        )
++        for descriptor, tensors in sent:
++            out, pulled = receiver.recv(descriptor, device="cpu")
++            _run([receiver._recv_stream, sender._send_stream])
++            self.assertTrue(pulled.done)
++            for key, tensor in tensors:
++                torch.testing.assert_close(out[key], tensor, rtol=0, atol=0)
++        self.assertEqual(_run([sender._send_stream, receiver._recv_stream]), [])
++
++    def test_zero_row_message_skips_its_copies_and_keeps_the_sequence(self):
++        """An idle attention-DP rank sends a 0-row proxy: neither side may copy its
++        empty tensors, yet the flags must advance or the next message never lands."""
++        sender, receiver = _ring(2)
++        empty = [
++            ("hidden_states", torch.zeros(0, 6, dtype=torch.bfloat16)),
++            ("residual", torch.zeros(0, 6, dtype=torch.bfloat16)),
++        ]
++        first, _ = sender.send(empty, ready_event=_Event(done=True))
++        out, _ = receiver.recv(first, device="cpu")
++        for stream in (sender._send_stream, receiver._recv_stream):
++            self.assertNotIn("copy", [op[0] for op in stream.ops])
++        self.assertEqual(out["hidden_states"].shape, (0, 6))
++        tensors = _message(1)
++        second, _ = sender.send(tensors, ready_event=_Event(done=True))
++        out, pulled = receiver.recv(second, device="cpu")
++        self.assertEqual(_run([sender._send_stream, receiver._recv_stream]), [])
++        self.assertTrue(pulled.done)
++        for key, tensor in tensors:
++            torch.testing.assert_close(out[key], tensor, rtol=0, atol=0)
++
++    def test_messages_must_be_received_in_send_order(self):
++        sender, receiver = _ring(2)
++        first, _ = sender.send(_message(0), ready_event=_Event(done=True))
++        second, _ = sender.send(_message(1), ready_event=_Event(done=True))
++        with self.assertRaises(RuntimeError):
++            receiver.recv(second, device="cpu")
++        receiver.recv(first, device="cpu")
++
++    def test_publish_follows_the_copies_and_the_receive_never_waits_for_a_forward(self):
++        """The full flag is written on the staging stream after every copy, so stream
++        order puts it behind the data; the pull waits only on its own flag, never on
++        an event (a forward), so it can be posted early."""
++        sender, receiver = _ring(2)
++        forward_done = _Event()
++        descriptor, staged = sender.send(_message(0), ready_event=forward_done)
++        kinds = [op[0] for op in sender._send_stream.ops]
++        self.assertEqual(kinds, ["wait_event", "copy", "copy", "write", "record"])
++        self.assertIs(staged.recorded_on, sender._send_stream)
++        receiver.recv(descriptor, device="cpu")
++        kinds = [op[0] for op in receiver._recv_stream.ops]
++        self.assertEqual(kinds, ["wait", "copy", "copy", "write", "record"])
++
++    def test_message_larger_than_the_staging_is_refused_before_anything_is_queued(self):
++        """The caller then sends it over NCCL: a flag wait or a used sequence number
++        left behind would stall the next copy-engine message."""
++        sender, _ = _ring(2, staging_bytes=256 + 40)
++        tensors = [(key, torch.zeros(10, dtype=torch.float32)) for key in "abc"]
++        self.assertIsNone(sender.send(tensors, ready_event=_Event(done=True)))
++        self.assertFalse(sender._send_stream.ops)
++        descriptor, _ = sender.send(tensors[:2], ready_event=_Event(done=True))
++        self.assertEqual(descriptor.seq, 1)
++        self.assertEqual([entry.offset for entry in descriptor.entries], [0, 256])
++
++
++class _Transport:
++    def __init__(self, staged=True):
++        self.staged = staged
++        self.sent, self.pulled = [], []
++
++    def send(self, tensors, ready_event):
++        self.sent.append([k for k, _ in tensors])
++        if not self.staged:
++            return None
++        return ce.CopyEngineDescriptor(
++            seq=len(self.sent), entries=()
++        ), f"staged{len(self.sent)}"
++
++    def recv(self, descriptor, device):
++        self.pulled.append(descriptor.seq)
++        return {"hidden_states": torch.zeros(1)}, f"pulled{descriptor.seq}"
++
++
++def _scheduler(transport, inbound=()):
++    sent = []
++    inbound = deque(inbound)
++    scheduler = SchedulerPPMixin()
++    scheduler.__dict__.update(
++        pp_copy_engine=transport,
++        pp_comm_stream=None,
++        pp_comm_stream_ctx=nullcontext(),
++        pp_send_done_event=None,
++        send_proxy_work=[],
++        launch_event="forward-done",
++        attn_tp_group=None,
++        _pp_tensor_dict_inbox=defaultdict(deque),
++        pp_group=SimpleNamespace(
++            send_tensor_dict=lambda tensor_dict, all_gather_group, async_send: (
++                sent.append(dict(tensor_dict)) or []
++            ),
++            recv_tensor_dict=lambda all_gather_group: inbound.popleft(),
++        ),
++        device_module=SimpleNamespace(
++            Event=_Event, current_stream=lambda: _Stream("cur")
++        ),
++        device="cpu",
++    )
++    return scheduler, sent
++
++
++class TestCopyEngineScheduling(CustomTestCase):
++    def test_graph_outputs_wait_only_for_the_local_staging_copy(self):
++        """A replayed graph overwrites its output buffers; the next forward must wait
++        until they are staged, not until the next stage pulled this message."""
++        transport = _Transport()
++        scheduler, sent = _scheduler(transport)
++        # Device tensors (meta: no data is touched); CPU tensors stay in the metadata.
++        proxy = {
++            "hidden_states": torch.ones(2, device="meta"),
++            "residual": torch.ones(2, device="meta"),
++        }
++        result = SimpleNamespace(
++            pp_hidden_states_proxy_tensors=SimpleNamespace(tensors=proxy),
++            can_run_cuda_graph=True,
++        )
++        scheduler._pp_send_proxy_to_next_stage(result)
++        scheduler._pp_commit_proxy_send_work()
++        self.assertEqual(scheduler.pp_send_done_event, "staged1")
++        self.assertEqual(transport.sent, [["hidden_states", "residual"]])
++        # Only the descriptor and plain values go on the CPU channel.
++        self.assertFalse(any(isinstance(v, torch.Tensor) for v in sent[0].values()))
++        self.assertIn(pp_mod._COPY_ENGINE_KEY, sent[0])
++
++    def test_message_larger_than_the_staging_goes_over_nccl_with_its_tensors(self):
++        """A proxy that falls back to NCCL keeps its tensors and leaves no staging event,
++        or the next forward would be fenced on it instead of on the NCCL send."""
++        transport = _Transport(staged=False)
++        scheduler, sent = _scheduler(transport)
++        scheduler._pp_send_dict_to_next_stage(
++            {"hidden_states": torch.ones(2, device="meta")}, msg_type="proxy"
++        )
++        self.assertEqual(transport.sent, [["hidden_states"]])
++        self.assertNotIn(pp_mod._COPY_ENGINE_KEY, sent[0])
++        self.assertIsInstance(sent[0]["hidden_states"], torch.Tensor)
++        self.assertIsNone(scheduler._pp_copy_engine_proxy_staged)
++
++    def test_proxies_are_pulled_when_received_while_outputs_stay_on_nccl(self):
++        """Pulls must follow send order even when a proxy waits in the inbox for its
++        consumer; the stashed proxy carries its own pull event."""
++        transport = _Transport()
++        inbound = [
++            {
++                "__msg_type__": "proxy",
++                pp_mod._COPY_ENGINE_KEY: ce.CopyEngineDescriptor(1, ()),
++            },
++            {"__msg_type__": "output", "next_token_ids": torch.zeros(1)},
++        ]
++        scheduler, sent = _scheduler(transport, inbound=inbound)
++        got, _ = scheduler._pp_recv_typed_dict("output")
++        self.assertEqual(transport.pulled, [1])
++        self.assertIn("next_token_ids", got)
++        stashed, stashed_event = scheduler._pp_tensor_dict_inbox["proxy"][0]
++        self.assertEqual(stashed_event, "pulled1")
++        self.assertIn("hidden_states", stashed)
++        self.assertNotIn(pp_mod._COPY_ENGINE_KEY, stashed)
++
++        scheduler._pp_send_dict_to_next_stage(
++            {"next_token_ids": torch.ones(2, device="meta")}, msg_type="output"
++        )
++        self.assertEqual(transport.sent, [])
++        self.assertIsInstance(sent[0]["next_token_ids"], torch.Tensor)
++
++
++class TestCopyEngineSelection(CustomTestCase):
++    def test_auto_picks_the_copy_engine_only_on_a_pd_prefill_server(self):
++        cases = (
++            ({}, True),
++            (dict(disaggregation_mode="null"), False),
++            (dict(disaggregation_mode="decode"), False),
++            (dict(backend="nccl"), False),
++            (dict(on_cuda=False), False),
++            (dict(attn_tp_size=2), False),
++            (dict(enable_memory_saver=True), False),
++            (dict(enable_pd_role_switch=True), False),
++        )
++        for overrides, allowed in cases:
++            args = dict(
++                backend="auto",
++                disaggregation_mode="prefill",
++                on_cuda=True,
++                attn_tp_size=1,
++                enable_memory_saver=False,
++                enable_pd_role_switch=False,
++            )
++            args.update(overrides)
++            with self.subTest(**args):
++                refusal = ce.copy_engine_refusal(**args)
++                self.assertEqual(refusal is None, allowed, refusal)
++
++    def test_one_rank_without_the_copy_engine_keeps_every_rank_on_nccl(self):
++        """A rank alone on NCCL would leave its peers waiting on staging flags that
++        are never written; every rank also sizes its staging for the largest peer."""
++        with tempfile.TemporaryDirectory() as tmp:
++            fork_ranks(_vote_worker, args=(os.path.join(tmp, "store"),), nprocs=2)
++
++    def test_staging_holds_the_largest_prefill_proxy_exactly(self):
++        """Every tensor a prefill proxy can carry must fit, or every chunk goes over
++        NCCL, DSA top-k indices included. One more token must not fit."""
++        hidden, topk = 7, 5
++        for name, topk_size in (("plain", None), ("dsa", topk)):
++            with self.subTest(name):
++                with torch.device("meta"):
++                    largest = allocate_pp_proxy_tensors(
++                        max_num_tokens=33,
++                        max_hidden_tokens=33,
++                        hidden_size=hidden,
++                        dtype=torch.bfloat16,
++                        hc_hidden_size=None,
++                        pp_proxy_topk_size=topk_size,
++                        pp_proxy_residual_num_blocks=None,
++                        pp_proxy_dspark_hidden_size=0,
++                    )
++                staging = ce.plan_layout(list(largest.items()))[1]
++
++                def message(tokens):
++                    tensors = [
++                        (key, torch.zeros(tokens, hidden, dtype=torch.bfloat16))
++                        for key in ("hidden_states", "residual")
++                    ]
++                    if topk_size:
++                        indices = torch.zeros(tokens, topk_size, dtype=torch.int32)
++                        tensors.append(("topk_indices", indices))
++                    return tensors
++
++                self.assertEqual(ce.plan_layout(message(33))[1], staging)
++                self.assertGreater(ce.plan_layout(message(34))[1], staging)
++
++    def test_one_rank_failing_setup_keeps_every_rank_out_of_the_next_step(self):
++        """A rank that cannot allocate its staging (no IMEX channel, out of memory)
++        must not leave its peers inside the rendezvous: every rank falls back."""
++        with tempfile.TemporaryDirectory() as tmp:
++            fork_ranks(_setup_worker, args=(os.path.join(tmp, "store"),), nprocs=2)
++
++
++def _vote_worker(rank, store_path):
++    store = dist.FileStore(store_path, 2)
++    dist.init_process_group(
++        "gloo", store=store, rank=rank, world_size=2, timeout=timedelta(seconds=60)
++    )
++    with (
++        mock.patch(
++            "sglang.srt.distributed.device_communicators.custom_all_reduce_utils."
++            "in_one_nvlink_domain",
++            return_value=True,
++        ),
++        mock.patch.object(ce, "_drv", object() if rank == 0 else None),
++    ):
++        refusal, staging_bytes = ce.agree_on_copy_engine(
++            cpu_group=dist.group.WORLD,
++            device=torch.device("cpu"),
++            staging_bytes=100 * (rank + 1),
++        )
++    assert refusal is not None, rank
++    assert staging_bytes == 200, staging_bytes
++    dist.destroy_process_group()
++
++
++def _setup_worker(rank, store_path):
++    store = dist.FileStore(store_path, 2)
++    dist.init_process_group(
++        "gloo", store=store, rank=rank, world_size=2, timeout=timedelta(seconds=60)
++    )
++    staging = (torch.zeros(512, dtype=torch.uint8), torch.zeros(2, dtype=torch.int32))
++    allocated = (None, "out of memory") if rank == 1 else (staging, None)
++
++    def rendezvous(**kwargs):
++        raise AssertionError("a rank entered the rendezvous")
++
++    with (
++        mock.patch.object(ce, "_allocate_staging", return_value=allocated),
++        mock.patch.object(ce, "_rendezvous", rendezvous),
++    ):
++        transport, refusal = ce.set_up_pp_copy_engine(
++            cpu_group=dist.group.WORLD,
++            device_group=dist.group.WORLD,
++            rank=rank,
++            world_size=2,
++            staging_bytes=256,
++            device=torch.device("cpu"),
++        )
++    assert transport is None and refusal == "out of memory", (rank, refusal)
++    dist.destroy_process_group()
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,4672 @@
+diff --git a/python/sglang/kernels/jit/csrc/deepseek_v4/c128_v2_bf16in.cuh b/python/sglang/kernels/jit/csrc/deepseek_v4/c128_v2_bf16in.cuh
+new file mode 100644
+index 0000000000000..519f6d6a88a79
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/deepseek_v4/c128_v2_bf16in.cuh
+@@ -0,0 +1,511 @@
++/**
++ * Variant of c128_v2.cuh for a bf16 kv_score input next to the fp32 state buffer (gfx950
++ * DeepSeek-V4 attention block, SGLANG_HIP_DSV4_ATTN_BLOCK). ape (score_bias) and the kv/score
++ * registers stay fp32 and bf16 inputs are widened on load, which is exact, so InputFloat=bf16
++ * gives the same state buffer and output bits as the fp32-input c128_v2.cuh instance fed
++ * bf16(GEMM).float(), without the separate bf16 -> fp32 cast kernel.
++ *
++ * \brief Here's some dimension info for the main buffer used in C128 prefill and decode.
++ *
++ * kv_buffer: [num_indices, 128, head_dim * 2]
++ * - last dimension layout: | kv | score |
++ * kv_input: [batch_size, head_dim * 2]
++ * kv_output: [batch_size, head_dim]
++ * score_bias (ape): [128, head_dim]
++ * plan_c/plan_w: [variable length]
++ *
++ * For prefill, batch_size = num_q_tokens
++ */
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/runtime.cuh>
++#include <sgl_kernel/tile.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <sgl_kernel/deepseek_v4/compress_v2.cuh>
++
++#include <dlpack/dlpack.h>
++#include <tvm/ffi/container/tensor.h>
++#include <tvm/ffi/object.h>
++
++#include <cfloat>
++#include <cstdint>
++#include <type_traits>
++
++namespace sglang {
++
++using PlanD = device::compress::DecodePlan;
++using PlanC = device::compress::CompressPlan;
++using PlanW = device::compress::WritePlan;
++
++/// \brief Block-level configuration shared by all C128 kernels (independent of head_dim).
++struct C128Config {
++  /// \brief Each thread loads/stores this many elements (split along head_dim).
++  static constexpr int32_t kTileElements = 2;
++  /// \brief Each warp handles this many elements (split along the softmax dim of 128).
++  static constexpr int32_t kElementsPerWarp = 8;
++  static constexpr uint32_t kNumWarps = 128 / kElementsPerWarp;
++  static constexpr uint32_t kBlockSize = device::kWarpThreads * kNumWarps;
++  /// \brief Block size used by the prefill write kernel (one warp per write plan tile).
++  static constexpr uint32_t kWriteBlockSize = 128;
++  static constexpr uint32_t kNumWriteWarps = kWriteBlockSize / device::kWarpThreads;
++  /// \brief Per-warp scratch buffer used to stage partial softmax results before the
++  /// final block-level reduction. Padded to avoid bank conflicts.
++  using SharedStorage = device::AlignedVector<float, kTileElements>;
++  using SharedBuffer = SharedStorage[kNumWarps][device::kWarpThreads];
++};
++
++template <int64_t kHeadDim_>
++struct C128Trait : public C128Config {
++  static constexpr int64_t kTileDim = kTileElements * device::kWarpThreads;  // 64
++  static constexpr int64_t kHeadDim = kHeadDim_;
++  static constexpr int64_t kScoreOffset = kHeadDim;
++  static constexpr int64_t kElementSize = kHeadDim * 2;
++  static constexpr int64_t kPageElementSize = 128 * kElementSize;  // page size = 128
++  static constexpr uint32_t kNumSplit = kHeadDim / kTileDim;
++  static_assert(kHeadDim % kTileDim == 0);
++};
++
++/// \brief Need to reduce register usage to increase occupancy
++#define C128_KERNEL __global__ __launch_bounds__(C128Config::kBlockSize, 2)
++#define WRITE_KERNEL __global__ __launch_bounds__(C128Config::kWriteBlockSize, 16)
++
++struct Compress128DecodeParams {
++  void* __restrict__ kv_buffer;
++  const void* __restrict__ kv_input;
++  void* __restrict__ kv_output;
++  const void* __restrict__ score_bias;
++  const PlanD* __restrict__ plan_d;
++  uint32_t batch_size;
++};
++
++struct Compress128PrefillParams {
++  void* __restrict__ kv_buffer;
++  const void* __restrict__ kv_input;
++  void* __restrict__ kv_output;
++  const void* __restrict__ score_bias;
++  const PlanC* __restrict__ plan_c;
++  const PlanW* __restrict__ plan_w;
++  uint32_t num_compress;
++  uint32_t num_write;
++};
++
++template <typename Trait, bool kUsePDL, typename BufferFloat, typename InputFloat, typename OutFloat>
++SGL_DEVICE void c128_forward(
++    const BufferFloat* kv_buf,  // [128n, 128n + 127]
++    const InputFloat* kv_src,   // ragged pointer at position = 128n + 127
++    OutFloat* kv_out,
++    const float* score_bias,
++    const int32_t buffer_len) {
++  using namespace device;
++
++  constexpr uint32_t kTileElements = Trait::kTileElements;
++  constexpr uint32_t kElementsPerWarp = Trait::kElementsPerWarp;
++  constexpr uint32_t kNumWarps = Trait::kNumWarps;
++
++  const auto warp_id = threadIdx.x / kWarpThreads;
++  const auto lane_id = threadIdx.x % kWarpThreads;
++
++  /// NOTE: part 1: load kv + score
++  using StorageIn = AlignedVector<InputFloat, kTileElements>;
++  const auto gmem_in = tile::Memory<StorageIn>{lane_id, kWarpThreads};
++  using StorageF = AlignedVector<float, kTileElements>;
++  const auto gmem_f = tile::Memory<StorageF>{lane_id, kWarpThreads};
++  StorageF kv[kElementsPerWarp];
++  StorageF score[kElementsPerWarp];
++  StorageF bias[kElementsPerWarp];
++  const int32_t warp_offset = warp_id * kElementsPerWarp;
++
++#pragma unroll
++  for (int32_t i = 0; i < kElementsPerWarp; ++i) {
++    const int32_t j = i + warp_offset;
++    bias[i] = gmem_f.load(score_bias + j * Trait::kHeadDim);
++  }
++
++  const auto kv_start = kv_src - 127 * Trait::kElementSize;  // point to start
++
++  static_assert(std::is_same_v<BufferFloat, float>, "c128_v2_bf16in: fp32 state buffer only");
++  {  // fp32 buffer rows read as fp32, bf16/fp32 input rows widened to fp32 (exact)
++    using StorageBuffer = AlignedVector<BufferFloat, Trait::kTileElements>;
++    const auto gmem_buffer = tile::Memory<StorageBuffer>{lane_id, kWarpThreads};
++
++#pragma unroll
++    for (int32_t i = 0; i < kElementsPerWarp; ++i) {
++      const int32_t j = i + warp_offset;
++      __builtin_assume(j < 128);
++      if (j < buffer_len) {
++        const auto src = kv_buf + j * Trait::kElementSize;
++        kv[i] = gmem_buffer.load(src);
++        score[i] = gmem_buffer.load(src + Trait::kScoreOffset);
++      } else {
++        const auto src = kv_start + j * Trait::kElementSize;
++        const auto kv_tmp = gmem_in.load(src);
++        const auto score_tmp = gmem_in.load(src + Trait::kScoreOffset);
++#pragma unroll
++        for (int32_t k = 0; k < kTileElements; ++k) {
++          kv[i][k] = cast<float>(kv_tmp[k]);
++          score[i][k] = cast<float>(score_tmp[k]);
++        }
++      }
++    }
++  }
++
++  /// NOTE: part 2: per-warp partial softmax (online softmax stats + weighted sum)
++  using SharedBuffer = typename Trait::SharedBuffer;
++  using TmpStorage = typename Trait::SharedStorage;
++  __shared__ SharedBuffer s_local_val_max;
++  __shared__ SharedBuffer s_local_exp_sum;
++  __shared__ SharedBuffer s_local_product;
++
++  TmpStorage tmp_val_max;
++  TmpStorage tmp_exp_sum;
++  TmpStorage tmp_product;
++
++  float score_fp32[kTileElements][kElementsPerWarp];
++
++  // convert to fp32 and apply bias first
++#pragma unroll
++  for (int32_t i = 0; i < kTileElements; ++i) {
++#pragma unroll
++    for (int32_t j = 0; j < kElementsPerWarp; ++j) {
++      score_fp32[i][j] = cast<float>(score[j][i]) + cast<float>(bias[j][i]);
++    }
++  }
++
++#pragma unroll
++  for (int32_t i = 0; i < kTileElements; ++i) {
++    const auto& score = score_fp32[i];
++    float max_value = score[0];
++#pragma unroll
++    for (int32_t j = 1; j < kElementsPerWarp; ++j) {
++      max_value = fmaxf(max_value, score[j]);
++    }
++
++    float sum_exp_value = 0.0f;
++    float sum_product = 0.0f;
++#pragma unroll
++    for (int32_t j = 0; j < kElementsPerWarp; ++j) {
++      const auto exp_score = __expf(score[j] - max_value);
++      sum_product += cast<float>(kv[j][i]) * exp_score;
++      sum_exp_value += exp_score;
++    }
++
++    tmp_val_max[i] = max_value;
++    tmp_exp_sum[i] = sum_exp_value;
++    tmp_product[i] = sum_product;
++  }
++
++  // naturally aligned, so no bank conflict
++  s_local_val_max[warp_id][lane_id] = tmp_val_max;
++  s_local_exp_sum[warp_id][lane_id] = tmp_exp_sum;
++  s_local_product[warp_id][lane_id] = tmp_product;
++
++  __syncthreads();
++
++  PDLTriggerSecondary<kUsePDL>();
++
++  /// NOTE: part 3: final reduction + write-back.
++  /// Only the first `kTileElements` warps participate; each thread reduces over
++  /// `kNumWarps` partial values entirely in registers and writes one output element.
++  /// The remaining warps exit early, freeing issue slots and avoiding redundant writes.
++  if (warp_id < kTileElements) {
++    const uint32_t tx = threadIdx.x;
++    const uint32_t local_lane_id = tx / kTileElements;  // [0, kWarpThreads)
++    const uint32_t local_tile_id = tx % kTileElements;  // [0, kTileElements)
++
++    float local_val_max[kNumWarps];
++    float local_exp_sum[kNumWarps];
++    float local_product[kNumWarps];
++#pragma unroll
++    for (uint32_t i = 0; i < kNumWarps; ++i) {
++      local_val_max[i] = s_local_val_max[i][local_lane_id][local_tile_id];
++      local_exp_sum[i] = s_local_exp_sum[i][local_lane_id][local_tile_id];
++      local_product[i] = s_local_product[i][local_lane_id][local_tile_id];
++    }
++
++    float global_max = local_val_max[0];
++#pragma unroll
++    for (uint32_t i = 1; i < kNumWarps; ++i) {
++      global_max = fmaxf(global_max, local_val_max[i]);
++    }
++
++    float global_exp_sum = 0.0f;
++    float global_product = 0.0f;
++#pragma unroll
++    for (uint32_t i = 0; i < kNumWarps; ++i) {
++      const auto exp_val = __expf(local_val_max[i] - global_max);
++      global_exp_sum += local_exp_sum[i] * exp_val;
++      global_product += local_product[i] * exp_val;
++    }
++    kv_out[tx] = cast<OutFloat>(global_product / global_exp_sum);
++  }
++}
++
++template <typename Trait, typename BufferFloat, typename InputFloat>
++SGL_DEVICE void c128_write_decode(BufferFloat* kv_buf, const InputFloat* kv_src) {
++  using namespace device;
++
++  using StorageInput = AlignedVector<InputFloat, Trait::kTileElements>;
++  const auto gmem_input = tile::Memory<StorageInput>::warp();
++
++  StorageInput data[2];
++#pragma unroll
++  for (int32_t i = 0; i < 2; ++i) {
++    data[i] = gmem_input.load(kv_src + Trait::kHeadDim * i);
++  }
++
++  if constexpr (std::is_same_v<BufferFloat, InputFloat>) {
++#pragma unroll
++    for (int32_t i = 0; i < 2; ++i) {
++      gmem_input.store(kv_buf + Trait::kHeadDim * i, data[i]);
++    }
++  } else {
++    using StorageBuffer = AlignedVector<BufferFloat, Trait::kTileElements>;
++    const auto gmem_buffer = tile::Memory<StorageBuffer>::warp();
++
++    StorageBuffer data_cast[2];
++#pragma unroll
++    for (int32_t i = 0; i < 2; ++i) {
++#pragma unroll
++      for (int32_t j = 0; j < Trait::kTileElements; ++j) {
++        data_cast[i][j] = cast<BufferFloat>(data[i][j]);
++      }
++      gmem_buffer.store(kv_buf + Trait::kHeadDim * i, data_cast[i]);
++    }
++  }
++}
++
++/// \brief Need to reduce register usage to increase occupancy.
++template <int64_t kHeadDim, typename BufferFloat, typename InputFloat, typename OutFloat, bool kUsePDL>
++C128_KERNEL void flash_c128_decode(const __grid_constant__ Compress128DecodeParams params) {
++  using namespace device;
++  using Trait = C128Trait<kHeadDim>;
++
++  const uint32_t warp_id = threadIdx.x / kWarpThreads;
++  const uint32_t global_bid = blockIdx.x / Trait::kNumSplit;  // batch id
++  const uint32_t global_sid = blockIdx.x % Trait::kNumSplit;  // split id
++  const int64_t split_offset = global_sid * Trait::kTileDim;
++  if (global_bid >= params.batch_size) return;
++
++  const auto plan = params.plan_d[global_bid];
++  const auto kv_input = static_cast<const InputFloat*>(params.kv_input) + split_offset;
++  const auto kv_output = static_cast<OutFloat*>(params.kv_output) + split_offset;
++  const auto kv_buffer = static_cast<BufferFloat*>(params.kv_buffer) + split_offset;
++  const auto score_bias = static_cast<const float*>(params.score_bias) + split_offset;
++
++  const auto kv_src = kv_input + global_bid * Trait::kElementSize;
++  const auto kv_out = kv_output + global_bid * Trait::kHeadDim;
++  const auto kv_buf = kv_buffer + plan.read_page_1 * Trait::kPageElementSize;
++  const auto kv_dst = kv_buffer + plan.write_loc * Trait::kElementSize;
++
++  PDLWaitPrimary<kUsePDL>();
++  // the write warp must match the load warp in the following `c128_forward`
++  if (warp_id == Trait::kNumWarps - 1) {
++    c128_write_decode<Trait, BufferFloat, InputFloat>(kv_dst, kv_src);
++  }
++  if (plan.write_loc % 128 == 127) {
++    c128_forward<Trait, kUsePDL, BufferFloat, InputFloat, OutFloat>(kv_buf, kv_src, kv_out, score_bias, 128);
++  }
++}
++
++// compress kernel
++template <int64_t kHeadDim, typename BufferFloat, typename InputFloat, typename OutFloat, bool kUsePDL>
++C128_KERNEL void flash_c128_prefill(const __grid_constant__ Compress128PrefillParams params) {
++  using namespace device;
++  using Trait = C128Trait<kHeadDim>;
++
++  const uint32_t global_pid = blockIdx.x / Trait::kNumSplit;  // plan id
++  const uint32_t global_sid = blockIdx.x % Trait::kNumSplit;  // split id
++  const int64_t split_offset = global_sid * Trait::kTileDim;
++  if (global_pid >= params.num_compress) return;
++
++  const auto plan = params.plan_c[global_pid];
++  const auto kv_input = static_cast<const InputFloat*>(params.kv_input) + split_offset;
++  const auto kv_output = static_cast<OutFloat*>(params.kv_output) + split_offset;
++  const auto kv_buffer = static_cast<BufferFloat*>(params.kv_buffer) + split_offset;
++  const auto score_bias = static_cast<const float*>(params.score_bias) + split_offset;
++  if (plan.is_invalid()) return;
++
++  const auto kv_src = kv_input + plan.ragged_id * Trait::kElementSize;
++  // Compact output: one row per compress plan, indexed by `global_pid`.
++  const auto kv_out = kv_output + global_pid * Trait::kHeadDim;
++  const auto kv_buf = kv_buffer + plan.read_page_1 * Trait::kPageElementSize;
++  PDLWaitPrimary<kUsePDL>();
++  c128_forward<Trait, kUsePDL, BufferFloat, InputFloat, OutFloat>(kv_buf, kv_src, kv_out, score_bias, plan.buffer_len);
++}
++
++template <int64_t kHeadDim, typename BufferFloat, typename InputFloat, typename OutFloat, bool kUsePDL>
++WRITE_KERNEL void write_c128_prefill(const __grid_constant__ Compress128PrefillParams params) {
++  using namespace device;
++  using Trait = C128Trait<kHeadDim>;
++  using StorageInput = AlignedVector<InputFloat, Trait::kTileElements>;
++
++  const uint32_t global_tid = blockIdx.x * blockDim.x + threadIdx.x;
++  const uint32_t global_wid = global_tid / kWarpThreads;      // warp id
++  const uint32_t global_pid = global_wid / Trait::kNumSplit;  // plan id
++  const uint32_t global_sid = global_wid % Trait::kNumSplit;  // split id
++  // split the contiguous `kHeadDim * 2` into `kNumSplit` tiles
++  // each warp handles 1 contiguous tile (in contrast, decode handle the strided head_dim)
++  const int64_t split_offset = global_sid * (Trait::kTileDim * 2);
++  if (global_pid >= params.num_write) return;
++
++  const auto plan = params.plan_w[global_pid];
++  const auto kv_input = static_cast<const InputFloat*>(params.kv_input) + split_offset;
++  const auto kv_buffer = static_cast<BufferFloat*>(params.kv_buffer) + split_offset;
++  if (plan.is_invalid()) return;
++
++  // each warp will handle a contiguous region
++  const auto kv_src = kv_input + plan.ragged_id * Trait::kElementSize;
++  const auto kv_buf = kv_buffer + plan.write_loc * Trait::kElementSize;
++  const auto gmem_input = tile::Memory<StorageInput>::warp();
++
++  PDLWaitPrimary<kUsePDL>();
++  StorageInput data[2];
++#pragma unroll
++  for (int32_t i = 0; i < 2; ++i) {
++    data[i] = gmem_input.load(kv_src, i);
++  }
++
++  if constexpr (std::is_same_v<BufferFloat, InputFloat>) {
++    PDLTriggerSecondary<kUsePDL>();
++#pragma unroll
++    for (int32_t i = 0; i < 2; ++i) {
++      gmem_input.store(kv_buf, data[i], i);
++    }
++  } else {
++    using StorageBuffer = AlignedVector<BufferFloat, Trait::kTileElements>;
++    const auto gmem_buffer = tile::Memory<StorageBuffer>::warp();
++
++    StorageBuffer data_cast[2];
++#pragma unroll
++    for (int32_t i = 0; i < 2; ++i) {
++#pragma unroll
++      for (int32_t j = 0; j < Trait::kTileElements; ++j) {
++        data_cast[i][j] = cast<BufferFloat>(data[i][j]);
++      }
++    }
++    PDLTriggerSecondary<kUsePDL>();
++#pragma unroll
++    for (int32_t i = 0; i < 2; ++i) {
++      gmem_buffer.store(kv_buf, data_cast[i], i);
++    }
++  }
++}
++
++template <int64_t kHeadDim, typename BufferFloat, typename InputFloat, typename OutFloat, bool kUsePDL>
++struct FlashCompress128Kernel {
++  using Trait = C128Trait<kHeadDim>;
++  static constexpr auto decode_kernel = flash_c128_decode<kHeadDim, BufferFloat, InputFloat, OutFloat, kUsePDL>;
++  static constexpr auto prefill_c_kernel = flash_c128_prefill<kHeadDim, BufferFloat, InputFloat, OutFloat, kUsePDL>;
++  static constexpr auto prefill_w_kernel = write_c128_prefill<kHeadDim, BufferFloat, InputFloat, OutFloat, kUsePDL>;
++
++  static void run_decode(
++      const tvm::ffi::TensorView kv_buffer,
++      const tvm::ffi::TensorView kv_input,
++      const tvm::ffi::TensorView kv_output,
++      const tvm::ffi::TensorView ape,
++      const tvm::ffi::TensorView plan_d_) {
++    using namespace host;
++
++    auto N = SymbolicSize{"batch_size"};
++    auto device_ = SymbolicDevice{};
++    device_.set_options<kDLGPU>();
++
++    TensorMatcher({-1, 128, Trait::kElementSize})  // kv score
++        .with_dtype<BufferFloat>()
++        .with_device(device_)
++        .verify(kv_buffer);
++    TensorMatcher({N, Trait::kElementSize})  // kv score input
++        .with_dtype<InputFloat>()
++        .with_device(device_)
++        .verify(kv_input);
++    TensorMatcher({N, kHeadDim})  // kv compressed output
++        .with_dtype<OutFloat>()
++        .with_device(device_)
++        .verify(kv_output);
++    TensorMatcher({128, kHeadDim})  // ape
++        .with_dtype<float>()
++        .with_device(device_)
++        .verify(ape);
++
++    const auto plan_d = compress::verify_plan_d(plan_d_, N, device_);
++    const auto batch_size = static_cast<uint32_t>(N.unwrap());
++    const auto params = Compress128DecodeParams{
++        .kv_buffer = kv_buffer.data_ptr(),
++        .kv_input = kv_input.data_ptr(),
++        .kv_output = kv_output.data_ptr(),
++        .score_bias = ape.data_ptr(),
++        .plan_d = plan_d,
++        .batch_size = batch_size,
++    };
++    const uint32_t num_blocks = batch_size * Trait::kNumSplit;
++    LaunchKernel(num_blocks, Trait::kBlockSize, device_.unwrap())  //
++        .enable_pdl(kUsePDL)(decode_kernel, params);
++  }
++
++  static void run_prefill(
++      const tvm::ffi::TensorView kv_buffer,
++      const tvm::ffi::TensorView kv_input,
++      const tvm::ffi::TensorView kv_output,
++      const tvm::ffi::TensorView ape,
++      const tvm::ffi::TensorView plan_c_,
++      const tvm::ffi::TensorView plan_w_) {
++    using namespace host;
++
++    auto N = SymbolicSize{"num_q_tokens"};
++    auto C = SymbolicSize{"num_c_plans"};
++    auto W = SymbolicSize{"num_w_plans"};
++    auto device_ = SymbolicDevice{};
++    device_.set_options<kDLGPU>();
++
++    TensorMatcher({-1, 128, Trait::kElementSize})  // kv score
++        .with_dtype<BufferFloat>()
++        .with_device(device_)
++        .verify(kv_buffer);
++    TensorMatcher({N, Trait::kElementSize})  // kv score input (ragged)
++        .with_dtype<InputFloat>()
++        .with_device(device_)
++        .verify(kv_input);
++    TensorMatcher({C, kHeadDim})  // kv compressed output (compact)
++        .with_dtype<OutFloat>()
++        .with_device(device_)
++        .verify(kv_output);
++    TensorMatcher({128, kHeadDim})  // ape
++        .with_dtype<float>()
++        .with_device(device_)
++        .verify(ape);
++
++    const auto plan_c = compress::verify_plan_c(plan_c_, C, device_);
++    const auto plan_w = compress::verify_plan_w(plan_w_, W, device_);
++    const auto device = device_.unwrap();
++    const auto num_q_tokens = static_cast<uint32_t>(N.unwrap());
++    const auto num_c = static_cast<uint32_t>(C.unwrap());
++    const auto num_w = static_cast<uint32_t>(W.unwrap());
++    const auto params = Compress128PrefillParams{
++        .kv_buffer = kv_buffer.data_ptr(),
++        .kv_input = kv_input.data_ptr(),
++        .kv_output = kv_output.data_ptr(),
++        .score_bias = ape.data_ptr(),
++        .plan_c = plan_c,
++        .plan_w = plan_w,
++        .num_compress = num_c,
++        .num_write = num_w,
++    };
++    RuntimeCheck(num_q_tokens >= num_w, "invalid prefill plan: num_q < num_w");
++    if (const auto num_c_blocks = num_c * Trait::kNumSplit) {
++      LaunchKernel(num_c_blocks, Trait::kBlockSize, device)  //
++          .enable_pdl(kUsePDL)(prefill_c_kernel, params);
++    }
++    if (const auto num_w_blocks = div_ceil(num_w * Trait::kNumSplit, Trait::kNumWriteWarps)) {
++      LaunchKernel(num_w_blocks, Trait::kWriteBlockSize, device)  //
++          .enable_pdl(kUsePDL)(prefill_w_kernel, params);
++    }
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/jit/csrc/deepseek_v4/c4_v2_bf16in.cuh b/python/sglang/kernels/jit/csrc/deepseek_v4/c4_v2_bf16in.cuh
+new file mode 100644
+index 0000000000000..a332b9b86332e
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/deepseek_v4/c4_v2_bf16in.cuh
+@@ -0,0 +1,470 @@
++// Variant of c4_v2.cuh for a bf16 kv_score input next to the fp32 state buffer (gfx950
++// DeepSeek-V4 attention block, SGLANG_HIP_DSV4_ATTN_BLOCK). ape and the kv/score registers stay
++// fp32 and bf16 inputs are widened on load, which is exact, so InputFloat=bf16 gives the same
++// state buffer and output bits as the fp32-input c4_v2.cuh instance fed bf16(GEMM).float(),
++// without the separate bf16 -> fp32 cast kernel.
++/**
++ * \brief Here's some dimension info for the main buffer used in C4 prefill and decode.
++ *
++ * kv_buffer: [num_indices, 8, head_dim * 4]
++ * - last dimension layout: | kv overlap | kv | score overlap | score |
++ * kv_input: [batch_size, head_dim * 4]
++ * kv_output: [batch_size, head_dim]
++ * score_bias (ape): [8, head_dim]
++ * plan_c/plan_w: [variable length]
++ *
++ * For prefill, batch_size = num_q_tokens
++ */
++
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/tile.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <sgl_kernel/deepseek_v4/compress_v2.cuh>
++
++#include <dlpack/dlpack.h>
++#include <tvm/ffi/container/tensor.h>
++#include <tvm/ffi/object.h>
++
++#include <cfloat>
++#include <cstdint>
++#include <type_traits>
++
++namespace sglang {
++
++using PlanD = device::compress::DecodePlan;
++using PlanC = device::compress::CompressPlan;
++using PlanW = device::compress::WritePlan;
++
++/// \brief Each thread will handle this many elements (split along head_dim)
++constexpr int32_t kTileElements = 4;
++
++/// \brief Need to improve register usage to reduce latency
++#define C4_KERNEL __global__ __launch_bounds__(128, 4)
++#define WRITE_KERNEL __global__ __launch_bounds__(128, 16)
++
++struct Compress4DecodeParams {
++  void* __restrict__ kv_buffer;
++  const void* __restrict__ kv_input;
++  void* __restrict__ kv_output;
++  const void* __restrict__ score_bias;
++  const PlanD* __restrict__ plan_d;
++  uint32_t batch_size;
++};
++
++struct Compress4PrefillParams {
++  void* __restrict__ kv_buffer;
++  const void* __restrict__ kv_input;
++  void* __restrict__ kv_output;
++  const void* __restrict__ score_bias;
++  const PlanC* __restrict__ plan_c;
++  const PlanW* __restrict__ plan_w;
++  uint32_t num_compress;
++  uint32_t num_write;
++};
++
++template <int64_t kHeadDim_>
++struct C4Trait {
++  static constexpr int64_t kTileDim = kTileElements * device::kWarpThreads;  // 128
++  static constexpr int64_t kHeadDim = kHeadDim_;
++  static constexpr int64_t kOverlapOffset = kHeadDim;
++  static constexpr int64_t kScoreOffset = kHeadDim * 2;
++  static constexpr int64_t kElementSize = kHeadDim * 4;
++  static constexpr int64_t kPageElementSize = 4 * kElementSize;  // page size = 4
++  static constexpr uint32_t kNumSplit = kHeadDim / kTileDim;
++  static_assert(kHeadDim % kTileDim == 0);
++};
++
++template <typename Trait, bool kUsePDL, typename BufferFloat, typename InputFloat, typename OutFloat>
++SGL_DEVICE void c4_forward(
++    const BufferFloat* kv_buf_0,  // overlap [4n - 4, 4n - 1]
++    const BufferFloat* kv_buf_1,  // normal [4n + 0, 4n + 3]
++    const InputFloat* kv_src,     // ragged pointer at position = 4n + 3
++    OutFloat* kv_out,
++    const float* score_bias,
++    const bool should_overlap,
++    const int32_t buffer_len) {
++  using namespace device;
++
++  // fp32 registers for kv/score/bias; fp32 state buffer read as fp32, bf16/fp32 input rows widened (exact)
++  static_assert(std::is_same_v<BufferFloat, float>, "c4_v2_bf16in: fp32 state buffer only");
++  using StorageIn = AlignedVector<InputFloat, kTileElements>;
++  using StorageF = AlignedVector<float, kTileElements>;
++  const auto gmem_in = tile::Memory<StorageIn>::warp();
++  const auto gmem_f = tile::Memory<StorageF>::warp();
++  StorageF kv[8];
++  StorageF score[8];
++  StorageF bias[8];
++
++#pragma unroll
++  for (int32_t i = 0; i < 8; ++i) {
++    bias[i] = gmem_f.load(score_bias + i * Trait::kHeadDim);
++  }
++
++  {
++    const auto kv_start_0 = kv_src - 7 * Trait::kElementSize;  // point to start
++
++#pragma unroll
++    for (int32_t i = 0; i < 4; ++i) {
++      if (should_overlap && i < buffer_len) {
++        const auto base = kv_buf_0 + i * Trait::kElementSize;
++        kv[i] = gmem_f.load(base);
++        score[i] = gmem_f.load(base + Trait::kScoreOffset);
++      } else if (should_overlap) {
++        const auto base = kv_start_0 + i * Trait::kElementSize;
++        const auto kv_tmp = gmem_in.load(base);
++        const auto score_tmp = gmem_in.load(base + Trait::kScoreOffset);
++#pragma unroll
++        for (int32_t j = 0; j < kTileElements; ++j) {
++          kv[i][j] = cast<float>(kv_tmp[j]);
++          score[i][j] = cast<float>(score_tmp[j]);
++        }
++      } else {
++        [[unlikely]];
++        constexpr float kFloatNegInf = -FLT_MAX;
++        kv[i].fill(0.0f);
++        score[i].fill(kFloatNegInf);
++      }
++    }
++
++    const auto kv_start = kv_src - 3 * Trait::kElementSize;  // point to start
++#pragma unroll
++    for (int32_t i = 0; i < 4; ++i) {
++      if (i + 4 < buffer_len) {
++        const auto base = kv_buf_1 + i * Trait::kElementSize + Trait::kOverlapOffset;
++        kv[i + 4] = gmem_f.load(base);
++        score[i + 4] = gmem_f.load(base + Trait::kScoreOffset);
++      } else {
++        const auto base = kv_start + i * Trait::kElementSize + Trait::kOverlapOffset;
++        const auto kv_tmp = gmem_in.load(base);
++        const auto score_tmp = gmem_in.load(base + Trait::kScoreOffset);
++#pragma unroll
++        for (int32_t j = 0; j < kTileElements; ++j) {
++          kv[i + 4][j] = cast<float>(kv_tmp[j]);
++          score[i + 4][j] = cast<float>(score_tmp[j]);
++        }
++      }
++    }
++  }
++
++  /// NOTE: part 2: safe online softmax + weighted sum
++  using StorageOut = AlignedVector<OutFloat, kTileElements>;
++  const auto gmem_out = tile::Memory<StorageOut>::warp();
++  StorageOut result;
++
++  // consume 32 fp registers
++  float score_fp32[kTileElements][8];
++
++  // convert to fp32 and apply bias first
++#pragma unroll
++  for (int32_t i = 0; i < kTileElements; ++i) {
++#pragma unroll
++    for (int32_t j = 0; j < 8; ++j) {
++      score_fp32[i][j] = cast<float>(score[j][i]) + cast<float>(bias[j][i]);
++    }
++  }
++
++#pragma unroll
++  for (int32_t i = 0; i < kTileElements; ++i) {
++    const auto& score = score_fp32[i];
++    float max_value = score[0];
++    float sum_exp_value = 0.0f;
++
++#pragma unroll
++    for (int32_t j = 1; j < 8; ++j) {
++      const auto fp32_score = score[j];
++      max_value = fmaxf(max_value, fp32_score);
++    }
++
++    float sum_product = 0.0f;
++#pragma unroll
++    for (int32_t j = 0; j < 8; ++j) {
++      const auto fp32_score = score[j];
++      const auto exp_score = __expf(fp32_score - max_value);
++      sum_product += cast<float>(kv[j][i]) * exp_score;
++      sum_exp_value += exp_score;
++    }
++
++    result[i] = cast<OutFloat>(sum_product / sum_exp_value);
++  }
++
++  // overlap the store with the next iteration's load
++  PDLTriggerSecondary<kUsePDL>();
++  gmem_out.store(kv_out, result);
++}
++
++template <typename Trait, typename BufferFloat, typename InputFloat>
++SGL_DEVICE void c4_write_decode(BufferFloat* kv_buf, const InputFloat* kv_src) {
++  using namespace device;
++
++  using StorageInput = AlignedVector<InputFloat, kTileElements>;
++  const auto gmem_input = tile::Memory<StorageInput>::warp();
++
++  StorageInput data[4];
++#pragma unroll
++  for (int32_t i = 0; i < 4; ++i) {
++    data[i] = gmem_input.load(kv_src + Trait::kHeadDim * i);
++  }
++
++  if constexpr (std::is_same_v<BufferFloat, InputFloat>) {
++#pragma unroll
++    for (int32_t i = 0; i < 4; ++i) {
++      gmem_input.store(kv_buf + Trait::kHeadDim * i, data[i]);
++    }
++  } else {
++    using StorageBuffer = AlignedVector<BufferFloat, kTileElements>;
++    const auto gmem_buffer = tile::Memory<StorageBuffer>::warp();
++
++    StorageBuffer data_cast[4];
++#pragma unroll
++    for (int32_t i = 0; i < 4; ++i) {
++#pragma unroll
++      for (int32_t j = 0; j < kTileElements; ++j) {
++        data_cast[i][j] = cast<BufferFloat>(data[i][j]);
++      }
++      gmem_buffer.store(kv_buf + Trait::kHeadDim * i, data_cast[i]);
++    }
++  }
++}
++
++template <int64_t kHeadDim, typename BufferFloat, typename InputFloat, typename OutFloat, bool kUsePDL>
++C4_KERNEL void flash_c4_decode(const __grid_constant__ Compress4DecodeParams params) {
++  using namespace device;
++  using Trait = C4Trait<kHeadDim>;
++
++  const uint32_t global_tid = blockIdx.x * blockDim.x + threadIdx.x;
++  const uint32_t global_wid = global_tid / kWarpThreads;      // warp id
++  const uint32_t global_bid = global_wid / Trait::kNumSplit;  // batch id
++  const uint32_t global_sid = global_wid % Trait::kNumSplit;  // split id
++  const int64_t split_offset = global_sid * Trait::kTileDim;
++  if (global_bid >= params.batch_size) return;
++
++  const auto plan = params.plan_d[global_bid];
++  const auto kv_input = static_cast<const InputFloat*>(params.kv_input) + split_offset;
++  const auto kv_output = static_cast<OutFloat*>(params.kv_output) + split_offset;
++  const auto kv_buffer = static_cast<BufferFloat*>(params.kv_buffer) + split_offset;
++  const auto score_bias = static_cast<const float*>(params.score_bias) + split_offset;
++
++  const auto kv_src = kv_input + global_bid * Trait::kElementSize;
++  const auto kv_out = kv_output + global_bid * Trait::kHeadDim;
++  const auto kv_buf_0 = kv_buffer + plan.read_page_0 * Trait::kPageElementSize;
++  const auto kv_buf_1 = kv_buffer + plan.read_page_1 * Trait::kPageElementSize;
++  const auto kv_dst = kv_buffer + plan.write_loc * Trait::kElementSize;
++
++  PDLWaitPrimary<kUsePDL>();
++  c4_write_decode<Trait, BufferFloat, InputFloat>(kv_dst, kv_src);
++  if (plan.seq_len % 4 == 0) {
++    const auto need_overlap = plan.seq_len > 4;
++    c4_forward<Trait, kUsePDL, BufferFloat, InputFloat, OutFloat>(
++        kv_buf_0, kv_buf_1, kv_src, kv_out, score_bias, need_overlap, 8);
++  }
++}
++
++template <int64_t kHeadDim, typename BufferFloat, typename InputFloat, typename OutFloat, bool kUsePDL>
++C4_KERNEL void flash_c4_prefill(const __grid_constant__ Compress4PrefillParams params) {
++  using namespace device;
++  using Trait = C4Trait<kHeadDim>;
++
++  const uint32_t global_tid = blockIdx.x * blockDim.x + threadIdx.x;
++  const uint32_t global_wid = global_tid / kWarpThreads;      // warp id
++  const uint32_t global_pid = global_wid / Trait::kNumSplit;  // plan id
++  const uint32_t global_sid = global_wid % Trait::kNumSplit;  // split id
++  const int64_t split_offset = global_sid * Trait::kTileDim;
++  if (global_pid >= params.num_compress) return;
++
++  const auto plan = params.plan_c[global_pid];
++  const auto kv_input = static_cast<const InputFloat*>(params.kv_input) + split_offset;
++  const auto kv_output = static_cast<OutFloat*>(params.kv_output) + split_offset;
++  const auto kv_buffer = static_cast<BufferFloat*>(params.kv_buffer) + split_offset;
++  const auto score_bias = static_cast<const float*>(params.score_bias) + split_offset;
++  if (plan.is_invalid()) return;
++
++  const auto kv_src = kv_input + plan.ragged_id * Trait::kElementSize;
++  // Compact output: one row per compress plan, indexed by `global_pid`.
++  const auto kv_out = kv_output + global_pid * Trait::kHeadDim;
++  const auto kv_buf_0 = kv_buffer + plan.read_page_0 * Trait::kPageElementSize;
++  const auto kv_buf_1 = kv_buffer + plan.read_page_1 * Trait::kPageElementSize;
++  const bool need_overlap = plan.seq_len > 4;
++  PDLWaitPrimary<kUsePDL>();
++  c4_forward<Trait, kUsePDL, BufferFloat, InputFloat, OutFloat>(
++      kv_buf_0, kv_buf_1, kv_src, kv_out, score_bias, need_overlap, plan.buffer_len);
++}
++
++template <int64_t kHeadDim, typename BufferFloat, typename InputFloat, typename OutFloat, bool kUsePDL>
++WRITE_KERNEL void write_c4_prefill(const __grid_constant__ Compress4PrefillParams params) {
++  using namespace device;
++  using Trait = C4Trait<kHeadDim>;
++  using StorageInput = AlignedVector<InputFloat, kTileElements>;
++
++  const uint32_t global_tid = blockIdx.x * blockDim.x + threadIdx.x;
++  const uint32_t global_wid = global_tid / kWarpThreads;      // warp id
++  const uint32_t global_pid = global_wid / Trait::kNumSplit;  // plan id
++  const uint32_t global_sid = global_wid % Trait::kNumSplit;  // split id
++  // split the contiguous `kHeadDim * 4` into `kNumSplit` tiles
++  // each warp handles 1 contiguous tile (in contrast, decode handle the strided head_dim)
++  const int64_t split_offset = global_sid * (Trait::kTileDim * 4);
++  if (global_pid >= params.num_write) return;
++
++  const auto plan = params.plan_w[global_pid];
++  const auto kv_input = static_cast<const InputFloat*>(params.kv_input) + split_offset;
++  const auto kv_buffer = static_cast<BufferFloat*>(params.kv_buffer) + split_offset;
++  if (plan.is_invalid()) return;
++
++  // each warp will handle a contiguous region
++  const auto kv_src = kv_input + plan.ragged_id * Trait::kElementSize;
++  const auto kv_buf = kv_buffer + plan.write_loc * Trait::kElementSize;
++  const auto gmem_input = tile::Memory<StorageInput>::warp();
++
++  PDLWaitPrimary<kUsePDL>();
++  StorageInput data[4];
++#pragma unroll
++  for (int32_t i = 0; i < 4; ++i) {
++    data[i] = gmem_input.load(kv_src, i);
++  }
++
++  if constexpr (std::is_same_v<BufferFloat, InputFloat>) {
++    PDLTriggerSecondary<kUsePDL>();
++#pragma unroll
++    for (int32_t i = 0; i < 4; ++i) {
++      gmem_input.store(kv_buf, data[i], i);
++    }
++  } else {
++    using StorageBuffer = AlignedVector<BufferFloat, kTileElements>;
++    const auto gmem_buffer = tile::Memory<StorageBuffer>::warp();
++
++    StorageBuffer data_cast[4];
++#pragma unroll
++    for (int32_t i = 0; i < 4; ++i) {
++#pragma unroll
++      for (int32_t j = 0; j < kTileElements; ++j) {
++        data_cast[i][j] = cast<BufferFloat>(data[i][j]);
++      }
++    }
++    PDLTriggerSecondary<kUsePDL>();
++#pragma unroll
++    for (int32_t i = 0; i < 4; ++i) {
++      gmem_buffer.store(kv_buf, data_cast[i], i);
++    }
++  }
++}
++
++template <int64_t kHeadDim, typename BufferFloat, typename InputFloat, typename OutFloat, bool kUsePDL>
++struct FlashCompress4Kernel {
++  static constexpr auto decode_kernel = flash_c4_decode<kHeadDim, BufferFloat, InputFloat, OutFloat, kUsePDL>;
++  static constexpr auto prefill_c_kernel = flash_c4_prefill<kHeadDim, BufferFloat, InputFloat, OutFloat, kUsePDL>;
++  static constexpr auto prefill_w_kernel = write_c4_prefill<kHeadDim, BufferFloat, InputFloat, OutFloat, kUsePDL>;
++  static constexpr uint32_t kBlockSize = 128;
++  static constexpr uint32_t kTileDim = kTileElements * device::kWarpThreads;
++  static constexpr uint32_t kNumSplit = kHeadDim / kTileDim;
++  static constexpr uint32_t kWarpsPerBlock = kBlockSize / device::kWarpThreads;
++  using Trait = C4Trait<kHeadDim>;
++
++  static void run_decode(
++      const tvm::ffi::TensorView kv_buffer,
++      const tvm::ffi::TensorView kv_input,
++      const tvm::ffi::TensorView kv_output,
++      const tvm::ffi::TensorView ape,
++      const tvm::ffi::TensorView plan_d_) {
++    using namespace host;
++
++    auto N = SymbolicSize{"batch_size"};
++    auto device_ = SymbolicDevice{};
++    device_.set_options<kDLGPU>();
++
++    TensorMatcher({-1, 4, Trait::kElementSize})  // kv score
++        .with_dtype<BufferFloat>()
++        .with_device(device_)
++        .verify(kv_buffer);
++    TensorMatcher({N, Trait::kElementSize})  // kv score input
++        .with_dtype<InputFloat>()
++        .with_device(device_)
++        .verify(kv_input);
++    TensorMatcher({N, kHeadDim})  // kv compressed output
++        .with_dtype<OutFloat>()
++        .with_device(device_)
++        .verify(kv_output);
++    TensorMatcher({8, kHeadDim})  // ape
++        .with_dtype<float>()
++        .with_device(device_)
++        .verify(ape);
++
++    const auto plan_d = compress::verify_plan_d(plan_d_, N, device_);
++    const auto batch_size = static_cast<uint32_t>(N.unwrap());
++    const auto params = Compress4DecodeParams{
++        .kv_buffer = kv_buffer.data_ptr(),
++        .kv_input = kv_input.data_ptr(),
++        .kv_output = kv_output.data_ptr(),
++        .score_bias = ape.data_ptr(),
++        .plan_d = plan_d,
++        .batch_size = batch_size,
++    };
++    const uint32_t num_blocks = div_ceil(batch_size * kNumSplit, kWarpsPerBlock);
++    LaunchKernel(num_blocks, kBlockSize, device_.unwrap())  //
++        .enable_pdl(kUsePDL)(decode_kernel, params);
++  }
++
++  static void run_prefill(
++      const tvm::ffi::TensorView kv_buffer,
++      const tvm::ffi::TensorView kv_input,
++      const tvm::ffi::TensorView kv_output,
++      const tvm::ffi::TensorView ape,
++      const tvm::ffi::TensorView plan_c_,
++      const tvm::ffi::TensorView plan_w_) {
++    using namespace host;
++
++    auto N = SymbolicSize{"num_q_tokens"};
++    auto C = SymbolicSize{"num_c_plans"};
++    auto W = SymbolicSize{"num_w_plans"};
++    auto device_ = SymbolicDevice{};
++    device_.set_options<kDLGPU>();
++
++    TensorMatcher({-1, 4, Trait::kElementSize})  // kv score
++        .with_dtype<BufferFloat>()
++        .with_device(device_)
++        .verify(kv_buffer);
++    TensorMatcher({N, Trait::kElementSize})  // kv score input (ragged)
++        .with_dtype<InputFloat>()
++        .with_device(device_)
++        .verify(kv_input);
++    TensorMatcher({C, kHeadDim})  // kv compressed output (compact)
++        .with_dtype<OutFloat>()
++        .with_device(device_)
++        .verify(kv_output);
++    TensorMatcher({8, kHeadDim})  // ape
++        .with_dtype<float>()
++        .with_device(device_)
++        .verify(ape);
++    const auto plan_c = compress::verify_plan_c(plan_c_, C, device_);
++    const auto plan_w = compress::verify_plan_w(plan_w_, W, device_);
++    const auto device = device_.unwrap();
++    const auto num_q_tokens = static_cast<uint32_t>(N.unwrap());
++    const auto num_c = static_cast<uint32_t>(C.unwrap());
++    const auto num_w = static_cast<uint32_t>(W.unwrap());
++    const auto params = Compress4PrefillParams{
++        .kv_buffer = kv_buffer.data_ptr(),
++        .kv_input = kv_input.data_ptr(),
++        .kv_output = kv_output.data_ptr(),
++        .score_bias = ape.data_ptr(),
++        .plan_c = plan_c,
++        .plan_w = plan_w,
++        .num_compress = num_c,
++        .num_write = num_w,
++    };
++    RuntimeCheck(num_q_tokens >= num_w, "invalid prefill plan: num_q < num_w");
++    if (const auto num_c_blocks = div_ceil(num_c * kNumSplit, kWarpsPerBlock)) {
++      LaunchKernel(num_c_blocks, kBlockSize, device)  //
++          .enable_pdl(kUsePDL)(prefill_c_kernel, params);
++    }
++    if (const auto num_w_blocks = div_ceil(num_w * kNumSplit, kWarpsPerBlock)) {
++      LaunchKernel(num_w_blocks, kBlockSize, device)  //
++          .enable_pdl(kUsePDL)(prefill_w_kernel, params);
++    }
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/ops/attention/__init__.py b/python/sglang/kernels/ops/attention/__init__.py
+index 1f4a25a01f117..d6566140acbe9 100644
+--- a/python/sglang/kernels/ops/attention/__init__.py
++++ b/python/sglang/kernels/ops/attention/__init__.py
+@@ -241,6 +241,19 @@ def qwen38_qsa_sm121_varlen(
+     spec.HIP_ONLY,
+     module="dspark_ring_window_hip",
+ )
++# gfx950 DeepSeek-V4 attention block (srt/layers/attention/dsv4/hip_attn_block.py).
++register_op(
++    "attention.dsv4_fused_qkv_a_reduce_q_norm_quant",
++    KernelBackend.TRITON,
++    spec.HIP_ONLY,
++    target="sglang.kernels.ops.attention.dsv4.q_front_fused_hip:fused_qkv_a_reduce_q_norm_quant",
++)
++register_op(
++    "attention.dsv4_compress_forward_bf16in",
++    KernelBackend.JIT,
++    spec.HIP_ONLY,
++    target="sglang.kernels.ops.attention.dsv4.compress:compress_forward_bf16in",
++)
+ # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
+ register_op(
+     "attention.kda_decode_gfx950",
+diff --git a/python/sglang/kernels/ops/attention/dsv4/compress.py b/python/sglang/kernels/ops/attention/dsv4/compress.py
+index 0de12fdd7c242..43ed55e7d810f 100644
+--- a/python/sglang/kernels/ops/attention/dsv4/compress.py
++++ b/python/sglang/kernels/ops/attention/dsv4/compress.py
+@@ -107,6 +107,27 @@ def _jit_compress_module(
+     )
+ 
+ 
++@cache_once
++def _jit_compress_bf16in_module(
++    head_dim: int, dtype_out: torch.dtype, ratio: Literal[4, 128]
++) -> Module:
++    # fp32 state buffer, bf16 kv_score input, fp32 ape (see c{4,128}_v2_bf16in.cuh)
++    args = make_cpp_args(
++        head_dim, torch.float32, torch.bfloat16, dtype_out, is_arch_support_pdl()
++    )
++    kernel_class = f"FlashCompress{ratio}Kernel<{args}>"
++    return load_jit(
++        make_name(f"compress_{ratio}_v2_bf16in"),
++        *args,
++        cuda_files=[f"deepseek_v4/c{ratio}_v2_bf16in.cuh"],
++        cuda_wrappers=[
++            ("decode", f"{kernel_class}::run_decode"),
++            ("prefill", f"{kernel_class}::run_prefill"),
++        ],
++        extra_cuda_cflags=["-use_fast_math"],
++    )
++
++
+ @cache_once
+ def _jit_compress_128_online_module(
+     head_dim: int, dtype_buffer: torch.dtype = torch.float32
+@@ -435,6 +456,36 @@ def compress_forward(
+     return out
+ 
+ 
++def compress_forward_bf16in(
++    kv_score_buffer: torch.Tensor,
++    kv_score_input: torch.Tensor,
++    ape: torch.Tensor,
++    plan: Union[CompressorDecodePlan, CompressorPrefillPlan],
++    *,
++    head_dim: int,
++    compress_ratio: Literal[4, 128],
++    out: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """compress_forward for a bf16 kv_score_input with the fp32 state buffer and fp32 ape.
++
++    Same result bits as ``compress_forward(kv_score_buffer, kv_score_input.float(), ...)``:
++    the kernels widen the bf16 rows to fp32 on load and do all math in fp32, so the
++    separate cast kernel and half of the input bytes go away. ``out`` defaults to fp32,
++    the dtype the fp32-input call returns.
++    """
++    assert plan.compress_ratio == compress_ratio
++    assert kv_score_input.dtype == torch.bfloat16
++    assert kv_score_buffer.dtype == torch.float32 and ape.dtype == torch.float32
++    if out is None:
++        num_q_tokens = plan[1].shape[0]  # NOTE: decode = bs, prefill = dynamic
++        out = kv_score_input.new_empty((num_q_tokens, head_dim), dtype=torch.float32)
++    assert out.dtype in (torch.float32, torch.bfloat16)
++    module = _jit_compress_bf16in_module(head_dim, out.dtype, compress_ratio)
++    fn = module.decode if plan.is_decode else module.prefill
++    fn(kv_score_buffer, kv_score_input, out, ape, *plan[1:3])
++    return out
++
++
+ def compress_norm_rope_store(
+     kv: torch.Tensor,
+     plan: Union[CompressorDecodePlan, CompressorPrefillPlan],
+diff --git a/python/sglang/kernels/ops/attention/dsv4/q_front_fused_hip.py b/python/sglang/kernels/ops/attention/dsv4/q_front_fused_hip.py
+new file mode 100644
+index 0000000000000..0e53f95efffbe
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/dsv4/q_front_fused_hip.py
+@@ -0,0 +1,179 @@
++"""DeepSeek-V4 attention Q front on gfx950: wqkv_a split-K reduce + q_norm + fp8 quant.
++
++The stock target-verify chain on gfx950, when aiter's tuned block-fp8 table sends wqkv_a
++(N 2048, K 7168) to the Triton preshuffle split-K GEMM, is three launches:
++
++    _gemm_a8w8_blockscale_preshuffle_kernel  fp32 partials [KSPLIT, M, 2048]
++    _gemm_a8w8_blockscale_reduce_kernel      sum over KSPLIT -> bf16 qkv_a [M, 2048]
++    _fused_rms_fp8_group_quant_kernel        q_norm RMSNorm + fp8 group-128 quant of
++                                             q_lora = qkv_a[:, :1536]
++
++``fused_qkv_a_reduce_q_norm_quant`` takes the partials of the first launch and does the
++other two in one row-local kernel. The partial sum is one in-thread fp32 sum over the
++KSPLIT planes in plane order (the stock reduce tile also keeps the whole KSPLIT axis in one
++thread), rounded to bf16 and stored. The q_norm part re-reads that bf16 row with the stock
++kernel's load shape (BLOCK_SIZE_N 2048, 4 warps, .cg), so the RMS sum, the scale and the fp8
++rounding follow the stock reduction order. No atomics. Every output is bit-equal to the
++stock chain.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _qkv_a_reduce_q_norm_quant_kernel(
++    pp_ptr,  # fp32 [KSPLIT, M, N] split-K partials
++    qkv_ptr,  # bf16 [M, N] reduced qkv_a (output)
++    w_ptr,  # q_norm weight [N1]
++    out1_ptr,  # bf16 [M, N1] normed q_lora (output)
++    fp8_ptr,  # fp8 [M, N1] (output)
++    bs_ptr,  # fp32 group scales (output; strides given)
++    eps,
++    N,
++    N1,
++    stride_pp_k,
++    stride_pp_m,
++    stride_qkv_m,
++    stride_out1_m,
++    stride_fp8_m,
++    stride_bs_m,
++    stride_bs_g,
++    KSPLIT: tl.constexpr,
++    BLOCK_N_FULL: tl.constexpr,
++    BLOCK_SIZE_N: tl.constexpr,
++    QUANT_BLOCK_SIZE: tl.constexpr,
++    DTYPE_MAX: tl.constexpr,
++    DTYPE_MIN: tl.constexpr,
++):
++    m_pid = tl.program_id(0)
++    # split-K reduce of one full row (q_lora + kv slice): fp32 sum over the planes, bf16 store
++    offs_k = tl.arange(0, KSPLIT)
++    offs_n = tl.arange(0, BLOCK_N_FULL)
++    nmask = offs_n < N
++    pp = tl.load(
++        pp_ptr
++        + m_pid.to(tl.int64) * stride_pp_m
++        + offs_k[:, None] * stride_pp_k
++        + offs_n[None, :],
++        mask=nmask[None, :],
++        other=0.0,
++    )
++    c = tl.sum(pp, axis=0)
++    tl.store(
++        qkv_ptr + m_pid * stride_qkv_m + offs_n,
++        c.to(qkv_ptr.type.element_ty),
++        mask=nmask,
++    )
++    tl.debug_barrier()
++
++    # q_norm RMSNorm + fp8 group quant: the body of aiter _fused_rms_fp8_group_quant_kernel
++    # (FIRST_INPUT_OUT, no residual, no second input) on the bf16 row just written
++    n_offs = tl.arange(0, BLOCK_SIZE_N)
++    NUM_QUANT_BLOCKS: tl.constexpr = BLOCK_SIZE_N // QUANT_BLOCK_SIZE
++    mask1 = n_offs < N1
++    inp1 = tl.load(
++        qkv_ptr + m_pid * stride_qkv_m + n_offs,
++        mask=mask1,
++        other=0.0,
++        cache_modifier=".cg",
++    ).to(tl.float32)
++    w1 = tl.load(w_ptr + n_offs, mask=mask1, other=0.0).to(tl.float32)
++    row_norm = inp1 * inp1
++    row_norm = tl.sum(row_norm, axis=-1)
++    norm_factor = tl.math.rsqrt((row_norm / N1) + eps)
++    norm1 = inp1 * norm_factor * w1
++    tl.store(out1_ptr + m_pid * stride_out1_m + n_offs, norm1, mask=mask1)
++
++    x = norm1.reshape(1, NUM_QUANT_BLOCKS, QUANT_BLOCK_SIZE)
++    mx = tl.maximum(tl.max(tl.abs(x), axis=-1), 1e-10)
++    scale_out = mx.to(tl.float32) / DTYPE_MAX
++    scale_recip = 1.0 / scale_out.reshape(1, NUM_QUANT_BLOCKS, 1)
++    x = tl.clamp(x * scale_recip, DTYPE_MIN, DTYPE_MAX)
++    q = tl.ravel(x)
++    s = tl.ravel(scale_out)
++    tl.store(
++        fp8_ptr + m_pid * stride_fp8_m + n_offs,
++        q.to(fp8_ptr.dtype.element_ty),
++        mask=mask1,
++    )
++    g_offs = tl.arange(0, NUM_QUANT_BLOCKS)
++    num_bs_cols = (N1 + QUANT_BLOCK_SIZE - 1) // QUANT_BLOCK_SIZE
++    tl.store(
++        bs_ptr + m_pid * stride_bs_m + g_offs * stride_bs_g,
++        s.to(bs_ptr.dtype.element_ty),
++        mask=g_offs < num_bs_cols,
++    )
++
++
++def fused_qkv_a_reduce_q_norm_quant(
++    partials: torch.Tensor,
++    weight: torch.Tensor,
++    eps: float,
++    n1: int,
++    transpose_scale: bool,
++    group_size: int = 128,
++    dtype_quant: torch.dtype = torch.float8_e4m3fn,
++):
++    """Reduce the split-K partials of wqkv_a and q_norm + quantize the q_lora slice.
++
++    partials: fp32 [KSPLIT, M, N] from aiter's Triton preshuffle GEMM with
++    ``skip_reduce=True``; KSPLIT must be a power of two. Returns
++    ``(qkv_a bf16 [M, N], q_lora_normed bf16 [M, n1], q_lora_fp8 [M, n1], scales fp32)``
++    with the scales laid out as aiter ``fused_rms_fp8_group_quant(transpose_scale=...)``
++    returns them (callers apply ``view_aiter_fused_rms_transposed_fp8_scale`` as for stock).
++    """
++    ksplit, m, n = partials.shape
++    assert partials.dtype == torch.float32 and partials.stride(2) == 1
++    assert ksplit & (ksplit - 1) == 0, "KSPLIT must be a power of two"
++    dev = partials.device
++    qkv = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
++    out1 = torch.empty((m, n1), dtype=torch.bfloat16, device=dev)
++    q8 = torch.empty((m, n1), dtype=dtype_quant, device=dev)
++    nbs = (n1 + group_size - 1) // group_size
++    if transpose_scale:
++        bs = torch.empty((nbs, m), dtype=torch.float32, device=dev)
++        bs_m, bs_g = bs.stride(1), bs.stride(0)
++        # the (nbs, M) buffer presented as (M, nbs), like the stock wrapper returns it
++        bs = bs.view(m, nbs)
++    else:
++        bs = torch.empty((m, nbs), dtype=torch.float32, device=dev)
++        bs_m, bs_g = bs.stride(0), bs.stride(1)
++    block_size_n = max(triton.next_power_of_2(n1), group_size)
++    num_warps = (
++        1
++        if block_size_n <= 512
++        else 4
++        if block_size_n <= 2048
++        else 8
++        if block_size_n <= 4096
++        else 16
++    )
++    dmax = torch.finfo(dtype_quant).max
++    _qkv_a_reduce_q_norm_quant_kernel[(m,)](
++        partials,
++        qkv,
++        weight,
++        out1,
++        q8,
++        bs,
++        eps,
++        n,
++        n1,
++        partials.stride(0),
++        partials.stride(1),
++        qkv.stride(0),
++        out1.stride(0),
++        q8.stride(0),
++        bs_m,
++        bs_g,
++        KSPLIT=ksplit,
++        BLOCK_N_FULL=triton.next_power_of_2(n),
++        BLOCK_SIZE_N=block_size_n,
++        QUANT_BLOCK_SIZE=group_size,
++        DTYPE_MAX=dmax,
++        DTYPE_MIN=-dmax,
++        num_warps=num_warps,
++    )
++    return qkv, out1, q8, bs
+diff --git a/python/sglang/kernels/ops/gemm/__init__.py b/python/sglang/kernels/ops/gemm/__init__.py
+index 9c62869008c15..43a014ad41990 100644
+--- a/python/sglang/kernels/ops/gemm/__init__.py
++++ b/python/sglang/kernels/ops/gemm/__init__.py
+@@ -543,6 +543,15 @@ def kimi_k3_tiny_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+     spec.CUDA_SM12X,
+     module="sm12x_bf16_gemv",
+ )
++# gfx950 DeepSeek-V4 attention block-fp8 GEMM variants over aiter (bit-equal to its dispatch).
++for _fn in ("wqkv_a_split_k_partials", "prefill_tile_gemm"):
++    register_op(
++        f"gemm.dsv4_attn_{_fn}",
++        KernelBackend.AITER,
++        spec.HIP_ONLY,
++        target=f"sglang.kernels.ops.gemm.dsv4_attn_blockscale_hip:{_fn}",
++    )
++del _fn
+ for _name, _backend, _module in (
+     ("nvfp4_expert_matmul", KernelBackend.FLASHINFER, "grouped"),
+     ("mxfp8_expert_matmul", KernelBackend.FLASHINFER, "grouped"),
+@@ -695,3 +704,24 @@ def kimi_k3_tiny_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+ for _fn in ("hc_norm_mix_sm120", "hc_mix_sm120"):
+     register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM120, module="hc_mix_sm120")
+ del _fn
++
++
++# DeepSeek-V4 gfx950 attention projections, bound per layer at load by
++# srt/models/deepseek_common/amd/deepseek_v4_attn_proj_gfx950.py; each returns None (the
++# caller's aiter chain) outside its tuned rows.
++for _op, _backend, _target in (
++    ("dsv4_wqkv_a_gemm", KernelBackend.TRITON, "dsv4_wqkv_a_gfx950:wqkv_a_gemm"),
++    (
++        "dsv4_wo_a_bmm_preshuffled",
++        KernelBackend.FLYDSL,
++        "dsv4_o_proj_gfx950:wo_a_bmm_preshuffled",
++    ),
++    ("dsv4_wo_b_gemm", KernelBackend.FLYDSL, "dsv4_o_proj_gfx950:wo_b_gemm"),
++):
++    register_op(
++        f"gemm.{_op}",
++        _backend,
++        spec.HIP_ONLY,
++        target=f"sglang.kernels.ops.gemm.{_target}",
++    )
++del _op, _backend, _target
+diff --git a/python/sglang/kernels/ops/gemm/dsv4_attn_blockscale_hip.py b/python/sglang/kernels/ops/gemm/dsv4_attn_blockscale_hip.py
+new file mode 100644
+index 0000000000000..1f88c385d4be2
+--- /dev/null
++++ b/python/sglang/kernels/ops/gemm/dsv4_attn_blockscale_hip.py
+@@ -0,0 +1,128 @@
++"""gfx950 DeepSeek-V4 attention block-fp8 GEMM variants (aiter, bpreshuffled weights).
++
++Each entry point serves a few (N, K, M) shapes of aiter ``gemm_a8w8_blockscale_bpreshuffle``
++and returns None for every other shape, so the caller keeps the stock dispatch there.
++Coverage: fp8 e4m3 activations and (16, 16)-preshuffled weights with fp32 1x128 / 128x128
++block scales, bf16 output, gfx950 only.
++
++- ``wqkv_a_split_k_partials``: wqkv_a (N 2048, K 7168) at the rows where aiter's tuned table
++  runs the Triton preshuffle GEMM, launched with ``skip_reduce=True`` (same kernel, same
++  config) so the reduce can be fused with q_norm (``attention.dsv4.q_front_fused_hip``).
++- ``prefill_tile_gemm``: a ck_tile instance for row buckets where the tuned table picks a
++  slower CK instance. Rows are independent and both use the same 128-wide K-block
++  accumulate order, so the output is bit-equal (measured max|diff| 0.0 on MI355X).
++"""
++
++from typing import Dict, List, Optional, Tuple
++
++import torch
++
++_CKTILE_192x256x128 = (
++    "a8w8_blockscale_cktile_192x256x128_4x2x1_16x16x128_intrawave_0x1x0_%d"
++)
++
++# (N, K) -> [(M_lo, M_hi, row_parts, ck_tile kernelName)]
++TileTable = Dict[Tuple[int, int], List[Tuple[int, int, int, str]]]
++
++# DeepSeek-V4-Pro attention wo_b (K 16384) prefill: the tuned table picks CK at
++# M 1024-1152 (164-167 us) and 1756-2048 (296-315 us) vs this ck_tile 137-141 / 263-268 us
++# (hot weights, 1x MI355X); elsewhere it already picks this family.
++WO_B_PREFILL_TILES: TileTable = {
++    (7168, 16384): [
++        (1000, 1180, 1, _CKTILE_192x256x128 % 2),
++        (1700, 2240, 1, _CKTILE_192x256x128 % 2),
++    ],
++}
++# DeepSeek-V4-Pro wq_b with 128 local heads (DP attention), 16384-row prefill: the tuned
++# table picks CK 256x64x256x128 (2.53 ms); ck_tile rejects M 16384 at N 65536 (2 GiB
++# output), so two 8192-row calls (1.86 ms).
++WQ_B_16K_TILES: TileTable = {
++    (65536, 1536): [(15360, 16384, 2, _CKTILE_192x256x128 % 3)],
++}
++
++
++def _fp8(t: torch.Tensor) -> torch.Tensor:
++    from aiter.utility import dtypes
++
++    return t.view(dtypes.fp8) if t.dtype == torch.uint8 else t
++
++
++def wqkv_a_split_k_partials(
++    xq: torch.Tensor,
++    wq: torch.Tensor,
++    x_scale: torch.Tensor,
++    w_scale: torch.Tensor,
++) -> Optional[torch.Tensor]:
++    """fp32 split-K partials [KSPLIT, M, N] of the Triton preshuffle GEMM aiter's tuned
++    table would run for this shape, the full bf16 [M, N] result when that kernel does not
++    split K, or None when the table does not pick the Triton GEMM here."""
++    from aiter.ops.gemm_op_a8w8 import AITER_CONFIGS, get_CKGEMM_config
++    from aiter.ops.triton.gemm.basic.gemm_a8w8_blockscale import (
++        gemm_a8w8_blockscale_preshuffle,
++    )
++
++    m, k = xq.shape
++    n = wq.shape[0]
++    config = get_CKGEMM_config(
++        m, n, k, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE
++    )
++    if config is None or config["libtype"] != "triton":
++        return None
++    kernel_name = str(config.get("kernelName", ""))
++    return gemm_a8w8_blockscale_preshuffle(
++        _fp8(xq),
++        _fp8(wq).reshape(n // 16, k * 16),
++        x_scale,
++        w_scale,
++        dtype=torch.bfloat16,
++        skip_reduce=True,
++        is_x_scale_tranposed=x_scale.stride(0) != 1,
++        backend=kernel_name if kernel_name in ("triton", "gluon") else None,
++    )
++
++
++def _lookup(table: TileTable, m: int, n: int, k: int):
++    for lo, hi, parts, kernel_name in table.get((n, k), ()):
++        if lo <= m <= hi:
++            return parts, kernel_name
++    return None
++
++
++def has_tile(table: TileTable, m: int, n: int, k: int) -> bool:
++    return _lookup(table, m, n, k) is not None
++
++
++def prefill_tile_gemm(
++    xq: torch.Tensor,
++    wq: torch.Tensor,
++    x_scale: torch.Tensor,
++    w_scale: torch.Tensor,
++    table: TileTable,
++) -> Optional[torch.Tensor]:
++    """bf16 [M, N] from the ck_tile instance ``table`` names for this shape, or None."""
++    m, k = xq.shape
++    n = wq.shape[0]
++    hit = _lookup(table, m, n, k)
++    if hit is None or x_scale.dtype != torch.float32:
++        return None
++    parts, kernel_name = hit
++    if parts > 1 and not (
++        x_scale.dim() == 2 and x_scale.stride(0) == 1 and xq.is_contiguous()
++    ):
++        return None
++    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle_cktile
++
++    y = torch.empty((m, n), dtype=torch.bfloat16, device=xq.device)
++    if parts == 1:
++        return gemm_a8w8_blockscale_bpreshuffle_cktile(
++            xq, wq, x_scale, w_scale, y, kernelName=kernel_name
++        )
++    step = (m + parts - 1) // parts
++    for r0 in range(0, m, step):
++        r1 = min(m, r0 + step)
++        # ck_tile reads x_scale column-major with its own M as the leading dim
++        sx = x_scale[r0:r1].t().contiguous().t()
++        gemm_a8w8_blockscale_bpreshuffle_cktile(
++            xq[r0:r1], wq, sx, w_scale, y[r0:r1], kernelName=kernel_name
++        )
++    return y
+diff --git a/python/sglang/kernels/ops/gemm/dsv4_o_proj_gfx950.py b/python/sglang/kernels/ops/gemm/dsv4_o_proj_gfx950.py
+new file mode 100644
+index 0000000000000..8ed8af76963c6
+--- /dev/null
++++ b/python/sglang/kernels/ops/gemm/dsv4_o_proj_gfx950.py
+@@ -0,0 +1,330 @@
++"""gfx950 DeepSeek-V4 attention output projection (``wo_a`` grouped BMM, ``wo_b`` GEMM) on
++aiter's FlyDSL mxfp8 kernels.
++
++- ``shuffle_wo_a_(weight)``: rewrites a row-major fp8 ``wo_a`` weight [G * R, D] in place to
++  aiter's ``shuffle_weight(., (16, 16))`` layout, 1024 rows at a time (4 MiB scratch for
++  D 4096). Every 16-row slice of the result is the shuffle of the same 16 input rows, so a
++  group slice of the weight (decode attention TP) stays a valid shuffled weight.
++- ``wo_a_bmm_preshuffled``: [T, G, D] fp8 x [G, R, D] (shuffled) fp8 -> bf16 [T, G, R] with
++  e8m0 1x128 / 128x128 block scales, aiter ``run_bmm_a8w8_mxfp8_gfx950`` with a per-(G, M)
++  tile. The output matches aiter's ``batched_gemm_a8w8_mxscale`` on the row-major weight up
++  to fp32 summation order (split-K tiles). There is no stock fallback for a shuffled
++  weight, so every row resolves to a FlyDSL tile; a split-K tile on a stream that has not
++  run eagerly yet falls back to ``WO_A_CAPTURE_SAFE`` inside a graph capture.
++- ``wo_b_gemm``: bf16 [M, K] x fp8 [7168, K] (bpreshuffled) for K 2048 (decode attention TP
++  slice) and 16384, by M bucket: per-1x128 ue8m0 activation quant (aiter ``per_group_quant_hip``)
++  then the FlyDSL mxfp8 BMM (B = 1) or the FlyDSL 8-wave 256x256 GEMM, against an e8m0 copy
++  of the (power-of-two) fp32 weight scale. Returns None outside the table, for scales that
++  are not powers of two, and for a not-yet-compiled kernel inside a graph capture. The
++  ue8m0 activation scale rounds up to a power of two where the stock fp32 per-128 quant
++  does not, so the result is not bit-equal to the stock GEMM; test_dsv4_attn_proj_gfx950.py
++  bounds the o_proj output against it.
++
++gfx950 only; G / K / M outside the tables keep the caller's stock path.
++"""
++
++from __future__ import annotations
++
++import bisect
++from typing import Dict, Optional, Tuple
++
++import torch
++
++_BMM = "flydsl_bmm_mxfp8_mfma_"
++_INF = 1 << 30
++
++# wo_a tiles: G -> [(max M, kernelName)], measured with the in-place shuffled weight.
++WO_A_TILES: Dict[int, Tuple[Tuple[int, str], ...]] = {
++    16: (
++        (16, _BMM + "t16x64x128_w1x2_nb4_sk1_xcd"),
++        (32, _BMM + "t32x64x128_w1x2_nb4_sk1_xcd"),
++        (48, _BMM + "t48x64x128_w1x2_nb6_sk1_xcd"),
++        (64, _BMM + "t64x64x128_w2x2_nb6_sk1_xcd"),
++        (96, _BMM + "t96x64x128_w2x2_nb6_sk1_xcd"),
++        (128, _BMM + "t128x64x128_w2x2_nb4_sk1_nt_xcd"),
++        (192, _BMM + "t96x128x128_w2x2_nb4_sk1_xcd"),
++        (256, _BMM + "t128x128x128_w4x2_nb4_sk1_xcd"),
++        (384, _BMM + "t192x128x128_w4x2_nb3_sk1_xcd"),
++        (512, _BMM + "t256x128x128_w4x2_nb3_sk1_xcd"),
++        (576, _BMM + "t192x128x128_w4x2_nb3_sk1_xcd"),
++        (1700, _BMM + "t256x256x128_w4x2_nb2_sk1_xcd"),
++        (2047, _BMM + "t256x128x128_w4x2_nb3_sk1_xcd"),
++        (2304, _BMM + "t256x256x128_w4x2_nb2_sk1_xcd"),
++        (3400, _BMM + "t256x256x128_w2x4_nb2_sk1_xcd"),
++        (_INF, _BMM + "t256x256x128_w4x2_nb2_sk1_xcd"),
++    ),
++    2: (
++        (16, _BMM + "t16x32x512_w1x2_nb3_sk1_nt"),
++        (32, _BMM + "t32x32x256_w2x2_nb5_sk4_nt"),
++        (64, _BMM + "t32x32x512_w2x2_nb3_sk2_xcd"),
++        (_INF, _BMM + "t64x32x128_w4x1_nb5_sk1"),
++    ),
++}
++# A split-K-free tile per G for a capture on a stream whose split counters do not exist yet.
++WO_A_CAPTURE_SAFE = {16: WO_A_TILES[16][0][1], 2: WO_A_TILES[2][-1][1]}
++
++_8W = "flydsl_mxfp8_8w_256x256x128_F8_F8_B16_"
++# wo_b tiles: K -> [(max M, kernelName or None = stock)], N 7168.
++WO_B_TILES: Dict[int, Tuple[Tuple[int, Optional[str]], ...]] = {
++    2048: (
++        (16, _BMM + "t16x32x128_w1x2_nb9_sk1_sps"),
++        (32, _BMM + "t32x32x256_w2x2_nb4_sk1"),
++        (64, _BMM + "t64x32x512_w4x1_nb3_sk1_nt"),
++        (128, _BMM + "t64x64x128_w2x2_nb5_sk1_xcd"),
++        (192, _BMM + "t96x64x128_w2x2_nb4_sk1_xcd"),
++        (256, _BMM + "t128x64x128_w4x2_nb5_sk1"),
++        (512, _BMM + "t128x128x128_w4x2_nb4_sk1"),
++        (_INF, None),
++    ),
++    16384: (
++        (16, _BMM + "t16x32x256_w1x2_nb6_sk1_nt_xcd_sps"),
++        (32, _BMM + "t32x64x128_w2x2_nb4_sk2_nt"),
++        (64, _BMM + "t64x64x128_w2x2_nb6_sk2_nt"),
++        (128, None),  # aiter asm split-K row of the tuned table
++        (160, _BMM + "t160x64x128_w2x2_nb4_sk2"),
++        (256, _BMM + "t128x128x128_w4x2_nb4_sk2"),
++        (320, _BMM + "t160x128x128_w2x2_nb4_sk2"),
++        (384, _BMM + "t192x128x128_w4x2_nb3_sk2"),
++        (480, _BMM + "t128x128x128_w4x2_nb4_sk1_xcd"),
++        (512, _BMM + "t128x128x128_w4x1_nb4_sk1_xcd"),
++        (768, _BMM + "t192x128x128_w1x4_nb4_sk1_bd1_xcd"),
++        (1024, _BMM + "t256x128x128_w2x4_nb3_sk1_bd1"),
++        (1700, None),
++        (2047, _BMM + "t256x256x128_w1x4_nb2_sk1_bd1_xcd"),
++        (5120, _8W + "2x4"),
++        (12288, _8W + "2x0"),
++        (_INF, _8W + "2x4"),
++    ),
++}
++WO_B_N = 7168
++
++_e8m0_scales: Dict[tuple, Tuple[torch.Tensor, Optional[torch.Tensor]]] = {}
++_ready: set = set()  # (device, kernelName) compiled eagerly
++_split_ready: set = set()  # (device, stream) whose FlyDSL split-K counters exist
++
++
++def _quant_e8m0_1x128(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
++    """bf16 [M, K] -> fp8 [M, K] and ue8m0 scales: an [M, K/128] tensor whose bytes are
++    laid out [K/128, M] (aiter transpose_scale), as the FlyDSL kernels read them."""
++    import aiter
++    from aiter.ops.quant import per_group_quant_hip
++
++    return per_group_quant_hip(
++        x,
++        quant_dtype=aiter.dtypes.fp8,
++        group_size=128,
++        transpose_scale=True,
++        scale_type=torch.float8_e8m0fnu,
++    )
++
++
++def _scale_to_e8m0(scale: torch.Tensor) -> Optional[torch.Tensor]:
++    """fp32 positive normal power-of-two scales -> e8m0 bytes, else None (not lossless)."""
++    s = scale.detach().float().contiguous()
++    bits = s.view(torch.int32)
++    exp = (bits >> 23) & 0xFF
++    ok = (s > 0) & ((bits & 0x7FFFFF) == 0) & (exp > 0) & (exp < 0xFF)
++    if not bool(ok.all()):
++        return None
++    return exp.to(torch.uint8).view(torch.float8_e8m0fnu).contiguous()
++
++
++def _row(rows, m: int):
++    i = bisect.bisect_left([r[0] for r in rows], m)
++    return rows[i][1] if i < len(rows) else None
++
++
++def _splits(name: str) -> int:
++    from aiter.ops.flydsl.batched_gemm_a8w8_gfx950 import parse_bmm_kernel_name
++
++    return parse_bmm_kernel_name(name)["splits"]
++
++
++def _stream_key(device: torch.device) -> tuple:
++    return (device.index, torch.cuda.current_stream(device).cuda_stream)
++
++
++def _usable(device: torch.device, name: str) -> bool:
++    """A kernel may be launched inside a capture only once it compiled eagerly (and, for a
++    split-K tile, once this stream owns its counters)."""
++    if not torch.cuda.is_current_stream_capturing():
++        return True
++    if (device.index, name) not in _ready:
++        return False
++    return (
++        name.startswith(_8W)
++        or _splits(name) == 1
++        or _stream_key(device) in _split_ready
++    )
++
++
++def _mark_ran(device: torch.device, name: str) -> None:
++    if not torch.cuda.is_current_stream_capturing():
++        _ready.add((device.index, name))
++        if not name.startswith(_8W) and _splits(name) > 1:
++            _split_ready.add(_stream_key(device))
++
++
++def shuffle_wo_a_(weight: torch.Tensor, chunk_rows: int = 1024) -> None:
++    """In place: row-major fp8 [rows, D] -> aiter (16, 16) shuffled layout."""
++    rows, d = weight.shape
++    assert rows % 16 == 0 and d % 32 == 0 and weight.is_contiguous()
++    flat = weight.view(torch.uint8)
++    for r0 in range(0, rows, chunk_rows):
++        part = flat[r0 : r0 + chunk_rows]
++        n = part.shape[0]
++        part.copy_(
++            part.view(n // 16, 16, d // 32, 2, 16)
++            .permute(0, 2, 3, 1, 4)
++            .contiguous()
++            .view(n, d)
++        )
++
++
++def wo_a_tile(num_groups: int, m: int, device: torch.device) -> str:
++    name = _row(WO_A_TILES[num_groups], m)
++    if not _usable(device, name):
++        name = WO_A_CAPTURE_SAFE[num_groups]
++    return name
++
++
++def wo_a_bmm_preshuffled(
++    o_fp8: torch.Tensor,
++    o_scale: torch.Tensor,
++    weight: torch.Tensor,
++    weight_scale: torch.Tensor,
++) -> torch.Tensor:
++    """o_fp8 [T, G, D] fp8, o_scale [T, G, D/128] e8m0, weight [G, R, D] shuffled fp8,
++    weight_scale [G, R/128, D/128] e8m0 -> bf16 [T, G, R]."""
++    from aiter.ops.flydsl.batched_gemm_a8w8_gfx950 import run_bmm_a8w8_mxfp8_gfx950
++
++    t = o_fp8.shape[0]
++    g, r, _ = weight.shape
++    out = torch.empty((t, g, r), dtype=torch.bfloat16, device=o_fp8.device)
++    name = wo_a_tile(g, t, o_fp8.device)
++    run_bmm_a8w8_mxfp8_gfx950(
++        o_fp8,
++        weight,
++        o_scale.view(torch.float8_e8m0fnu),
++        weight_scale.view(torch.float8_e8m0fnu),
++        out,
++        kernel_name=name,
++    )
++    _mark_ran(o_fp8.device, name)
++    return out
++
++
++def e8m0_weight_scale(scale: torch.Tensor) -> Optional[torch.Tensor]:
++    """Cached e8m0 copy of an fp32 power-of-two 128x128 block scale; None if not lossless or
++    not built yet inside a capture. The entry keeps the source alive so its address is not
++    reused while cached."""
++    key = (scale.data_ptr(), tuple(scale.shape))
++    hit = _e8m0_scales.get(key)
++    if hit is None:
++        if torch.cuda.is_current_stream_capturing():
++            return None
++        hit = (scale, _scale_to_e8m0(scale))
++        _e8m0_scales[key] = hit
++    return hit[1]
++
++
++def wo_b_tile(k: int, m: int) -> Optional[str]:
++    rows = WO_B_TILES.get(k)
++    return None if rows is None or m < 1 else _row(rows, m)
++
++
++def _run_wo_b(xq, xs, weight, ws, out, name):
++    m, k = xq.shape
++    n = weight.shape[0]
++    if name.startswith(_8W):
++        from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import run_gemm_a8w8_mxfp8_8wave
++
++        run_gemm_a8w8_mxfp8_8wave(
++            xq, weight, xs, ws, out, kernel_name=name, w_scale_block="128x128"
++        )
++        return
++    from aiter.ops.flydsl.batched_gemm_a8w8_gfx950 import run_bmm_a8w8_mxfp8_gfx950
++
++    run_bmm_a8w8_mxfp8_gfx950(
++        xq.view(m, 1, k),
++        weight.view(1, n, k),
++        xs.view(m, 1, k // 128),
++        ws.view(1, n // 128, k // 128),
++        out.view(m, 1, n),
++        kernel_name=name,
++        x_scale_transposed=True,
++    )
++
++
++def wo_b_gemm(
++    x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
++) -> Optional[torch.Tensor]:
++    """bf16 [M, K] x bpreshuffled fp8 [7168, K] (fp32 block scale) -> bf16 [M, 7168] or None."""
++    m, k = x.shape
++    n = weight.shape[0]
++    if not (
++        x.dtype == torch.bfloat16
++        and n == WO_B_N
++        and weight.shape[1] == k
++        and weight.dtype == torch.float8_e4m3fn
++        and weight.is_contiguous()
++        and weight_scale.dtype == torch.float32
++        and tuple(weight_scale.shape) == (n // 128, k // 128)
++    ):
++        return None
++    name = wo_b_tile(k, m)
++    if name is None or not _usable(x.device, name):
++        return None
++    ws = e8m0_weight_scale(weight_scale)
++    if ws is None:
++        return None
++    xq, xs = _quant_e8m0_1x128(x.contiguous())
++    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
++    _run_wo_b(xq, xs, weight, ws, out, name)
++    _mark_ran(x.device, name)
++    return out
++
++
++def warmup_o_proj(
++    device: torch.device, wo_a_groups: Tuple[int, ...], wo_b_ks: Tuple[int, ...]
++) -> int:
++    """Compile every tile of the given wo_a groups / wo_b K on small dummy operands (and the
++    split-K counters of the current stream), outside any graph capture."""
++    from aiter.ops.flydsl.batched_gemm_a8w8_gfx950 import run_bmm_a8w8_mxfp8_gfx950
++
++    n = 0
++    for g in wo_a_groups:
++        w = torch.zeros((g, 1024, 4096), dtype=torch.float8_e4m3fn, device=device)
++        wsc = torch.full((g, 8, 32), 127, dtype=torch.uint8, device=device)
++        for _, name in WO_A_TILES[g]:
++            for m in (1, 2):
++                x = torch.zeros((m, g, 4096), dtype=torch.float8_e4m3fn, device=device)
++                xs = torch.full((m, g, 32), 127, dtype=torch.uint8, device=device)
++                out = torch.empty((m, g, 1024), dtype=torch.bfloat16, device=device)
++                run_bmm_a8w8_mxfp8_gfx950(
++                    x,
++                    w,
++                    xs.view(torch.float8_e8m0fnu),
++                    wsc.view(torch.float8_e8m0fnu),
++                    out,
++                    kernel_name=name,
++                )
++                _mark_ran(device, name)
++                n += 1
++    for k in wo_b_ks:
++        w = torch.zeros((WO_B_N, k), dtype=torch.float8_e4m3fn, device=device)
++        ws = torch.full(
++            (WO_B_N // 128, k // 128), 127, dtype=torch.uint8, device=device
++        )
++        ws = ws.view(torch.float8_e8m0fnu)
++        for _, name in WO_B_TILES[k]:
++            if name is None:
++                continue
++            for m in (1, 2) if not name.startswith(_8W) else (2,):
++                x = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
++                xq, xs = _quant_e8m0_1x128(x)
++                out = torch.empty((m, WO_B_N), dtype=torch.bfloat16, device=device)
++                _run_wo_b(xq, xs, w, ws, out, name)
++                _mark_ran(device, name)
++                n += 1
++    return n
+diff --git a/python/sglang/kernels/ops/gemm/dsv4_wqkv_a_gfx950.py b/python/sglang/kernels/ops/gemm/dsv4_wqkv_a_gfx950.py
+new file mode 100644
+index 0000000000000..19cbbb8e166b1
+--- /dev/null
++++ b/python/sglang/kernels/ops/gemm/dsv4_wqkv_a_gfx950.py
+@@ -0,0 +1,565 @@
++"""gfx950 DeepSeek-V4 ``wqkv_a`` GEMM (N 2048, K 7168) on bf16 activations.
++
++``aiter_w8a8_block_fp8_linear`` runs this projection as a per-1x128 activation quant followed
++by aiter's bpreshuffle GEMM dispatch (tuned table: Triton split-K, CK or asm split-K by M).
++``wqkv_a_gemm`` replaces that pair for the row buckets in the tables below and returns None
++everywhere else, so the caller keeps the stock chain. Coverage: bf16 [M, 7168] activations,
++(16, 16)-preshuffled fp8 e4m3 weight [2048, 7168], fp32 128x128 block scales [16, 56], bias
++None, bf16 output, gfx950 only.
++
++Routes (rows inclusive):
++
++- ``fused`` (1-77): one Triton kernel quantizes each 1x128 activation block in registers
++  (bit-equal to aiter's dynamic per-group quant), runs the split-K block-fp8 GEMM on the
++  preshuffled weight and reduces the split-K partials in a fixed order, either in the last
++  arriving program (tail 1, counters reset in-kernel, so graph replays are safe) or in a
++  separate reduce launch (tail 2). A compiled binary is used only after its ISA passed
++  ``_isa_hazard_free``: some LLVM builds overwrite a VGPR source of ``v_mfma_*_f8f6f4`` one
++  wait state after issue, which corrupts rows of that MFMA's sub-tile for this kernel.
++- ``splitk`` (113-256, where the tuned table does not pick an asm split-K row): the Triton
++  quant, then a split-K GEMM on the quantized operand and a fixed-order reduce.
++- ``asm`` (257-800, 1345-2048): the Triton quant, then aiter's asm BpreShuffle GEMM with an
++  explicit tile and split-K. With split-K 2 every output receives exactly two bf16 adds onto
++  aiter's zero-filled output (0 + a, then a + b), so the result does not depend on the order
++  the splits arrive in.
++
++The workspace of the split-K routes (8 MiB of fp32 partials + 16 KiB of counters) is one per
++(device, stream), allocated on the first eager call; inside a graph capture a missing
++workspace or a not-yet-verified binary returns None (stock path).
++"""
++
++from __future__ import annotations
++
++import re
++from typing import Dict, Optional, Tuple
++
++import torch
++import triton
++import triton.language as tl
++
++N, K = 2048, 7168
++_KB = K // 128
++
++# (lo, hi, config); config keys: BM, BN, S (K splits), nw, ns, tail
++FUSED_ROUTES = (
++    (1, 16, dict(BM=16, BN=32, S=14, nw=2, ns=2, tail=1)),
++    (17, 32, dict(BM=32, BN=64, S=14, nw=8, ns=2, tail=2)),
++    (33, 77, dict(BM=32, BN=64, S=7, nw=8, ns=2, tail=2)),
++)
++# (lo, hi, config); config keys: BM, BN, S, nw, ns, wpe, nk (matrix_instr_nonkdim)
++SPLITK_ROUTES = (
++    (113, 184, dict(BM=64, BN=64, S=4, nw=4, ns=4, wpe=2, nk=32)),
++    (185, 256, dict(BM=128, BN=64, S=4, nw=8, ns=4, wpe=2, nk=32)),
++)
++# (lo, hi, asm tile, split-K)
++ASM_ROUTES = (
++    (257, 320, "48x128", 2),
++    (353, 376, "48x128", 2),
++    (377, 512, "64x128", 2),
++    (513, 640, "80x128", 2),
++    (641, 800, "96x128", 2),
++    (1345, 1408, "96x128", 1),
++    (1537, 2048, "128x128", 1),
++)
++# rows inside ASM_ROUTES where the tuned table's own CK row ties or wins
++ASM_KEEP_STOCK = frozenset({1600, 1664, 1728, 1792, 1856})
++
++_QUANT_CFG_SMALL = (8, 2)  # (rows per program, num_warps), M < 737
++_QUANT_CFG_LARGE = (64, 8)
++_CNT_STRIDE = 32
++WS_PARTIAL_FLOATS = max(
++    c["S"] * -(-hi // c["BM"]) * c["BM"] * N
++    for lo, hi, c in FUSED_ROUTES + SPLITK_ROUTES
++)
++WS_COUNTERS = 4096
++
++_workspaces: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
++_verified: Dict[tuple, bool] = {}
++_zero_bias: Dict[int, torch.Tensor] = {}
++_table_is_asm_splitk: Dict[int, bool] = {}
++
++
++@triton.jit
++def _wqkv_a_fused_kernel(
++    x_ptr,
++    w_ptr,
++    ws_ptr,
++    y_ptr,
++    part_ptr,
++    cnt_ptr,
++    M,
++    stride_xm,
++    stride_ym,
++    N: tl.constexpr,
++    K: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    NUM_KSPLIT: tl.constexpr,
++    K_ITERS: tl.constexpr,
++    TAIL: tl.constexpr,
++    CNT_STRIDE: tl.constexpr,
++):
++    BLOCK_K: tl.constexpr = 128
++    NUM_N: tl.constexpr = N // BLOCK_N
++    KB: tl.constexpr = K // 128
++    pid = tl.program_id(0)
++    pid_k = pid % NUM_KSPLIT
++    t = pid // NUM_KSPLIT
++    pid_n = t % NUM_N
++    pid_m = t // NUM_N
++
++    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    mask_m = rm < M
++    rk = tl.arange(0, BLOCK_K)
++    k0 = pid_k * K_ITERS
++    a_ptrs = x_ptr + rm[:, None].to(tl.int64) * stride_xm + (k0 * BLOCK_K + rk)[None, :]
++    offs_bn = pid_n * (BLOCK_N // 16) + tl.arange(0, BLOCK_N // 16)
++    b_ptrs = (
++        w_ptr
++        + offs_bn[:, None] * (K * 16)
++        + (k0 * BLOCK_K * 16 + tl.arange(0, BLOCK_K * 16))[None, :]
++    )
++    bs_ptr = ws_ptr + ((pid_n * BLOCK_N) // 128) * KB + k0
++
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for _ in range(K_ITERS):
++        a = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0).to(tl.float32)
++        b = tl.load(b_ptrs, cache_modifier=".cg")
++        bsc = tl.load(bs_ptr)
++        # aiter per-1x128 quant: scale = max(amax, 1e-10) / 448, q = rne_e4m3(x * (1 / scale))
++        amax = tl.maximum(tl.max(tl.abs(a), axis=1), 1e-10)
++        sa = amax * (1.0 / 448.0)
++        inv = 1.0 / sa
++        aq = (a * inv[:, None]).to(tl.float8e4nv)
++        b = (
++            b.reshape(1, BLOCK_N // 16, BLOCK_K // 32, 2, 16, 16)
++            .permute(0, 1, 4, 2, 3, 5)
++            .reshape(BLOCK_N, BLOCK_K)
++            .trans(1, 0)
++        )
++        acc += tl.dot(aq, b) * (sa * bsc)[:, None]
++        a_ptrs += BLOCK_K
++        b_ptrs += BLOCK_K * 16
++        bs_ptr += 1
++
++    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    y_ptrs = y_ptr + rm[:, None].to(tl.int64) * stride_ym + rn[None, :]
++    if NUM_KSPLIT == 1:
++        tl.store(y_ptrs, acc.to(y_ptr.dtype.element_ty), mask=mask_m[:, None])
++    else:
++        MP = tl.num_programs(0) // (NUM_KSPLIT * NUM_N) * BLOCK_M  # padded M
++        p_ptrs = part_ptr + (pid_k * MP + rm[:, None]).to(tl.int64) * N + rn[None, :]
++        if TAIL == 1:
++            # Write-through partial, every wave drains its stores, CTA barrier, then one
++            # relaxed device-scope arrival; the last arriver sums the partials in split
++            # order with cache-bypassing loads and resets the counter.
++            tl.store(p_ptrs, acc, mask=mask_m[:, None], cache_modifier=".wt")
++            tl.inline_asm_elementwise(
++                "s_waitcnt vmcnt(0)", "=r", [], dtype=tl.int32, is_pure=False, pack=1
++            )
++            tl.debug_barrier()
++            tile = pid_m * NUM_N + pid_n
++            old = tl.atomic_add(
++                cnt_ptr + tile * CNT_STRIDE, 1, sem="relaxed", scope="gpu"
++            )
++            if old == NUM_KSPLIT - 1:
++                q_ptrs = part_ptr + rm[:, None].to(tl.int64) * N + rn[None, :]
++                tot = tl.load(
++                    q_ptrs, mask=mask_m[:, None], other=0.0, cache_modifier=".cv"
++                )
++                for s in range(1, NUM_KSPLIT):
++                    tot += tl.load(
++                        q_ptrs + s * MP * N,
++                        mask=mask_m[:, None],
++                        other=0.0,
++                        cache_modifier=".cv",
++                    )
++                tl.store(y_ptrs, tot.to(y_ptr.dtype.element_ty), mask=mask_m[:, None])
++                tl.atomic_xchg(
++                    cnt_ptr + tile * CNT_STRIDE, 0, sem="relaxed", scope="gpu"
++                )
++        else:
++            tl.store(p_ptrs, acc, mask=mask_m[:, None])
++
++
++@triton.jit
++def _wqkv_a_quant_kernel(
++    x_ptr, xq_ptr, xs_ptr, M, stride_xm, K: tl.constexpr, BM: tl.constexpr
++):
++    """Per-1x128 fp8 quant, bit-equal to aiter's dynamic per-group quant; the scale is
++    written [K / 128, M] (the transposed layout the bpreshuffle GEMMs read)."""
++    pid_m = tl.program_id(0)
++    g = tl.program_id(1)
++    rm = pid_m * BM + tl.arange(0, BM)
++    mm = rm < M
++    cols = g * 128 + tl.arange(0, 128)
++    a = tl.load(
++        x_ptr + rm[:, None].to(tl.int64) * stride_xm + cols[None, :],
++        mask=mm[:, None],
++        other=0.0,
++    ).to(tl.float32)
++    amax = tl.maximum(tl.max(tl.abs(a), axis=1), 1e-10)
++    sa = amax * (1.0 / 448.0)
++    inv = 1.0 / sa
++    q = (a * inv[:, None]).to(tl.float8e4nv)
++    tl.store(xq_ptr + rm[:, None].to(tl.int64) * K + cols[None, :], q, mask=mm[:, None])
++    tl.store(xs_ptr + g * M + rm, sa, mask=mm)
++
++
++@triton.jit
++def _wqkv_a_splitk_kernel(
++    a_ptr,
++    as_ptr,
++    w_ptr,
++    ws_ptr,
++    part_ptr,
++    M,
++    N: tl.constexpr,
++    K: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    NUM_KSPLIT: tl.constexpr,
++    K_ITERS: tl.constexpr,
++):
++    """Split-K block-fp8 GEMM on the quantized operand; fp32 partials [S, MP, N]."""
++    BLOCK_K: tl.constexpr = 128
++    NUM_N: tl.constexpr = N // BLOCK_N
++    KB: tl.constexpr = K // 128
++    pid = tl.program_id(0)
++    pid_k = pid % NUM_KSPLIT
++    t = pid // NUM_KSPLIT
++    pid_n = t % NUM_N
++    pid_m = t // NUM_N
++    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    mask_m = rm < M
++    rmc = rm % M
++    rk = tl.arange(0, BLOCK_K)
++    k0 = pid_k * K_ITERS
++    a_ptrs = a_ptr + rmc[:, None] * K + (k0 * BLOCK_K + rk)[None, :]
++    as_ptrs = as_ptr + k0 * M + rmc
++    offs_bn = pid_n * (BLOCK_N // 16) + tl.arange(0, BLOCK_N // 16)
++    b_ptrs = (
++        w_ptr
++        + offs_bn[:, None] * (K * 16)
++        + (k0 * BLOCK_K * 16 + tl.arange(0, BLOCK_K * 16))[None, :]
++    )
++    bs_ptr = ws_ptr + ((pid_n * BLOCK_N) // 128) * KB + k0
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for _ in range(K_ITERS):
++        sa = tl.load(as_ptrs)
++        bsc = tl.load(bs_ptr)
++        a = tl.load(a_ptrs)
++        b = tl.load(b_ptrs)
++        b = (
++            b.reshape(1, BLOCK_N // 16, BLOCK_K // 32, 2, 16, 16)
++            .permute(0, 1, 4, 2, 3, 5)
++            .reshape(BLOCK_N, BLOCK_K)
++            .trans(1, 0)
++        )
++        acc += tl.dot(a, b) * (sa * bsc)[:, None]
++        a_ptrs += BLOCK_K
++        as_ptrs += M
++        b_ptrs += BLOCK_K * 16
++        bs_ptr += 1
++    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    MP = tl.num_programs(0) // (NUM_KSPLIT * NUM_N) * BLOCK_M
++    p_ptrs = part_ptr + (pid_k * MP + rm[:, None]).to(tl.int64) * N + rn[None, :]
++    tl.store(p_ptrs, acc, mask=mask_m[:, None])
++
++
++@triton.jit
++def _wqkv_a_reduce_kernel(
++    part_ptr,
++    y_ptr,
++    M,
++    MP,
++    stride_ym,
++    N: tl.constexpr,
++    S: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    """y = sum_s part[s] in split order (deterministic)."""
++    pid = tl.program_id(0)
++    offs = pid * BLOCK + tl.arange(0, BLOCK)
++    mask = offs < M * N
++    tot = tl.load(part_ptr + offs, mask=mask, other=0.0)
++    for s in range(1, S):
++        tot += tl.load(part_ptr + s * MP * N + offs, mask=mask, other=0.0)
++    rm = offs // N
++    rn = offs % N
++    tl.store(y_ptr + rm * stride_ym + rn, tot.to(y_ptr.dtype.element_ty), mask=mask)
++
++
++_VREG = re.compile(r"v\[(\d+):(\d+)\]|\bv(\d+)\b")
++
++
++def _vregs(token: str) -> set:
++    out = set()
++    for m in _VREG.finditer(token):
++        if m.group(1):
++            out |= set(range(int(m.group(1)), int(m.group(2)) + 1))
++        else:
++            out.add(int(m.group(3)))
++    return out
++
++
++def _isa_hazard_free(asm: str, min_wait: int = 12) -> bool:
++    """False if a VGPR source of a ``v_mfma`` is overwritten by a later VALU / load within
++    fewer than ``min_wait`` wait states (``s_nop n`` counts n + 1)."""
++    ins = [line.strip() for line in asm.splitlines()]
++    ins = [
++        line
++        for line in ins
++        if line and not line.startswith((".", ";")) and not line.endswith(":")
++    ]
++    for i, line in enumerate(ins):
++        if not line.startswith("v_mfma"):
++            continue
++        ops = [o.strip() for o in line.split(None, 1)[1].split(",")]
++        src = _vregs(ops[1]) | _vregs(ops[2])
++        waits = 0
++        for later in ins[i + 1 : i + 65]:
++            op = later.split()[0]
++            if op.startswith("s_nop"):
++                waits += int(later.split()[1]) + 1
++                continue
++            waits += 1
++            if waits >= min_wait:
++                break
++            if op.startswith(("v_mfma", "s_")):
++                continue
++            if op.startswith(("v_", "ds_read", "buffer_load", "global_load")):
++                parts = later.split(None, 1)
++                dst = parts[1].split(",")[0] if len(parts) > 1 else ""
++                if _vregs(dst) & src:
++                    return False
++    return True
++
++
++def _route(m: int):
++    for lo, hi, cfg in FUSED_ROUTES:
++        if lo <= m <= hi:
++            return "fused", cfg
++    for lo, hi, cfg in SPLITK_ROUTES:
++        if lo <= m <= hi:
++            return "splitk", cfg
++    if m not in ASM_KEEP_STOCK:
++        for lo, hi, tile, splits in ASM_ROUTES:
++            if lo <= m <= hi:
++                return "asm", (tile, splits)
++    return None, None
++
++
++def _workspace(device: torch.device):
++    idx = device.index if device.index is not None else torch.cuda.current_device()
++    key = (idx, torch.cuda.current_stream(device).cuda_stream)
++    ws = _workspaces.get(key)
++    if ws is None:
++        if torch.cuda.is_current_stream_capturing():
++            return None
++        ws = (
++            torch.empty(WS_PARTIAL_FLOATS, dtype=torch.float32, device=device),
++            torch.zeros(WS_COUNTERS, dtype=torch.int32, device=device),
++        )
++        _workspaces[key] = ws
++    return ws
++
++
++def quant_1x128(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
++    """bf16 [M, 7168] -> (fp8 [M, 7168], fp32 scale [M, 56] over [56, M] storage)."""
++    m = x.shape[0]
++    bm, nw = _QUANT_CFG_SMALL if m < 737 else _QUANT_CFG_LARGE
++    xq = torch.empty((m, K), dtype=torch.float8_e4m3fn, device=x.device)
++    xs = torch.empty((_KB, m), dtype=torch.float32, device=x.device)
++    _wqkv_a_quant_kernel[(triton.cdiv(m, bm), _KB)](
++        x, xq, xs, m, x.stride(0), K=K, BM=bm, num_warps=nw
++    )
++    return xq, xs.t()
++
++
++def _reduce(part, y, m, mp, splits):
++    block = 1024
++    _wqkv_a_reduce_kernel[(triton.cdiv(m * N, block),)](
++        part, y, m, mp, y.stride(0), N=N, S=splits, BLOCK=block, num_warps=4
++    )
++
++
++def _fused(x, w, w_scale, cfg) -> Optional[torch.Tensor]:
++    m = x.shape[0]
++    bm, bn, splits, tail = cfg["BM"], cfg["BN"], cfg["S"], cfg["tail"]
++    # Triton specializes integer args (== 1, % 16 == 0): one binary each, each verified
++    spec = "one" if m == 1 else ("d16" if m % 16 == 0 else "any")
++    key = ("fused", bm, bn, splits, tail, cfg["nw"], cfg["ns"], spec)
++    ok = _verified.get(key)
++    if ok is False or (ok is None and torch.cuda.is_current_stream_capturing()):
++        return None
++    ws = _workspace(x.device)
++    if ws is None:
++        return None
++    part, cnt = ws
++    num_m = triton.cdiv(m, bm)
++    y = torch.empty((m, N), dtype=torch.bfloat16, device=x.device)
++    compiled = _wqkv_a_fused_kernel[(num_m * (N // bn) * splits,)](
++        x,
++        w,
++        w_scale,
++        y,
++        part,
++        cnt,
++        m,
++        x.stride(0),
++        y.stride(0),
++        N=N,
++        K=K,
++        BLOCK_M=bm,
++        BLOCK_N=bn,
++        NUM_KSPLIT=splits,
++        K_ITERS=_KB // splits,
++        TAIL=tail,
++        CNT_STRIDE=_CNT_STRIDE,
++        num_warps=cfg["nw"],
++        num_stages=cfg["ns"],
++        matrix_instr_nonkdim=16,
++    )
++    if ok is None:
++        try:
++            ok = _isa_hazard_free(compiled.asm["amdgcn"])
++        except Exception:
++            ok = False
++        _verified[key] = ok
++        if not ok:
++            return None  # this launch's output is discarded
++    if tail == 2:
++        _reduce(part, y, m, num_m * bm, splits)
++    return y
++
++
++def _splitk(x, w, w_scale, cfg) -> Optional[torch.Tensor]:
++    m = x.shape[0]
++    if _table_picks_asm_splitk(m):
++        return None
++    bm, bn, splits = cfg["BM"], cfg["BN"], cfg["S"]
++    spec = "one" if m == 1 else ("d16" if m % 16 == 0 else "any")
++    key = ("splitk", bm, bn, splits, spec)
++    if key not in _verified and torch.cuda.is_current_stream_capturing():
++        return None  # never JIT-compile inside a capture
++    ws = _workspace(x.device)
++    if ws is None:
++        return None
++    part = ws[0]
++    num_m = triton.cdiv(m, bm)
++    xq, xs = quant_1x128(x)
++    y = torch.empty((m, N), dtype=torch.bfloat16, device=x.device)
++    _wqkv_a_splitk_kernel[(num_m * (N // bn) * splits,)](
++        xq,
++        xs.t(),
++        w,
++        w_scale,
++        part,
++        m,
++        N=N,
++        K=K,
++        BLOCK_M=bm,
++        BLOCK_N=bn,
++        NUM_KSPLIT=splits,
++        K_ITERS=_KB // splits,
++        num_warps=cfg["nw"],
++        num_stages=cfg["ns"],
++        waves_per_eu=cfg["wpe"],
++        matrix_instr_nonkdim=cfg["nk"],
++    )
++    _verified[key] = True
++    _reduce(part, y, m, num_m * bm, splits)
++    return y
++
++
++def _table_picks_asm_splitk(m: int) -> bool:
++    """Whether aiter's tuned bpreshuffle table runs an asm split-K row at this M (cached)."""
++    hit = _table_is_asm_splitk.get(m)
++    if hit is None:
++        from aiter.ops.gemm_op_a8w8 import AITER_CONFIGS, get_CKGEMM_config
++
++        cfg = get_CKGEMM_config(
++            m, N, K, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE
++        )
++        hit = bool(
++            cfg is not None
++            and cfg.get("libtype") == "asm"
++            and int(cfg.get("splitK", 0) or 0) > 1
++        )
++        _table_is_asm_splitk[m] = hit
++    return hit
++
++
++def _asm(x, w, w_scale, tile, splits) -> Optional[torch.Tensor]:
++    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle_asm
++
++    idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
++    zero_bias = _zero_bias.get(idx)
++    if zero_bias is None:
++        if torch.cuda.is_current_stream_capturing():
++            return None
++        zero_bias = torch.zeros(1, N, dtype=torch.float32, device=x.device)
++        _zero_bias[idx] = zero_bias
++    xq, xs = quant_1x128(x)
++    y = torch.empty((x.shape[0], N), dtype=torch.bfloat16, device=x.device)
++    name = "fp8gemm_bf16_blockscale_BpreShuffle_" + tile
++    gemm_a8w8_blockscale_bpreshuffle_asm(
++        xq,
++        w,
++        y,
++        xs,
++        w_scale,
++        splitK=splits,
++        kernelName=f"_ZN5aiter{len(name)}{name}E",
++        zero_bias_buf=zero_bias,
++    )
++    return y
++
++
++def wqkv_a_gemm(
++    x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
++) -> Optional[torch.Tensor]:
++    """bf16 [M, 7168] x fp8 [2048, 7168] (preshuffled) -> bf16 [M, 2048], or None (stock)."""
++    if not (
++        x.dim() == 2
++        and x.dtype == torch.bfloat16
++        and x.shape[1] == K
++        and x.stride(1) == 1
++        and tuple(weight.shape) == (N, K)
++        and weight.dtype == torch.float8_e4m3fn
++        and weight.is_contiguous()
++        and weight_scale.dtype == torch.float32
++        and tuple(weight_scale.shape) == (N // 128, _KB)
++        and weight_scale.is_contiguous()
++    ):
++        return None
++    m = x.shape[0]
++    kind, cfg = _route(m)
++    if kind is None:
++        return None
++    if kind == "fused":
++        return _fused(x, weight, weight_scale, cfg)
++    if not x.is_contiguous():
++        return None
++    if kind == "splitk":
++        return _splitk(x, weight, weight_scale, cfg)
++    return _asm(x, weight, weight_scale, *cfg)
++
++
++def warmup_wqkv_a(device: torch.device) -> int:
++    """Compile and verify every route's binaries and allocate this stream's workspace,
++    outside any graph capture. Returns the number of warm-up launches."""
++    w = torch.zeros((N, K), dtype=torch.float8_e4m3fn, device=device)
++    ws = torch.ones((N // 128, _KB), dtype=torch.float32, device=device)
++    rows = set()
++    for lo, hi, _ in FUSED_ROUTES + SPLITK_ROUTES:
++        rows |= {lo, hi, next(r for r in range(lo, hi + 1) if r % 16 == 0)}
++        rows |= {next(r for r in range(lo, hi + 1) if r != 1 and r % 16)}
++    rows |= {lo for lo, _, _, _ in ASM_ROUTES}
++    n = 0
++    for m in sorted(rows):
++        x = torch.zeros((m, K), dtype=torch.bfloat16, device=device)
++        wqkv_a_gemm(x, w, ws)
++        n += 1
++    return n
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 6c3741f68cc51..7f72bca6c7c02 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -2440,6 +2440,10 @@ class Envs:
+     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
+     # 64-slot page), so a candidate consumer layer scores only its published blocks.
+     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
++    # gfx950 DeepSeek-V4 attention block (layers/attention/dsv4/hip_attn_block.py): verify
++    # wqkv_a split-K reduce fused with q_norm + quant, bf16 compressor input, and ck_tile
++    # wo_b / wq_b instances for some prefill row counts; bit-equal to the stock path.
++    SGLANG_HIP_DSV4_ATTN_BLOCK = EnvBool(False)
+     # gfx950 shared-expert SwiGLU + MXFP8 quant (the native / aiter down_proj operand) on the
+     # FlyDSL flat-chunk kernel instead of Triton, from MIN_M rows; bit-equal output.
+     SGLANG_HIP_SILU_MXFP8_FLYDSL = EnvBool(False)
+@@ -2452,6 +2456,10 @@ class Envs:
+     SGLANG_HIP_DSV41_RADIX_TOPK_MIN_WIDTH = EnvInt(40960)
+     # Debug: run both top-k paths on every radix call and log rows whose index sets differ.
+     SGLANG_DEBUG_DSV41_RADIX_TOPK = EnvBool(False)
++    # gfx950 DSv4 attention projections: tuned per-M routes for wqkv_a (N=2048, K=7168),
++    # and for o_proj a 16-row pre-shuffle of wo_a plus FlyDSL wo_a / wo_b tiles.
++    SGLANG_HIP_DSV4_WQKV_A_GEMM = EnvBool(False)
++    SGLANG_HIP_DSV4_O_PROJ_GEMM = EnvBool(False)
+ 
+     # cache, GEMM, and distributed
+     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
+diff --git a/python/sglang/srt/layers/attention/dsv4/compressor.py b/python/sglang/srt/layers/attention/dsv4/compressor.py
+index 06bf102c4b205..59f79d7a03c03 100644
+--- a/python/sglang/srt/layers/attention/dsv4/compressor.py
++++ b/python/sglang/srt/layers/attention/dsv4/compressor.py
+@@ -148,8 +148,10 @@ def get_state_pool(self, attn_backend: AttentionBackend) -> CompressStatePool:
+         assert isinstance(ret, CompressStatePool)
+         return ret
+ 
+-    def compute_kv_score(self, x: torch.Tensor, forward_batch: ForwardBatch):
+-        kv_score = self._compute_wkv_gate(x)
++    def compute_kv_score(
++        self, x: torch.Tensor, forward_batch: ForwardBatch, keep_bf16: bool = False
++    ):
++        kv_score = self._compute_wkv_gate(x, keep_bf16=keep_bf16)
+ 
+         # CUDA path: delegate to backend
+         if dsa_use_prefill_cp(forward_batch):
+@@ -160,12 +162,17 @@ def compute_kv_score(self, x: torch.Tensor, forward_batch: ForwardBatch):
+             )
+         return kv_score
+ 
+-    def _compute_wkv_gate(self, x: torch.Tensor) -> torch.Tensor:
++    def _compute_wkv_gate(
++        self, x: torch.Tensor, keep_bf16: bool = False
++    ) -> torch.Tensor:
+         weight = getattr(self.wkv_gate, "weight", None)
+         if weight is not None:
+             if _use_aiter and weight.dtype == torch.bfloat16:
+                 # aiter's tuned GEMM for these shapes; kv_score is bf16-rounded
+-                return tgemm.mm(x, weight, otype=x.dtype).float()
++                kv_score = tgemm.mm(x, weight, otype=x.dtype)
++                if keep_bf16 and kv_score.dtype == torch.bfloat16:
++                    return kv_score
++                return kv_score.float()
+             return linear_bf16_fp32(x, weight)
+ 
+         from sglang.srt.layers.quantization.gguf import fused_mul_mat_gguf
+diff --git a/python/sglang/srt/layers/attention/dsv4/compressor_v2.py b/python/sglang/srt/layers/attention/dsv4/compressor_v2.py
+index a3de896821593..aeb1cea835db4 100644
+--- a/python/sglang/srt/layers/attention/dsv4/compressor_v2.py
++++ b/python/sglang/srt/layers/attention/dsv4/compressor_v2.py
+@@ -11,8 +11,10 @@
+     compress_forward,
+     compress_norm_rope_store,
+ )
++from sglang.kernels.ops.attention.dsv4.compress import compress_forward_bf16in
+ from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+ from sglang.srt.environ import envs
++from sglang.srt.layers.attention.dsv4.hip_attn_block import keeps_bf16_kv_score
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
+@@ -85,6 +87,7 @@ def _forward_compress_all_in_one(
+         kv_layout: KVLayout = KVLayout.V4,
+         fp8_2buff: bool = False,
+         kv_cache_rope: Optional[torch.Tensor] = None,
++        bf16_kv_score: bool = False,
+     ) -> None:
+         assert compress_ratio == 4 or compress_ratio == 128
+         assert rotate == is_indexer == (head_dim == 128)
+@@ -109,16 +112,38 @@ def _forward_compress_all_in_one(
+             compress_out = kv_score_input.new_empty(
+                 (plan[1].shape[0], head_dim), dtype=torch.bfloat16
+             )
+-        kv_compressed = compress_forward(
+-            kv_score_buffer=kv_score_buffer,
+-            kv_score_input=kv_score_input,
+-            ape=ape.view(-1, head_dim),
+-            plan=plan,
+-            compress_ratio=compress_ratio,
+-            head_dim=head_dim,
+-            out=compress_out,
+-            is_online=is_online,
+-        )
++        if bf16_kv_score and kv_score_input.dtype == torch.bfloat16:
++            # only the fp32-buffer, fp32-ape compress kernels take a bf16 kv_score
++            bf16_kv_score = (
++                not is_online
++                and kv_score_buffer.dtype == torch.float32
++                and ape.dtype == torch.float32
++            )
++            if not bf16_kv_score:
++                kv_score_input = kv_score_input.float()
++        else:
++            bf16_kv_score = False
++        if bf16_kv_score:
++            kv_compressed = compress_forward_bf16in(
++                kv_score_buffer=kv_score_buffer,
++                kv_score_input=kv_score_input,
++                ape=ape.view(-1, head_dim),
++                plan=plan,
++                compress_ratio=compress_ratio,
++                head_dim=head_dim,
++                out=compress_out,
++            )
++        else:
++            kv_compressed = compress_forward(
++                kv_score_buffer=kv_score_buffer,
++                kv_score_input=kv_score_input,
++                ape=ape.view(-1, head_dim),
++                plan=plan,
++                compress_ratio=compress_ratio,
++                head_dim=head_dim,
++                out=compress_out,
++                is_online=is_online,
++            )
+ 
+         # The AITER FP4 writer takes BF16; the compressor mirrors its FP32 norm
+         # weight so the conversion stays out of the per-layer forward.
+@@ -164,7 +189,17 @@ def forward_unified(
+ 
+         token_to_kv_pool = self.token_to_kv_pool
+         token_to_kv_pool = cast("DeepSeekV4TokenToKVPool", token_to_kv_pool)
+-        kv_score_input = compressor.compute_kv_score(x, forward_batch)
++        # gfx950 attention block: the compress kernel widens a bf16 kv_score on load;
++        # the uniform-fp8, online-compress and online-C128-MTP consumers keep fp32
++        bf16_kv_score = (
++            keeps_bf16_kv_score(compressor)
++            and not token_to_kv_pool.uniform_fp8
++            and not _use_online_compress(128)
++            and getattr(self, "online_c128_mtp", None) is None
++        )
++        kv_score_input = compressor.compute_kv_score(
++            x, forward_batch, keep_bf16=bf16_kv_score
++        )
+ 
+         state_pool = compressor.get_state_pool(self)
+         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+@@ -250,6 +285,7 @@ def forward_unified(
+             kv_cache_rope=(
+                 None if kv_cache_rope is None else kv_cache_rope.view(dtype=torch.uint8)
+             ),
++            bf16_kv_score=bf16_kv_score,
+         )
+         online_c128_mtp = getattr(self, "online_c128_mtp", None)
+         if online_c128_mtp is not None:
+diff --git a/python/sglang/srt/layers/attention/dsv4/hip_attn_block.py b/python/sglang/srt/layers/attention/dsv4/hip_attn_block.py
+new file mode 100644
+index 0000000000000..a7fd88f60f75b
+--- /dev/null
++++ b/python/sglang/srt/layers/attention/dsv4/hip_attn_block.py
+@@ -0,0 +1,308 @@
++"""gfx950 DeepSeek-V4 attention-block fast paths (``SGLANG_HIP_DSV4_ATTN_BLOCK``).
++
++``attn_block_scope`` wraps one ``MQALayer`` call of ``NonCudaDecoderMixin.forward`` and picks,
++from host-side values only (forward mode, rows on this rank, context parallel, DP attention,
++C4 or C128 layer), which of these run inside it. Each produces the same bits as the stock
++path it replaces; every call outside the cases below runs the stock path unchanged.
++
++- q front (target verify, 1-80 / 113-256 rows): wqkv_a split-K partials, then one kernel for
++  the split-K reduce + q_norm + fp8 quant (3 launches -> 2).
++- bf16 kv_score (C128 target verify <= 160 rows; C4 + C128 under CP prefill >= 2048 rows/rank):
++  the compressor keeps the wkv_gate GEMM output in bf16 and the compress kernel widens it on
++  load, dropping a cast kernel (and halving the CP kv_score all-gather).
++- wo_b prefill tiles (C128 or CP prefill, 1000-1180 / 1700-2240 rows): a faster ck_tile
++  instance where aiter's tuned table picks CK.
++- wq_b 16k (DP attention prefill, 15360-16384 rows, no CP): wq_b as two 8192-row ck_tile calls.
++
++Rows are the region's rows on this rank, so all ranks of a tensor-parallel group agree.
++"""
++
++from __future__ import annotations
++
++import contextlib
++from typing import TYPE_CHECKING, ContextManager, Optional, Tuple
++
++import msgspec
++import torch
++
++from sglang.srt.environ import envs
++from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
++
++if TYPE_CHECKING:
++    from sglang.srt.layers.attention.dsv4.compressor import Compressor
++    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
++
++_is_gfx950 = is_gfx95_supported() and not is_gfx1250_supported()
++
++# Envelopes measured with the attention_block UT on MI355X (DeepSeek-V4-Pro, TP8 / DEP8).
++# q front: the rows where aiter's tuned table runs wqkv_a on the Triton split-K GEMM.
++Q_FRONT_ROWS = ((1, 80), (113, 256))
++_Q_LORA_RANK = 1536
++_WQKV_A_NK = (2048, 7168)
++# TP8 C4 verify at padded batch 9 / 10 measured 0.978 with the q front: keep it stock.
++TP_C4_VERIFY_STOCK_BATCH = (9, 10)
++BF16_KV_SCORE_VERIFY_MAX_ROWS = 160
++BF16_KV_SCORE_CP_MIN_ROWS = 2048
++
++
++class _QFront(msgspec.Struct):
++    weight_ptr: int
++    norm_weight: torch.Tensor
++    eps: float
++    transpose_scale: bool
++    # (qkv_a data_ptr, normed q_lora, q_lora fp8, scales), set by the GEMM, read by q_norm
++    stash: Optional[tuple] = None
++
++
++class _Plan(msgspec.Struct):
++    rows: int
++    q_front: Optional[_QFront] = None
++    wo_b_tiles: bool = False
++    wq_b_16k: bool = False
++    bf16_kv_score: Tuple[Compressor, ...] = ()
++
++    def uses_gemm(self) -> bool:
++        return self.q_front is not None or self.wo_b_tiles or self.wq_b_16k
++
++
++# Set only by _scope's try/finally around one MQALayer call on the forward thread; every
++# reader takes None as "run stock".
++_ACTIVE: Optional[_Plan] = None
++
++
++def attn_block_scope(
++    attn, x: torch.Tensor, forward_batch: ForwardBatch
++) -> ContextManager:
++    """Arm the attention-block fast paths for one call of ``attn`` (an MQALayer) on x;
++    a no-op context when the flag is off or no fast path applies. Enter it inside
++    ``attn.maybe_use_decode_attn_tp`` so the local head count is the one the call uses."""
++    if not (_is_gfx950 and envs.SGLANG_HIP_DSV4_ATTN_BLOCK.get()):
++        return contextlib.nullcontext()
++    plan = _make_plan(attn, x, forward_batch)
++    if plan is None:
++        return contextlib.nullcontext()
++    return _scope(plan)
++
++
++@contextlib.contextmanager
++def _scope(plan: _Plan):
++    global _ACTIVE
++    from sglang.srt.layers.quantization.fp8_utils import bpreshuffle_gemm_override
++
++    prev, _ACTIVE = _ACTIVE, plan
++    try:
++        if plan.uses_gemm():
++            with bpreshuffle_gemm_override(_gemm_override, claims=_claims_gemm):
++                yield
++        else:
++            yield
++    finally:
++        _ACTIVE = prev
++
++
++def _make_plan(attn, x: torch.Tensor, forward_batch: ForwardBatch) -> Optional[_Plan]:
++    from sglang.srt.layers.cp.utils import is_cp_active
++    from sglang.srt.layers.quantization.fp8_utils import _use_aiter_bpreshuffle_gfx95
++
++    mode = forward_batch.forward_mode
++    verify = mode.is_target_verify()
++    extend = mode.is_extend() and not verify
++    if (
++        not (verify or extend)
++        or attn.is_dsv41
++        or not _use_aiter_bpreshuffle_gfx95
++        or x.dim() != 2
++        or x.dtype != torch.bfloat16
++        or x.shape[0] == 0
++    ):
++        return None
++    rows = x.shape[0]
++    c4 = attn.indexer is not None
++    dp_attn = attn.n_local_heads >= attn.n_heads
++    cp = is_cp_active(forward_batch)
++    if verify:
++        if forward_batch.batch_size in TP_C4_VERIFY_STOCK_BATCH and c4 and not dp_attn:
++            return None
++        plan = _Plan(
++            rows=rows,
++            q_front=_q_front(attn, rows),
++            bf16_kv_score=_bf16_kv_score_targets(
++                attn,
++                ok=not c4 and not cp and rows <= BF16_KV_SCORE_VERIFY_MAX_ROWS,
++            ),
++        )
++    else:
++        from sglang.kernels.ops.gemm.dsv4_attn_blockscale_hip import (
++            WO_B_PREFILL_TILES,
++            WQ_B_16K_TILES,
++        )
++
++        eager = not torch.cuda.is_current_stream_capturing()
++        plan = _Plan(
++            rows=rows,
++            wo_b_tiles=eager and (cp or not c4) and _in_table(WO_B_PREFILL_TILES, rows),
++            wq_b_16k=eager and dp_attn and not cp and _in_table(WQ_B_16K_TILES, rows),
++            bf16_kv_score=_bf16_kv_score_targets(
++                attn, ok=cp and rows >= BF16_KV_SCORE_CP_MIN_ROWS
++            ),
++        )
++    if not (plan.uses_gemm() or plan.bf16_kv_score):
++        return None
++    return plan
++
++
++def _in_table(table, rows: int) -> bool:
++    return any(lo <= rows <= hi for ents in table.values() for lo, hi, _, _ in ents)
++
++
++def _q_front(attn, rows: int) -> Optional[_QFront]:
++    if not (
++        any(lo <= rows <= hi for lo, hi in Q_FRONT_ROWS)
++        and attn.fuse_wqa_wkv
++        and attn.q_lora_rank == _Q_LORA_RANK
++        and not attn._q_lora_quant_e8m0(with_indexer=True)
++    ):
++        return None
++    from sglang.srt.layers.quantization.fp8_utils import _use_aiter_bpreshuffle_gfx95
++
++    return _QFront(
++        weight_ptr=attn.wqkv_a.weight.data_ptr(),
++        norm_weight=attn.q_norm.weight,
++        eps=attn.q_norm.variance_epsilon,
++        transpose_scale=_use_aiter_bpreshuffle_gfx95,
++    )
++
++
++def _bf16_kv_score_targets(attn, *, ok: bool) -> Tuple[Compressor, ...]:
++    from sglang.srt.layers.attention.dsv4.compressor import Compressor, _use_aiter
++
++    if not ok or not _use_aiter or attn.compressor is None:
++        return ()
++    if attn.indexer is None:
++        comps = (attn.compressor,) if attn.compressor.ratio == 128 else ()
++    else:
++        comps = tuple(
++            c for c in (attn.compressor, attn.indexer.compressor) if c.ratio == 4
++        )
++    return tuple(
++        c
++        for c in comps
++        if isinstance(c, Compressor) and c.wkv_gate.weight.dtype == torch.bfloat16
++    )
++
++
++def _claims_gemm(weight: torch.Tensor, rows: int) -> bool:
++    """True for a GEMM ``_gemm_override`` takes under the armed plan (checked before
++    the activation quant, so a per-weight bound GEMM can step aside for it)."""
++    plan = _ACTIVE
++    if plan is None or rows != plan.rows:
++        return False
++    qf = plan.q_front
++    if qf is not None and weight.data_ptr() == qf.weight_ptr:
++        return True
++    from sglang.kernels.ops.gemm import dsv4_attn_blockscale_hip as gemms
++
++    n, k = weight.shape
++    return (
++        plan.wo_b_tiles and gemms.has_tile(gemms.WO_B_PREFILL_TILES, rows, n, k)
++    ) or (plan.wq_b_16k and gemms.has_tile(gemms.WQ_B_16K_TILES, rows, n, k))
++
++
++def _gemm_override(
++    xq: torch.Tensor,
++    wq: torch.Tensor,
++    x_scale: torch.Tensor,
++    w_scale: torch.Tensor,
++    out_dtype: torch.dtype,
++) -> Optional[torch.Tensor]:
++    """Called by aiter_w8a8_block_fp8_linear in place of the bpreshuffle GEMM while a
++    plan is armed; None keeps the stock GEMM."""
++    plan = _ACTIVE
++    if (
++        plan is None
++        or out_dtype != torch.bfloat16
++        or x_scale.dtype != torch.float32
++        or w_scale.dtype != torch.float32
++    ):
++        return None
++    from sglang.kernels.ops.gemm import dsv4_attn_blockscale_hip as gemms
++
++    qf = plan.q_front
++    if (
++        qf is not None
++        and wq.data_ptr() == qf.weight_ptr
++        and xq.shape[0] == plan.rows
++        and (wq.shape[0], xq.shape[1]) == _WQKV_A_NK
++    ):
++        return _q_front_gemm(qf, xq, wq, x_scale, w_scale)
++    if plan.wo_b_tiles:
++        out = gemms.prefill_tile_gemm(
++            xq, wq, x_scale, w_scale, table=gemms.WO_B_PREFILL_TILES
++        )
++        if out is not None:
++            return out
++    if plan.wq_b_16k:
++        return gemms.prefill_tile_gemm(
++            xq, wq, x_scale, w_scale, table=gemms.WQ_B_16K_TILES
++        )
++    return None
++
++
++def _q_front_gemm(qf: _QFront, xq, wq, x_scale, w_scale) -> Optional[torch.Tensor]:
++    from sglang.kernels.ops.attention.dsv4.q_front_fused_hip import (
++        fused_qkv_a_reduce_q_norm_quant,
++    )
++    from sglang.kernels.ops.gemm.dsv4_attn_blockscale_hip import (
++        wqkv_a_split_k_partials,
++    )
++
++    partials = wqkv_a_split_k_partials(xq, wq, x_scale, w_scale)
++    if partials is None or partials.dim() == 2:
++        # not the Triton GEMM here, or it did not split K (that is the stock result)
++        return partials
++    ksplit = partials.shape[0]
++    if ksplit & (ksplit - 1):
++        return None
++    qkv, q_normed, q_fp8, q_scale = fused_qkv_a_reduce_q_norm_quant(
++        partials,
++        qf.norm_weight,
++        qf.eps,
++        _Q_LORA_RANK,
++        qf.transpose_scale,
++    )
++    qf.stash = (qkv.data_ptr(), q_normed, q_fp8, q_scale)
++    return qkv
++
++
++def take_q_norm_quant(
++    hidden_states: torch.Tensor, weight: torch.Tensor, eps: float
++) -> Optional[tuple]:
++    """``((q_lora_fp8, scales), q_lora_normed)`` already made by the q front for this q_lora
++    (the leading q_lora_rank columns of the qkv_a it returned), else None."""
++    plan = _ACTIVE
++    if plan is None or plan.q_front is None:
++        return None
++    qf = plan.q_front
++    stash, qf.stash = qf.stash, None
++    if (
++        stash is None
++        or hidden_states.data_ptr() != stash[0]
++        or weight is not qf.norm_weight
++        or eps != qf.eps
++        or tuple(hidden_states.shape) != (plan.rows, _Q_LORA_RANK)
++    ):
++        return None
++    _, q_normed, q_fp8, q_scale = stash
++    if qf.transpose_scale:
++        from sglang.srt.layers.quantization.fp8_utils import (
++            view_aiter_fused_rms_transposed_fp8_scale,
++        )
++
++        q_scale = view_aiter_fused_rms_transposed_fp8_scale(q_scale)
++    return (q_fp8, q_scale), q_normed
++
++
++def keeps_bf16_kv_score(compressor: Compressor) -> bool:
++    """Whether the armed plan lets this compressor's kv_score stay bf16."""
++    plan = _ACTIVE
++    return plan is not None and any(c is compressor for c in plan.bf16_kv_score)
+diff --git a/python/sglang/srt/layers/quantization/fp8_utils.py b/python/sglang/srt/layers/quantization/fp8_utils.py
+index 5e4792ac41a20..44cf9061f4dfb 100755
+--- a/python/sglang/srt/layers/quantization/fp8_utils.py
++++ b/python/sglang/srt/layers/quantization/fp8_utils.py
+@@ -2,6 +2,7 @@
+ 
+ import logging
+ import re
++from contextlib import contextmanager
+ from enum import Enum
+ from functools import lru_cache, partial
+ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
+@@ -2260,6 +2261,30 @@ def fp8_input_quant_format(weight: torch.Tensor, num_tokens: int) -> str:
+     return "fp8" if _use_aiter_bpreshuffle_gfx95 else ""
+ 
+ 
++# Scoped replacement of the gfx950 bpreshuffle block-fp8 GEMM below, armed for one
++# DeepSeek-V4 attention block by layers/attention/dsv4/hip_attn_block.py; returns None
++# for every GEMM it does not take. Module state: set only by bpreshuffle_gemm_override's
++# try/finally on the forward thread, so it is None for any call outside that block.
++_bpreshuffle_gemm_override: Optional[Callable[..., Optional[torch.Tensor]]] = None
++# (weight, rows) -> True for a GEMM the armed override takes; a load-bound
++# _attn_proj_gemm on that weight steps aside so the override sees it.
++_bpreshuffle_gemm_claims: Optional[Callable[[torch.Tensor, int], bool]] = None
++
++
++@contextmanager
++def bpreshuffle_gemm_override(
++    fn: Callable[..., Optional[torch.Tensor]],
++    claims: Callable[[torch.Tensor, int], bool],
++):
++    global _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims
++    prev = (_bpreshuffle_gemm_override, _bpreshuffle_gemm_claims)
++    _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims = fn, claims
++    try:
++        yield
++    finally:
++        _bpreshuffle_gemm_override, _bpreshuffle_gemm_claims = prev
++
++
+ def aiter_w8a8_block_fp8_linear(
+     input: torch.Tensor,
+     weight: torch.Tensor,
+@@ -2327,6 +2352,23 @@ def aiter_w8a8_block_fp8_linear(
+             output += bias
+         return output.to(dtype=out_dtype).view(*output_shape)
+ 
++    # A per-shape gfx950 GEMM bound to this weight at load (DeepSeek-V4 attention
++    # projections, deepseek_v4_attn_proj_gfx950); None outside its tuned rows keeps the chain below.
++    proj_gemm = getattr(weight, "_attn_proj_gemm", None)
++    if (
++        proj_gemm is not None
++        and _use_aiter_bpreshuffle_gfx95
++        and input_scale is None
++        and bias is None
++        and not (
++            _bpreshuffle_gemm_claims is not None
++            and _bpreshuffle_gemm_claims(weight, input_2d.shape[0])
++        )
++    ):
++        out = proj_gemm(input_2d, weight, weight_scale)
++        if out is not None:
++            return out.view(*output_shape)
++
+     n, k = weight.shape
+     # gfx942: Fp8LinearMethod passes bpreshuffled for a weight it preshuffled at load.
+     use_bp_gemm = _use_aiter_bpreshuffle_gfx95 or bpreshuffled
+@@ -2406,13 +2448,23 @@ def aiter_w8a8_block_fp8_linear(
+     else:
+         gemm_a8w8_blockscale_op = ck_gemm_a8w8_blockscale
+ 
+-    output = gemm_a8w8_blockscale_op(
+-        q_input,
+-        weight,
+-        x_scale,
+-        weight_scale,
+-        dtype=output_dtype,
+-    )
++    output = None
++    if (
++        _bpreshuffle_gemm_override is not None
++        and _use_aiter_bpreshuffle_gfx95
++        and not use_triton
++    ):
++        output = _bpreshuffle_gemm_override(
++            q_input, weight, x_scale, weight_scale, output_dtype
++        )
++    if output is None:
++        output = gemm_a8w8_blockscale_op(
++            q_input,
++            weight,
++            x_scale,
++            weight_scale,
++            dtype=output_dtype,
++        )
+ 
+     if bias is not None:
+         output += bias
+diff --git a/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_attn_proj_gfx950.py b/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_attn_proj_gfx950.py
+new file mode 100644
+index 0000000000000..433fdfb67ef44
+--- /dev/null
++++ b/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_attn_proj_gfx950.py
+@@ -0,0 +1,151 @@
++"""gfx950 DeepSeek-V4 attention projection GEMMs, bound once after weight loading.
++
++- ``SGLANG_HIP_DSV4_WQKV_A_GEMM``: binds ``wqkv_a_gemm`` to the fused wqkv_a weight, which
++  ``aiter_w8a8_block_fp8_linear`` calls before its stock quant + GEMM chain.
++- ``SGLANG_HIP_DSV4_O_PROJ_GEMM``: shuffles every eligible fp8 ``wo_a`` weight in place
++  (no persistent copy; 4 MiB scratch per 1024 rows) and sets ``attn.wo_a_preshuffled``,
++  which routes ``_project_wo_a`` to the FlyDSL BMM; binds ``wo_b_gemm`` to ``wo_b``.
++  ``MQALayer._project_wo_a`` and the decode-attention-TP group slice are the only readers
++  of a shuffled weight; online weight updates and weight export are rejected.
++
++Both warm their kernels here, before graph capture. A layer outside the checked
++shapes keeps the stock path.
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import List, Optional
++
++import torch
++
++from sglang.kernels.ops.gemm import dsv4_o_proj_gfx950 as o_proj
++from sglang.kernels.ops.gemm import dsv4_wqkv_a_gfx950 as wqkv_a
++from sglang.srt.environ import envs
++from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
++from sglang.srt.models.deepseek_common.amd.deepseek_v4_wo_a_fp8 import (
++    is_wo_a_fp8_fused_invrope_supported,
++)
++
++logger = logging.getLogger(__name__)
++
++shuffle_wo_a_ = o_proj.shuffle_wo_a_
++
++
++def _decode_tp_size() -> Optional[int]:
++    ctx = get_cp_decode_attn_tp_ctx()
++    return ctx.decode_tp_size if ctx.is_enabled else None
++
++
++def _is_bpreshuffled_fp8(linear, n: int, k: int) -> bool:
++    w = linear.weight
++    return (
++        getattr(linear, "aiter_bpreshuffled", False)
++        and w.dtype == torch.float8_e4m3fn
++        and tuple(w.shape) == (n, k)
++        and w.is_contiguous()
++        and linear.weight_scale_inv.dtype == torch.float32
++        and tuple(linear.weight_scale_inv.shape) == (n // 128, k // 128)
++    )
++
++
++def _bind_wqkv_a(attn) -> bool:
++    if not (
++        attn.fuse_wqa_wkv and _is_bpreshuffled_fp8(attn.wqkv_a, wqkv_a.N, wqkv_a.K)
++    ):
++        return False
++    attn.wqkv_a.weight._attn_proj_gemm = wqkv_a.wqkv_a_gemm
++    return True
++
++
++def _wo_b_ks(attn, decode_tp: Optional[int]) -> List[int]:
++    """K of every wo_b shape this layer runs (full, and the decode-attention-TP slice)."""
++    k = attn.wo_b.weight.shape[1]
++    ks = [k] if decode_tp is None else [k, k // decode_tp]
++    if not all(x in o_proj.WO_B_TILES for x in ks):
++        return []
++    if not _is_bpreshuffled_fp8(attn.wo_b, o_proj.WO_B_N, k):
++        return []
++    # an fp32 scale that is not a power of two has no lossless e8m0 copy
++    if o_proj.e8m0_weight_scale(attn.wo_b.weight_scale_inv.data) is None:
++        return []
++    attn.wo_b.weight._attn_proj_gemm = o_proj.wo_b_gemm
++    return ks
++
++
++def _wo_a_groups(attn, decode_tp: Optional[int]) -> List[int]:
++    """Shuffle wo_a in place when every group count it runs has a FlyDSL tile."""
++    from sglang.srt.models.deepseek_v4 import MQALayer
++
++    g = attn.n_local_groups
++    groups = [g] if decode_tp is None else [g, g // decode_tp]
++    w = attn.wo_a.weight
++    if not (
++        # an override of _project_wo_a may read the weight row-major
++        type(attn)._project_wo_a is MQALayer._project_wo_a
++        and attn.wo_a_fp8
++        and attn.wo_a_fp8_block128
++        and not attn.use_mega_attention
++        and not getattr(attn.wo_a, "aiter_bpreshuffled", False)
++        and all(x in o_proj.WO_A_TILES for x in groups)
++        and w.dtype == torch.float8_e4m3fn
++        and tuple(w.shape) == (g * attn.o_lora_rank, 4096)
++        and attn.o_lora_rank == 1024
++        and w.is_contiguous()
++    ):
++        return []
++    if not attn.wo_a_preshuffled:
++        shuffle_wo_a_(w.data)
++        attn.wo_a_preshuffled = True
++        # Loaders and exporters see wo_a.weight as the row-major checkpoint tensor.
++        attn.wo_a._derived_weight_cache_error = (
++            "Online weight updates are not supported with SGLANG_HIP_DSV4_O_PROJ_GEMM: "
++            "wo_a is shuffled in place at load. Unset it and restart to update weights."
++        )
++        attn.wo_a._weight_export_error = (
++            "Weight export is not supported with SGLANG_HIP_DSV4_O_PROJ_GEMM: "
++            "wo_a is shuffled in place at load. Unset it and restart to export weights."
++        )
++    return groups
++
++
++def prepare_attn_proj_gemms(attn_layers) -> None:
++    """Call from precompile_kernels_after_loading (post_load_weights has converted the
++    wo_a scales by then) with every MQALayer; flags off is a no-op."""
++    use_wqkv_a = envs.SGLANG_HIP_DSV4_WQKV_A_GEMM.get()
++    use_o_proj = envs.SGLANG_HIP_DSV4_O_PROJ_GEMM.get() and (
++        is_wo_a_fp8_fused_invrope_supported()
++    )
++    if not attn_layers or not (use_wqkv_a or use_o_proj):
++        return
++    device = attn_layers[0].wo_b.weight.device
++    decode_tp = _decode_tp_size()
++    n_wqkv_a = n_wo_a = n_wo_b = 0
++    groups, ks = set(), set()
++    for attn in attn_layers:
++        if use_wqkv_a:
++            n_wqkv_a += _bind_wqkv_a(attn)
++        if use_o_proj:
++            layer_groups = _wo_a_groups(attn, decode_tp)
++            layer_ks = _wo_b_ks(attn, decode_tp)
++            n_wo_a += bool(layer_groups)
++            n_wo_b += bool(layer_ks)
++            groups.update(layer_groups)
++            ks.update(layer_ks)
++    compiled = 0
++    if n_wqkv_a:
++        compiled += wqkv_a.warmup_wqkv_a(device)
++    if groups or ks:
++        compiled += o_proj.warmup_o_proj(
++            device, wo_a_groups=tuple(sorted(groups)), wo_b_ks=tuple(sorted(ks))
++        )
++    torch.cuda.synchronize(device)
++    logger.info(
++        "DSv4 gfx950 attention projections: wqkv_a %d, wo_a %d (shuffled), wo_b %d "
++        "of %d layers; %d kernels warmed",
++        n_wqkv_a,
++        n_wo_a,
++        n_wo_b,
++        len(attn_layers),
++        compiled,
++    )
+diff --git a/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_hip.py b/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_hip.py
+index 9fa060b5878ab..cbe4fffe208d1 100644
+--- a/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_hip.py
++++ b/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_hip.py
+@@ -21,6 +21,9 @@
+     is_in_breakable_cuda_graph,
+ )
+ from sglang.srt.models.deepseek_common.amd import deepseek_v4_gfx95_dense as gfx95_dense
++from sglang.srt.models.deepseek_common.amd.deepseek_v4_attn_proj_gfx950 import (  # noqa: F401  deepseek_v4 reaches it through this module
++    prepare_attn_proj_gemms,
++)
+ from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (  # noqa: F401  deepseek_v4 reaches apply_attention_mhc through this module
+     apply_attention_mhc,
+ )
+diff --git a/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_wo_a_fp8.py b/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_wo_a_fp8.py
+index 8428617c8fde0..432243dafcccd 100644
+--- a/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_wo_a_fp8.py
++++ b/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_wo_a_fp8.py
+@@ -47,6 +47,7 @@
+ import triton
+ import triton.language as tl
+ 
++from sglang.kernels.ops.gemm.dsv4_o_proj_gfx950 import wo_a_bmm_preshuffled
+ from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
+ 
+ logger = logging.getLogger(__name__)
+@@ -256,6 +257,7 @@ def apply_wo_a_fp8_mxscale_fused_invrope(
+     num_groups: int,
+     weight: torch.Tensor,
+     weight_scale: torch.Tensor,
++    preshuffled: bool = False,
+ ) -> torch.Tensor:
+     """fp8 ``wo_a`` with a fused inverse-RoPE + group-quant front end.
+ 
+@@ -272,6 +274,7 @@ def apply_wo_a_fp8_mxscale_fused_invrope(
+         num_groups: local o-groups ``G``.
+         weight: ``[G, R, D]`` fp8 ``wo_a`` weight.
+         weight_scale: ``[G, R/B, D/B]`` uint8 e8m0 (from load-time convert).
++        preshuffled: ``weight`` went through ``shuffle_wo_a_`` at load (B 128 only).
+ 
+     Returns bf16 ``[T, G, R]``.
+     """
+@@ -287,6 +290,8 @@ def apply_wo_a_fp8_mxscale_fused_invrope(
+         num_groups=num_groups,
+         quant_group_size=wo_a_fp8_block(weight, weight_scale),
+     )
++    if preshuffled:
++        return wo_a_bmm_preshuffled(o_fp8, o_scale, weight, weight_scale)
+     return _wo_a_bmm(o_fp8, weight, o_scale, weight_scale)
+ 
+ 
+@@ -295,12 +300,17 @@ def apply_wo_a_fp8_mxscale_prequant(
+     o_scale: torch.Tensor,
+     weight: torch.Tensor,
+     weight_scale: torch.Tensor,
++    preshuffled: bool = False,
+ ) -> torch.Tensor:
+     """fp8 ``wo_a`` on ``quant_wo_a_act_mxfp8``-layout operands flattened per
+     token (fp8 ``[T, G*D]``, e8m0 ``[T, G*D/128]``). Returns bf16 ``[T, G, R]``.
+     The paged decode that produces them quantizes per 128 only."""
+     T, G = o_fp8.shape[0], weight.shape[0]
+     assert wo_a_fp8_block(weight, weight_scale) == WO_A_MXFP8_GROUP_SIZE
++    if preshuffled:
++        return wo_a_bmm_preshuffled(
++            o_fp8.view(T, G, -1), o_scale.view(T, G, -1), weight, weight_scale
++        )
+     return _batched_gemm_a8w8_mxscale(
+         o_fp8.view(T, G, -1),
+         weight,
+diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
+index fd6dd30bdef6d..2aeaa8794f73d 100644
+--- a/python/sglang/srt/models/deepseek_v4.py
++++ b/python/sglang/srt/models/deepseek_v4.py
+@@ -75,6 +75,7 @@
+     DeepseekV41Compressor,
+     DeepseekV41Indexer,
+ )
++from sglang.srt.layers.attention.dsv4.hip_attn_block import take_q_norm_quant
+ from sglang.srt.layers.attention.dsv4.indexer import C4Indexer
+ from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import index_q_and_weights
+ from sglang.srt.layers.attention.graph_utils import (
+@@ -614,6 +615,11 @@ def _apply_wo_a_bf16_matmul(
+ 
+ 
+ def _fused_rmsnorm_fp8_quant(hidden_states, weight, eps, e8m0: bool = False):
++    if not e8m0:
++        # q_lora's norm + quant, when the gfx950 attention-block q front already made it
++        fused = take_q_norm_quant(hidden_states, weight, eps)
++        if fused is not None:
++            return fused
+     if e8m0:
+         # Consumers run the e8m0 mxscale GEMM (SGLANG_DSV4_DENSE_MXSCALE).
+         from sglang.kernels.ops.layernorm.rmsnorm_fp8_e8m0 import (
+@@ -1020,6 +1026,8 @@ class MqaAttentionBase(nn.Module):
+     # Class-level defaults for subclasses that read them without running __init__.
+     wo_a_fp8: bool = False
+     wo_a_fp8_block128: bool = False
++    # wo_a.weight holds the gfx950 (16, 16) shuffle (SGLANG_HIP_DSV4_O_PROJ_GEMM).
++    wo_a_preshuffled: bool = False
+     use_mega_attention: bool = False
+     enable_decode_dp_for_prefill_cp: bool = False
+     # ROCm q_norm state, read by _normalize_q_lora through _hip.q_norm_for_wq_b.
+@@ -3159,6 +3167,7 @@ def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_fre
+                 *o,
+                 self.wo_a.weight.view(G, self.o_lora_rank, -1),
+                 self.wo_a.weight_scale_inv.data,
++                preshuffled=self.wo_a_preshuffled,
+             )
+         elif (
+             self.wo_a_fp8
+@@ -3179,8 +3188,10 @@ def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_fre
+                 G,
+                 self.wo_a.weight.view(G, self.o_lora_rank, -1),
+                 self.wo_a.weight_scale_inv.data,
++                preshuffled=self.wo_a_preshuffled,
+             )
+         else:
++            assert not self.wo_a_preshuffled
+             # Grouped wo_a reads the weight directly, bypassing the linear
+             # wrapper. Its adapter needs the inverse-rotated input and BF16 output.
+             wo_a_lora = getattr(self.wo_a, "lora_active", False)
+@@ -5619,6 +5630,11 @@ def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:
+                     "DSV4 wo_a was B-preshuffled by the fp8 linear method; the "
+                     "aiter mxscale absorb GEMM needs the row-major weight"
+                 )
++                # prepare_attn_proj_gemms shuffles after this and then rejects reloads
++                assert not attn.wo_a_preshuffled, (
++                    "DSV4 wo_a holds the gfx950 (16, 16) shuffle; the e8m0 convert "
++                    "reads it row-major"
++                )
+                 weight, scale = _wo_a_weight_scale_to_e8m0(
+                     attn.wo_a.weight.data,
+                     attn.wo_a.weight_scale_inv.data,
+@@ -5706,6 +5722,9 @@ def precompile_kernels_after_loading(self) -> None:
+             _hip.prepare_fused_wo_b(
+                 [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
+             )
++            _hip.prepare_attn_proj_gemms(
++                [m for m in self.modules() if isinstance(m, MQALayer)]
++            )
+ 
+     def _prewarm_mhc_kernels(self) -> None:
+         """One-shot MHC JIT prewarm at load time, synced across ranks.
+diff --git a/python/sglang/srt/models/deepseek_v4_platform_stage.py b/python/sglang/srt/models/deepseek_v4_platform_stage.py
+index d86ce94dd0188..6aa795503f206 100644
+--- a/python/sglang/srt/models/deepseek_v4_platform_stage.py
++++ b/python/sglang/srt/models/deepseek_v4_platform_stage.py
+@@ -10,6 +10,7 @@
+ 
+ import torch
+ 
++from sglang.srt.layers.attention.dsv4.hip_attn_block import attn_block_scope
+ from sglang.srt.layers.moe import get_moe_a2a_backend
+ from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+     can_fuse_all_reduce,
+@@ -327,7 +328,10 @@ def forward(
+         else:
+             x_quant = None
+ 
+-        with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
++        with (
++            self.self_attn.maybe_use_decode_attn_tp(forward_batch),
++            attn_block_scope(self.self_attn, hidden_states, forward_batch),
++        ):
+             hidden_states = self.self_attn(
+                 x=hidden_states,
+                 positions=positions,
+diff --git a/test/registered/kernels/ops/attention/test_dsv4_attn_block_hip.py b/test/registered/kernels/ops/attention/test_dsv4_attn_block_hip.py
+new file mode 100644
+index 0000000000000..29596cfb5eaeb
+--- /dev/null
++++ b/test/registered/kernels/ops/attention/test_dsv4_attn_block_hip.py
+@@ -0,0 +1,230 @@
++"""gfx950 DeepSeek-V4 attention-block kernels vs the stock chains they replace, bit for bit:
++the wqkv_a split-K reduce + q_norm + fp8 quant (q front), the ck_tile wo_b / wq_b prefill
++instances, and the bf16-input C4 / C128 compress kernels."""
++
++import unittest
++
++import torch
++
++from sglang.test.ci.ci_register import register_amd_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_amd_ci(est_time=120, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
++
++Q_LORA_RANK = 1536
++
++
++def _gfx950():
++    return (
++        bool(torch.version.hip)
++        and torch.cuda.is_available()
++        and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950")
++    )
++
++
++def _fp8_operands(m, n, k, seed, dev):
++    """fp8 activations / bpreshuffled-layout weights with fp32 block scales, x_scale
++    column-major as aiter_w8a8_block_fp8_linear hands it to the bpreshuffle GEMM."""
++    from aiter.ops.shuffle import shuffle_weight
++
++    g = torch.Generator(device=dev).manual_seed(seed)
++    xq = (torch.randn(m, k, device=dev, generator=g) * 2).to(torch.float8_e4m3fn)
++    w = (torch.randn(n, k, device=dev, generator=g) * 2).to(torch.float8_e4m3fn)
++    wq = shuffle_weight(w, (16, 16))
++    xs = torch.rand(m, k // 128, device=dev, generator=g) * 0.01 + 0.001
++    xs = xs.t().contiguous().t()
++    ws = torch.rand(n // 128, k // 128, device=dev, generator=g) * 0.01 + 0.001
++    return xq, wq, xs, ws
++
++
++@unittest.skipUnless(_gfx950(), "gfx950 (MI35x) only")
++class TestDsv4AttnBlockQFront(CustomTestCase):
++    def test_q_front_matches_stock_chain(self):
++        from aiter import gemm_a8w8_blockscale_bpreshuffle
++        from aiter.ops.triton.fused_fp8_quant import fused_rms_fp8_group_quant
++
++        from sglang.kernels.ops.attention.dsv4.q_front_fused_hip import (
++            fused_qkv_a_reduce_q_norm_quant,
++        )
++        from sglang.kernels.ops.gemm.dsv4_attn_blockscale_hip import (
++            wqkv_a_split_k_partials,
++        )
++
++        dev = torch.device("cuda", 0)
++        g = torch.Generator(device=dev).manual_seed(7)
++        norm_w = (torch.rand(Q_LORA_RANK, device=dev, generator=g) + 0.5).bfloat16()
++        fused_rows = 0
++        for m in (1, 7, 28, 56, 77, 80, 120, 154, 200, 256):
++            for transpose_scale in (True, False):
++                with self.subTest(m=m, transpose_scale=transpose_scale):
++                    xq, wq, xs, ws = _fp8_operands(m, 2048, 7168, m, dev)
++                    stock_qkv = gemm_a8w8_blockscale_bpreshuffle(
++                        xq, wq, xs, ws, dtype=torch.bfloat16
++                    )
++                    parts = wqkv_a_split_k_partials(xq, wq, xs, ws)
++                    if parts is None:
++                        continue  # the tuned table does not run Triton at this M
++                    if parts.dim() == 2:
++                        self.assertTrue(torch.equal(parts, stock_qkv))
++                        continue
++                    fused_rows += 1
++                    qkv, normed, q8, bs = fused_qkv_a_reduce_q_norm_quant(
++                        parts, norm_w, 1e-6, Q_LORA_RANK, transpose_scale
++                    )
++                    self.assertTrue(torch.equal(qkv, stock_qkv))
++                    (sq8, sbs), snormed, _, _ = fused_rms_fp8_group_quant(
++                        stock_qkv[:, :Q_LORA_RANK],
++                        norm_w,
++                        1e-6,
++                        inp2=None,
++                        inp2_weight=None,
++                        inp2_epsilon=None,
++                        group_size=128,
++                        dtype_quant=torch.float8_e4m3fn,
++                        res1=None,
++                        output_unquantized_inp1=True,
++                        transpose_scale=transpose_scale,
++                    )
++                    self.assertTrue(torch.equal(normed, snormed))
++                    self.assertTrue(
++                        torch.equal(q8.view(torch.uint8), sq8.view(torch.uint8))
++                    )
++                    self.assertTrue(
++                        torch.equal(bs.contiguous().view(-1), sbs.contiguous().view(-1))
++                    )
++        self.assertGreater(fused_rows, 0, "no row count ran the split-K q front")
++
++
++@unittest.skipUnless(_gfx950(), "gfx950 (MI35x) only")
++class TestDsv4AttnBlockPrefillTiles(CustomTestCase):
++    def _check(self, table, n, k, rows):
++        from aiter import gemm_a8w8_blockscale_bpreshuffle
++
++        from sglang.kernels.ops.gemm.dsv4_attn_blockscale_hip import (
++            prefill_tile_gemm,
++        )
++
++        dev = torch.device("cuda", 0)
++        for m in rows:
++            with self.subTest(n=n, k=k, m=m):
++                xq, wq, xs, ws = _fp8_operands(m, n, k, m, dev)
++                out = prefill_tile_gemm(xq, wq, xs, ws, table=table)
++                self.assertIsNotNone(out)
++                stock = gemm_a8w8_blockscale_bpreshuffle(
++                    xq, wq, xs, ws, dtype=torch.bfloat16
++                )
++                self.assertTrue(torch.equal(out, stock))
++                del out, stock
++        xq, wq, xs, ws = _fp8_operands(512, n, k, 0, dev)
++        self.assertIsNone(prefill_tile_gemm(xq, wq, xs, ws, table=table))
++
++    def test_wo_b_tiles(self):
++        from sglang.kernels.ops.gemm.dsv4_attn_blockscale_hip import (
++            WO_B_PREFILL_TILES,
++        )
++
++        self._check(WO_B_PREFILL_TILES, 7168, 16384, (1000, 1100, 1180, 1756, 2048))
++
++    def test_wq_b_16k_row_split(self):
++        from sglang.kernels.ops.gemm.dsv4_attn_blockscale_hip import WQ_B_16K_TILES
++
++        self._check(WQ_B_16K_TILES, 65536, 1536, (15361, 16384))
++
++
++# Exact in bf16 and far outside what the compress kernels produce from these inputs.
++_UNWRITTEN = -8192.0
++
++
++@unittest.skipUnless(_gfx950(), "gfx950 (MI35x) only")
++class TestDsv4CompressBf16In(CustomTestCase):
++    """compress_forward_bf16in(bf16) == compress_forward(bf16.float()) on the output and
++    the state pool, across a prefill and the decode steps after it."""
++
++    def _run(self, ratio, head_dim, out_dtype):
++        from sglang.kernels.ops.attention.dsv4 import compress_forward
++        from sglang.kernels.ops.attention.dsv4.compress import compress_forward_bf16in
++        from sglang.test.kernels.deepseek_v4.common import (
++            make_paged_context,
++            make_state_pool,
++            to_seq_extend,
++        )
++
++        dev = torch.device("cuda", 0)
++        ctx = make_paged_context(bs=2, compress_ratio=ratio, head_dim=head_dim)
++        width = head_dim * (4 if ratio == 4 else 2)
++        prefix = (300, 517)
++        steps = ratio + 1
++        g = torch.Generator(device=dev).manual_seed(ratio * 1000 + head_dim)
++        kv = (
++            torch.randn(sum(prefix) + 2 * steps, width, device=dev, generator=g)
++        ).bfloat16()
++        ape = torch.randn(
++            ratio * (2 if ratio == 4 else 1), head_dim, device=dev, generator=g
++        )
++        pools = [make_state_pool(ctx.num_pages, ratio, head_dim) for _ in range(2)]
++
++        def both(plan, rows):
++            num_out = plan[1].shape[0]
++            outs = []
++            for i, pool in enumerate(pools):
++                # Rows the kernel skips (decode steps off a compress boundary) keep the
++                # sentinel, so both legs compare equal there instead of on uninitialized memory.
++                out = torch.full(
++                    (num_out, head_dim), _UNWRITTEN, dtype=out_dtype, device=dev
++                )
++                if i == 0:
++                    outs.append(
++                        compress_forward(
++                            pool,
++                            rows.float(),
++                            ape,
++                            plan,
++                            head_dim=head_dim,
++                            compress_ratio=ratio,
++                            out=out,
++                        )
++                    )
++                else:
++                    outs.append(
++                        compress_forward_bf16in(
++                            pool,
++                            rows,
++                            ape,
++                            plan,
++                            head_dim=head_dim,
++                            compress_ratio=ratio,
++                            out=out,
++                        )
++                    )
++            self.assertEqual(outs[0].dtype, outs[1].dtype)
++            self.assertTrue(torch.equal(outs[0], outs[1]))
++            self.assertTrue(torch.equal(pools[0], pools[1]))
++            return int((outs[0] != _UNWRITTEN).any(dim=1).sum())
++
++        seq_lens, extend_lens, num_q = to_seq_extend([(p, p) for p in prefix])
++        plan = ctx.make_prefill_plan(seq_lens, extend_lens, num_q)
++        self.assertGreater(both(plan, kv[:num_q]), 0)
++        off = num_q
++        decode_written = 0
++        for s in range(steps):
++            seq = torch.tensor(
++                [p + s + 1 for p in prefix], dtype=torch.int64, device=dev
++            )
++            plan = ctx.make_decode_plan(seq)
++            decode_written += both(plan, kv[off : off + 2])
++            off += 2
++        # ratio + 1 decode steps cross a compress boundary for every request.
++        self.assertGreaterEqual(decode_written, 2)
++
++    def test_c4_core(self):
++        self._run(4, 512, torch.float32)
++
++    def test_c4_indexer_bf16_out(self):
++        self._run(4, 128, torch.bfloat16)
++
++    def test_c128(self):
++        self._run(128, 512, torch.float32)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/kernels/ops/gemm/test_dsv4_attn_proj_gfx950.py b/test/registered/kernels/ops/gemm/test_dsv4_attn_proj_gfx950.py
+new file mode 100644
+index 0000000000000..44e7651527f4e
+--- /dev/null
++++ b/test/registered/kernels/ops/gemm/test_dsv4_attn_proj_gfx950.py
+@@ -0,0 +1,346 @@
++"""gfx950 DeepSeek-V4 attention projection GEMMs: every tuned route of wqkv_a, wo_a and wo_b
++stays within fp32 summation error of the fp64 product of the operands it multiplies, the
++quant feeding wqkv_a is aiter's, graph replays of the counter-based routes are stable, and
++the o_proj output (wo_a then wo_b) stays within a stated bound of the stock path's."""
++
++import unittest
++
++import torch
++
++from sglang.srt.utils import is_gfx95_supported, is_hip
++from sglang.test.ci.ci_register import register_amd_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_amd_ci(est_time=180, suite="base-b-test-1-gpu-small-amd-mi35x")
++
++FP8 = torch.float8_e4m3fn
++
++
++def _block_fp8_weight(n: int, k: int, seed: int):
++    """Row-major fp8 [n, k] and its fp32 power-of-two 128x128 block scales."""
++    g = torch.Generator(device="cuda").manual_seed(seed)
++    w = torch.randn(n, k, device="cuda", generator=g) * 0.02
++    blocks = w.view(n // 128, 128, k // 128, 128)
++    amax = blocks.abs().amax(dim=(1, 3)).clamp(min=2.0**-100)
++    scale = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
++    q = (blocks / scale[:, None, :, None]).view(n, k).to(FP8)
++    return q, scale.contiguous()
++
++
++def _dequant_weight(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
++    n, k = q.shape
++    return (
++        q.double().view(n // 128, 128, k // 128, 128) * scale.double()[:, None, :, None]
++    ).view(n, k)
++
++
++def _dequant_act(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
++    """fp8 [M, K] with a per-1x128 scale [M, K/128] (fp32 values or e8m0 exponents)."""
++    m, k = q.shape
++    s = scale.double() if scale.dtype == torch.float32 else scale
++    return (q.double().view(m, k // 128, 128) * s[..., None]).view(m, k)
++
++
++def _e8m0_physical_t(scale: torch.Tensor, m: int) -> torch.Tensor:
++    """aiter transpose_scale e8m0 bytes ([K/128, M] order) -> fp64 [M, K/128]."""
++    raw = scale.view(torch.uint8).reshape(-1)[: scale.numel()]
++    return torch.exp2(raw.view(-1, m).t().double() - 127)
++
++
++def _assert_close_to_product(test, out, a, b, ctx, bf16_partials=False):
++    """Within one bf16 rounding plus fp32 summation of the fp64 product a @ b.T; a route
++    that adds bf16 split-K partials also rounds each partial to bf16."""
++    exact = a @ b.t()
++    absprod = a.abs() @ b.abs().t()
++    bound = exact.abs() * 2.0**-8 + absprod * (2.0**-7 if bf16_partials else 2.0**-16)
++    bound = bound + 1e-6
++    err = (out.double() - exact).abs()
++    test.assertTrue(bool((err <= bound).all()), (*ctx, (err / bound).max().item()))
++
++
++@unittest.skipUnless(is_hip() and is_gfx95_supported(), "gfx950 only")
++class TestWqkvAGemm(CustomTestCase):
++    @classmethod
++    def setUpClass(cls):
++        from aiter.ops.shuffle import shuffle_weight
++
++        from sglang.kernels.ops.gemm import dsv4_wqkv_a_gfx950 as m
++
++        cls.m = m
++        cls.w, cls.ws = _block_fp8_weight(m.N, m.K, seed=0)
++        cls.w_shuf = shuffle_weight(cls.w.clone(), layout=(16, 16))
++        cls.w_deq = _dequant_weight(cls.w, cls.ws)
++        m.warmup_wqkv_a(torch.device("cuda"))
++
++    def _x(self, rows, seed):
++        g = torch.Generator(device="cuda").manual_seed(seed)
++        return torch.randn(rows, self.m.K, device="cuda", generator=g).bfloat16()
++
++    def test_quant_is_aiters(self):
++        """The fused route claims aiter's per-1x128 quant bit for bit."""
++        import aiter
++        from aiter.ops.quant import per_group_quant_hip
++
++        for rows in (1, 77, 1024):
++            x = self._x(rows, seed=rows)
++            q, s = self.m.quant_1x128(x)
++            ref_q, ref_s = per_group_quant_hip(
++                x, quant_dtype=aiter.dtypes.fp8, group_size=128
++            )
++            self.assertTrue(torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8)))
++            self.assertTrue(torch.equal(s, ref_s.view(rows, -1)))
++
++    def test_every_route_matches_the_quantized_product(self):
++        rows = [1, 2, 16, 17, 31, 33, 64, 77, 113, 150, 185, 256]
++        rows += [257, 300, 353, 400, 513, 641, 800, 1345, 1408, 1537, 2048]
++        for m_rows in rows:
++            x = self._x(m_rows, seed=m_rows)
++            out = self.m.wqkv_a_gemm(x, self.w_shuf, self.ws)
++            route = self.m._route(m_rows)[0]
++            if out is None and route == "fused":
++                # an LLVM whose fused binary fails _isa_hazard_free leaves these rows stock
++                rejected = [k for k, ok in self.m._verified.items() if k[0] == "fused"]
++                self.assertIn(False, [self.m._verified[k] for k in rejected], m_rows)
++                print(f"wqkv_a rows {m_rows}: fused binary rejected by the ISA check")
++                continue
++            if out is None:
++                # splitk rows the tuned table gives to aiter's asm split-K stay stock
++                self.assertEqual(route, "splitk", m_rows)
++                self.assertTrue(self.m._table_picks_asm_splitk(m_rows), m_rows)
++                continue
++            q, s = self.m.quant_1x128(x)
++            _assert_close_to_product(
++                self,
++                out,
++                _dequant_act(q, s),
++                self.w_deq,
++                ("wqkv_a", m_rows),
++                bf16_partials=self.m._route(m_rows)[0] == "asm",
++            )
++
++    def test_graph_replays_are_stable(self):
++        """The tail-1 route resets its arrival counters in-kernel; replays must not drift."""
++        stream = torch.cuda.Stream()
++        for m_rows in (1, 16, 40, 150):
++            x = self._x(m_rows, seed=7)
++            static_x = x.clone()
++            graph = torch.cuda.CUDAGraph()
++            with torch.cuda.stream(stream):
++                # the workspace is per stream and is only allocated outside a capture
++                eager = self.m.wqkv_a_gemm(x, self.w_shuf, self.ws)
++                with torch.cuda.graph(graph, stream=stream):
++                    out = self.m.wqkv_a_gemm(static_x, self.w_shuf, self.ws)
++            if eager is None:
++                continue  # a stock row of the tuned table
++            self.assertIsNotNone(out, m_rows)
++            for _ in range(3):
++                graph.replay()
++                torch.cuda.synchronize()
++                self.assertTrue(torch.equal(out, eager), m_rows)
++            static_x.copy_(self._x(m_rows, seed=8))
++            graph.replay()
++            torch.cuda.synchronize()
++            with torch.cuda.stream(stream):
++                ref = self.m.wqkv_a_gemm(static_x, self.w_shuf, self.ws)
++            torch.cuda.synchronize()
++            self.assertTrue(torch.equal(out, ref), m_rows)
++
++
++@unittest.skipUnless(is_hip() and is_gfx95_supported(), "gfx950 only")
++class TestOProjGemm(CustomTestCase):
++    @classmethod
++    def setUpClass(cls):
++        from sglang.kernels.ops.gemm import dsv4_o_proj_gfx950 as m
++
++        cls.m = m
++        m.warmup_o_proj(
++            torch.device("cuda"), wo_a_groups=(2, 16), wo_b_ks=(2048, 16384)
++        )
++
++    def _wo_a_operands(self, groups, tokens, seed):
++        from sglang.srt.models.deepseek_common.amd.deepseek_v4_wo_a_fp8 import (
++            quant_wo_a_act_mxfp8,
++            wo_a_weight_scale_to_e8m0,
++        )
++
++        w, s = _block_fp8_weight(groups * 1024, 4096, seed=seed)
++        w_deq = _dequant_weight(w, s).view(groups, 1024, 4096)
++        wq, e = wo_a_weight_scale_to_e8m0(w, s, groups, 1024)
++        g = torch.Generator(device="cuda").manual_seed(seed + 1)
++        o = torch.randn(tokens, groups, 4096, device="cuda", generator=g).bfloat16()
++        oq, os_ = quant_wo_a_act_mxfp8(o, 128)
++        o_deq = (
++            oq.double().view(tokens, groups, 32, 128)
++            * torch.exp2(os_.view(torch.uint8).double() - 127)[..., None]
++        ).view(tokens, groups, 4096)
++        return wq, e, oq, os_, w_deq, o_deq
++
++    def test_wo_a_preshuffled_every_tile(self):
++        for groups, rows in (
++            (16, (1, 16, 17, 64, 100, 256, 512, 576, 1700, 2047, 4000)),
++            (2, (1, 16, 32, 33, 64, 65, 300)),
++        ):
++            for tokens in rows:
++                wq, e, oq, os_, w_deq, o_deq = self._wo_a_operands(
++                    groups, tokens, seed=tokens
++                )
++                shuffled = wq.view(groups * 1024, 4096).clone()
++                self.m.shuffle_wo_a_(shuffled)
++                out = self.m.wo_a_bmm_preshuffled(
++                    oq, os_, shuffled.view(groups, 1024, 4096), e
++                )
++                for gi in range(groups):
++                    _assert_close_to_product(
++                        self,
++                        out[:, gi],
++                        o_deq[:, gi],
++                        w_deq[gi],
++                        ("wo_a", groups, tokens, gi),
++                    )
++
++    def test_wo_a_graph_replay_split_k(self):
++        """G 2 at 17-64 rows uses split-K tiles whose counters are per stream."""
++        wq, e, oq, os_, _, _ = self._wo_a_operands(2, 32, seed=3)
++        shuffled = wq.view(2048, 4096).clone()
++        self.m.shuffle_wo_a_(shuffled)
++        weight = shuffled.view(2, 1024, 4096)
++        stream = torch.cuda.Stream()
++        with torch.cuda.stream(stream):
++            eager = self.m.wo_a_bmm_preshuffled(oq, os_, weight, e)
++            graph = torch.cuda.CUDAGraph()
++            with torch.cuda.graph(graph, stream=stream):
++                out = self.m.wo_a_bmm_preshuffled(oq, os_, weight, e)
++        for _ in range(3):
++            graph.replay()
++            torch.cuda.synchronize()
++            torch.testing.assert_close(out, eager, rtol=2**-7, atol=1e-3)
++
++    def test_wo_b_every_tile(self):
++        from aiter.ops.shuffle import shuffle_weight
++
++        for k, rows in (
++            (2048, (1, 16, 32, 64, 100, 200, 512)),
++            (
++                16384,
++                (1, 16, 32, 64, 150, 200, 300, 384, 480, 512, 700, 1024, 2047, 4096),
++            ),
++        ):
++            w, s = _block_fp8_weight(self.m.WO_B_N, k, seed=k)
++            w_shuf = shuffle_weight(w.clone(), layout=(16, 16))
++            w_deq = _dequant_weight(w, s)
++            for m_rows in rows:
++                g = torch.Generator(device="cuda").manual_seed(m_rows)
++                x = torch.randn(m_rows, k, device="cuda", generator=g).bfloat16()
++                out = self.m.wo_b_gemm(x, w_shuf, s)
++                self.assertIsNotNone(out, (k, m_rows))
++                xq, xs = self.m._quant_e8m0_1x128(x)
++                _assert_close_to_product(
++                    self,
++                    out,
++                    _dequant_act(xq, _e8m0_physical_t(xs, m_rows)),
++                    w_deq,
++                    ("wo_b", k, m_rows),
++                )
++
++    def test_wo_b_stock_rows_and_scales_decline(self):
++        w, s = _block_fp8_weight(self.m.WO_B_N, 16384, seed=1)
++        x = torch.zeros(100, 16384, device="cuda", dtype=torch.bfloat16)
++        self.assertIsNone(self.m.wo_b_gemm(x, w, s))
++        self.assertIsNone(self.m.wo_b_gemm(x[:16], w, s * 0.75))
++
++
++def _rel_l2(out: torch.Tensor, ref: torch.Tensor) -> float:
++    ref = ref.double()
++    return ((out.double() - ref).norm() / ref.norm()).item()
++
++
++@unittest.skipUnless(is_hip() and is_gfx95_supported(), "gfx950 only")
++class TestOProjAgainstStock(CustomTestCase):
++    """DEP8 o_proj (16 wo_a groups, wo_b K 16384) through this path and through the stock
++    one on the same bf16 input and fp8 weights, each against their fp64 product. wo_a
++    multiplies the same operands as stock; wo_b quantizes its activation with a ue8m0
++    scale where stock uses an fp32 one, so its output is bounded, not bit-equal."""
++
++    G, R, D = 16, 1024, 4096
++    # served DEP8 rows on a FlyDSL wo_b tile: decode / verify buckets up to 512, prefill above
++    ROWS = (1, 4, 16, 32, 64, 150, 192, 256, 384, 512, 1024, 2047, 4096, 8192)
++    # Same products, fp32 summation order and one bf16 rounding apart.
++    WO_A_REL_L2 = 2.0**-8
++    # ue8m0 makes each 1x128 scale < 2x coarser, which only pushes small codes into e4m3
++    # subnormals; CPU emulation: +0.1e-2 rel. L2 over stock (Gaussian), +0.6e-2 (log-normal).
++    WO_B_EXTRA_REL_L2 = 1e-2
++    # two independent fp8 activation roundings of ~2.7e-2 rel. L2 each are ~3.8e-2 apart.
++    PR_VS_STOCK_REL_L2 = 5e-2
++
++    @classmethod
++    def setUpClass(cls):
++        from aiter.ops.shuffle import shuffle_weight
++
++        from sglang.kernels.ops.gemm import dsv4_o_proj_gfx950 as m
++        from sglang.srt.layers.quantization import fp8_utils
++        from sglang.srt.models.deepseek_common.amd import deepseek_v4_wo_a_fp8
++
++        if not fp8_utils._use_aiter_bpreshuffle_gfx95:
++            # resolved when fp8_utils is imported; the AMD CI runner exports the flag
++            raise unittest.SkipTest(
++                "stock wo_b chain needs SGLANG_USE_AITER=1, ROCm 7.2"
++            )
++        cls.m, cls.fp8_utils, cls.wo_a_fp8 = m, fp8_utils, deepseek_v4_wo_a_fp8
++        g, r, d = cls.G, cls.R, cls.D
++        m.warmup_o_proj(torch.device("cuda"), wo_a_groups=(g,), wo_b_ks=(g * r,))
++        wa, sa = _block_fp8_weight(g * r, d, seed=11)
++        cls.wa_deq = _dequant_weight(wa, sa).view(g, r, d)
++        cls.wa, cls.wa_e8m0 = deepseek_v4_wo_a_fp8.wo_a_weight_scale_to_e8m0(
++            wa, sa, g, r
++        )
++        shuffled = cls.wa.reshape(g * r, d).clone()
++        m.shuffle_wo_a_(shuffled)
++        cls.wa_shuffled = shuffled.view(g, r, d)
++        wb, cls.wb_scale = _block_fp8_weight(m.WO_B_N, g * r, seed=12)
++        cls.wb_deq = _dequant_weight(wb, cls.wb_scale)
++        cls.wb_shuffled = shuffle_weight(wb.clone(), layout=(16, 16))
++
++    def _o_proj(self, o: torch.Tensor, ours: bool):
++        """(wo_a output, wo_b output) through this path or the stock one."""
++        t = o.shape[0]
++        oq, os_ = self.wo_a_fp8.quant_wo_a_act_mxfp8(o, 128)
++        a = self.wo_a_fp8.apply_wo_a_fp8_mxscale_prequant(
++            oq.view(t, -1),
++            os_.view(t, -1),
++            self.wa_shuffled if ours else self.wa,
++            self.wa_e8m0,
++            preshuffled=ours,
++        )
++        x = a.reshape(t, -1)
++        if ours:
++            y = self.m.wo_b_gemm(x, self.wb_shuffled, self.wb_scale)
++            self.assertIsNotNone(y, t)
++        else:
++            y = self.fp8_utils.aiter_w8a8_block_fp8_linear(
++                x, self.wb_shuffled, [128, 128], self.wb_scale
++            )
++        return a, y
++
++    def test_o_proj_output_bound(self):
++        for t in self.ROWS:
++            g = torch.Generator(device="cuda").manual_seed(t)
++            o = torch.randn(t, self.G, self.D, device="cuda", generator=g).bfloat16()
++            a_ours, y_ours = self._o_proj(o, ours=True)
++            a_stock, y_stock = self._o_proj(o, ours=False)
++            ref = torch.einsum("tgd,grd->tgr", o.double(), self.wa_deq)
++            ref = ref.reshape(t, -1) @ self.wb_deq.t()
++            err_ours, err_stock = _rel_l2(y_ours, ref), _rel_l2(y_stock, ref)
++            ours_vs_stock = _rel_l2(y_ours, y_stock)
++            wo_a_vs_stock = _rel_l2(a_ours, a_stock)
++            print(
++                f"o_proj rows {t}: rel. L2 vs fp64 ours {err_ours:.4f} stock "
++                f"{err_stock:.4f}; ours vs stock {ours_vs_stock:.4f} (wo_a "
++                f"{wo_a_vs_stock:.2e})"
++            )
++            self.assertLessEqual(wo_a_vs_stock, self.WO_A_REL_L2, t)
++            self.assertLessEqual(err_ours, err_stock + self.WO_B_EXTRA_REL_L2, t)
++            self.assertLessEqual(ours_vs_stock, self.PR_VS_STOCK_REL_L2, t)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/layers/attention/test_dsv4_hip_attn_block.py b/test/registered/unit/layers/attention/test_dsv4_hip_attn_block.py
+new file mode 100644
+index 0000000000000..0d24e90151760
+--- /dev/null
++++ b/test/registered/unit/layers/attention/test_dsv4_hip_attn_block.py
+@@ -0,0 +1,370 @@
++"""gfx950 DeepSeek-V4 attention block (SGLANG_HIP_DSV4_ATTN_BLOCK) on CPU: which fast paths a
++call arms (and the measured cases it must leave stock), how the armed GEMM override reaches
++aiter_w8a8_block_fp8_linear, the q_norm hand-off and the compressor's bf16 kv_score dispatch.
++The kernels are stubbed; their bit-exactness is test_dsv4_attn_block_hip.py on MI35x."""
++
++import unittest
++from contextlib import ExitStack
++from types import SimpleNamespace
++from unittest.mock import Mock, patch
++
++import torch
++
++import sglang.srt.layers.attention.dsv4.compressor as compressor_mod
++import sglang.srt.layers.attention.dsv4.compressor_v2 as compressor_v2
++import sglang.srt.layers.attention.dsv4.hip_attn_block as hab
++import sglang.srt.layers.quantization.fp8_utils as fp8_utils
++from sglang.kernels.ops.gemm import dsv4_attn_blockscale_hip as gemms
++from sglang.srt.environ import envs
++from sglang.srt.layers.attention.dsv4.compressor import Compressor
++from sglang.srt.model_executor.forward_mode import ForwardMode
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cpu_ci(est_time=10, suite="base-a-test-cpu")
++
++VERIFY, EXTEND, DECODE = (
++    ForwardMode.TARGET_VERIFY,
++    ForwardMode.EXTEND,
++    ForwardMode.DECODE,
++)
++
++
++def _compressor(ratio, dtype=torch.bfloat16):
++    """A real (tiny) Compressor: hidden 4, wkv_gate weight [8, 4] in ``dtype``."""
++    coff = 2 if ratio == 4 else 1
++    config = SimpleNamespace(hidden_size=4, rms_norm_eps=1e-6, qk_rope_head_dim=2)
++    c = Compressor(
++        config,
++        layer_id=0,
++        is_in_indexer=False,
++        freqs_cis=None,
++        compress_ratio=ratio,
++        head_dim=4 // coff,
++    )
++    c.wkv_gate.weight.data = torch.zeros(8, 4, dtype=dtype)
++    return c
++
++
++def _attn(*, c4=True, local_heads=8, heads=64, fuse=True, e8m0=False):
++    comp = _compressor(4 if c4 else 128)
++    indexer = SimpleNamespace(compressor=_compressor(4)) if c4 else None
++    return SimpleNamespace(
++        is_dsv41=False,
++        compressor=comp,
++        indexer=indexer,
++        n_local_heads=local_heads,
++        n_heads=heads,
++        fuse_wqa_wkv=fuse,
++        q_lora_rank=1536,
++        _q_lora_quant_e8m0=lambda with_indexer: e8m0,
++        wqkv_a=SimpleNamespace(weight=torch.zeros(2048, 16)),
++        q_norm=SimpleNamespace(
++            weight=torch.ones(1536, dtype=torch.bfloat16), variance_epsilon=1e-6
++        ),
++    )
++
++
++def _batch(mode, batch_size=4):
++    return SimpleNamespace(forward_mode=mode, batch_size=batch_size)
++
++
++def _x(rows):
++    return torch.zeros(rows, 16, dtype=torch.bfloat16)
++
++
++class _Gfx950(CustomTestCase):
++    def setUp(self):
++        self._stack = ExitStack()
++        for ctx in (
++            patch.object(hab, "_is_gfx950", True),
++            patch.object(fp8_utils, "_use_aiter_bpreshuffle_gfx95", True),
++            patch.object(compressor_mod, "_use_aiter", True),
++            envs.SGLANG_HIP_DSV4_ATTN_BLOCK.override(True),
++        ):
++            self._stack.enter_context(ctx)
++        self.cp = False
++        self._stack.enter_context(
++            patch("sglang.srt.layers.cp.utils.is_cp_active", lambda fb: self.cp)
++        )
++        self.addCleanup(self._stack.close)
++
++    def plan(self, attn, rows, mode, batch_size=4, capturing=False):
++        with patch.object(torch.cuda, "is_current_stream_capturing", lambda: capturing):
++            return hab._make_plan(attn, _x(rows), _batch(mode, batch_size))
++
++
++class TestPlan(_Gfx950):
++    def test_flag_off_or_other_arch_is_a_noop(self):
++        attn = _attn()
++        with envs.SGLANG_HIP_DSV4_ATTN_BLOCK.override(False):
++            with hab.attn_block_scope(attn, _x(28), _batch(VERIFY)):
++                self.assertIsNone(hab._ACTIVE)
++        with patch.object(hab, "_is_gfx950", False):
++            with hab.attn_block_scope(attn, _x(28), _batch(VERIFY)):
++                self.assertIsNone(hab._ACTIVE)
++
++    def test_verify_envelope(self):
++        tp8_c4, tp8_c128 = _attn(), _attn(c4=False)
++        p = self.plan(tp8_c4, 28, VERIFY)
++        self.assertIsNotNone(p.q_front)
++        self.assertEqual(p.bf16_kv_score, ())
++        # q front gap (81-112 rows) and above 256 rows: nothing to arm on a C4 layer
++        self.assertIsNone(self.plan(tp8_c4, 96, VERIFY))
++        self.assertIsNone(self.plan(tp8_c4, 257, VERIFY))
++        # TP8 C4 verify at padded batch 9 / 10 measured slower: stock
++        self.assertIsNone(self.plan(tp8_c4, 63, VERIFY, batch_size=9))
++        self.assertIsNone(self.plan(tp8_c4, 70, VERIFY, batch_size=10))
++        # ... but not under DP attention or on C128 layers
++        dep8_c4 = _attn(local_heads=64)
++        self.assertIsNotNone(self.plan(dep8_c4, 63, VERIFY, batch_size=9))
++        self.assertIsNotNone(self.plan(tp8_c128, 63, VERIFY, batch_size=9))
++        # C128: bf16 kv_score up to 160 rows only
++        p = self.plan(tp8_c128, 154, VERIFY)
++        self.assertEqual(p.bf16_kv_score, (tp8_c128.compressor,))
++        self.assertEqual(self.plan(tp8_c128, 200, VERIFY).bf16_kv_score, ())
++        # e8m0 q_lora quant (mxscale wq_b) keeps the stock q front
++        self.assertIsNone(self.plan(_attn(e8m0=True), 28, VERIFY))
++        self.assertIsNone(self.plan(tp8_c4, 28, DECODE))
++
++    def test_prefill_envelope(self):
++        c4, c128, dep8_c4 = _attn(), _attn(c4=False), _attn(local_heads=64)
++        # wo_b tiles: C128 or CP layers in the two row buckets, eager only
++        self.assertTrue(self.plan(c128, 1100, EXTEND).wo_b_tiles)
++        self.assertIsNone(self.plan(c128, 1100, EXTEND, capturing=True))
++        self.assertIsNone(self.plan(c128, 1500, EXTEND))
++        self.assertIsNone(self.plan(c4, 1100, EXTEND))
++        # wq_b 16k: DP attention, no CP, 15360-16384 rows
++        self.assertTrue(self.plan(dep8_c4, 16384, EXTEND).wq_b_16k)
++        self.assertIsNone(self.plan(c4, 16384, EXTEND))
++        self.assertIsNone(self.plan(dep8_c4, 15000, EXTEND))
++        # CP prefill: bf16 kv_score on both C4 compressors from 2048 rows
++        self.cp = True
++        p = self.plan(c4, 2048, EXTEND)
++        self.assertTrue(p.wo_b_tiles)
++        self.assertEqual(p.bf16_kv_score, (c4.compressor, c4.indexer.compressor))
++        self.assertIsNone(self.plan(c4, 1600, EXTEND))
++        self.assertFalse(self.plan(dep8_c4, 16384, EXTEND).wq_b_16k)
++        # a non-bf16 wkv_gate keeps fp32
++        c4.indexer.compressor.wkv_gate.weight.data = torch.zeros(8, 4)
++        p = self.plan(c4, 4096, EXTEND)
++        self.assertEqual(p.bf16_kv_score, (c4.compressor,))
++
++
++class TestGemmAndQNorm(_Gfx950):
++    def test_linear_takes_override_and_falls_back(self):
++        stock = Mock(return_value=torch.ones(3, 2048, dtype=torch.bfloat16))
++        weight = torch.zeros(2048, 7168)
++        x = torch.zeros(3, 7168)
++        x_scale = torch.ones(3, 56)
++        with (
++            patch.object(
++                fp8_utils, "gemm_a8w8_blockscale_bpreshuffle", stock, create=True
++            ),
++            patch.object(fp8_utils, "triton_gemm_a8w8_blockscale", Mock(), create=True),
++            patch.object(fp8_utils, "ck_gemm_a8w8_blockscale", Mock(), create=True),
++        ):
++            mine = torch.full((3, 2048), 2.0, dtype=torch.bfloat16)
++            with fp8_utils.bpreshuffle_gemm_override(
++                lambda *a: mine, claims=lambda w, r: False
++            ):
++                out = fp8_utils.aiter_w8a8_block_fp8_linear(
++                    x, weight, [128, 128], torch.ones(16, 56), input_scale=x_scale
++                )
++            self.assertTrue(torch.equal(out, mine))
++            stock.assert_not_called()
++            with fp8_utils.bpreshuffle_gemm_override(
++                lambda *a: None, claims=lambda w, r: False
++            ):
++                out = fp8_utils.aiter_w8a8_block_fp8_linear(
++                    x, weight, [128, 128], torch.ones(16, 56), input_scale=x_scale
++                )
++            stock.assert_called_once()
++            self.assertIsNone(fp8_utils._bpreshuffle_gemm_override)
++            self.assertIsNone(fp8_utils._bpreshuffle_gemm_claims)
++
++    def test_scope_disarms_when_the_body_raises(self):
++        """The override and plan are module state: an exception inside the attention
++        call must not leave them armed for a later linear outside the block."""
++        stock = Mock(return_value=torch.ones(3, 2048, dtype=torch.bfloat16))
++        override = Mock(return_value=None)
++        claims = Mock(return_value=False)
++        attn = _attn()
++
++        def linear():
++            return fp8_utils.aiter_w8a8_block_fp8_linear(
++                torch.zeros(3, 7168),
++                torch.zeros(2048, 7168),
++                [128, 128],
++                torch.ones(16, 56),
++                input_scale=torch.ones(3, 56),
++            )
++
++        with (
++            patch.object(
++                fp8_utils, "gemm_a8w8_blockscale_bpreshuffle", stock, create=True
++            ),
++            patch.object(fp8_utils, "triton_gemm_a8w8_blockscale", Mock(), create=True),
++            patch.object(fp8_utils, "ck_gemm_a8w8_blockscale", Mock(), create=True),
++            patch.object(hab, "_gemm_override", override),
++            patch.object(hab, "_claims_gemm", claims),
++        ):
++            with self.assertRaises(RuntimeError):
++                with hab.attn_block_scope(attn, _x(28), _batch(VERIFY)):
++                    linear()
++                    self.assertEqual(override.call_count, 1)
++                    raise RuntimeError("attention failed")
++            self.assertIsNone(hab._ACTIVE)
++            self.assertIsNone(fp8_utils._bpreshuffle_gemm_override)
++            self.assertIsNone(fp8_utils._bpreshuffle_gemm_claims)
++            stock.reset_mock()
++            linear()
++        self.assertEqual(override.call_count, 1)
++        stock.assert_called_once()
++
++    def test_claims_cover_q_front_and_prefill_tiles_only(self):
++        wqkv_a = torch.zeros(2048, 7168)
++        qf = hab._QFront(
++            weight_ptr=wqkv_a.data_ptr(),
++            norm_weight=torch.ones(1536),
++            eps=1e-6,
++            transpose_scale=True,
++        )
++        other = torch.zeros(2048, 7168)
++        wo_b = torch.zeros(7168, 16384)
++        prev = hab._ACTIVE
++        try:
++            hab._ACTIVE = hab._Plan(rows=64, q_front=qf)
++            self.assertTrue(hab._claims_gemm(wqkv_a, 64))
++            self.assertFalse(hab._claims_gemm(wqkv_a, 65))
++            self.assertFalse(hab._claims_gemm(other, 64))
++            hab._ACTIVE = hab._Plan(rows=1100, wo_b_tiles=True)
++            self.assertTrue(hab._claims_gemm(wo_b, 1100))
++            hab._ACTIVE = hab._Plan(rows=1300, wo_b_tiles=True)
++            self.assertFalse(hab._claims_gemm(wo_b, 1300))
++            hab._ACTIVE = None
++            self.assertFalse(hab._claims_gemm(wqkv_a, 64))
++        finally:
++            hab._ACTIVE = prev
++
++    def test_q_front_hands_q_norm_only_its_own_q_lora(self):
++        attn = _attn()
++        rows = 28
++        qkv = torch.zeros(rows, 2048, dtype=torch.bfloat16)
++        normed = torch.ones(rows, 1536, dtype=torch.bfloat16)
++        q8, scales = torch.zeros(rows, 1536), torch.ones(rows, 12)
++        partials = torch.zeros(4, rows, 2048)
++        xq = torch.zeros(rows, 7168)
++        f32 = torch.ones(1)
++        with (
++            patch.object(gemms, "wqkv_a_split_k_partials", return_value=partials),
++            patch(
++                "sglang.kernels.ops.attention.dsv4.q_front_fused_hip."
++                "fused_qkv_a_reduce_q_norm_quant",
++                return_value=(qkv, normed, q8, scales),
++            ),
++            patch.object(
++                fp8_utils, "view_aiter_fused_rms_transposed_fp8_scale", lambda s: s
++            ),
++            hab.attn_block_scope(attn, _x(rows), _batch(VERIFY)),
++        ):
++            # another weight / row count / dtype: stock GEMM
++            self.assertIsNone(
++                hab._gemm_override(
++                    xq, torch.zeros(2048, 7168), f32, f32, torch.bfloat16
++                )
++            )
++            self.assertIsNone(
++                hab._gemm_override(xq, attn.wqkv_a.weight, f32, f32, torch.float16)
++            )
++            out = hab._gemm_override(xq, attn.wqkv_a.weight, f32, f32, torch.bfloat16)
++            self.assertIs(out, qkv)
++            weight, eps = attn.q_norm.weight, attn.q_norm.variance_epsilon
++            # a different tensor than the qkv_a q_lora view gets nothing (and drops the stash)
++            self.assertIsNone(hab.take_q_norm_quant(normed, weight, eps))
++            self.assertIsNone(hab.take_q_norm_quant(qkv[:, :1536], weight, eps))
++            hab._gemm_override(xq, attn.wqkv_a.weight, f32, f32, torch.bfloat16)
++            self.assertIsNone(hab.take_q_norm_quant(qkv[:, :1536], normed[0], eps))
++            hab._gemm_override(xq, attn.wqkv_a.weight, f32, f32, torch.bfloat16)
++            (got8, got_s), got_normed = hab.take_q_norm_quant(
++                qkv[:, :1536], weight, eps
++            )
++            self.assertIs(got8, q8)
++            self.assertIs(got_s, scales)
++            self.assertIs(got_normed, normed)
++        self.assertIsNone(hab._ACTIVE)
++        self.assertIsNone(hab.take_q_norm_quant(qkv[:, :1536], weight, eps))
++
++    def test_q_front_non_pow2_split_falls_back(self):
++        attn = _attn()
++        xq, f32 = torch.zeros(28, 7168), torch.ones(1)
++        with (
++            patch.object(
++                gemms, "wqkv_a_split_k_partials", return_value=torch.zeros(3, 28, 2048)
++            ),
++            hab.attn_block_scope(attn, _x(28), _batch(VERIFY)),
++        ):
++            self.assertIsNone(
++                hab._gemm_override(xq, attn.wqkv_a.weight, f32, f32, torch.bfloat16)
++            )
++
++
++class TestCompressorBf16KvScore(_Gfx950):
++    def test_wkv_gate_keeps_bf16_only_when_asked(self):
++        c = _compressor(128)
++        mm = Mock(return_value=torch.ones(2, 8, dtype=torch.bfloat16))
++        with patch.object(compressor_mod, "tgemm", SimpleNamespace(mm=mm), create=True):
++            x = torch.zeros(2, 4, dtype=torch.bfloat16)
++            self.assertEqual(c._compute_wkv_gate(x).dtype, torch.float32)
++            self.assertEqual(
++                c._compute_wkv_gate(x, keep_bf16=True).dtype, torch.bfloat16
++            )
++
++    def test_compress_dispatch(self):
++        backend = SimpleNamespace(_get_paged_compress_metadata=lambda r: "plan")
++        stock = Mock(return_value=torch.zeros(1, 512))
++        bf16in = Mock(return_value=torch.zeros(1, 512))
++
++        def run(kv_dtype, flag, buffer_dtype=torch.float32):
++            stock.reset_mock()
++            bf16in.reset_mock()
++            compressor_v2.CompressorBackendMixin._forward_compress_all_in_one(
++                backend,
++                kv_score_buffer=torch.zeros(2, 128, 1024, dtype=buffer_dtype),
++                kv_score_input=torch.zeros(3, 1024, dtype=kv_dtype),
++                ape=torch.zeros(128, 512),
++                head_dim=512,
++                norm=SimpleNamespace(weight=None, variance_epsilon=1e-6),
++                freqs_cis_cache=None,
++                kv_cache=None,
++                is_indexer=False,
++                rotate=False,
++                compress_ratio=128,
++                page_size=1,
++                out_loc=None,
++                bf16_kv_score=flag,
++            )
++            return stock.call_args, bf16in.call_args
++
++        with (
++            patch.object(compressor_v2, "compress_forward", stock),
++            patch.object(compressor_v2, "compress_forward_bf16in", bf16in),
++            patch.object(compressor_v2, "compress_norm_rope_store", Mock()),
++            patch.object(compressor_v2, "_use_online_compress", lambda r: False),
++        ):
++            s, b = run(torch.bfloat16, True)
++            self.assertIsNone(s)
++            self.assertEqual(b.kwargs["kv_score_input"].dtype, torch.bfloat16)
++            # a consumer the bf16 kernel does not serve gets the stock fp32 input
++            s, b = run(torch.bfloat16, True, buffer_dtype=torch.bfloat16)
++            self.assertIsNone(b)
++            self.assertEqual(s.kwargs["kv_score_input"].dtype, torch.float32)
++            # the GEMM kept fp32 although bf16 was asked for (no aiter): stock
++            for flag in (True, False):
++                s, b = run(torch.float32, flag)
++                self.assertIsNone(b)
++                self.assertEqual(s.kwargs["kv_score_input"].dtype, torch.float32)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/models/test_deepseek_v4_amd_attn_proj.py b/test/registered/unit/models/test_deepseek_v4_amd_attn_proj.py
+new file mode 100644
+index 0000000000000..68d62eb35a604
+--- /dev/null
++++ b/test/registered/unit/models/test_deepseek_v4_amd_attn_proj.py
+@@ -0,0 +1,447 @@
++"""CPU checks for the gfx950 DeepSeek-V4 attention projection GEMMs: the in-place wo_a
++shuffle is aiter's (16, 16) layout and survives a group slice, every reader of a shuffled
++wo_a goes through wo_a_preshuffled, the route tables leave uncovered rows to the stock
++path, and the load hook binds only the checked shapes."""
++
++import unittest
++from contextlib import ExitStack
++from types import SimpleNamespace
++from unittest import mock
++
++import torch
++
++from sglang.kernels.ops.gemm import dsv4_o_proj_gfx950 as o_proj
++from sglang.kernels.ops.gemm import dsv4_wqkv_a_gfx950 as wqkv_a
++from sglang.srt.layers.quantization import fp8_utils
++from sglang.srt.models import deepseek_v4
++from sglang.srt.models.deepseek_common.amd import deepseek_v4_attn_proj_gfx950 as glue
++from sglang.srt.models.deepseek_common.amd import deepseek_v4_wo_a_fp8 as wo_a_fp8
++from sglang.srt.models.deepseek_v4 import MQALayer
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cpu_ci(est_time=5, suite="base-a-test-cpu")
++
++FP8 = torch.float8_e4m3fn
++
++
++class _NoCapture(CustomTestCase):
++    """The e8m0 scale cache asks whether a graph capture is running; no device here."""
++
++    def setUp(self):
++        patcher = mock.patch.object(
++            torch.cuda, "is_current_stream_capturing", return_value=False
++        )
++        patcher.start()
++        self.addCleanup(patcher.stop)
++
++
++def _aiter_shuffle_reference(w: torch.Tensor) -> torch.Tensor:
++    """aiter shuffle_weight(w, layout=(16, 16)) for a 1-byte dtype, on uint8 codes."""
++    n, d = w.shape
++    x = w.view(torch.uint8).view(1, n // 16, 16, d // 32, 2, 16)
++    return x.permute(0, 1, 3, 4, 2, 5).contiguous().view(n, d)
++
++
++def _random_fp8(rows: int, cols: int, seed: int) -> torch.Tensor:
++    g = torch.Generator().manual_seed(seed)
++    return torch.randint(0, 256, (rows, cols), generator=g, dtype=torch.uint8).view(FP8)
++
++
++class TestShuffleWoA(CustomTestCase):
++    def test_matches_aiter_layout_for_any_chunk(self):
++        w = _random_fp8(256, 128, seed=0)
++        ref = _aiter_shuffle_reference(w.clone())
++        for chunk in (16, 64, 1024):
++            out = w.clone()
++            o_proj.shuffle_wo_a_(out, chunk_rows=chunk)
++            self.assertTrue(torch.equal(out.view(torch.uint8), ref), chunk)
++
++    def test_group_slice_is_shuffle_of_slice(self):
++        """Decode attention TP narrows wo_a by groups; each slice must stay shuffled."""
++        groups, rows = 4, 64
++        w = _random_fp8(groups * rows, 64, seed=1)
++        shuffled = w.clone()
++        o_proj.shuffle_wo_a_(shuffled)
++        for g in range(groups):
++            part = w[g * rows : (g + 1) * rows].clone()
++            self.assertTrue(
++                torch.equal(
++                    shuffled[g * rows : (g + 1) * rows].view(torch.uint8),
++                    _aiter_shuffle_reference(part),
++                )
++            )
++
++
++class TestRouteTables(CustomTestCase):
++    def test_wqkv_a_routes(self):
++        self.assertEqual(wqkv_a._route(1)[0], "fused")
++        self.assertEqual(wqkv_a._route(77)[0], "fused")
++        self.assertEqual(wqkv_a._route(113)[0], "splitk")
++        self.assertEqual(wqkv_a._route(257)[0], "asm")
++        self.assertEqual(wqkv_a._route(2048)[0], "asm")
++        for m in (78, 112, 330, 801, 1344, 1600, 2049, 8192):
++            self.assertIsNone(wqkv_a._route(m)[0], m)
++
++    def test_wqkv_a_route_ranges_do_not_overlap(self):
++        spans = sorted(
++            [(lo, hi) for lo, hi, _ in wqkv_a.FUSED_ROUTES + wqkv_a.SPLITK_ROUTES]
++            + [(lo, hi) for lo, hi, _, _ in wqkv_a.ASM_ROUTES]
++        )
++        for (_, hi), (lo, _) in zip(spans, spans[1:]):
++            self.assertLess(hi, lo)
++
++    def test_wqkv_a_rejects_other_shapes(self):
++        x = torch.zeros(4, wqkv_a.K, dtype=torch.bfloat16)
++        w = torch.zeros(wqkv_a.N, wqkv_a.K, dtype=FP8)
++        s = torch.ones(wqkv_a.N // 128, wqkv_a.K // 128)
++        self.assertIsNone(wqkv_a.wqkv_a_gemm(x.float(), w, s))
++        self.assertIsNone(wqkv_a.wqkv_a_gemm(x, w[:1024], s[:8]))
++        self.assertIsNone(wqkv_a.wqkv_a_gemm(x, w, s.double()))
++        self.assertIsNone(
++            wqkv_a.wqkv_a_gemm(torch.zeros(78, wqkv_a.K).bfloat16(), w, s)
++        )
++
++    def test_o_proj_tables_are_sorted_and_total(self):
++        for table in (o_proj.WO_A_TILES, o_proj.WO_B_TILES):
++            for key, rows in table.items():
++                bounds = [r[0] for r in rows]
++                self.assertEqual(bounds, sorted(set(bounds)), key)
++                self.assertEqual(bounds[-1], o_proj._INF, key)
++        for g in o_proj.WO_A_TILES:
++            self.assertIn(
++                o_proj.WO_A_CAPTURE_SAFE[g], dict(o_proj.WO_A_TILES[g]).values()
++            )
++            # the capture fallback must not need split-K counters
++            self.assertIn("_sk1", o_proj.WO_A_CAPTURE_SAFE[g])
++
++    def test_wo_b_stock_rows(self):
++        self.assertIsNone(o_proj.wo_b_tile(16384, 100))
++        self.assertIsNone(o_proj.wo_b_tile(16384, 1500))
++        self.assertIsNone(o_proj.wo_b_tile(2048, 513))
++        self.assertIsNone(o_proj.wo_b_tile(4096, 1))
++        self.assertIsNone(o_proj.wo_b_tile(16384, 0))
++        self.assertTrue(o_proj.wo_b_tile(16384, 4096).startswith(o_proj._8W))
++        self.assertTrue(o_proj.wo_b_tile(2048, 1).startswith(o_proj._BMM))
++
++
++class TestE8m0WeightScale(_NoCapture):
++    def test_power_of_two_scales_convert_exactly(self):
++        s = torch.tensor([[1.0, 0.5, 2.0**-20], [4.0, 2.0**10, 1.0]])
++        e = o_proj._scale_to_e8m0(s)
++        self.assertEqual(e.dtype, torch.float8_e8m0fnu)
++        self.assertTrue(torch.equal(e.view(torch.uint8).float() - 127, torch.log2(s)))
++
++    def test_non_power_of_two_or_zero_is_rejected(self):
++        self.assertIsNone(o_proj._scale_to_e8m0(torch.tensor([1.0, 0.75])))
++        self.assertIsNone(o_proj._scale_to_e8m0(torch.tensor([1.0, 0.0])))
++        self.assertIsNone(o_proj._scale_to_e8m0(torch.tensor([1.0, -2.0])))
++
++    def test_cache_returns_one_copy_per_tensor(self):
++        s = torch.full((56, 16), 0.25)
++        a = o_proj.e8m0_weight_scale(s)
++        self.assertIs(o_proj.e8m0_weight_scale(s), a)
++        self.assertIsNot(o_proj.e8m0_weight_scale(s.clone()), a)
++
++
++def _linear(n, k, *, shuffled=True, scale=None):
++    return SimpleNamespace(
++        weight=torch.nn.Parameter(torch.zeros(n, k, dtype=FP8), requires_grad=False),
++        weight_scale_inv=torch.full((n // 128, k // 128), 0.5)
++        if scale is None
++        else scale,
++        aiter_bpreshuffled=shuffled,
++    )
++
++
++class _Mqa(SimpleNamespace):
++    """An MQALayer's wo_a / wo_b state, read by MQALayer's own _project_wo_a."""
++
++    _project_wo_a = MQALayer._project_wo_a
++
++
++class _MqaOwnWoA(_Mqa):
++    def _project_wo_a(self, o, **kwargs):
++        return o
++
++
++def _attn(groups=16, wo_b_k=16384, *, wo_a_fp8=True, block128=True, scale=None):
++    w = _random_fp8(groups * 1024, 4096, seed=groups)
++    return _Mqa(
++        fuse_wqa_wkv=True,
++        wqkv_a=_linear(wqkv_a.N, wqkv_a.K),
++        wo_b=_linear(o_proj.WO_B_N, wo_b_k, scale=scale),
++        wo_a=SimpleNamespace(
++            weight=torch.nn.Parameter(w, requires_grad=False), aiter_bpreshuffled=False
++        ),
++        n_local_groups=groups,
++        o_lora_rank=1024,
++        wo_a_fp8=wo_a_fp8,
++        wo_a_fp8_block128=block128,
++        use_mega_attention=False,
++        wo_a_preshuffled=False,
++    )
++
++
++class TestLoadHook(_NoCapture):
++    def test_wqkv_a_binds_checked_shape_only(self):
++        attn = _attn()
++        self.assertTrue(glue._bind_wqkv_a(attn))
++        self.assertIs(attn.wqkv_a.weight._attn_proj_gemm, wqkv_a.wqkv_a_gemm)
++        other = _attn()
++        other.wqkv_a = _linear(2048, 4096)
++        self.assertFalse(glue._bind_wqkv_a(other))
++        unshuffled = _attn()
++        unshuffled.wqkv_a = _linear(wqkv_a.N, wqkv_a.K, shuffled=False)
++        self.assertFalse(glue._bind_wqkv_a(unshuffled))
++
++    def test_wo_a_shuffled_once_when_every_group_count_has_tiles(self):
++        attn = _attn(groups=16)
++        ref = _aiter_shuffle_reference(attn.wo_a.weight.data.clone())
++        self.assertEqual(glue._wo_a_groups(attn, decode_tp=8), [16, 2])
++        self.assertTrue(attn.wo_a_preshuffled)
++        self.assertTrue(torch.equal(attn.wo_a.weight.data.view(torch.uint8), ref))
++        glue._wo_a_groups(attn, decode_tp=8)  # a second call must not shuffle again
++        self.assertTrue(torch.equal(attn.wo_a.weight.data.view(torch.uint8), ref))
++        # weight updates and exports would treat the shuffled bytes as the checkpoint's
++        self.assertIn(
++            "SGLANG_HIP_DSV4_O_PROJ_GEMM", attn.wo_a._derived_weight_cache_error
++        )
++        self.assertIn("SGLANG_HIP_DSV4_O_PROJ_GEMM", attn.wo_a._weight_export_error)
++
++    def test_wo_a_untouched_outside_tables(self):
++        mega = _attn(groups=16)
++        mega.use_mega_attention = True  # setup_mega_attention re-reads wo_a row-major
++        own_reader = _MqaOwnWoA(**vars(_attn(groups=16)))
++        for attn, tp in (
++            (_attn(groups=16), 4),  # G 4 slice has no tile
++            (_attn(groups=8), None),
++            (_attn(groups=16, block128=False), None),
++            (_attn(groups=16, wo_a_fp8=False), None),
++            (mega, None),
++            (own_reader, None),
++        ):
++            before = attn.wo_a.weight.data.clone()
++            self.assertEqual(glue._wo_a_groups(attn, decode_tp=tp), [])
++            self.assertFalse(attn.wo_a_preshuffled)
++            self.assertTrue(
++                torch.equal(
++                    attn.wo_a.weight.data.view(torch.uint8), before.view(torch.uint8)
++                )
++            )
++
++    def test_wo_b_binds_power_of_two_scales_in_table(self):
++        attn = _attn(wo_b_k=16384)
++        self.assertEqual(glue._wo_b_ks(attn, decode_tp=8), [16384, 2048])
++        self.assertIs(attn.wo_b.weight._attn_proj_gemm, o_proj.wo_b_gemm)
++        self.assertEqual(glue._wo_b_ks(_attn(wo_b_k=2048), decode_tp=None), [2048])
++        self.assertEqual(glue._wo_b_ks(_attn(wo_b_k=16384), decode_tp=4), [])
++        odd = torch.full((o_proj.WO_B_N // 128, 128), 0.3)
++        attn = _attn(wo_b_k=16384, scale=odd)
++        self.assertEqual(glue._wo_b_ks(attn, decode_tp=None), [])
++        self.assertFalse(hasattr(attn.wo_b.weight, "_attn_proj_gemm"))
++
++    def test_flags_off_is_a_no_op(self):
++        attn = _attn()
++        before = attn.wo_a.weight.data.clone()
++        glue.prepare_attn_proj_gemms([attn])
++        self.assertFalse(attn.wo_a_preshuffled)
++        self.assertFalse(hasattr(attn.wqkv_a.weight, "_attn_proj_gemm"))
++        self.assertTrue(
++            torch.equal(
++                attn.wo_a.weight.data.view(torch.uint8), before.view(torch.uint8)
++            )
++        )
++
++
++class _Stock(Exception):
++    pass
++
++
++class TestFp8UtilsDispatch(CustomTestCase):
++    def _call(self, weight, **kwargs):
++        x = torch.zeros(2, 3, 256, dtype=torch.bfloat16)
++        with (
++            mock.patch.object(fp8_utils, "_use_aiter_bpreshuffle_gfx95", True),
++            mock.patch.object(
++                fp8_utils, "use_aiter_triton_gemm_w8a8_tuned_gfx950", side_effect=_Stock
++            ),
++        ):
++            return fp8_utils.aiter_w8a8_block_fp8_linear(
++                x, weight, [128, 128], torch.ones(1, 2), **kwargs
++            )
++
++    def test_bound_gemm_takes_the_call(self):
++        weight = torch.nn.Parameter(
++            torch.zeros(128, 256, dtype=FP8), requires_grad=False
++        )
++        weight._attn_proj_gemm = mock.Mock(return_value=torch.ones(6, 128))
++        out = self._call(weight)
++        self.assertEqual(tuple(out.shape), (2, 3, 128))
++        self.assertEqual(
++            tuple(weight._attn_proj_gemm.call_args.args[0].shape), (6, 256)
++        )
++
++    def test_bound_gemm_steps_aside_for_a_claiming_override(self):
++        weight = torch.nn.Parameter(
++            torch.zeros(128, 256, dtype=FP8), requires_grad=False
++        )
++        weight._attn_proj_gemm = mock.Mock(return_value=torch.ones(6, 128))
++        claims = mock.Mock(return_value=True)
++        with fp8_utils.bpreshuffle_gemm_override(lambda *a: None, claims=claims):
++            with self.assertRaises(_Stock):
++                self._call(weight)
++        weight._attn_proj_gemm.assert_not_called()
++        self.assertEqual(claims.call_args.args[1], 6)
++        with fp8_utils.bpreshuffle_gemm_override(
++            lambda *a: None, claims=lambda w, r: False
++        ):
++            self.assertEqual(tuple(self._call(weight).shape), (2, 3, 128))
++
++    def test_bias_keeps_stock(self):
++        weight = torch.nn.Parameter(
++            torch.zeros(128, 256, dtype=FP8), requires_grad=False
++        )
++        weight._attn_proj_gemm = mock.Mock(return_value=torch.ones(6, 128))
++        with self.assertRaises(_Stock):
++            self._call(weight, bias=torch.zeros(128))
++        weight._attn_proj_gemm.assert_not_called()
++
++
++def _unshuffle_wo_a(w: torch.Tensor) -> torch.Tensor:
++    """Inverse of shuffle_wo_a_ on a [rows, D] fp8 weight."""
++    n, d = w.shape
++    x = w.view(torch.uint8).view(n // 16, d // 32, 2, 16, 16)
++    return x.permute(0, 3, 1, 2, 4).contiguous().view(n, d).view(FP8)
++
++
++def _mx_bmm_reference(o_fp8, weight, o_scale, weight_scale):
++    """fp64 [T, G, D] x row-major [G, R, D] with e8m0 1x128 / 128x128 block scales."""
++    t, g, d = o_fp8.shape
++    r = weight.shape[1]
++    a = o_fp8.double().view(t, g, d // 128, 128) * torch.exp2(
++        o_scale.view(torch.uint8).double() - 127
++    ).view(t, g, d // 128, 1)
++    b = weight.double().view(g, r // 128, 128, d // 128, 128) * torch.exp2(
++        weight_scale.view(torch.uint8).double() - 127
++    ).view(g, r // 128, 1, d // 128, 1)
++    return torch.einsum("tgd,grd->tgr", a.view(t, g, d), b.view(g, r, d))
++
++
++class TestWoAReadersHonorShuffle(CustomTestCase):
++    """Every path that reads wo_a.weight after prepare_attn_proj_gemms may shuffle it.
++    The BMMs are fp64 references, so a reader that hands the shuffled bytes to the
++    row-major GEMM returns a different product."""
++
++    T, G, R, D = 3, 2, 128, 256
++
++    def setUp(self):
++        g = torch.Generator().manual_seed(0)
++        t, groups, r, d = self.T, self.G, self.R, self.D
++        self.w = (torch.randn(groups * r, d, generator=g) * 8).to(FP8)
++        self.ws = torch.randint(124, 130, (groups, r // 128, d // 128), generator=g)
++        self.ws = self.ws.to(torch.uint8)
++        self.o_fp8 = (torch.randn(t, groups, d, generator=g) * 8).to(FP8)
++        self.o_scale = torch.randint(124, 130, (t, groups, d // 128), generator=g)
++        self.o_scale = self.o_scale.to(torch.uint8)
++        self.expected = _mx_bmm_reference(
++            self.o_fp8, self.w.view(groups, r, d), self.o_scale, self.ws
++        )
++        stack = ExitStack()
++        self.addCleanup(stack.close)
++        for target, name, value in (
++            (wo_a_fp8, "_batched_gemm_a8w8_mxscale", self._row_major_bmm),
++            (wo_a_fp8, "wo_a_bmm_preshuffled", self._preshuffled_bmm),
++            (
++                wo_a_fp8,
++                "_inverse_rope_group_quant",
++                lambda *a, **k: (self.o_fp8, self.o_scale),
++            ),
++            (deepseek_v4, "_freqs_cis_to_cos_sin", lambda *a: (None, None)),
++            (deepseek_v4, "_is_npu", False),
++            (
++                deepseek_v4,
++                "_wo_a_fp8_mxscale_prequant",
++                wo_a_fp8.apply_wo_a_fp8_mxscale_prequant,
++            ),
++            (
++                deepseek_v4,
++                "_wo_a_fp8_mxscale_fused_invrope",
++                wo_a_fp8.apply_wo_a_fp8_mxscale_fused_invrope,
++            ),
++        ):
++            stack.enter_context(mock.patch.object(target, name, value))
++
++    @staticmethod
++    def _row_major_bmm(o_fp8, weight, o_scale, weight_scale, dtype):
++        return _mx_bmm_reference(o_fp8, weight, o_scale, weight_scale)
++
++    def _preshuffled_bmm(self, o_fp8, o_scale, weight, weight_scale):
++        g, r, d = weight.shape
++        row_major = _unshuffle_wo_a(weight.reshape(g * r, d)).view(g, r, d)
++        return _mx_bmm_reference(o_fp8, row_major, o_scale, weight_scale)
++
++    def _layer(self, shuffled: bool):
++        w = self.w.clone()
++        if shuffled:
++            o_proj.shuffle_wo_a_(w)
++        return SimpleNamespace(
++            n_local_groups=self.G,
++            o_lora_rank=self.R,
++            wo_a=SimpleNamespace(
++                weight=torch.nn.Parameter(w, requires_grad=False),
++                weight_scale_inv=torch.nn.Parameter(self.ws, requires_grad=False),
++                aiter_bpreshuffled=False,
++            ),
++            wo_a_fp8=True,
++            wo_a_preshuffled=shuffled,
++            freqs_cis=None,
++        )
++
++    def _project(self, layer, prequant: bool):
++        o = (
++            (self.o_fp8.view(self.T, -1), self.o_scale.view(self.T, -1))
++            if prequant
++            else torch.zeros(self.T, 4, 64, dtype=torch.bfloat16)
++        )
++        return MQALayer._project_wo_a(
++            layer,
++            o,
++            positions=None,
++            forward_batch=None,
++            inv_rope=None,
++            wo_a_quant_freqs=object() if prequant else None,
++        )
++
++    def test_project_wo_a_reads_shuffled_weight_through_flag(self):
++        for prequant in (True, False):
++            for shuffled in (False, True):
++                out = self._project(self._layer(shuffled), prequant)
++                self.assertTrue(torch.equal(out, self.expected), (prequant, shuffled))
++
++    def test_other_wo_a_routes_refuse_shuffled_weight(self):
++        with mock.patch.object(deepseek_v4, "_wo_a_fp8_mxscale_fused_invrope", None):
++            with self.assertRaises(AssertionError):
++                self._project(self._layer(shuffled=True), prequant=False)
++
++    def test_post_load_scale_convert_refuses_shuffled_weight(self):
++        """The e8m0 convert requantizes 128x128 blocks of the row-major weight; it
++        used to run on (and then re-shuffle) whatever wo_a held."""
++        layer = self._layer(shuffled=True)
++        model = SimpleNamespace(
++            model=SimpleNamespace(decoder=SimpleNamespace(self_attn=layer))
++        )
++        convert = mock.Mock(side_effect=AssertionError("convert ran"))
++        with (
++            mock.patch.object(deepseek_v4, "_wo_a_weight_scale_to_e8m0", convert),
++            mock.patch.object(deepseek_v4, "_FP8_WO_A_UE8M0", False),
++        ):
++            with self.assertRaisesRegex(AssertionError, "shuffle"):
++                deepseek_v4.DeepseekV4ForCausalLM._setup_fp8_wo_a_scales(
++                    model, is_nextn=True
++                )
++        convert.assert_not_called()
++
++
++if __name__ == "__main__":
++    unittest.main()

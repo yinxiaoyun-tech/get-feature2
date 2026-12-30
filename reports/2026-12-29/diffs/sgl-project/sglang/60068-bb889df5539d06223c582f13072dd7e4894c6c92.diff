@@ -1,0 +1,1765 @@
+diff --git a/python/sglang/kernels/ops/moe/__init__.py b/python/sglang/kernels/ops/moe/__init__.py
+index 571f301e6b841..b723572af0dc4 100644
+--- a/python/sglang/kernels/ops/moe/__init__.py
++++ b/python/sglang/kernels/ops/moe/__init__.py
+@@ -231,6 +231,15 @@ def topk_softmax(
+     spec.CUDA_OR_HIP,
+     module="dsv4",
+ )
++# DeepSeek-V4 aiter MegaMoE router front on gfx950 (AMDGPU inline asm).
++for _fn in ("dsv4_mega_route_quant", "dsv4_mega_hash_route_quant"):
++    register_op(
++        f"moe.{_fn}",
++        KernelBackend.TRITON,
++        spec.HIP_ONLY,
++        module="rocm_dsv4_mega_route",
++    )
++del _fn
+ 
+ # Muse Spark routing, built per layer: inventoried through its class methods.
+ register_cuda_fused_op(
+diff --git a/python/sglang/kernels/ops/moe/rocm_dsv4_mega_route.py b/python/sglang/kernels/ops/moe/rocm_dsv4_mega_route.py
+new file mode 100644
+index 0000000000000..728f19c5d30a7
+--- /dev/null
++++ b/python/sglang/kernels/ops/moe/rocm_dsv4_mega_route.py
+@@ -0,0 +1,694 @@
++"""DeepSeek-V4 MegaMoE (DP-attention EP) router front on gfx950: one Triton launch per MoE
++layer for top-k routing, the EPLB static map, the MegaMoE padded-row fill and, for the
++fixed-slot decode instance, the per-1x32 MXFP8 quant of the MoE input.
++
++Coverage: 384 routed experts (6 slots per 64-lane wave), top-k <= 6, no fused shared slots,
++bf16 hidden states with hidden % 32 == 0. Anything else stays on the stock chain.
++
++Other implementations of the same pieces: aiter ``topk_gating`` (sqrtsoftplus) and
++``rocm_router_gate`` (bitwise the same routing; V4.1 TP decode, no EPLB / pad / quant
++epilogue), ``triton_hash_topk`` (hash layers), aiter ``per_1x32_mx_quant`` (fp8 mode) and
++``fill_padded_rows``. Routing here is bitwise aiter's, ties and NaN included.
++"""
++
++from __future__ import annotations
++
++from typing import Optional, Tuple
++
++import torch
++import triton
++import triton.language as tl
++
++DSV4_NUM_ROUTED_EXPERTS = 384
++_MX_GROUP = 32
++_QUANT_GROUPS_PER_PROGRAM = 64
++_MAX_TOPK = 6
++_FLT_MAX = tl.constexpr(3.4028234663852886e38)
++# 1 / 448 (fp8 e4m3 max) as fp32 bits, as aiter's MXFP8 quant
++_INV_FP8_MAX_BITS = tl.constexpr(0x3B124925)
++
++# Gate GEMM as fixed-order split-K partials, (S, BM, BN, BK, num_warps, num_stages) per row
++# bucket. Graph-replay timed on MI355X against tgemm.mm + the routing launch; above the last
++# bucket tgemm.mm is as fast, so the stock gate runs.
++_GATE_PARTIALS_BUCKETS = (
++    (48, (14, 16, 32, 256, 4, 2)),
++    (90, (14, 16, 64, 64, 4, 3)),
++    (140, (14, 64, 64, 64, 4, 3)),
++)
++DSV4_GATE_PARTIALS_MAX_TOKENS = _GATE_PARTIALS_BUCKETS[-1][0]
++
++
++@triton.jit
++def _hw_exp2(x):
++    return tl.inline_asm_elementwise(
++        "v_exp_f32 $0, $1", "=v,v", [x], dtype=tl.float32, is_pure=True, pack=1
++    )
++
++
++@triton.jit
++def _hw_log2(x):
++    return tl.inline_asm_elementwise(
++        "v_log_f32 $0, $1", "=v,v", [x], dtype=tl.float32, is_pure=True, pack=1
++    )
++
++
++@triton.jit
++def _hw_sqrt(x):
++    return tl.inline_asm_elementwise(
++        "v_sqrt_f32 $0, $1", "=v,v", [x], dtype=tl.float32, is_pure=True, pack=1
++    )
++
++
++@triton.jit
++def _sqrt_rn(x):
++    # Correctly rounded sqrt for x >= 0 (LLVM's AMDGPU f32 fsqrt fixup, no denorm scaling).
++    s = _hw_sqrt(x)
++    sb = s.to(tl.int32, bitcast=True)
++    s_dn = (sb - 1).to(tl.float32, bitcast=True)
++    s_up = (sb + 1).to(tl.float32, bitcast=True)
++    r_dn = tl.math.fma(-s_dn, s, x)
++    r_up = tl.math.fma(-s_up, s, x)
++    s = tl.where(r_dn <= 0.0, s_dn, s)
++    s = tl.where(r_up > 0.0, s_up, s)
++    return tl.where(x == 0.0, x, s)
++
++
++@triton.jit
++def _score(x):
++    # aiter compute_score<SQRTSOFTPLUS>; checked exhaustively over all bf16 logits.
++    x = tl.where(x > _FLT_MAX, _FLT_MAX, x)
++    sp = tl.where(
++        x > 20.0,
++        x,
++        _hw_log2(1.0 + _hw_exp2(x * 1.4426950408889634)) * 0.6931471805599453,
++    )
++    return _sqrt_rn(sp)
++
++
++@triton.jit
++def _select_key(score, bias_ptr, lane, SLOT: tl.constexpr):
++    """int64 key: order-preserving int32 of (score + bias) << 32 | (63 - lane) << 16 | expert,
++    so one max picks the largest value and, on ties, the lowest lane (aiter's ballot)."""
++    e = lane + SLOT * 64
++    v = score + tl.load(bias_ptr + e).to(tl.float32)[None, :]
++    v = tl.maximum(v, float("-inf"))
++    v = tl.where(v != v, float("-inf"), v)
++    bits = v.to(tl.int32, bitcast=True)
++    ordered = tl.where(bits >= 0, bits, bits ^ 0x7FFFFFFF)
++    low = (63 - lane) * 65536 + e
++    return (ordered.to(tl.int64) << 32) | low[None, :].to(tl.int64)
++
++
++@triton.jit
++def _cas(ka, kb):
++    # aiter sort_network_desc<6> comparator: swap only on a strictly smaller value.
++    swap = (ka >> 32) < (kb >> 32)
++    return tl.where(swap, kb, ka), tl.where(swap, ka, kb)
++
++
++@triton.jit
++def _load_slot(
++    logits_ptr,
++    ws_ptr,
++    lg_out_ptr,
++    rows,
++    rmask,
++    lane,
++    M,
++    stride_lm,
++    SLOT: tl.constexpr,
++    SPLIT_K: tl.constexpr,
++    N: tl.constexpr,
++):
++    """bf16 logits of experts lane + 64 * SLOT as fp32; with SPLIT_K > 0 they are the
++    bf16 rounding of the in-order fp32 sum of the partials, also written to lg_out."""
++    cols = (lane + SLOT * 64)[None, :]
++    if SPLIT_K == 0:
++        lg = tl.load(
++            logits_ptr + rows[:, None] * stride_lm + cols,
++            mask=rmask[:, None],
++            other=0.0,
++        )
++    else:
++        base = rows[:, None].to(tl.int64) * N + cols
++        acc = tl.load(ws_ptr + base, mask=rmask[:, None], other=0.0)
++        for s in tl.static_range(1, SPLIT_K):
++            acc += tl.load(ws_ptr + base + s * M * N, mask=rmask[:, None], other=0.0)
++        lg = acc.to(tl.bfloat16)
++        tl.store(lg_out_ptr + base, lg, mask=rmask[:, None])
++    return lg.to(tl.float32)
++
++
++@triton.jit
++def _mxfp8_quant_groups(x_ptr, q_ptr, s_ptr, gid, n_groups, QG: tl.constexpr):
++    # aiter per_1x32_mx_quant(quant_mode="fp8"): e8m0 scale rounds amax / 448 up to a power of two.
++    g = gid * QG + tl.arange(0, QG)
++    gmask = g < n_groups
++    offs = g.to(tl.int64)[:, None] * 32 + tl.arange(0, 32)[None, :]
++    xv = tl.load(x_ptr + offs, mask=gmask[:, None], other=0.0).to(tl.float32)
++    amax = tl.maximum(tl.max(tl.abs(xv), axis=1), 1e-10)
++    inv = tl.full([QG], _INV_FP8_MAX_BITS, tl.int32).to(tl.float32, bitcast=True)
++    work = (amax * inv).to(tl.int32, bitcast=True)
++    bexp = (work >> 23) & 0xFF
++    e8 = tl.minimum(tl.where((work & 0x7FFFFF) != 0, bexp + 1, bexp), 255)
++    qs = ((254 - e8) << 23).to(tl.float32, bitcast=True)
++    tl.store(q_ptr + offs, (xv * qs[:, None]).to(tl.float8e4nv), mask=gmask[:, None])
++    tl.store(s_ptr + g, e8.to(tl.uint8), mask=gmask)
++
++
++@triton.jit
++def _route_kernel(
++    logits_ptr,
++    ws_ptr,
++    lg_out_ptr,
++    bias_ptr,
++    w_ptr,
++    ids_ptr,
++    rec_ptr,
++    ntnp_ptr,
++    map_ptr,
++    x_ptr,
++    q_ptr,
++    s_ptr,
++    M,
++    stride_lm,
++    rsf,
++    pad_id,
++    n_groups,
++    n_route_progs,
++    SPLIT_K: tl.constexpr,
++    HAS_NTNP: tl.constexpr,
++    PAD_WEIGHTS: tl.constexpr,
++    HAS_MAP: tl.constexpr,
++    HAS_REC: tl.constexpr,
++    DO_QUANT: tl.constexpr,
++    TOPK: tl.constexpr,
++    BLOCK_R: tl.constexpr,
++    QG: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    if pid >= n_route_progs:
++        if DO_QUANT:
++            _mxfp8_quant_groups(x_ptr, q_ptr, s_ptr, pid - n_route_progs, n_groups, QG)
++        return
++    N: tl.constexpr = 384
++    rows = pid * BLOCK_R + tl.arange(0, BLOCK_R)
++    lane = tl.arange(0, 64)
++    rmask = rows < M
++    # slot i of lane l holds expert l + 64 * i, as in aiter's wave64 register kernel
++    C0 = _score(
++        _load_slot(
++            logits_ptr,
++            ws_ptr,
++            lg_out_ptr,
++            rows,
++            rmask,
++            lane,
++            M,
++            stride_lm,
++            0,
++            SPLIT_K,
++            N,
++        )
++    )
++    C1 = _score(
++        _load_slot(
++            logits_ptr,
++            ws_ptr,
++            lg_out_ptr,
++            rows,
++            rmask,
++            lane,
++            M,
++            stride_lm,
++            1,
++            SPLIT_K,
++            N,
++        )
++    )
++    C2 = _score(
++        _load_slot(
++            logits_ptr,
++            ws_ptr,
++            lg_out_ptr,
++            rows,
++            rmask,
++            lane,
++            M,
++            stride_lm,
++            2,
++            SPLIT_K,
++            N,
++        )
++    )
++    C3 = _score(
++        _load_slot(
++            logits_ptr,
++            ws_ptr,
++            lg_out_ptr,
++            rows,
++            rmask,
++            lane,
++            M,
++            stride_lm,
++            3,
++            SPLIT_K,
++            N,
++        )
++    )
++    C4 = _score(
++        _load_slot(
++            logits_ptr,
++            ws_ptr,
++            lg_out_ptr,
++            rows,
++            rmask,
++            lane,
++            M,
++            stride_lm,
++            4,
++            SPLIT_K,
++            N,
++        )
++    )
++    C5 = _score(
++        _load_slot(
++            logits_ptr,
++            ws_ptr,
++            lg_out_ptr,
++            rows,
++            rmask,
++            lane,
++            M,
++            stride_lm,
++            5,
++            SPLIT_K,
++            N,
++        )
++    )
++    K0 = _select_key(C0, bias_ptr, lane, 0)
++    K1 = _select_key(C1, bias_ptr, lane, 1)
++    K2 = _select_key(C2, bias_ptr, lane, 2)
++    K3 = _select_key(C3, bias_ptr, lane, 3)
++    K4 = _select_key(C4, bias_ptr, lane, 4)
++    K5 = _select_key(C5, bias_ptr, lane, 5)
++    K0, K1 = _cas(K0, K1)
++    K2, K3 = _cas(K2, K3)
++    K4, K5 = _cas(K4, K5)
++    K0, K2 = _cas(K0, K2)
++    K1, K4 = _cas(K1, K4)
++    K3, K5 = _cas(K3, K5)
++    K0, K1 = _cas(K0, K1)
++    K2, K3 = _cas(K2, K3)
++    K4, K5 = _cas(K4, K5)
++    K1, K2 = _cas(K1, K2)
++    K3, K4 = _cas(K3, K4)
++    K2, K3 = _cas(K2, K3)
++    kcol = tl.arange(0, 8)
++    out_i = tl.zeros([BLOCK_R, 8], dtype=tl.int32)
++    sc = tl.zeros([BLOCK_R, 8], dtype=tl.float32)
++    NEG: tl.constexpr = -9223372036854775807
++    for k in tl.static_range(TOPK):
++        km = tl.max(K0, axis=1)
++        ik = (km & 511).to(tl.int32)
++        win = lane[None, :] == (63 - ((km >> 16) & 63).to(tl.int32))[:, None]
++        out_i = tl.where(kcol[None, :] == k, ik[:, None], out_i)
++        slot = (ik >> 6)[:, None]
++        sel = tl.where(slot == 0, C0, C5)
++        sel = tl.where(slot == 1, C1, sel)
++        sel = tl.where(slot == 2, C2, sel)
++        sel = tl.where(slot == 3, C3, sel)
++        sel = tl.where(slot == 4, C4, sel)
++        wk = tl.sum(tl.where(win, sel, 0.0), axis=1)
++        sc = tl.where(kcol[None, :] == k, wk[:, None], sc)
++        # pop the winner lane's head
++        if k + 1 < TOPK:
++            K0 = tl.where(win, K1, K0)
++            if k + 2 < TOPK:
++                K1 = tl.where(win, K2, K1)
++                if k + 3 < TOPK:
++                    K2 = tl.where(win, K3, K2)
++                    if k + 4 < TOPK:
++                        K3 = tl.where(win, K4, K3)
++                        if k + 5 < TOPK:
++                            K4 = tl.where(win, K5, K4)
++            K5 = tl.where(win, NEG, K5)
++    smask = rmask[:, None] & (kcol[None, :] < TOPK)
++    # aiter: a NaN score weighs 0; renorm sum in selection order
++    sc = tl.where((sc != sc) | ~smask, 0.0, sc)
++    total = tl.zeros([BLOCK_R], dtype=tl.float32)
++    for k in tl.static_range(TOPK):
++        total = total + tl.sum(tl.where(kcol[None, :] == k, sc, 0.0), axis=1)
++    out_w = sc * (rsf / tl.maximum(total, 1e-20))[:, None]
++    if HAS_MAP:
++        out_i = tl.load(map_ptr + out_i, mask=smask, other=0).to(tl.int32)
++    off = rows[:, None] * TOPK + kcol[None, :]
++    if HAS_NTNP:
++        pad = (rows >= tl.load(ntnp_ptr))[:, None]
++        if HAS_REC:
++            # the stock HIP chain records padded rows as expert 0, mapped
++            if HAS_MAP:
++                pad_rec = tl.load(map_ptr).to(tl.int32)
++            else:
++                pad_rec = 0
++            tl.store(rec_ptr + off, tl.where(pad, pad_rec, out_i), mask=smask)
++        out_i = tl.where(pad, pad_id, out_i)
++        if PAD_WEIGHTS:
++            out_w = tl.where(pad, 0.0, out_w)
++    tl.store(w_ptr + off, out_w, mask=smask)
++    tl.store(ids_ptr + off, out_i, mask=smask)
++
++
++@triton.jit
++def _gate_partials_kernel(
++    x_ptr,
++    w_ptr,
++    ws_ptr,
++    M,
++    K: tl.constexpr,
++    N: tl.constexpr,
++    K_SPLIT: tl.constexpr,
++    BM: tl.constexpr,
++    BN: tl.constexpr,
++    BK: tl.constexpr,
++):
++    # ws[s, m, n] = sum over k in split s of x[m, k] * w[n, k], fp32, no atomics
++    pn = tl.program_id(0)
++    ps = tl.program_id(1)
++    pm = tl.program_id(2)
++    rm = pm * BM + tl.arange(0, BM)
++    rn = pn * BN + tl.arange(0, BN)
++    rk = tl.arange(0, BK)
++    mmask = rm < M
++    k0 = ps * K_SPLIT
++    a_ptrs = x_ptr + rm[:, None].to(tl.int64) * K + (k0 + rk)[None, :]
++    b_ptrs = w_ptr + rn[None, :].to(tl.int64) * K + (k0 + rk)[:, None]
++    acc = tl.zeros([BM, BN], dtype=tl.float32)
++    for _ in tl.range(0, K_SPLIT, BK):
++        a = tl.load(a_ptrs, mask=mmask[:, None], other=0.0)
++        acc = tl.dot(a, tl.load(b_ptrs), acc)
++        a_ptrs += BK
++        b_ptrs += BK
++    off = (ps * M + rm)[:, None].to(tl.int64) * N + rn[None, :]
++    tl.store(ws_ptr + off, acc, mask=mmask[:, None])
++
++
++@triton.jit
++def _hash_route_kernel(
++    logits_ptr,
++    stride_lm,
++    iid_ptr,
++    tid_ptr,
++    w_ptr,
++    ids_ptr,
++    rec_ptr,
++    ntnp_ptr,
++    map_ptr,
++    x_ptr,
++    q_ptr,
++    s_ptr,
++    M,
++    pad_id,
++    n_groups,
++    n_route_progs,
++    HAS_NTNP: tl.constexpr,
++    HAS_MAP: tl.constexpr,
++    HAS_REC: tl.constexpr,
++    DO_QUANT: tl.constexpr,
++    TOPK: tl.constexpr,
++    BLOCK_R: tl.constexpr,
++    QG: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    if pid >= n_route_progs:
++        if DO_QUANT:
++            _mxfp8_quant_groups(x_ptr, q_ptr, s_ptr, pid - n_route_progs, n_groups, QG)
++        return
++    rows = pid * BLOCK_R + tl.arange(0, BLOCK_R)
++    kcol = tl.arange(0, 8)
++    rmask = rows < M
++    m2 = rmask[:, None] & (kcol < TOPK)[None, :]
++    tok = tl.load(iid_ptr + rows, mask=rmask, other=0).to(tl.int64)
++    eid = tl.load(tid_ptr + tok[:, None] * TOPK + kcol[None, :], mask=m2, other=0)
++    eid = eid.to(tl.int32)
++    lg = tl.load(
++        logits_ptr + rows.to(tl.int64)[:, None] * stride_lm + eid, mask=m2, other=0.0
++    ).to(tl.float32)
++    # triton_hash_topk's weight expression, unscaled
++    wt = tl.sqrt(tl.maximum(lg, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(lg))))
++    wt = tl.where(m2, wt, 0.0)
++    out_w = wt / tl.sum(wt, axis=1)[:, None]
++    out_i = eid
++    if HAS_MAP:
++        out_i = tl.load(map_ptr + eid, mask=m2, other=0).to(tl.int32)
++    off = rows[:, None] * TOPK + kcol[None, :]
++    if HAS_NTNP:
++        if HAS_REC:
++            # the stock hash chain records padded rows with their hashed ids
++            tl.store(rec_ptr + off, out_i, mask=m2)
++        pad = (rows >= tl.load(ntnp_ptr))[:, None]
++        out_i = tl.where(pad, pad_id, out_i)
++        out_w = tl.where(pad, 0.0, out_w)
++    tl.store(w_ptr + off, out_w, mask=m2)
++    tl.store(ids_ptr + off, out_i, mask=m2)
++
++
++def _route_block(num_tokens: int) -> Tuple[int, int]:
++    # (rows per program, num_warps), graph-replay swept on MI355X
++    if num_tokens <= 512:
++        return 1, 1
++    if num_tokens <= 3072:
++        return 4, 4
++    if num_tokens <= 8192:
++        return 8, 4
++    return 8, 1
++
++
++def _hash_block(num_tokens: int) -> Tuple[int, int]:
++    if num_tokens <= 512:
++        return 8, 1
++    if num_tokens <= 4096:
++        return 32, 2
++    return 64, 4
++
++
++def _quant_outputs(x: Optional[torch.Tensor], num_tokens: int):
++    """(a1, a1_scale, n_groups, n_programs): aiter's MXFP8 layout, fp8 e4m3 [M, K] and
++    e8m0 bytes [M, K / 32]."""
++    if x is None:
++        return None, None, 0, 0
++    assert x.dtype == torch.bfloat16 and x.is_contiguous()
++    assert x.shape[0] == num_tokens and x.shape[1] % _MX_GROUP == 0
++    hidden = x.shape[1]
++    a1 = torch.empty((num_tokens, hidden), dtype=torch.float8_e4m3fn, device=x.device)
++    a1_scale = torch.empty(
++        (num_tokens, hidden // _MX_GROUP), dtype=torch.uint8, device=x.device
++    )
++    n_groups = num_tokens * (hidden // _MX_GROUP)
++    return a1, a1_scale, n_groups, triton.cdiv(n_groups, _QUANT_GROUPS_PER_PROGRAM)
++
++
++def _check_pad_inputs(num_token_non_padded, dispatch_map, device):
++    if num_token_non_padded is not None:
++        assert num_token_non_padded.numel() == 1
++        assert not num_token_non_padded.dtype.is_floating_point
++    if dispatch_map is not None:
++        assert dispatch_map.dim() == 1 and dispatch_map.is_contiguous()
++        assert not dispatch_map.dtype.is_floating_point
++        assert dispatch_map.numel() >= DSV4_NUM_ROUTED_EXPERTS
++        assert dispatch_map.device == device
++
++
++def dsv4_mega_route_quant(
++    *,
++    correction_bias: torch.Tensor,
++    topk: int,
++    routed_scaling_factor: float,
++    pad_id: int,
++    router_logits: Optional[torch.Tensor] = None,
++    hidden_states: Optional[torch.Tensor] = None,
++    gate_weight: Optional[torch.Tensor] = None,
++    num_token_non_padded: Optional[torch.Tensor] = None,
++    dispatch_map: Optional[torch.Tensor] = None,
++    pad_weights: bool = True,
++    quantize: bool = False,
++    record_ids: bool = False,
++):
++    """aiter ``topk_gating(..., renormalize=True, score_func="sqrtsoftplus")`` on bf16
++    logits [M, 384], then the EPLB static map, padded rows (>= num_token_non_padded) set
++    to ``pad_id`` with zero weight, and with ``quantize`` the MXFP8 quant of
++    ``hidden_states``. With ``gate_weight`` ([384, K] bf16, M <= 140) the logits are computed
++    here as bf16(fixed-order sum of fp32 split-K partials) instead of read from
++    ``router_logits``. With ``record_ids`` (needs num_token_non_padded) it also returns the
++    ids the stock chain hands the EPLB recorder (padded rows as mapped expert 0).
++
++    Returns (router_logits, weights fp32 [M, topk], ids int32 [M, topk], a1, a1_scale,
++    recorder_ids); the last three are None when not requested."""
++    assert 0 < topk <= _MAX_TOPK
++    assert correction_bias.shape == (DSV4_NUM_ROUTED_EXPERTS,)
++    assert correction_bias.is_contiguous()
++    if gate_weight is not None:
++        assert hidden_states is not None and hidden_states.is_contiguous()
++        assert gate_weight.dtype == hidden_states.dtype == torch.bfloat16
++        assert gate_weight.is_contiguous()
++        assert gate_weight.shape == (DSV4_NUM_ROUTED_EXPERTS, hidden_states.shape[1])
++        num_tokens, device = hidden_states.shape[0], hidden_states.device
++    else:
++        assert router_logits.dtype == torch.bfloat16 and router_logits.stride(1) == 1
++        assert router_logits.shape[1] == DSV4_NUM_ROUTED_EXPERTS
++        num_tokens, device = router_logits.shape[0], router_logits.device
++    assert num_tokens > 0
++    assert not record_ids or num_token_non_padded is not None
++    _check_pad_inputs(num_token_non_padded, dispatch_map, device)
++
++    split_k, ws = 0, None
++    if gate_weight is not None:
++        router_logits, ws, split_k = _gate_partials(hidden_states, gate_weight)
++        block_r, num_warps = 1, 1
++    else:
++        block_r, num_warps = _route_block(num_tokens)
++    weights = torch.empty((num_tokens, topk), dtype=torch.float32, device=device)
++    ids = torch.empty((num_tokens, topk), dtype=torch.int32, device=device)
++    rec = torch.empty_like(ids) if record_ids else None
++    a1, a1_scale, n_groups, n_quant = _quant_outputs(
++        hidden_states if quantize else None, num_tokens
++    )
++    n_route = triton.cdiv(num_tokens, block_r)
++    _route_kernel[(n_route + n_quant,)](
++        router_logits,
++        ws if ws is not None else router_logits,
++        router_logits,
++        correction_bias,
++        weights,
++        ids,
++        rec if rec is not None else ids,
++        num_token_non_padded if num_token_non_padded is not None else ids,
++        dispatch_map if dispatch_map is not None else ids,
++        hidden_states if quantize else weights,
++        a1 if quantize else weights,
++        a1_scale if quantize else ids,
++        num_tokens,
++        router_logits.stride(0),
++        float(routed_scaling_factor),
++        int(pad_id),
++        n_groups,
++        n_route,
++        SPLIT_K=split_k,
++        HAS_NTNP=num_token_non_padded is not None,
++        PAD_WEIGHTS=bool(pad_weights),
++        HAS_MAP=dispatch_map is not None,
++        HAS_REC=record_ids,
++        DO_QUANT=quantize,
++        TOPK=topk,
++        BLOCK_R=block_r,
++        QG=_QUANT_GROUPS_PER_PROGRAM,
++        num_warps=num_warps,
++    )
++    return router_logits, weights, ids, a1, a1_scale, rec
++
++
++def _gate_partials_config(num_tokens: int):
++    for max_tokens, config in _GATE_PARTIALS_BUCKETS:
++        if num_tokens <= max_tokens:
++            return config
++    raise ValueError(
++        f"{num_tokens} rows: the split-K gate serves at most {DSV4_GATE_PARTIALS_MAX_TOKENS}"
++    )
++
++
++def gate_partials_supported(*, num_tokens: int, hidden: int) -> bool:
++    """Whether the split-K gate takes num_tokens rows of a hidden-wide input: a bucket covers
++    the rows and its split_k * BK tiles the hidden width."""
++    if not 0 < num_tokens <= DSV4_GATE_PARTIALS_MAX_TOKENS:
++        return False
++    split_k, _, _, bk, _, _ = _gate_partials_config(num_tokens)
++    return hidden % (split_k * bk) == 0
++
++
++def _gate_partials(x: torch.Tensor, w: torch.Tensor):
++    num_tokens, hidden = x.shape
++    n_out = w.shape[0]
++    split_k, bm, bn, bk, num_warps, num_stages = _gate_partials_config(num_tokens)
++    assert gate_partials_supported(num_tokens=num_tokens, hidden=hidden)
++    assert n_out % bn == 0
++    ws = torch.empty((split_k, num_tokens, n_out), dtype=torch.float32, device=x.device)
++    _gate_partials_kernel[(n_out // bn, split_k, triton.cdiv(num_tokens, bm))](
++        x,
++        w,
++        ws,
++        num_tokens,
++        K=hidden,
++        N=n_out,
++        K_SPLIT=hidden // split_k,
++        BM=bm,
++        BN=bn,
++        BK=bk,
++        num_warps=num_warps,
++        num_stages=num_stages,
++    )
++    logits = torch.empty((num_tokens, n_out), dtype=torch.bfloat16, device=x.device)
++    return logits, ws, split_k
++
++
++def dsv4_mega_hash_route_quant(
++    router_logits: torch.Tensor,
++    input_ids: torch.Tensor,
++    tid2eid: torch.Tensor,
++    *,
++    pad_id: int,
++    hidden_states: Optional[torch.Tensor] = None,
++    num_token_non_padded: Optional[torch.Tensor] = None,
++    dispatch_map: Optional[torch.Tensor] = None,
++    quantize: bool = False,
++    record_ids: bool = False,
++):
++    """Hash-layer routing (``hash_topk_triton`` with no shared slot: ids tid2eid[input_ids],
++    weights sqrt(softplus) renormalized to 1) with the same EPLB map / pad / quant epilogue as
++    :func:`dsv4_mega_route_quant`; ``record_ids`` returns the mapped ids before the pad fill.
++
++    Returns (weights fp32 [M, topk], ids int32 [M, topk], a1, a1_scale, recorder_ids)."""
++    num_tokens = router_logits.shape[0]
++    device = router_logits.device
++    topk = tid2eid.shape[1]
++    assert num_tokens > 0 and 0 < topk <= 8
++    assert router_logits.shape[1] == DSV4_NUM_ROUTED_EXPERTS
++    assert router_logits.stride(1) == 1
++    assert tid2eid.dtype == torch.int32 and tid2eid.is_contiguous()
++    assert input_ids.shape == (num_tokens,) and input_ids.is_contiguous()
++    assert not record_ids or num_token_non_padded is not None
++    _check_pad_inputs(num_token_non_padded, dispatch_map, device)
++    weights = torch.empty((num_tokens, topk), dtype=torch.float32, device=device)
++    ids = torch.empty((num_tokens, topk), dtype=torch.int32, device=device)
++    rec = torch.empty_like(ids) if record_ids else None
++    a1, a1_scale, n_groups, n_quant = _quant_outputs(
++        hidden_states if quantize else None, num_tokens
++    )
++    block_r, num_warps = _hash_block(num_tokens)
++    n_route = triton.cdiv(num_tokens, block_r)
++    _hash_route_kernel[(n_route + n_quant,)](
++        router_logits,
++        router_logits.stride(0),
++        input_ids,
++        tid2eid,
++        weights,
++        ids,
++        rec if rec is not None else ids,
++        num_token_non_padded if num_token_non_padded is not None else ids,
++        dispatch_map if dispatch_map is not None else ids,
++        hidden_states if quantize else router_logits,
++        a1 if quantize else weights,
++        a1_scale if quantize else ids,
++        num_tokens,
++        int(pad_id),
++        n_groups,
++        n_route,
++        HAS_NTNP=num_token_non_padded is not None,
++        HAS_MAP=dispatch_map is not None,
++        HAS_REC=record_ids,
++        DO_QUANT=quantize,
++        TOPK=topk,
++        BLOCK_R=block_r,
++        QG=_QUANT_GROUPS_PER_PROGRAM,
++        num_warps=num_warps,
++    )
++    return weights, ids, a1, a1_scale, rec
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index c67d21ae89c1c..9bdc5bea17eeb 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1443,6 +1443,10 @@ class Envs:
+     SGLANG_AITER_MEGA_RANK_SYNC = EnvBool(False)
+     SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY = EnvBool(False)
+     SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD = EnvBool(False)
++    # gfx950 DeepSeek-V4 aiter MegaMoE: route (gate, top-k, EPLB map, pad fill) in one Triton
++    # launch, which on the fixed-slot decode instance also MXFP8-quantizes the MoE input for
++    # MegaMoEV2.forward_prequant (layers/moe/mega_moe_dsv4_router.py). Routing is bit-equal.
++    SGLANG_HIP_DSV4_MEGA_MOE_ROUTER = EnvBool(False)
+     # Above 8192 tokens of context, aiter's non-static workspace is large enough
+     # that mem_fraction_static is scaled by 0.85 to leave room for it. Set this to
+     # honor an explicitly passed --mem-fraction-static instead. Off by default:
+diff --git a/python/sglang/srt/layers/moe/mega_moe_dsv4_router.py b/python/sglang/srt/layers/moe/mega_moe_dsv4_router.py
+new file mode 100644
+index 0000000000000..f89ed05ed85a7
+--- /dev/null
++++ b/python/sglang/srt/layers/moe/mega_moe_dsv4_router.py
+@@ -0,0 +1,325 @@
++"""DeepSeek-V4 router front for the gfx950 aiter MegaMoE path (SGLANG_HIP_DSV4_MEGA_MOE_ROUTER).
++
++Replaces gate -> TopK / HashTopK -> int32/fp32 casts -> MegaMoE padded-row fill (and, on
++the fixed-slot decode instance, MegaMoEV2's own MXFP8 quant) with one routing launch
++(two for small decode batches, where the gate GEMM is a split-K kernel feeding it).
++Ids, weights, the EPLB map and recorder counts equal the stock chain; any input the fused
++launch does not cover returns None and the stock chain runs.
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING, Optional
++
++import msgspec
++import torch
++
++from sglang.kernels.ops.moe.rocm_dsv4_mega_route import (
++    DSV4_NUM_ROUTED_EXPERTS,
++    dsv4_mega_hash_route_quant,
++    dsv4_mega_route_quant,
++    gate_partials_supported,
++)
++from sglang.srt.environ import envs
++from sglang.srt.eplb.expert_distribution import (
++    _ExpertDistributionRecorderNoop,
++    get_global_expert_distribution_recorder,
++)
++from sglang.srt.layers.moe import topk as topk_module
++from sglang.srt.layers.moe.hash_topk import HashTopK
++from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
++from sglang.srt.layers.moe.utils import get_moe_a2a_backend
++from sglang.srt.runtime_context import get_exec
++from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
++
++if TYPE_CHECKING:
++    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
++
++
++class MegaRoute(msgspec.Struct, frozen=True):
++    # bf16 [M, 384]; int32 [M, topk] physical ids, padded rows = num_experts; fp32 [M, topk]
++    router_logits: torch.Tensor
++    topk_ids: torch.Tensor
++    topk_weights: torch.Tensor
++    # MXFP8 of hidden_states in MegaMoEV2.quantize's layout, or None
++    a1: Optional[torch.Tensor] = None
++    a1_scale: Optional[torch.Tensor] = None
++
++
++class _RoutingInputs(msgspec.Struct, frozen=True):
++    num_token_non_padded: Optional[torch.Tensor]
++    dispatch_map: Optional[torch.Tensor]
++    # the stock fused EPLB map+record histogram, filled from the final ids
++    load_buffer: Optional[torch.Tensor]
++
++
++def dsv4_mega_route(
++    moe: DeepseekV2MoE,
++    hidden_states: torch.Tensor,
++    input_ids_global: Optional[torch.Tensor],
++    *,
++    quantize: bool,
++) -> Optional[MegaRoute]:
++    """The fused router front for one MegaMoE call, or None for the stock chain. quantize:
++    the call runs on the fixed-slot instance, so also hand it the quantized input."""
++    if not _supported_moe(moe, hidden_states):
++        return None
++    quantize = quantize and _can_quantize(hidden_states)
++    if moe.is_hash:
++        return _hash_route(moe, hidden_states, input_ids_global, quantize=quantize)
++    return _topk_route(moe, hidden_states, quantize=quantize)
++
++
++def mega_takes_prequant(mega) -> bool:
++    """Whether MegaMoEV2.forward_prequant equals forward(x) for this instance: only the
++    fixed-slot fp8 instance quantizes x itself, with per_1x32_mx_quant."""
++    return bool(mega._s1_fixed_slot) and mega._a_dtype == "fp8"
++
++
++def mega_prequant_inputs(mega, route: MegaRoute, num_tokens: int):
++    """(a1, a1_scale) of the route for forward_prequant (mega_takes_prequant)."""
++    if route.a1 is None or not mega_takes_prequant(mega):
++        return None
++    assert route.a1.dtype == mega._a_torch_dtype
++    assert route.a1.shape == (num_tokens, mega._a_view_dim)
++    assert route.a1_scale.shape == (num_tokens, mega._s1_scale_dim)
++    return route.a1, route.a1_scale
++
++
++def _supported_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
++    return (
++        moe.gate.is_deepseek_v4
++        and moe.num_fused_shared_experts == 0
++        and moe.experts.num_experts == DSV4_NUM_ROUTED_EXPERTS
++        and moe.gate.weight.dtype == torch.bfloat16
++        and hidden_states.dtype == torch.bfloat16
++        and hidden_states.dim() == 2
++        and hidden_states.shape[0] > 0
++    )
++
++
++def _can_quantize(hidden_states: torch.Tensor) -> bool:
++    # a8w4 is the only MegaMoE mode whose activation is MXFP8
++    return (
++        (envs.SGLANG_AMD_FLYDSL_MEGA_QUANT.get() or "a8w4") == "a8w4"
++        and hidden_states.is_contiguous()
++        and hidden_states.shape[1] % 32 == 0
++    )
++
++
++def _routing_inputs(topk, *, device) -> Optional[_RoutingInputs]:
++    """The stock chain's padded-row count and static EPLB map, or None when it does
++    something else (dynamic / LP / fake dispatch)."""
++    num_token_non_padded, dispatch_info = topk.routing_inputs()
++    if num_token_non_padded is not None and not (
++        num_token_non_padded.numel() == 1
++        and not num_token_non_padded.dtype.is_floating_point
++        and num_token_non_padded.device == device
++    ):
++        return None
++    dispatch_map = None
++    if dispatch_info is not None:
++        if dispatch_info.ep_dispatch_algorithm != "static":
++            return None
++        dispatch_map = dispatch_info.partial_logical_to_rank_dispatch_physical_map
++        if not (
++            dispatch_map is not None
++            and dispatch_map.dim() == 1
++            and dispatch_map.is_contiguous()
++            and dispatch_map.numel() >= DSV4_NUM_ROUTED_EXPERTS
++            and dispatch_map.device == device
++        ):
++            return None
++    return _RoutingInputs(
++        num_token_non_padded=num_token_non_padded,
++        dispatch_map=dispatch_map,
++        load_buffer=None,
++    )
++
++
++def _record_ids_needed(num_token_non_padded: Optional[torch.Tensor]) -> bool:
++    # The recorder counts padded rows, which carry pad ids here: hand it the stock ids.
++    return num_token_non_padded is not None and not isinstance(
++        get_global_expert_distribution_recorder(), _ExpertDistributionRecorderNoop
++    )
++
++
++def _record(ids: torch.Tensor, recorder_ids: Optional[torch.Tensor]) -> None:
++    get_global_expert_distribution_recorder().on_select_experts(
++        topk_ids=recorder_ids if recorder_ids is not None else ids
++    )
++
++
++# ----------------------------- TopK (routed) layers -----------------------------
++
++
++def _topk_supported(topk) -> bool:
++    if not (isinstance(topk, TopK) and topk_module._use_aiter):
++        return False
++    cfg = topk.topk_config
++    return (
++        cfg.scoring_func == "sqrtsoftplus"
++        and not cfg.use_grouped_topk
++        and cfg.custom_routing_function is None
++        and cfg.num_shared_topk_slots == 0
++        and cfg.renormalize
++        and cfg.routed_scaling_factor is not None
++        and not cfg.sqrtsoftplus_log1p
++        and not cfg.fused_gate_packed_ids
++        and cfg.output_format == TopKOutputFormat.STANDARD
++        and 0 < cfg.top_k <= 6
++        and cfg.correction_bias is not None
++        and cfg.correction_bias.dtype in (torch.bfloat16, torch.float32)
++        and cfg.correction_bias.shape == (DSV4_NUM_ROUTED_EXPERTS,)
++        and cfg.correction_bias.is_contiguous()
++        and not topk.enable_waterfill
++        and not envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
++        and not envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
++        and not (
++            cfg.allow_routed_experts_capture
++            and get_global_experts_capturer() is not None
++        )
++    )
++
++
++def _topk_routing_inputs(topk, *, device) -> Optional[_RoutingInputs]:
++    """_post_process_topk_ids's HIP branch: the static map only under EPLB remapping,
++    except that the MegaMoE prefill fused map+record always applies it."""
++    inputs = _routing_inputs(topk, device=device)
++    if inputs is None:
++        return None
++    load_buffer = None
++    if (
++        envs.SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY.get()
++        and envs.SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD.get()
++        and envs.SGLANG_AITER_MEGA_RANK_SYNC.get()
++        and get_moe_a2a_backend().is_megamoe()
++    ):
++        load_buffer = (
++            get_global_expert_distribution_recorder().get_current_pass_count_buffer()
++        )
++    if load_buffer is None and not topk_module.is_expert_remapping_enabled():
++        return msgspec.structs.replace(inputs, dispatch_map=None)
++    return msgspec.structs.replace(inputs, load_buffer=load_buffer)
++
++
++def _use_gate_partials(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
++    # The split-K gate pays off only for small batches; the stock gate keeps
++    # deterministic inference on its fp32 GEMM.
++    return (
++        gate_partials_supported(
++            num_tokens=hidden_states.shape[0], hidden=hidden_states.shape[1]
++        )
++        and hidden_states.shape[0] > moe.gate.tiny_router_gemm_max_tokens
++        and hidden_states.is_contiguous()
++        and moe.gate.weight.is_contiguous()
++        and not get_exec().deterministic.enable_deterministic_inference
++    )
++
++
++def _topk_route(
++    moe: DeepseekV2MoE, hidden_states: torch.Tensor, *, quantize: bool
++) -> Optional[MegaRoute]:
++    topk = moe.topk
++    if not _topk_supported(topk):
++        return None
++    inputs = _topk_routing_inputs(topk, device=hidden_states.device)
++    if inputs is None:
++        return None
++    # The fused gate GEMM is for decode, where the fused map+record never runs.
++    fused_gate = inputs.load_buffer is None and _use_gate_partials(moe, hidden_states)
++    router_logits = None
++    if not fused_gate:
++        router_logits = moe.gate(hidden_states)
++        if router_logits.dtype != torch.bfloat16 or router_logits.stride(1) != 1:
++            return None
++    record_ids = inputs.load_buffer is None and _record_ids_needed(
++        inputs.num_token_non_padded
++    )
++    cfg = topk.topk_config
++    router_logits, weights, ids, a1, a1_scale, recorder_ids = dsv4_mega_route_quant(
++        router_logits=router_logits,
++        hidden_states=hidden_states if (fused_gate or quantize) else None,
++        gate_weight=moe.gate.weight.detach() if fused_gate else None,
++        correction_bias=cfg.correction_bias,
++        topk=cfg.top_k,
++        routed_scaling_factor=cfg.routed_scaling_factor,
++        pad_id=moe.experts.num_experts,
++        num_token_non_padded=inputs.num_token_non_padded,
++        dispatch_map=inputs.dispatch_map,
++        pad_weights=not topk_module._skip_hip_pad_mask,
++        quantize=quantize,
++        record_ids=record_ids,
++    )
++    if inputs.load_buffer is not None:
++        # Padded rows hold pad ids, out of the buffer's range, so they are not counted.
++        from sglang.kernels.ops.moe.eplb_map_record import record_physical_counts
++
++        record_physical_counts(ids, inputs.load_buffer)
++    else:
++        _record(ids, recorder_ids)
++    return MegaRoute(
++        router_logits=router_logits,
++        topk_ids=ids,
++        topk_weights=weights,
++        a1=a1,
++        a1_scale=a1_scale,
++    )
++
++
++# ----------------------------- HashTopK layers -----------------------------
++
++
++def _hash_supported(topk, input_ids: Optional[torch.Tensor], num_tokens: int) -> bool:
++    return (
++        type(topk) is HashTopK
++        and envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.get()
++        and topk.score_func == "sqrtsoftplus"
++        and topk.num_shared_topk_slots == 0
++        and not topk.apply_routed_scaling_factor_on_output
++        and not topk.enable_waterfill
++        and topk.tid2eid.dtype == torch.int32
++        and topk.tid2eid.is_contiguous()
++        and 0 < topk.tid2eid.shape[1] <= 8
++        and input_ids is not None
++        and input_ids.shape == (num_tokens,)
++        and input_ids.is_contiguous()
++        and input_ids.dtype in (torch.int32, torch.int64)
++    )
++
++
++def _hash_route(
++    moe: DeepseekV2MoE,
++    hidden_states: torch.Tensor,
++    input_ids: Optional[torch.Tensor],
++    *,
++    quantize: bool,
++) -> Optional[MegaRoute]:
++    topk = moe.topk
++    if not _hash_supported(topk, input_ids, hidden_states.shape[0]):
++        return None
++    inputs = _routing_inputs(topk, device=hidden_states.device)
++    if inputs is None:
++        return None
++    router_logits = moe.gate(hidden_states)
++    if router_logits.stride(1) != 1:
++        return None
++    weights, ids, a1, a1_scale, recorder_ids = dsv4_mega_hash_route_quant(
++        router_logits,
++        input_ids,
++        topk.tid2eid,
++        pad_id=moe.experts.num_experts,
++        hidden_states=hidden_states if quantize else None,
++        num_token_non_padded=inputs.num_token_non_padded,
++        dispatch_map=inputs.dispatch_map,
++        quantize=quantize,
++        record_ids=_record_ids_needed(inputs.num_token_non_padded),
++    )
++    _record(ids, recorder_ids)
++    return MegaRoute(
++        router_logits=router_logits,
++        topk_ids=ids,
++        topk_weights=weights,
++        a1=a1,
++        a1_scale=a1_scale,
++    )
+diff --git a/python/sglang/srt/layers/moe/mega_moe_flydsl.py b/python/sglang/srt/layers/moe/mega_moe_flydsl.py
+index 3ae3899dafd0c..7d4a3aa3d0083 100644
+--- a/python/sglang/srt/layers/moe/mega_moe_flydsl.py
++++ b/python/sglang/srt/layers/moe/mega_moe_flydsl.py
+@@ -21,6 +21,11 @@
+     get_dp_global_num_tokens,
+     get_is_extend_in_batch,
+ )
++from sglang.srt.layers.moe.mega_moe_dsv4_router import (
++    dsv4_mega_route,
++    mega_prequant_inputs,
++    mega_takes_prequant,
++)
+ from sglang.srt.layers.moe.topk import megamoe_routing, megamoe_topk_masks_padded_rows
+ from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+ from sglang.srt.model_executor.runner import get_is_capture_mode
+@@ -190,6 +195,11 @@ def _takes_fused_route(mega, forward_kwargs: dict[str, int]) -> bool:
+     return max_tokens <= mega.small_m_mtpr or mega.large_m_available
+ 
+ 
++def _use_dsv4_mega_router() -> bool:
++    # gfx1250 dispatch has no pad-id sentinel and its own quant
++    return not _is_gfx1250 and envs.SGLANG_HIP_DSV4_MEGA_MOE_ROUTER.get()
++
++
+ def _ep_rank_world():
+     parallel = get_parallel()
+     return parallel.moe_ep_rank, parallel.moe_ep_size
+@@ -583,7 +593,29 @@ def _run_mega_routed(
+     hidden_size = moe.config.hidden_size
+     topk = moe.config.num_experts_per_tok + moe.num_fused_shared_experts
+     experts = moe.experts.num_experts
+-    if num_tokens:
++    route = None
++    if num_tokens and _use_dsv4_mega_router():
++        if plan is None:
++            plan = _mega_call_plan(moe, num_tokens, forward_batch)
++        route_mega, route_mtpr, route_kwargs = plan
++        # the quant feeds forward_prequant only, which takes neither the route bound
++        # nor the shared expert
++        route = dsv4_mega_route(
++            moe,
++            hidden_states,
++            input_ids_global,
++            quantize=(
++                route_mtpr == _decode_mtpr()
++                and not route_kwargs
++                and shared_in is None
++                and mega_takes_prequant(route_mega)
++            ),
++        )
++    if route is not None:
++        x_in = hidden_states
++        topk_ids = route.topk_ids
++        topk_weights = route.topk_weights
++    elif num_tokens:
+         use_vision_topk = (
+             not moe.is_hash
+             and moe.gate.e_score_correction_bias_vl is not None
+@@ -687,16 +719,27 @@ def _run_mega_routed(
+         )
+         _swap_layer_weights(mega, moe.experts)
+         _select_layer_slot(mega, _layer_slot(moe))
+-        if shared_in is not None:
+-            forward_kwargs = dict(forward_kwargs, shared_in=shared_in)
+-        output = mega.forward(
+-            x_in,
+-            topk_weights,
+-            topk_ids,
+-            # The large-input route takes shared_in only into a sliced output.
+-            slice_output=shared_in is not None,
+-            **forward_kwargs,
+-        )[:num_tokens]
++        # forward_prequant takes neither the route bound nor the shared expert
++        prequant = (
++            mega_prequant_inputs(mega, route, num_tokens)
++            if route is not None and not forward_kwargs and shared_in is None
++            else None
++        )
++        if prequant is not None:
++            output = mega.forward_prequant(
++                *prequant, topk_weights, topk_ids, slice_output=False
++            )[:num_tokens]
++        else:
++            if shared_in is not None:
++                forward_kwargs = dict(forward_kwargs, shared_in=shared_in)
++            output = mega.forward(
++                x_in,
++                topk_weights,
++                topk_ids,
++                # The large-input route takes shared_in only into a sliced output.
++                slice_output=shared_in is not None,
++                **forward_kwargs,
++            )[:num_tokens]
+ 
+     if not moe.routed_scaling_factor_fused_in_topk:
+         output.mul_(moe.routed_scaling_factor)
+diff --git a/test/registered/kernels/ops/moe/test_rocm_dsv4_mega_route.py b/test/registered/kernels/ops/moe/test_rocm_dsv4_mega_route.py
+new file mode 100644
+index 0000000000000..09f5759dfe9cc
+--- /dev/null
++++ b/test/registered/kernels/ops/moe/test_rocm_dsv4_mega_route.py
+@@ -0,0 +1,260 @@
++"""DeepSeek-V4 MegaMoE router front (sglang.kernels.ops.moe.rocm_dsv4_mega_route) vs the stock
++gfx950 chain it replaces in _run_mega_routed: aiter topk_gating / triton hash top-k, the static
++EPLB map, the padded-row fills, the EPLB recorder and aiter's MXFP8 quant, bit for bit."""
++
++import unittest
++
++import torch
++
++from sglang.test.ci.ci_register import register_amd_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
++
++# DeepSeek-V4-Pro: 384 routed experts, top-6, hidden 7168, routed scaling 2.5
++EXPERTS, TOPK, HIDDEN, RSF = 384, 6, 7168, 2.5
++
++
++def _gfx950():
++    return (
++        bool(torch.version.hip)
++        and torch.cuda.is_available()
++        and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950")
++    )
++
++
++@unittest.skipUnless(_gfx950(), "gfx950 (MI35x) only")
++class TestRocmDsv4MegaRoute(CustomTestCase):
++    @classmethod
++    def setUpClass(cls):
++        from sglang.kernels.ops.moe import rocm_dsv4_mega_route as R
++
++        cls.R = R
++        cls.dev = torch.device("cuda", 0)
++
++    def _gen(self, seed):
++        return torch.Generator(device=self.dev).manual_seed(seed)
++
++    def _logits(self, m, seed):
++        g = self._gen(seed)
++        logits = torch.randn(m, EXPERTS, device=self.dev, generator=g).bfloat16()
++        bias = (torch.randn(EXPERTS, device=self.dev, generator=g) * 0.1).bfloat16()
++        # row 0: experts 0-7 and 64-71 tie on top, so aiter's lane-then-slot order decides
++        logits[0] = 0.5
++        bias[:8] = 1.0
++        bias[64:72] = 1.0
++        return logits, bias
++
++    def _stock_routed(self, logits, bias, ntnp, dmap, load_buffer):
++        """_run_mega_routed's stock chain on gfx950 for an aiter sqrtsoftplus TopK."""
++        from aiter import topk_gating
++
++        from sglang.kernels.ops.moe.eplb_map_record import eplb_map_and_record
++        from sglang.kernels.ops.moe.fill_padded_rows import _fill_padded_rows
++
++        m = logits.shape[0]
++        w = torch.empty(m, TOPK, dtype=torch.float32, device=self.dev)
++        ids = torch.empty(m, TOPK, dtype=torch.int32, device=self.dev)
++        topk_gating(w, ids, logits, bias, True, RSF, score_func="sqrtsoftplus")
++        if ntnp is not None:
++            _fill_padded_rows(ids, ntnp, 0)
++        if load_buffer is not None:
++            ids = eplb_map_and_record(ids, dmap, load_buffer, ntnp)
++        elif dmap is not None:
++            ids = dmap[ids].to(torch.int32)
++        recorder_ids = ids.clone()
++        if ntnp is not None:
++            _fill_padded_rows(w, ntnp, 0.0)
++            _fill_padded_rows(ids, ntnp, EXPERTS)
++        return w, ids, recorder_ids
++
++    def test_routed_route_quant_equals_stock(self):
++        from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
++
++        from sglang.kernels.ops.moe.eplb_map_record import record_physical_counts
++
++        for m, ntnp_val, use_map, fused_record in (
++            (1, None, False, False),
++            (37, 30, True, False),
++            (200, 200, False, False),
++            (513, 500, True, True),
++            (4096, 4000, True, True),
++        ):
++            with self.subTest(m=m, ntnp=ntnp_val, map=use_map, record=fused_record):
++                logits, bias = self._logits(m, seed=m)
++                g = self._gen(m + 1)
++                x = (
++                    torch.randn(m, HIDDEN, device=self.dev, generator=g) * 3
++                ).bfloat16()
++                dmap = None
++                if use_map:
++                    dmap = torch.randperm(EXPERTS, device=self.dev, generator=g)
++                ntnp = None
++                if ntnp_val is not None:
++                    ntnp = torch.tensor([ntnp_val], dtype=torch.int32, device=self.dev)
++                stock_load = got_load = None
++                if fused_record:
++                    stock_load = torch.zeros(
++                        EXPERTS, dtype=torch.int32, device=self.dev
++                    )
++                    got_load = torch.zeros_like(stock_load)
++                w_ref, ids_ref, rec_ref = self._stock_routed(
++                    logits, bias, ntnp, dmap, stock_load
++                )
++                quantize = m <= 512
++                _, w, ids, a1, a1_scale, rec = self.R.dsv4_mega_route_quant(
++                    router_logits=logits,
++                    hidden_states=x if quantize else None,
++                    correction_bias=bias,
++                    topk=TOPK,
++                    routed_scaling_factor=RSF,
++                    pad_id=EXPERTS,
++                    num_token_non_padded=ntnp,
++                    dispatch_map=dmap,
++                    quantize=quantize,
++                    record_ids=ntnp is not None and not fused_record,
++                )
++                self.assertTrue(torch.equal(ids, ids_ref))
++                self.assertTrue(torch.equal(w, w_ref))
++                if rec is not None:
++                    self.assertTrue(torch.equal(rec, rec_ref))
++                if fused_record:
++                    record_physical_counts(ids, got_load)
++                    self.assertTrue(torch.equal(got_load, stock_load))
++                if quantize:
++                    q_ref, s_ref = per_1x32_mx_quant(x, quant_mode="fp8")
++                    self.assertTrue(
++                        torch.equal(a1.view(torch.uint8), q_ref.view(torch.uint8))
++                    )
++                    self.assertTrue(torch.equal(a1_scale, s_ref.view(torch.uint8)))
++
++    def test_split_k_gate_routes_its_own_logits_like_stock(self):
++        for m in (1, 14, 48, 49, 90, 91, 140):
++            with self.subTest(m=m):
++                g = self._gen(1000 + m)
++                x = torch.randn(m, HIDDEN, device=self.dev, generator=g).bfloat16()
++                w_gate = (
++                    torch.randn(EXPERTS, HIDDEN, device=self.dev, generator=g) * 0.02
++                ).bfloat16()
++                _, bias = self._logits(2, seed=m)
++                ntnp = torch.tensor([max(m - 3, 0)], dtype=torch.int32, device=self.dev)
++                logits, w, ids, a1, _, _ = self.R.dsv4_mega_route_quant(
++                    hidden_states=x,
++                    gate_weight=w_gate,
++                    correction_bias=bias,
++                    topk=TOPK,
++                    routed_scaling_factor=RSF,
++                    pad_id=EXPERTS,
++                    num_token_non_padded=ntnp,
++                    quantize=True,
++                )
++                # bf16 of an fp32 GEMM: within one bf16 rounding of torch's
++                ref = x.float() @ w_gate.float().t()
++                torch.testing.assert_close(logits.float(), ref, rtol=1e-2, atol=1e-2)
++                w_ref, ids_ref, _ = self._stock_routed(logits, bias, ntnp, None, None)
++                self.assertTrue(torch.equal(ids, ids_ref))
++                self.assertTrue(torch.equal(w, w_ref))
++                self.assertEqual(a1.shape, (m, HIDDEN))
++
++    def test_hash_route_equals_stock(self):
++        from sglang.kernels.ops.moe.fill_padded_rows import _fill_padded_rows
++        from sglang.kernels.ops.moe.triton_hash_topk import hash_topk_triton
++
++        vocab = 1000
++        for m, ntnp_val, use_map in ((5, None, False), (300, 290, True)):
++            with self.subTest(m=m, ntnp=ntnp_val, map=use_map):
++                g = self._gen(2000 + m)
++                logits, _ = self._logits(m, seed=2000 + m)
++                tid2eid = torch.randint(
++                    0, EXPERTS, (vocab, TOPK), device=self.dev, generator=g
++                ).to(torch.int32)
++                input_ids = torch.randint(0, vocab, (m,), device=self.dev, generator=g)
++                dmap = (
++                    torch.randperm(EXPERTS, device=self.dev, generator=g)
++                    if use_map
++                    else None
++                )
++                ntnp = None
++                if ntnp_val is not None:
++                    ntnp = torch.tensor([ntnp_val], dtype=torch.int32, device=self.dev)
++                w_ref, ids_ref = hash_topk_triton(
++                    logits, input_ids, tid2eid, 0, RSF, "sqrtsoftplus"
++                )
++                if dmap is not None:
++                    ids_ref = dmap[ids_ref].to(torch.int32)
++                rec_ref = ids_ref.clone()
++                if ntnp is not None:
++                    _fill_padded_rows(w_ref, ntnp, 0.0)
++                    _fill_padded_rows(ids_ref, ntnp, EXPERTS)
++                w, ids, _, _, rec = self.R.dsv4_mega_hash_route_quant(
++                    logits,
++                    input_ids,
++                    tid2eid,
++                    pad_id=EXPERTS,
++                    num_token_non_padded=ntnp,
++                    dispatch_map=dmap,
++                    record_ids=ntnp is not None,
++                )
++                self.assertTrue(torch.equal(ids, ids_ref))
++                self.assertTrue(torch.equal(w, w_ref))
++                if rec is not None:
++                    self.assertTrue(torch.equal(rec, rec_ref))
++
++    def test_hidden_width_the_split_k_gate_cannot_tile_takes_the_layer_gate(self):
++        """At decode row counts, a hidden width that no split-K bucket tiles (4096) must route
++        on the layer's own gate logits instead of failing inside the launch."""
++        from types import SimpleNamespace
++
++        from transformers import PretrainedConfig
++
++        from sglang.srt.configs.shared_experts import SharedExpertsConfig
++        from sglang.srt.layers.moe.mega_moe_dsv4_router import dsv4_mega_route
++        from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
++        from sglang.srt.model_loader.utils import set_default_torch_dtype
++        from sglang.srt.models.deepseek_v2 import MoEGate
++        from sglang.srt.runtime_context import get_context
++
++        hidden = 4096
++        config = PretrainedConfig(
++            n_routed_experts=EXPERTS, hidden_size=hidden, topk_method="noaux_tc"
++        )
++        _, bias = self._logits(2, seed=3000)
++        with get_context().override_server_args(model_path="dummy"):
++            with self.dev, set_default_torch_dtype(torch.bfloat16):
++                gate = MoEGate(config, quant_config=None, is_deepseek_v4=True)
++            gate.weight.data.normal_(std=0.02, generator=self._gen(3001))
++            topk = TopK(
++                top_k=TOPK,
++                layer_id=3,
++                renormalize=True,
++                scoring_func="sqrtsoftplus",
++                correction_bias=bias,
++                routed_scaling_factor=RSF,
++                output_format=TopKOutputFormat.STANDARD,
++                allow_routed_experts_capture=False,
++                shared_experts=SharedExpertsConfig(),
++            )
++            moe = SimpleNamespace(
++                gate=gate,
++                topk=topk,
++                is_hash=False,
++                num_fused_shared_experts=0,
++                experts=SimpleNamespace(num_experts=EXPERTS),
++            )
++            for m in (4, 60, 100):
++                with self.subTest(m=m):
++                    x = torch.randn(
++                        m, hidden, device=self.dev, generator=self._gen(3002 + m)
++                    ).bfloat16()
++                    route = dsv4_mega_route(moe, x, None, quantize=False)
++                    self.assertIsNotNone(route)
++                    self.assertTrue(torch.equal(route.router_logits, gate(x)))
++                    w_ref, ids_ref, _ = self._stock_routed(
++                        route.router_logits, bias, None, None, None
++                    )
++                    self.assertTrue(torch.equal(route.topk_ids, ids_ref))
++                    self.assertTrue(torch.equal(route.topk_weights, w_ref))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/layers/moe/test_mega_moe_dsv4_router.py b/test/registered/unit/layers/moe/test_mega_moe_dsv4_router.py
+new file mode 100644
+index 0000000000000..25e252fe7ea33
+--- /dev/null
++++ b/test/registered/unit/layers/moe/test_mega_moe_dsv4_router.py
+@@ -0,0 +1,330 @@
++"""DeepSeek-V4 MegaMoE router front (SGLANG_HIP_DSV4_MEGA_MOE_ROUTER) on CPU: when
++_run_mega_routed takes it, when the quantized input reaches MegaMoEV2.forward_prequant,
++and which EPLB map / recorder ids it hands the routing launch (the launch is stubbed)."""
++
++import unittest
++from types import SimpleNamespace
++from unittest.mock import Mock, patch
++
++import torch
++
++import sglang.srt.layers.moe.mega_moe_dsv4_router as router
++import sglang.srt.layers.moe.mega_moe_flydsl as mega
++from sglang.srt.configs.shared_experts import SharedExpertsConfig
++from sglang.srt.environ import envs
++from sglang.srt.eplb.expert_distribution import _ExpertDistributionRecorderNoop
++from sglang.srt.layers.moe import topk as topk_module
++from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
++from sglang.srt.model_executor.forward_mode import ForwardMode
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cpu_ci(est_time=5, suite="base-a-test-cpu")
++
++# DeepSeek-V4-Pro's hidden width: the split-K gate tiles it at decode row counts
++EXPERTS, TOPK, HIDDEN = 384, 6, 7168
++LARGE, DECODE = 16384, 512
++
++
++def _topk(**overrides):
++    cfg = dict(
++        top_k=TOPK,
++        layer_id=3,
++        is_draft=False,
++        renormalize=True,
++        scoring_func="sqrtsoftplus",
++        correction_bias=torch.zeros(EXPERTS, dtype=torch.bfloat16),
++        routed_scaling_factor=2.5,
++        output_format=TopKOutputFormat.STANDARD,
++        allow_routed_experts_capture=False,
++        shared_experts=SharedExpertsConfig(),
++    )
++    cfg.update(overrides)
++    return TopK(**cfg)
++
++
++def _moe(topk=None, *, deepseek_v4=True, experts=EXPERTS, fused_shared=0):
++    gate = Mock(
++        side_effect=lambda h, forward_batch=None: torch.zeros(
++            h.shape[0], EXPERTS, dtype=torch.bfloat16
++        )
++    )
++    gate.is_deepseek_v4 = deepseek_v4
++    gate.weight = torch.zeros(EXPERTS, HIDDEN, dtype=torch.bfloat16)
++    gate.tiny_router_gemm_max_tokens = -1
++    gate.e_score_correction_bias_vl = None
++    gate.rocm_router_max_tokens = 0  # the split-K decode router declines
++    return SimpleNamespace(
++        config=SimpleNamespace(
++            hidden_size=HIDDEN,
++            num_experts_per_tok=TOPK,
++            moe_intermediate_size=HIDDEN,
++            swiglu_limit=0.0,
++            num_hidden_layers=4,
++        ),
++        gate=gate,
++        topk=topk if topk is not None else _topk(),
++        is_hash=False,
++        is_nextn=False,
++        layer_id=3,
++        num_fused_shared_experts=fused_shared,
++        experts=SimpleNamespace(
++            num_experts=experts,
++            w13_weight=None,
++            w2_weight=None,
++            w13_weight_scale_inv=None,
++            w2_weight_scale_inv=None,
++        ),
++        routed_scaling_factor=2.5,
++        routed_scaling_factor_fused_in_topk=True,
++    )
++
++
++def _launch_result(m, *, quantize, record_ids):
++    ids = torch.full((m, TOPK), 7, dtype=torch.int32)
++    a1 = torch.zeros(m, HIDDEN, dtype=torch.float8_e4m3fn) if quantize else None
++    a1_scale = torch.zeros(m, HIDDEN // 32, dtype=torch.uint8) if quantize else None
++    rec = torch.zeros_like(ids) if record_ids else None
++    logits = torch.zeros(m, EXPERTS, dtype=torch.bfloat16)
++    return logits, torch.ones(m, TOPK), ids, a1, a1_scale, rec
++
++
++class _FakeMega:
++    def __init__(self, *, fixed_slot, a_dtype="fp8"):
++        self._s1_fixed_slot = fixed_slot
++        self._a_dtype = a_dtype
++        self._a_torch_dtype = torch.float8_e4m3fn
++        self._a_view_dim = HIDDEN
++        self._s1_scale_dim = HIDDEN // 32
++        self.calls = []
++
++    def forward(self, x, weights, ids, slice_output=False, **kwargs):
++        self.calls.append(("forward", x, ids, kwargs))
++        return torch.zeros(x.shape[0], HIDDEN)
++
++    def forward_prequant(self, a1, a1_scale, weights, ids, slice_output=False):
++        self.calls.append(("forward_prequant", a1, ids))
++        return torch.zeros(a1.shape[0], HIDDEN)
++
++
++class TestRunMegaRoutedDispatch(CustomTestCase):
++    """_run_mega_routed: flag / arch gating and the forward vs forward_prequant choice."""
++
++    def _run(
++        self, *, flag, rows=4, extend=False, gfx1250=False, fixed_slot=True, bound=False
++    ):
++        fake = _FakeMega(fixed_slot=fixed_slot)
++        launch = Mock(
++            side_effect=lambda **kw: _launch_result(
++                rows, quantize=kw["quantize"], record_ids=kw["record_ids"]
++            )
++        )
++        moe = _moe()
++        moe.topk.routing_inputs = lambda: (None, None)
++        # the stock chain, reached when the fused front is off or declines
++        stock_topk = Mock(
++            return_value=SimpleNamespace(
++                topk_ids=torch.zeros(rows, TOPK, dtype=torch.int64),
++                topk_weights=torch.ones(rows, TOPK),
++            )
++        )
++        stock_topk.routing_inputs.return_value = (None, None)
++        if not flag or gfx1250:
++            moe.topk = stock_topk
++        gfx1250_mega = Mock()
++        gfx1250_mega.forward.return_value = torch.zeros(rows, HIDDEN)
++        mode = ForwardMode.EXTEND if extend else ForwardMode.TARGET_VERIFY
++        with (
++            envs.SGLANG_HIP_DSV4_MEGA_MOE_ROUTER.override(flag),
++            envs.SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR.override(LARGE),
++            envs.SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR.override(DECODE),
++            envs.SGLANG_AMD_FLYDSL_MEGA_QUANT.override("a8w4"),
++            patch.object(mega, "_is_gfx1250", gfx1250),
++            patch.object(mega, "get_is_capture_mode", lambda: False),
++            patch.object(mega, "get_is_extend_in_batch", lambda: extend),
++            patch.object(mega, "_get_or_build_mega_moe", lambda *a, **k: fake),
++            patch.object(
++                mega, "_get_or_build_mega_moe_gfx1250", lambda *a, **k: gfx1250_mega
++            ),
++            patch.object(mega, "_ep_rank_world", lambda: (0, 8)),
++            patch.object(mega, "_recv_token_bound", lambda *a: None),
++            patch.object(
++                mega,
++                "_row_bound_kwargs",
++                lambda m, rows, mtpr: {"max_tokens": rows} if bound else {},
++            ),
++            patch.object(mega, "_swap_layer_weights", lambda *a: None),
++            patch.object(topk_module, "_use_aiter", True),
++            patch.object(router, "dsv4_mega_route_quant", launch),
++            patch.object(router, "get_global_experts_capturer", lambda: None),
++            patch.object(
++                router,
++                "get_global_expert_distribution_recorder",
++                lambda: _ExpertDistributionRecorderNoop(),
++            ),
++            patch.object(topk_module, "is_expert_remapping_enabled", lambda: False),
++            patch.object(router, "get_exec", self._exec),
++        ):
++            hidden = torch.randn(rows, HIDDEN).bfloat16()
++            batch = SimpleNamespace(
++                forward_mode=mode, contains_image_inputs=lambda: False
++            )
++            self.output = mega._run_mega_routed(moe, hidden, batch, None)
++        return fake, launch, moe
++
++    @staticmethod
++    def _exec():
++        return SimpleNamespace(
++            deterministic=SimpleNamespace(enable_deterministic_inference=False)
++        )
++
++    def test_flag_off_or_gfx1250_keeps_the_stock_router(self):
++        for kwargs in (dict(flag=False), dict(flag=True, gfx1250=True)):
++            with self.subTest(**kwargs):
++                fake, launch, moe = self._run(**kwargs)
++                launch.assert_not_called()
++                moe.gate.assert_called_once()
++                moe.topk.assert_called_once()
++                # the stock routes reach the expert call: gfx1250 has its own instance
++                expected = [] if kwargs.get("gfx1250") else ["forward"]
++                self.assertEqual([c[0] for c in fake.calls], expected)
++                self.assertEqual(tuple(self.output.shape), (4, HIDDEN))
++
++    def test_decode_fixed_slot_takes_forward_prequant(self):
++        fake, launch, _ = self._run(flag=True)
++        self.assertTrue(launch.call_args.kwargs["quantize"])
++        # decode rows fit the split-K gate: the launch computes the logits itself
++        self.assertIsNotNone(launch.call_args.kwargs["gate_weight"])
++        self.assertEqual([c[0] for c in fake.calls], ["forward_prequant"])
++
++    def test_prefill_skips_the_quant_and_runs_forward(self):
++        fake, launch, moe = self._run(flag=True, rows=600, extend=True)
++        self.assertFalse(launch.call_args.kwargs["quantize"])
++        self.assertIsNone(launch.call_args.kwargs["gate_weight"])
++        moe.gate.assert_called_once()
++        self.assertEqual([c[0] for c in fake.calls], ["forward"])
++        self.assertTrue((fake.calls[0][2] == 7).all())
++
++    def test_compact_instance_never_takes_the_prequant_input(self):
++        # forward(x) quantizes on its own: the launch skips the quant it would discard
++        fake, launch, _ = self._run(flag=True, fixed_slot=False)
++        self.assertFalse(launch.call_args.kwargs["quantize"])
++        self.assertEqual([c[0] for c in fake.calls], ["forward"])
++
++    def test_route_bound_skips_the_quant(self):
++        # an aiter that takes max_tokens runs forward(x, max_tokens=...), not forward_prequant
++        fake, launch, _ = self._run(flag=True, bound=True)
++        self.assertFalse(launch.call_args.kwargs["quantize"])
++        self.assertEqual([c[0] for c in fake.calls], ["forward"])
++        self.assertEqual(fake.calls[0][3], {"max_tokens": 4})
++
++
++class TestMegaPrequantInputs(CustomTestCase):
++    def test_only_the_fixed_slot_fp8_instance_accepts_the_quant(self):
++        route = router.MegaRoute(
++            router_logits=torch.zeros(2, EXPERTS, dtype=torch.bfloat16),
++            topk_ids=torch.zeros(2, TOPK, dtype=torch.int32),
++            topk_weights=torch.zeros(2, TOPK),
++            a1=torch.zeros(2, HIDDEN, dtype=torch.float8_e4m3fn),
++            a1_scale=torch.zeros(2, HIDDEN // 32, dtype=torch.uint8),
++        )
++        self.assertIsNotNone(
++            router.mega_prequant_inputs(_FakeMega(fixed_slot=True), route, 2)
++        )
++        for fake in (
++            _FakeMega(fixed_slot=False),
++            _FakeMega(fixed_slot=True, a_dtype="fp4"),
++        ):
++            self.assertIsNone(router.mega_prequant_inputs(fake, route, 2))
++        no_quant = router.MegaRoute(
++            router_logits=route.router_logits,
++            topk_ids=route.topk_ids,
++            topk_weights=route.topk_weights,
++        )
++        self.assertIsNone(
++            router.mega_prequant_inputs(_FakeMega(fixed_slot=True), no_quant, 2)
++        )
++
++
++class TestRouteEligibility(CustomTestCase):
++    def test_unsupported_layers_fall_back_before_any_gate_call(self):
++        cases = {
++            "not_dsv4": _moe(deepseek_v4=False),
++            "fused_shared": _moe(fused_shared=1),
++            "256_experts": _moe(experts=256),
++            "grouped": _moe(
++                _topk(use_grouped_topk=True, topk_group=1, num_expert_group=1)
++            ),
++            "log1p": _moe(_topk(sqrtsoftplus_log1p=True)),
++            "bias_shape": _moe(_topk(correction_bias=torch.zeros(256))),
++        }
++        hidden = torch.zeros(600, HIDDEN, dtype=torch.bfloat16)
++        with patch.object(topk_module, "_use_aiter", True):
++            for name, moe in cases.items():
++                with self.subTest(name):
++                    self.assertIsNone(
++                        router.dsv4_mega_route(moe, hidden, None, quantize=False)
++                    )
++                    moe.gate.assert_not_called()
++
++
++class TestRoutingInputs(CustomTestCase):
++    """The EPLB map follows _post_process_topk_ids's HIP branch."""
++
++    def _inputs(self, *, remap, load_buffer, algorithm="static"):
++        dmap = torch.arange(EXPERTS, dtype=torch.int32)
++        info = SimpleNamespace(
++            ep_dispatch_algorithm=algorithm,
++            partial_logical_to_rank_dispatch_physical_map=dmap,
++        )
++        topk = _topk()
++        topk.routing_inputs = lambda: (torch.tensor([3], dtype=torch.int32), info)
++        recorder = Mock()
++        recorder.get_current_pass_count_buffer.return_value = load_buffer
++        fused_record = load_buffer is not None
++        with (
++            envs.SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY.override(fused_record),
++            envs.SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD.override(fused_record),
++            envs.SGLANG_AITER_MEGA_RANK_SYNC.override(fused_record),
++            patch.object(
++                router,
++                "get_moe_a2a_backend",
++                lambda: SimpleNamespace(is_megamoe=lambda: True),
++            ),
++            patch.object(
++                router, "get_global_expert_distribution_recorder", lambda: recorder
++            ),
++            patch.object(topk_module, "is_expert_remapping_enabled", lambda: remap),
++        ):
++            return router._topk_routing_inputs(topk, device=torch.device("cpu")), dmap
++
++    def test_map_only_under_remapping_or_the_fused_record(self):
++        inputs, _ = self._inputs(remap=False, load_buffer=None)
++        self.assertIsNone(inputs.dispatch_map)
++        inputs, dmap = self._inputs(remap=True, load_buffer=None)
++        self.assertIs(inputs.dispatch_map, dmap)
++        buf = torch.zeros(EXPERTS, dtype=torch.int32)
++        inputs, dmap = self._inputs(remap=False, load_buffer=buf)
++        self.assertIs(inputs.dispatch_map, dmap)
++        self.assertIs(inputs.load_buffer, buf)
++
++    def test_non_static_dispatch_falls_back(self):
++        for algorithm in ("dynamic", "fake", "lp"):
++            inputs, _ = self._inputs(remap=True, load_buffer=None, algorithm=algorithm)
++            self.assertIsNone(inputs, algorithm)
++
++    def test_recorder_ids_only_for_a_real_recorder_with_padding(self):
++        ntnp = torch.tensor([3])
++        with patch.object(
++            router,
++            "get_global_expert_distribution_recorder",
++            lambda: _ExpertDistributionRecorderNoop(),
++        ):
++            self.assertFalse(router._record_ids_needed(ntnp))
++        with patch.object(router, "get_global_expert_distribution_recorder", Mock):
++            self.assertTrue(router._record_ids_needed(ntnp))
++            self.assertFalse(router._record_ids_needed(None))
++
++
++if __name__ == "__main__":
++    unittest.main()

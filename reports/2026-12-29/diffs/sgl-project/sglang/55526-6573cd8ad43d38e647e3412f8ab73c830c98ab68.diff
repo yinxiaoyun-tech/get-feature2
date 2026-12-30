@@ -1,0 +1,2486 @@
+diff --git a/python/sglang/kernels/ops/attention/__init__.py b/python/sglang/kernels/ops/attention/__init__.py
+index fc135b47df7c6..6cc5313bc3c80 100644
+--- a/python/sglang/kernels/ops/attention/__init__.py
++++ b/python/sglang/kernels/ops/attention/__init__.py
+@@ -271,6 +271,15 @@ def qwen38_qsa_sm121_varlen(
+     spec.CUDA_SM90_ONLY,
+     module="dsv4.cute_sparse_mla_h16",
+ )
++# Only Qwen4-35B-A3B's QSA prefill on SM90 (16 q / 2 KV heads, d 256, bf16 KV, 2051
++# positions per row); sparse_attn's Triton kernels serve every other configuration
++# (gate: srt qsa/sm90_prefill).
++register_op(
++    "attention.qsa_tile_union_prefill_sm90",
++    KernelBackend.CUTE_DSL,
++    spec.CUDA_SM90_ONLY,
++    module="qsa_prefill.tile_union_sm90",
++)
+ for _mod, _fn in (
+     ("minicpm_sala.get_block_table", "get_block_table"),
+     ("dsa.kpool_topk_transform", "fast_kpool_topk_transform_fused"),
+diff --git a/python/sglang/kernels/ops/attention/qsa_prefill/__init__.py b/python/sglang/kernels/ops/attention/qsa_prefill/__init__.py
+new file mode 100644
+index 0000000000000..91d05289151c3
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/qsa_prefill/__init__.py
+@@ -0,0 +1 @@
++"""QSA (Qwen sparse attention) prefill kernels."""
+diff --git a/python/sglang/kernels/ops/attention/qsa_prefill/_tile_union_sm90_cute.py b/python/sglang/kernels/ops/attention/qsa_prefill/_tile_union_sm90_cute.py
+new file mode 100644
+index 0000000000000..1606c31cb7e87
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/qsa_prefill/_tile_union_sm90_cute.py
+@@ -0,0 +1,611 @@
++"""CuTe DSL warp-specialized union attention of the SM90 QSA tile-union prefill.
++
++One CTA per 8-row tile, tiles in decreasing union size, 384 threads, 1 CTA / SM:
++  WG0 (producer, setmaxnreg LOAD_REGS): cp.async gathers of the union's K / V token
++      rows (both KV heads: 1 KB contiguous per token) into swizzled smem rings of
++      K_STAGES / V_STAGES x TN tokens, plus each K stage's membership words; one
++      mbarrier pipeline each for Q, K and V.
++  WG1 / WG2 (consumers, setmaxnreg MMA_REGS): KV head 0 / 1 of the tile, 64 MMA rows
++      (8 rows x 8 q heads). S = Q K^T as wgmma with the low D/2 of Q in registers (RS,
++      staged once through the V ring) and the high D/2 in smem (SS); membership mask
++      on S, fp32 online softmax with a lazy running max (a row's first key sets the max
++      exactly, so 1-key rows are bit-exact), wgmma RS for O += P V, QK(j) overlapped
++      with PV(j - 1).
++smem: Q high half 32 KB + K 3 x 32 KB + V 3 x 32 KB. Union entries past the list
++re-read the last valid block (finite data) with membership 0. Graph-capturable, no
++host sync; one compile per mode (packed K / V rows or KV-pool slots).
++"""
++
++from __future__ import annotations
++
++import operator
++import tempfile
++
++import cutlass
++import cutlass.cute as cute
++import cutlass.utils.hopper_helpers as sm90_utils_basic
++import torch
++from cutlass import BFloat16, Float32, Int32, Int64, const_expr, pipeline
++from cutlass._mlir.dialects import llvm
++from cutlass.cute.nvgpu import cpasync, warpgroup
++from cutlass.cute.runtime import from_dlpack
++from cutlass.utils import LayoutEnum
++from quack import layout_utils, sm90_utils
++
++from sglang.kernels.ops.attention.flash_attn.cute import pipeline as fa_pipeline
++from sglang.kernels.ops.attention.flash_attn.cute import utils as fa_utils
++
++HKV = 2
++GROUP = 8  # q heads per KV head
++D = 256
++G = 8  # rows per tile
++BLK = 4  # tokens per union block
++TN = 32  # union tokens per pipeline stage
++K_STAGES = 3
++V_STAGES = 3  # V is held a stage longer than K; 2 stages measured 15% slower
++THREADS = 384
++# Hardware constraint: setmaxnreg moves registers inside the launch allocation, so
++# 2 x 128 x MMA_REGS + 128 x LOAD_REGS must equal THREADS x the compiled count (168);
++# a larger total makes setmaxnreg.inc wait forever (checked by compile_tile_union_attn).
++MMA_REGS = 224
++LOAD_REGS = 56
++LAUNCH_REGS = (2 * 128 * MMA_REGS + 128 * LOAD_REGS) // THREADS
++LAZY_LOG2 = 8.0  # the running max moves only when a row's max grows by > 2^8
++BF16_INF_FROM = 3.39617752923046e38  # fp32 0x7F7F8000: rounds to bf16 inf from here on
++
++
++class TileUnionAttnSm90:
++    def __init__(self, slots: bool):
++        self.slots = slots
++        self.tn, self.k_stages, self.v_stages = TN, K_STAGES, V_STAGES
++        self.mma_regs, self.load_regs = MMA_REGS, LOAD_REGS
++        self.tm, self.d = G * GROUP, D
++        self.bps = TN // BLK  # union blocks per stage
++        self.lazy = LAZY_LOG2
++
++    @cute.jit
++    def __call__(
++        self, mQ, mK, mV, mO, mFlag, mUid, mUmask, mUcnt, mTinfo, mOrder, mCuQ, mCuK, mKvLens, mR2t, mReq,
++        r2t_stride: Int64, ucap: Int32, n_tiles: Int32, wide_blocks: Int32, scale_log2: Float32, stream,
++    ):  # fmt: skip
++        tiled_mma_qk = sm90_utils_basic.make_trivial_tiled_mma(
++            BFloat16, BFloat16, warpgroup.OperandMajorMode.K, warpgroup.OperandMajorMode.K, Float32,
++            atom_layout_mnk=(1, 1, 1), tiler_mn=(64, self.tn),
++        )  # fmt: skip
++        tiled_mma_qk_rs = sm90_utils_basic.make_trivial_tiled_mma(
++            BFloat16, BFloat16, warpgroup.OperandMajorMode.K, warpgroup.OperandMajorMode.K, Float32,
++            atom_layout_mnk=(1, 1, 1), tiler_mn=(64, self.tn), a_source=warpgroup.OperandSource.RMEM,
++        )  # fmt: skip
++        tiled_mma_pv = sm90_utils_basic.make_trivial_tiled_mma(
++            BFloat16, BFloat16, warpgroup.OperandMajorMode.K, warpgroup.OperandMajorMode.MN, Float32,
++            atom_layout_mnk=(1, 1, 1), tiler_mn=(64, self.d), a_source=warpgroup.OperandSource.RMEM,
++        )  # fmt: skip
++        # sQ: (64, D/2, head) per Q half (low half staged in the V ring);
++        # sK / sV: (TN, D, stage * 2 + head)
++        sQ_layout = sm90_utils.make_smem_layout(
++            BFloat16, LayoutEnum.ROW_MAJOR, (self.tm, self.d // 2), HKV
++        )
++        sK_layout = sm90_utils.make_smem_layout(
++            BFloat16, LayoutEnum.ROW_MAJOR, (self.tn, self.d), self.k_stages * HKV
++        )
++        sV_layout = sm90_utils.make_smem_layout(
++            BFloat16, LayoutEnum.ROW_MAJOR, (self.tn, self.d), self.v_stages * HKV
++        )
++
++        @cute.struct
++        class SharedStorage:
++            mbar_q: cute.struct.MemRange[cutlass.Int64, 2]
++            mbar_k: cute.struct.MemRange[cutlass.Int64, self.k_stages * 2]
++            mbar_v: cute.struct.MemRange[cutlass.Int64, self.v_stages * 2]
++            s_mask: cute.struct.Align[
++                cute.struct.MemRange[Int32, self.k_stages * self.bps], 16
++            ]
++            s_q: cute.struct.Align[
++                cute.struct.MemRange[BFloat16, cute.cosize(sQ_layout)], 1024
++            ]
++            s_k: cute.struct.Align[
++                cute.struct.MemRange[BFloat16, cute.cosize(sK_layout)], 1024
++            ]
++            s_v: cute.struct.Align[
++                cute.struct.MemRange[BFloat16, cute.cosize(sV_layout)], 1024
++            ]
++
++        self.kernel(
++            mQ, mK, mV, mO, mFlag, mUid, mUmask, mUcnt, mTinfo, mOrder, mCuQ, mCuK, mKvLens, mR2t, mReq,
++            r2t_stride, ucap, n_tiles, wide_blocks, scale_log2, sQ_layout, sK_layout, sV_layout,
++            tiled_mma_qk, tiled_mma_qk_rs, tiled_mma_pv, SharedStorage,
++        ).launch(
++            grid=[n_tiles, 1, 1], block=[THREADS, 1, 1], smem=SharedStorage.size_in_bytes(),
++            stream=stream, min_blocks_per_mp=1,
++        )  # fmt: skip
++
++    @cute.kernel
++    def kernel(
++        self, mQ: cute.Tensor, mK: cute.Tensor, mV: cute.Tensor, mO: cute.Tensor, mFlag: cute.Tensor,
++        mUid: cute.Tensor, mUmask: cute.Tensor, mUcnt: cute.Tensor, mTinfo: cute.Tensor, mOrder: cute.Tensor,
++        mCuQ: cute.Tensor, mCuK: cute.Tensor, mKvLens: cute.Tensor, mR2t: cute.Tensor,
++        mReq: cute.Tensor, r2t_stride: Int64, ucap: Int32, n_tiles: Int32, wide_blocks: Int32,
++        scale_log2: Float32, sQ_layout: cute.ComposedLayout, sK_layout: cute.ComposedLayout,
++        sV_layout: cute.ComposedLayout, tiled_mma_qk: cute.TiledMma, tiled_mma_qk_rs: cute.TiledMma,
++        tiled_mma_pv: cute.TiledMma, SharedStorage: cutlass.Constexpr,
++    ):  # fmt: skip
++        tidx, _, _ = cute.arch.thread_idx()
++        bid, _, _ = cute.arch.block_idx()
++        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
++        tile = mOrder[bid]  # widest unions first
++        ucnt = mUcnt[tile]
++        # A per-row call (sentinel) or a tile without keys (zeroed by the compaction):
++        # the whole CTA exits (uniform PTX exit).
++        go = Int32(ucnt <= wide_blocks) & Int32(ucnt >= 1)
++        llvm.inline_asm(
++            None, [go.ir_value()], "{ .reg .pred p; setp.eq.s32 p, $0, 0; @p exit; }", "r",
++            has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
++        )  # fmt: skip
++
++        smem = cutlass.utils.SmemAllocator()
++        storage = smem.allocate(SharedStorage)
++        load_grp = pipeline.CooperativeGroup(pipeline.Agent.Thread, 128)
++        mma_grp = pipeline.CooperativeGroup(
++            pipeline.Agent.Thread, 8
++        )  # one elected arrive per consumer warp
++        pipe_q = fa_pipeline.PipelineCpAsync.create(
++            barrier_storage=storage.mbar_q.data_ptr(), num_stages=1, producer_group=load_grp,
++            consumer_group=mma_grp, defer_sync=True, elect_one_release=True, syncwarp_before_release=True,
++        )  # fmt: skip
++        pipe_k = fa_pipeline.PipelineCpAsync.create(
++            barrier_storage=storage.mbar_k.data_ptr(), num_stages=self.k_stages, producer_group=load_grp,
++            consumer_group=mma_grp, defer_sync=True, elect_one_release=True, syncwarp_before_release=True,
++        )  # fmt: skip
++        pipe_v = fa_pipeline.PipelineCpAsync.create(
++            barrier_storage=storage.mbar_v.data_ptr(), num_stages=self.v_stages, producer_group=load_grp,
++            consumer_group=mma_grp, defer_sync=True, elect_one_release=True, syncwarp_before_release=False,
++        )  # fmt: skip
++        cute.arch.mbarrier_init_fence()
++        cute.arch.barrier()
++
++        sQ = storage.s_q.get_tensor(
++            sQ_layout.outer, swizzle=sQ_layout.inner
++        )  # high half
++        sQlo = storage.s_v.get_tensor(
++            sQ_layout.outer, swizzle=sQ_layout.inner
++        )  # low half (V ring)
++        sK = storage.s_k.get_tensor(sK_layout.outer, swizzle=sK_layout.inner)
++        sV = storage.s_v.get_tensor(sV_layout.outer, swizzle=sV_layout.inner)
++        sMask = storage.s_mask.get_tensor(cute.make_layout(self.k_stages * self.bps))
++
++        b = mTinfo[2 * tile]
++        j0 = mTinfo[2 * tile + 1]
++        q0 = Int32(mCuQ[b])
++        nrows = cutlass.min(Int32(mCuQ[b + 1]) - q0 - j0, G)
++        n_steps = (ucnt + self.bps - 1) // self.bps
++
++        if warp_idx < 4:
++            cute.arch.setmaxregister_decrease(self.load_regs)
++            self._produce(
++                tidx, mQ, mK, mV, mUid, mUmask, mCuK, mKvLens, mR2t, mReq, r2t_stride, ucap, tile, ucnt,
++                b, j0, q0, nrows, n_steps, sQ, sQlo, sK, sV, sMask, pipe_q, pipe_k, pipe_v,
++            )  # fmt: skip
++        else:
++            cute.arch.setmaxregister_increase(self.mma_regs)
++            self._consume(
++                tidx, warp_idx, mO, mFlag, ucnt, j0, q0, nrows, n_steps, scale_log2, sQ, sQlo, sK, sV, sMask,
++                pipe_q, pipe_k, pipe_v, tiled_mma_qk, tiled_mma_qk_rs, tiled_mma_pv,
++            )  # fmt: skip
++
++    @cute.jit
++    def _produce(
++        self, tidx, mQ: cute.Tensor, mK: cute.Tensor, mV: cute.Tensor, mUid: cute.Tensor,
++        mUmask: cute.Tensor, mCuK: cute.Tensor, mKvLens: cute.Tensor, mR2t: cute.Tensor,
++        mReq: cute.Tensor, r2t_stride: Int64, ucap: Int32, tile: Int32, ucnt: Int32, b: Int32,
++        j0: Int32, q0: Int32, nrows: Int32, n_steps: Int32, sQ: cute.Tensor, sQlo: cute.Tensor,
++        sK: cute.Tensor, sV: cute.Tensor, sMask: cute.Tensor, pipe_q, pipe_k, pipe_v,
++    ):  # fmt: skip
++        atom = cute.make_copy_atom(
++            cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
++            BFloat16,
++            num_bits_per_copy=128,
++        )
++        tiled_cp = cute.make_tiled_copy_tv(
++            atom,
++            cute.make_ordered_layout((4, 32), order=(1, 0)),
++            cute.make_layout((1, 8)),
++        )
++        thr_cp = tiled_cp.get_slice(tidx)
++        atom_m = cute.make_copy_atom(
++            cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.ALWAYS),
++            Int32,
++            num_bits_per_copy=32,
++        )
++        tiled_cpq = cute.make_tiled_copy_tv(
++            atom,
++            cute.make_ordered_layout((8, 16), order=(1, 0)),
++            cute.make_layout((1, 8)),
++        )
++        thr_cpq = tiled_cpq.get_slice(tidx)
++        tQsQ = thr_cpq.partition_D(sQ)
++        tQsQlo = thr_cpq.partition_D(sQlo)
++        tKsK = thr_cp.partition_D(sK)
++        tVsV = thr_cp.partition_D(sV)
++        tQcQ = thr_cpq.partition_S(cute.make_identity_tensor((self.tm, self.d // 2)))
++        tKcK = thr_cp.partition_S(cute.make_identity_tensor((self.tn, self.d)))
++        q_addr = mQ.iterator.toint()
++        k_addr = mK.iterator.toint()
++        v_addr = mV.iterator.toint()
++        kv_last = mKvLens[b] - 1
++        kbase = Int64(0)
++        r2t_row = Int64(0)
++        if const_expr(self.slots):
++            r2t_row = Int64(mReq[b]) * r2t_stride
++        else:
++            kbase = Int64(mCuK[b])
++        ub = Int64(tile) * Int64(ucap)
++
++        # Q of both KV heads (rows past the tile's last row re-read its last row; never stored)
++        st_q = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, 1)
++        pipe_q.producer_acquire(st_q)
++        for g in cutlass.range_constexpr(HKV):
++            for i in cutlass.range_constexpr(cute.size(tQsQ, mode=[1])):
++                m = tQcQ[0, i, 0][0]
++                col = tQcQ[0, i, 0][1]
++                tok = cutlass.min(m // GROUP, nrows - 1)
++                row = Int64(q0 + j0 + tok) * (HKV * GROUP) + (g * GROUP + m % GROUP)
++                self._cp16(
++                    tiled_cpq, q_addr + (row * self.d + col) * 2, tQsQlo[None, i, 0, g]
++                )
++                self._cp16(
++                    tiled_cpq,
++                    q_addr + (row * self.d + self.d // 2 + col) * 2,
++                    tQsQ[None, i, 0, g],
++                )
++        pipe_q.producer_commit(st_q)
++        st_q.advance()
++
++        st_k = pipeline.make_pipeline_state(
++            pipeline.PipelineUserType.Producer, self.k_stages
++        )
++        st_v = pipeline.make_pipeline_state(
++            pipeline.PipelineUserType.Producer, self.v_stages
++        )
++        rows = cute.make_rmem_tensor((cute.size(tKsK, mode=[1]),), Int64)
++        col = tKcK[0, 0, 0][1]
++        self._rows(rows, tKcK, mUid, mR2t, Int32(0), ub, ucnt, kv_last, kbase, r2t_row)
++        for step in cutlass.range(n_steps, unroll=1):
++            blk0 = step * self.bps
++            pipe_k.producer_acquire(st_k)
++            for i in cutlass.range_constexpr(cute.size(tKsK, mode=[1])):
++                for g in cutlass.range_constexpr(HKV):
++                    off = (rows[i] * (HKV * self.d) + g * self.d + col) * 2
++                    self._cp16(
++                        tiled_cp, k_addr + off, tKsK[None, i, 0, st_k.index * HKV + g]
++                    )
++            if tidx < self.bps:
++                mblk = cutlass.min(blk0 + tidx, ucnt - 1)
++                src = cute.make_tensor(
++                    cute.make_ptr(
++                        Int32,
++                        mUmask.iterator.toint() + (ub + Int64(mblk)) * 4,
++                        cute.AddressSpace.gmem,
++                        assumed_align=4,
++                    ),
++                    cute.make_layout(1),
++                )
++                dst = cute.make_tensor(
++                    sMask.iterator + (st_k.index * self.bps + tidx), cute.make_layout(1)
++                )
++                cute.copy(atom_m, src, dst)
++            pipe_k.producer_commit(st_k)
++            st_k.advance()
++            if step == 0:
++                pipe_q.producer_acquire(
++                    st_q
++                )  # the V ring holds the low Q half until both WGs have it
++            pipe_v.producer_acquire(st_v)
++            for i in cutlass.range_constexpr(cute.size(tVsV, mode=[1])):
++                for g in cutlass.range_constexpr(HKV):
++                    off = (rows[i] * (HKV * self.d) + g * self.d + col) * 2
++                    self._cp16(
++                        tiled_cp, v_addr + off, tVsV[None, i, 0, st_v.index * HKV + g]
++                    )
++            pipe_v.producer_commit(st_v)
++            st_v.advance()
++            # next stage's K / V rows (loads in flight while this producer waits for a slot)
++            self._rows(
++                rows,
++                tKcK,
++                mUid,
++                mR2t,
++                blk0 + self.bps,
++                ub,
++                ucnt,
++                kv_last,
++                kbase,
++                r2t_row,
++            )
++        cute.arch.cp_async_commit_group()
++        cute.arch.cp_async_wait_group(0)
++
++    @cute.jit
++    def _consume(
++        self, tidx, warp_idx, mO: cute.Tensor, mFlag: cute.Tensor, ucnt: Int32, j0: Int32, q0: Int32, nrows: Int32,
++        n_steps: Int32, scale_log2: Float32, sQ: cute.Tensor, sQlo: cute.Tensor, sK: cute.Tensor,
++        sV: cute.Tensor, sMask: cute.Tensor, pipe_q, pipe_k, pipe_v, tiled_mma_qk: cute.TiledMma,
++        tiled_mma_qk_rs: cute.TiledMma, tiled_mma_pv: cute.TiledMma,
++    ):  # fmt: skip
++        wg = warp_idx // 4 - 1  # KV head of this consumer warpgroup
++        ctid = tidx - 128 * (wg + 1)
++        thr_qk = tiled_mma_qk.get_slice(ctid)
++        thr_pv = tiled_mma_pv.get_slice(ctid)
++        tSrQ = thr_qk.make_fragment_A(thr_qk.partition_A(sQ))
++        tSrK = thr_qk.make_fragment_B(thr_qk.partition_B(sK))
++        tOrVt = thr_pv.make_fragment_B(
++            thr_pv.partition_B(layout_utils.transpose_view(sV))
++        )
++        acc_O = cute.make_rmem_tensor(
++            thr_pv.partition_shape_C((self.tm, self.d)), Float32
++        )
++        tOrP = thr_pv.make_fragment_A(thr_pv.partition_shape_A((self.tm, self.tn)))
++        cS = cute.make_identity_tensor((self.tm, self.tn))
++        tScS_mn = layout_utils.reshape_acc_to_mn(thr_qk.partition_C(cS))
++        t0ScS_mn = layout_utils.reshape_acc_to_mn(
++            tiled_mma_qk.get_slice(0).partition_C(cS)
++        )
++        n_rows = cute.size(tScS_mn, mode=[0])
++        row0 = tScS_mn[0, 0][0]
++        col0 = tScS_mn[0, 0][1]
++        # membership bit of (MMA row m, column c) = (m // 8) * 4 + c % 4 of word c // 4; per
++        # thread: word (col0 + t0col) // 4 = 2 * jj + col0 // 4, bit sh + 4 * (t0row // 8) + t0col % 8
++        sh = (row0 // GROUP) * BLK + col0 % BLK
++        wsel = col0 // BLK
++        nw = self.tn // 8
++        words = cute.make_rmem_tensor((nw,), Int32)
++        row_max = cute.make_rmem_tensor((n_rows,), Float32)
++        row_sum = cute.make_rmem_tensor((n_rows,), Float32)
++        row_scale = cute.make_rmem_tensor((n_rows,), Float32)
++        row_max.fill(-Float32.inf)
++        row_sum.fill(0.0)
++        tSrQ_g = tSrQ[None, None, None, wg]
++
++        st_q = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
++        pipe_q.consumer_wait(st_q)
++        thr_rs = tiled_mma_qk_rs.get_slice(ctid)
++        tSrQr = thr_rs.make_fragment_A(thr_rs.partition_shape_A((self.tm, self.d // 2)))
++        tSsQr = thr_rs.partition_A(sQlo[None, None, wg])
++        rQ = cute.make_rmem_tensor_like(tSsQr)
++        cute.autovec_copy(tSsQr, rQ)
++        tSrQr.store(rQ.load())
++        pipe_q.consumer_release(st_q)
++        st = pipeline.make_pipeline_state(
++            pipeline.PipelineUserType.Consumer, self.k_stages
++        )
++        st_v = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.v_stages)  # fmt: skip
++
++        pipe_k.consumer_wait(st)
++        self._load_words(sMask, words, st.index, ucnt, wsel, sh, nw)
++        acc_S = cute.make_rmem_tensor(thr_qk.partition_shape_C((self.tm, self.tn)), Float32)  # fmt: skip
++        self._qk(
++            tiled_mma_qk, tiled_mma_qk_rs, acc_S, tSrQr, tSrQ_g, tSrK[None, None, None, st.index * HKV + wg],
++            wg_wait=0,
++        )  # fmt: skip
++        pipe_k.consumer_release(st)
++        self._softmax(acc_S, words, t0ScS_mn, n_rows, row_max, row_sum, row_scale, scale_log2)  # fmt: skip
++        fa_utils.cvt_f16(layout_utils.reshape_acc_to_frgA(acc_S), tOrP)
++        acc_O.fill(0.0)
++        st.advance()
++        for step in cutlass.range(1, n_steps, unroll=1):
++            pipe_k.consumer_wait(st)
++            self._load_words(sMask, words, st.index, ucnt - step * self.bps, wsel, sh, nw)  # fmt: skip
++            acc_S = cute.make_rmem_tensor(thr_qk.partition_shape_C((self.tm, self.tn)), Float32)  # fmt: skip
++            self._qk(
++                tiled_mma_qk, tiled_mma_qk_rs, acc_S, tSrQr, tSrQ_g, tSrK[None, None, None, st.index * HKV + wg],
++                wg_wait=-1,
++            )  # fmt: skip
++            pipe_v.consumer_wait(st_v)
++            sm90_utils.gemm(
++                tiled_mma_pv, acc_O, tOrP, tOrVt[None, None, None, st_v.index * HKV + wg], zero_init=False,
++                wg_wait=-1,
++            )  # fmt: skip
++            warpgroup.wait_group(1)
++            pipe_k.consumer_release(st)
++            need = self._softmax(acc_S, words, t0ScS_mn, n_rows, row_max, row_sum, row_scale, scale_log2)  # fmt: skip
++            warpgroup.wait_group(0)
++            pipe_v.consumer_release(st_v)
++            fa_utils.cvt_f16(layout_utils.reshape_acc_to_frgA(acc_S), tOrP)
++            # lazy rescale: the running max moved in some row of this warp (no wgmma in flight)
++            if need:
++                acc_O_mn = layout_utils.reshape_acc_to_mn(acc_O)
++                for r in cutlass.range_constexpr(n_rows):
++                    acc_O_mn[r, None].store(acc_O_mn[r, None].load() * row_scale[r])
++            st_v.advance()
++            st.advance()
++        pipe_v.consumer_wait(st_v)
++        sm90_utils.gemm(
++            tiled_mma_pv, acc_O, tOrP, tOrVt[None, None, None, st_v.index * HKV + wg], zero_init=False,
++            wg_wait=0,
++        )  # fmt: skip
++        pipe_v.consumer_release(st_v)
++        acc_O_mn = layout_utils.reshape_acc_to_mn(acc_O)
++        for r in cutlass.range_constexpr(n_rows):
++            l = fa_utils.warp_reduce(row_sum[r], operator.add, width=4)
++            inv = cute.arch.rcp_approx(cutlass.select_(l > 0.0, l, Float32(1.0)))
++            acc_O_mn[r, None].store(acc_O_mn[r, None].load() * inv)
++            # flag[row * HKV + wg] of a tile row with a non-finite bf16 output, for the
++            # Triton per-row redo; a warp's r-th MMA rows are the 8 heads of one tile row
++            bad = Int32(0)
++            for c in cutlass.range_constexpr(cute.size(acc_O_mn, mode=[1])):
++                x = acc_O_mn[r, c]
++                bad = bad | Int32(~((x < BF16_INF_FROM) & (x > -BF16_INF_FROM)))
++            row = tScS_mn[r, 0][0] // GROUP
++            lead = cute.arch.vote_any_sync(bad != 0) & (cute.arch.lane_idx() == 0)
++            if lead & (row < nrows):
++                mFlag[(q0 + j0 + row) * HKV + wg] = Int32(1)
++
++        # epilogue: rows of this tile's request only
++        rO = cute.make_rmem_tensor_like(acc_O, BFloat16)
++        fa_utils.cvt_f16(acc_O, rO)
++        o_off = (Int64(q0 + j0) * (HKV * GROUP) + wg * GROUP) * self.d * 2
++        gO = cute.make_tensor(
++            cute.make_ptr(BFloat16, mO.iterator.toint() + o_off, cute.AddressSpace.gmem, assumed_align=16),
++            cute.make_layout(((GROUP, G), self.d), stride=((self.d, HKV * GROUP * self.d), 1)),
++        )  # fmt: skip
++        tOgO = thr_pv.partition_C(gO)
++        if nrows == G:
++            cute.autovec_copy(rO, tOgO)
++        else:
++            tOcO = thr_pv.partition_C(cute.make_identity_tensor((self.tm, self.d)))
++            for i in cutlass.range_constexpr(cute.size(rO)):
++                if tOcO[i][0] < nrows * GROUP:
++                    tOgO[i] = rO[i]
++
++    @cute.jit
++    def _qk(
++        self, mma_ss: cute.TiledMma, mma_rs: cute.TiledMma, acc: cute.Tensor, tQr: cute.Tensor,
++        tQs: cute.Tensor, tK: cute.Tensor, wg_wait: cutlass.Constexpr,
++    ):  # fmt: skip
++        # S = Q K^T: k-blocks of the low D half with Q from registers, the high half from smem
++        nlo = cute.size(tQr.shape[2])
++        warpgroup.fence()
++        a_rs = cute.make_mma_atom(mma_rs.op)
++        a_rs.set(warpgroup.Field.ACCUMULATE, False)
++        for k in cutlass.range_constexpr(nlo):
++            cute.gemm(a_rs, acc, tQr[None, None, k], tK[None, None, k], acc)
++            a_rs.set(warpgroup.Field.ACCUMULATE, True)
++        a_ss = cute.make_mma_atom(mma_ss.op)
++        a_ss.set(warpgroup.Field.ACCUMULATE, True)
++        for k in cutlass.range_constexpr(cute.size(tQs.shape[2])):
++            cute.gemm(a_ss, acc, tQs[None, None, k], tK[None, None, nlo + k], acc)
++        warpgroup.commit_group()
++        if const_expr(wg_wait >= 0):
++            warpgroup.wait_group(wg_wait)
++
++    @cute.jit
++    def _cp16(self, tiled_cp: cute.TiledCopy, addr: Int64, dst: cute.Tensor):
++        src = cute.make_tensor(
++            cute.make_ptr(BFloat16, addr, cute.AddressSpace.gmem, assumed_align=16),
++            dst.layout,
++        )
++        cute.copy(tiled_cp, src, dst)
++
++    @cute.jit
++    def _rows(
++        self, rows: cute.Tensor, tKcK: cute.Tensor, mUid: cute.Tensor, mR2t: cute.Tensor, blk0: Int32,
++        ub: Int64, ucnt: Int32, kv_last: Int32, kbase: Int64, r2t_row: Int64,
++    ):  # fmt: skip
++        # K / V row of each token this thread copies in the stage starting at union block
++        # blk0 (entries past the union re-read the last block; positions clamp to the request)
++        for i in cutlass.range_constexpr(cute.size(rows)):
++            r = tKcK[0, i, 0][0]
++            blk = cutlass.min(blk0 + r // BLK, ucnt - 1)
++            pos = cutlass.min(mUid[ub + Int64(blk)] + r % BLK, kv_last)
++            if const_expr(self.slots):
++                rows[i] = Int64(mR2t[r2t_row + Int64(pos)])
++            else:
++                rows[i] = kbase + Int64(pos)
++
++    @cute.jit
++    def _load_words(
++        self, sMask: cute.Tensor, words: cute.Tensor, stage: Int32, nvalid: Int32, wsel: Int32,
++        sh: Int32, nw: cutlass.Constexpr,
++    ):  # fmt: skip
++        for jj in cutlass.range_constexpr(nw):
++            blk = 2 * jj + wsel
++            w = sMask[stage * self.bps + blk] >> sh
++            words[jj] = cutlass.select_(blk < nvalid, w, Int32(0))
++
++    @cute.jit
++    def _softmax(
++        self, acc_S: cute.Tensor, words: cute.Tensor, t0ScS_mn: cute.Tensor, n_rows: cutlass.Constexpr,
++        row_max: cute.Tensor, row_sum: cute.Tensor, row_scale: cute.Tensor, scale_log2: Float32,
++    ):  # fmt: skip
++        # Membership mask + online softmax with a lazy running max; returns whether a row
++        # of the warp needs its O rescaled. Non-member keys get -inf (p = 0); rows without
++        # keys keep max -inf (p = 0, scale 0).
++        acc_S_mn = layout_utils.reshape_acc_to_mn(acc_S)
++        ncol = cute.size(acc_S_mn, mode=[1])
++        need = Int32(0)
++        for r in cutlass.range_constexpr(n_rows):
++            rb = (t0ScS_mn[r, 0][0] // GROUP) * BLK
++            for cc in cutlass.range_constexpr(ncol):
++                c0 = t0ScS_mn[0, cc][1]
++                bit = (words[c0 // 8] >> (rb + c0 % 8)) & 1
++                acc_S_mn[r, cc] = cutlass.select_(
++                    bit != 0, acc_S_mn[r, cc], -Float32.inf
++                )
++            mx = row_max[r]
++            for cc in cutlass.range_constexpr(ncol):
++                mx = cute.arch.fmax(mx, acc_S_mn[r, cc])
++            mx = cute.arch.warp_reduction_max(mx, threads_in_group=4)
++            m_old = row_max[r]
++            first = (
++                m_old == -Float32.inf
++            )  # no key yet: O and l are exactly 0, no rescale
++            upd = first | ((mx - m_old) * scale_log2 > self.lazy)
++            m_new = cutlass.select_(upd, mx, m_old)
++            sc = cute.math.exp2((m_old - m_new) * scale_log2, fastmath=True)
++            sc = cutlass.select_(upd & ~first, sc, Float32(1.0))
++            row_max[r] = m_new
++            row_scale[r] = sc
++            need = need | Int32(sc != 1.0)
++            m_s = (
++                cutlass.select_(m_new == -Float32.inf, Float32(0.0), m_new) * scale_log2
++            )
++            rs = row_sum[r] * sc
++            for cc in cutlass.range_constexpr(ncol):
++                pv = cute.math.exp2(acc_S_mn[r, cc] * scale_log2 - m_s, fastmath=True)
++                acc_S_mn[r, cc] = pv
++                rs = rs + pv
++            row_sum[r] = rs
++        return cute.arch.vote_any_sync(need != 0)
++
++
++def _num_regs(cubin: bytes) -> list[int]:
++    """Registers per thread of every kernel in ``cubin`` (CUDA driver API)."""
++    from cuda.bindings import driver as cu
++
++    def ok(res):
++        err, *rest = res if isinstance(res, tuple) else (res,)
++        if err != cu.CUresult.CUDA_SUCCESS:
++            raise RuntimeError(f"CUDA driver call failed: {err}")
++        return rest[0] if len(rest) == 1 else rest
++
++    module = ok(cu.cuModuleLoadData(cubin))
++    try:
++        count = ok(cu.cuModuleGetFunctionCount(module))
++        funcs = ok(cu.cuModuleEnumerateFunctions(count, module))
++        attr = cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NUM_REGS
++        return [ok(cu.cuFuncGetAttribute(attr, f)) for f in funcs]
++    finally:
++        cu.cuModuleUnload(module)
++
++
++def compile_tile_union_attn(*, slots: bool, device: torch.device):
++    """Compiles the kernel for one mode (packed K / V rows, or KV-pool slots).
++
++    Raises when the compiled register count is not LAUNCH_REGS: the setmaxnreg split
++    would then wait forever, so the caller must not launch it.
++    """
++
++    def ct(t, align):
++        return from_dlpack(
++            t.detach(), assumed_align=align, enable_tvm_ffi=True
++        ).mark_layout_dynamic(leading_dim=t.ndim - 1)
++
++    q = torch.empty((16, HKV * GROUP, D), dtype=torch.bfloat16, device=device)
++    kv = torch.empty((64, HKV, D), dtype=torch.bfloat16, device=device)
++    i32 = torch.empty((64,), dtype=torch.int32, device=device)
++    i64 = torch.empty((8,), dtype=torch.int64, device=device)
++    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
++    with tempfile.TemporaryDirectory(prefix="qsa_tile_union_") as dump_dir:
++        fn = cute.compile(
++            TileUnionAttnSm90(slots), ct(q, 16), ct(kv, 16), ct(kv, 16), ct(q, 16), ct(i32, 4), ct(i32, 4),
++            ct(i32, 4), ct(i32, 4), ct(i32, 4), ct(i32, 4), ct(i64, 8), ct(i64, 8), ct(i32, 4),
++            ct(i32, 4), ct(i64, 8), cutlass.Int64(1), cutlass.Int32(1), cutlass.Int32(1),
++            cutlass.Int32(1), cutlass.Float32(1.0), stream,
++            options=f"--enable-tvm-ffi --keep-cubin --dump-dir={dump_dir}",
++        )  # fmt: skip
++    regs = _num_regs(fn.__cubin__)
++    if regs != [LAUNCH_REGS]:
++        raise RuntimeError(
++            f"TileUnionAttnSm90 compiled to {regs} registers per thread, expected "
++            f"[{LAUNCH_REGS}] for the setmaxnreg split {MMA_REGS}/{LOAD_REGS}"
++        )
++    return fn
+diff --git a/python/sglang/kernels/ops/attention/qsa_prefill/_tile_union_sm90_triton.py b/python/sglang/kernels/ops/attention/qsa_prefill/_tile_union_sm90_triton.py
+new file mode 100644
+index 0000000000000..a0543f719c6be
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/qsa_prefill/_tile_union_sm90_triton.py
+@@ -0,0 +1,564 @@
++"""Triton kernels of the SM90 QSA tile-union sparse prefill (see tile_union_sm90.py).
++
++Every runtime integer is excluded from Triton's value specialisation, so a kernel's
++variants are exactly its constexprs (precompiled by ``tile_union_sm90_precompile``).
++"""
++
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _locate(cu_q, n_req, x, G_: tl.constexpr, BY_TILE: tl.constexpr):
++    # (request b, first tile id of b) of ragged tile id x (BY_TILE) or of row x
++    CH: tl.constexpr = 16
++    b = n_req * 0
++    off = n_req * 0
++    carry = n_req * 0
++    for c0 in range(0, tl.where(n_req > 1, n_req, 0), CH):
++        i = c0 + tl.arange(0, CH)
++        m = i < n_req
++        s = tl.load(cu_q + i, mask=m, other=0).to(tl.int32)
++        e = tl.load(cu_q + i + 1, mask=m, other=0).to(tl.int32)
++        nt = tl.where(m, (e - s + G_ - 1) // G_, 0)
++        if BY_TILE:
++            before = m & (carry + tl.cumsum(nt, axis=0) <= x)
++        else:
++            before = m & (e <= x)
++        b += tl.sum(before.to(tl.int32), axis=0)
++        off += tl.sum(tl.where(before, nt, 0), axis=0)
++        carry += tl.sum(nt, axis=0)
++    return b, off
++
++
++@triton.jit
++def _or(a, b):
++    return a | b
++
++
++@triton.jit(do_not_specialize=["n_req"])
++def _wide_kernel(
++    idx_ptr,
++    cu_q,
++    cnt_ptr,
++    n_req,
++    TOPK: tl.constexpr,
++    G_: tl.constexpr,
++    S: tl.constexpr,
++    CH: tl.constexpr,
++    MIN_OVERLAP_INV: tl.constexpr,
++):
++    # Counts tiles whose adjacent sampled rows (j0 / j0 + 1, j0 + 4 / j0 + 5) share
++    # < 1 / MIN_OVERLAP_INV of their blocks. With at least half the tiles like that
++    # the call takes the per-row kernel. Speed only: both paths are exact.
++    tile = tl.program_id(0)
++    b, toff = _locate(cu_q, n_req, tile, G_, True)
++    q0 = tl.load(cu_q + b).to(tl.int32)
++    q_len = tl.load(cu_q + b + 1).to(tl.int32) - q0
++    j0 = (tile - toff) * G_
++    last = tl.minimum(q_len - j0, G_) - 1
++    offs_s = tl.arange(0, S) * (TOPK // S)
++    offs_c = tl.arange(0, CH)
++    hit = 0
++    nval = 0
++    for pr in tl.static_range(2):
++        ra = q0 + j0 + tl.minimum(4 * pr, last)
++        rb = q0 + j0 + tl.minimum(4 * pr + 1, last)
++        sa = tl.load(
++            idx_ptr + ra.to(tl.int64) * TOPK + offs_s, mask=offs_s < TOPK, other=-1
++        )
++        sva = sa >= 0
++        ba = tl.where(sva, sa >> 2, -7)
++        eq = tl.zeros([S, CH], dtype=tl.int32)
++        for c0 in range(0, TOPK, 4 * CH):
++            # every 4th entry: one per block when a row lists blocks as 4 consecutive entries
++            e_off = c0 + 4 * offs_c
++            eb = tl.load(
++                idx_ptr + rb.to(tl.int64) * TOPK + e_off, mask=e_off < TOPK, other=-1
++            )
++            bb = tl.where(eb >= 0, eb >> 2, -9)
++            eq = eq | (ba[:, None] == bb[None, :]).to(tl.int32)
++        found = tl.max(eq, axis=1) != 0
++        hit += tl.sum((found & sva).to(tl.int32), axis=0)
++        nval += tl.sum(sva.to(tl.int32), axis=0)
++    if hit * MIN_OVERLAP_INV < nval:
++        tl.atomic_add(cnt_ptr, 1, sem="relaxed")
++
++
++@triton.jit(do_not_specialize=["n_req", "n_tiles", "NB"])
++def _scatter_kernel(
++    idx_ptr,
++    cu_q,
++    kv_lens,
++    bm_ptr,
++    cnt_ptr,
++    n_req,
++    n_tiles,
++    NB,
++    TOPK: tl.constexpr,
++    CH: tl.constexpr,
++    NCH: tl.constexpr,
++    G_: tl.constexpr,
++):
++    # Program (row, i) ORs entries [i * NCH * CH, (i + 1) * NCH * CH) of one row into
++    # its tile's bitmap row: bit (row_in_tile * 4 + pos % 4) of word pos // 4.
++    if tl.load(cnt_ptr) * 2 >= n_tiles:
++        return
++    row = tl.program_id(0)
++    b, toff = _locate(cu_q, n_req, row, G_, False)
++    q0 = tl.load(cu_q + b).to(tl.int32)
++    q_len = tl.load(cu_q + b + 1).to(tl.int32) - q0
++    j = row - q0
++    # Entries past the row's position are dropped: _compact_kernel clears only the
++    # tile's causal range, so such a bit would survive into the next call.
++    pos = tl.load(kv_lens + b) - q_len + j
++    tile = toff + j // G_
++    rbit = (j % G_) * 4
++    bm_row = bm_ptr + tile.to(tl.int64) * NB
++    for c in tl.static_range(NCH):
++        offs = (tl.program_id(1) * NCH + c) * CH + tl.arange(0, CH)
++        e = tl.load(
++            idx_ptr + row.to(tl.int64) * TOPK + offs, mask=offs < TOPK, other=-1
++        )
++        ok = (e >= 0) & (e <= pos)
++        e = tl.where(ok, e, 0)
++        bits = (1 << (rbit + (e & 3))).to(tl.int32)
++        # 4 consecutive valid entries of one block: one atomic with their bits ORed
++        blk4 = tl.reshape(tl.where(ok, e >> 2, -1), (CH // 4, 4))
++        lo = tl.min(blk4, axis=1)
++        same = (lo == tl.max(blk4, axis=1)) & (lo >= 0)
++        gbits = tl.reduce(tl.reshape(bits, (CH // 4, 4)), 1, _or)
++        tl.atomic_or(bm_row + tl.maximum(lo, 0), gbits, mask=same, sem="relaxed")
++        rest = tl.reshape(tl.reshape(ok, (CH // 4, 4)) & ~same[:, None], (CH,))
++        tl.atomic_or(bm_row + (e >> 2), bits, mask=rest, sem="relaxed")
++
++
++@triton.jit(do_not_specialize=["n_req", "n_tiles", "NB", "UCAP"])
++def _compact_kernel(
++    bm_ptr,
++    uid_ptr,
++    umask_ptr,
++    ucnt_ptr,
++    tinfo_ptr,
++    cnt_ptr,
++    o_ptr,
++    cu_q,
++    kv_lens,
++    n_req,
++    n_tiles,
++    NB,
++    UCAP,
++    G_: tl.constexpr,
++    ROW_ELEMS: tl.constexpr,
++    CH: tl.constexpr,
++    WIDE: tl.constexpr,
++):
++    # Per tile: ascending union of blocks (first token) + 32-bit (row, token) membership
++    # words; re-zeroes the bitmap row and records the tile's (request, first row).
++    tile = tl.program_id(0)
++    b, toff = _locate(cu_q, n_req, tile, G_, True)
++    q0 = tl.load(cu_q + b).to(tl.int32)
++    q_len = tl.load(cu_q + b + 1).to(tl.int32) - q0
++    kv_len = tl.load(kv_lens + b)
++    j0 = (tile - toff) * G_
++    tl.store(tinfo_ptr + 2 * tile, b)
++    tl.store(tinfo_ptr + 2 * tile + 1, j0)
++    if tl.load(cnt_ptr) * 2 >= n_tiles:
++        tl.store(ucnt_ptr + tile, WIDE)  # per-row call
++        return
++    p_last = kv_len - q_len + tl.minimum(q_len, j0 + G_) - 1
++    nb = p_last // 4 + 1
++    bm = bm_ptr + tile.to(tl.int64) * NB
++    ub = tile.to(tl.int64) * UCAP
++    cnt = 0
++    kv_last = kv_len - 1
++    for c0 in range(0, nb, CH):
++        offs = c0 + tl.arange(0, CH)
++        w = tl.load(bm + offs, mask=offs < nb, other=0)
++        nz = w != 0
++        pos = cnt + tl.cumsum(nz.to(tl.int32), axis=0) - 1
++        tl.store(bm + offs, tl.zeros_like(w), mask=nz)
++        # The request's last block may extend past its last token: shift that window
++        # back by d tokens (the tokens it then also covers in the previous block get no
++        # membership bit), so every K / V row the attention reads lies inside the
++        # request. The top d tokens of the old window are past the request, so no
++        # membership bit is shifted out.
++        base = offs * 4
++        d = tl.minimum(tl.maximum(base + 3 - kv_last, 0), base)
++        tl.store(uid_ptr + ub + pos, base - d, mask=nz)
++        tl.store(umask_ptr + ub + pos, w << d, mask=nz)
++        cnt += tl.sum(nz.to(tl.int32), axis=0)
++    tl.store(ucnt_ptr + tile, cnt)
++    if cnt == 0:
++        # No row of the tile has a key: the attention kernels skip it, its rows are 0.
++        offs_e = tl.arange(0, CH)
++        rows = tl.minimum(q_len - j0, G_)
++        o_tile = o_ptr + (q0 + j0).to(tl.int64) * ROW_ELEMS
++        for e0 in range(0, rows * ROW_ELEMS, CH):
++            m = e0 + offs_e < rows * ROW_ELEMS
++            tl.store(
++                o_tile + e0 + offs_e,
++                tl.zeros([CH], dtype=o_ptr.dtype.element_ty),
++                mask=m,
++            )
++
++
++@triton.jit(do_not_specialize=["n_tiles"])
++def _order_kernel(ucnt_ptr, order_ptr, n_tiles, CH: tl.constexpr):
++    # Longest-processing-time order for the CuTe kernel: tile i goes to slot
++    # #tiles with a larger union (ties: later tile first).
++    i = tl.program_id(0)
++    u = tl.load(ucnt_ptr + i)
++    rank = 0
++    for c0 in range(0, n_tiles, CH):
++        j = c0 + tl.arange(0, CH)
++        uj = tl.load(ucnt_ptr + j, mask=j < n_tiles, other=-1)
++        before = (uj > u) | ((uj == u) & (j > i))
++        rank += tl.sum(before.to(tl.int32), axis=0)
++    tl.store(order_ptr + rank, i)
++
++
++@triton.jit
++def _kv_rows(
++    pos,
++    b,
++    k_base_row,
++    r2t_ptr,
++    r2t_stride,
++    req_idx,
++    SLOTS: tl.constexpr,
++    OFF32: tl.constexpr,
++):
++    # K / V row of request-relative positions: packed row, or KV-pool slot via req_to_token
++    if SLOTS:
++        rid = tl.load(req_idx + b)
++        r = tl.load(r2t_ptr + rid * r2t_stride + pos)
++        if OFF32:
++            return r
++        else:
++            return r.to(tl.int64)
++    else:
++        if OFF32:
++            return k_base_row.to(tl.int32) + pos
++        else:
++            return k_base_row + pos.to(tl.int64)
++
++
++@triton.jit
++def _union_step(
++    uid_ptr,
++    umask_ptr,
++    ub,
++    e,
++    n_tok,
++    kv_last,
++    b,
++    k_base_row,
++    r2t_ptr,
++    r2t_stride,
++    req_idx,
++    g,
++    kv_stride,
++    HD,
++    SLOTS: tl.constexpr,
++    OFF32: tl.constexpr,
++    CLAMP: tl.constexpr,
++):
++    # K / V element offsets and membership words of union tokens e (past the union:
++    # position 0, no member). Masked keys still enter P.V with p = 0, so every row read
++    # must be finite data inside the request: _compact_kernel guarantees it for
++    # requests of >= 4 tokens, CLAMP for shorter ones.
++    e_ok = e < n_tok
++    base = tl.load(uid_ptr + ub + (e >> 2), mask=e_ok, other=0)
++    mem = tl.load(umask_ptr + ub + (e >> 2), mask=e_ok, other=0)
++    pos = base + (e & 3)
++    if CLAMP:
++        pos = tl.minimum(pos, kv_last)
++    rows = _kv_rows(pos, b, k_base_row, r2t_ptr, r2t_stride, req_idx, SLOTS, OFF32)
++    return rows * kv_stride + g * HD, mem
++
++
++@triton.jit
++def _store_tile(o_ptr, flag_ptr, out, row_q, q0, j0, q_len, g, G_: tl.constexpr, H: tl.constexpr, HD: tl.constexpr, NKV: tl.constexpr):  # fmt: skip
++    # Stores the tile's [G_ * H, HD] output of KV head g and sets flag[row * NKV + g] of each
++    # row with a non-finite value for _row_kernel (masked keys enter P.V with p = 0, 0 * NaN = NaN).
++    out = out.to(o_ptr.dtype.element_ty)
++    r = j0 + tl.arange(0, G_)
++    tok_ok = j0 + tl.arange(0, G_ * H) // H < q_len
++    offs_d = tl.arange(0, HD)
++    tl.store(o_ptr + row_q[:, None] + offs_d[None, :], out, mask=tok_ok[:, None])
++    bad = tl.max(tl.where(tl.abs(out.to(tl.float32)) < float("inf"), 0, 1), 1)
++    bad = tl.max(tl.reshape(bad, (G_, H)), 1)
++    tl.store(flag_ptr + (q0 + r) * NKV + g, bad, mask=(bad != 0) & (r < q_len))
++
++
++@triton.jit(do_not_specialize=["r2t_stride", "n_tiles", "UCAP", "wide_blocks"])
++def _attn_kernel(
++    q_ptr,
++    k_ptr,
++    v_ptr,
++    o_ptr,
++    uid_ptr,
++    umask_ptr,
++    ucnt_ptr,
++    tinfo_ptr,
++    cu_q,
++    cu_k,
++    kv_lens,
++    r2t_ptr,
++    r2t_stride,
++    req_idx,
++    part_ptr,
++    flag_ptr,
++    n_tiles,
++    UCAP,
++    qk_scale,
++    wide_blocks,
++    G_: tl.constexpr,
++    H: tl.constexpr,
++    HD: tl.constexpr,
++    NKV: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    SLOTS: tl.constexpr,
++    OFF32: tl.constexpr,
++    NUM_STAGES: tl.constexpr,
++    LAZY: tl.constexpr,
++    NSPLIT: tl.constexpr,
++    CLAMP: tl.constexpr,
++):
++    # Per (tile, KV head): streams the union BLOCK_N tokens at a time, membership-masked
++    # fp32 online softmax (the running max starts finite, so a row without keys in a step
++    # never computes -inf - -inf). NSPLIT > 1: program_id(2) walks an even share of the
++    # union and writes unnormalised (acc, m, l) for _merge_kernel.
++    tile = n_tiles - 1 - tl.program_id(0)  # latest tiles (widest unions) first
++    g = tl.program_id(1)
++    ucnt = tl.load(ucnt_ptr + tile)
++    if ucnt > wide_blocks:
++        return
++    if ucnt == 0:
++        return  # zeroed by _compact_kernel
++    b = tl.load(tinfo_ptr + 2 * tile)
++    j0 = tl.load(tinfo_ptr + 2 * tile + 1)
++    q0 = tl.load(cu_q + b)
++    q_len = (tl.load(cu_q + b + 1) - q0).to(tl.int32)
++    k_base_row = tl.load(cu_k + b)
++    kv_last = 0
++    if CLAMP:
++        kv_last = tl.load(kv_lens + b) - 1
++    M: tl.constexpr = G_ * H
++    offs_m = tl.arange(0, M)
++    tok = j0 + offs_m // H
++    tok_ok = tok < q_len
++    head = g * H + offs_m % H
++    offs_d = tl.arange(0, HD)
++    row_q = (q0 + tok).to(tl.int64) * (H * NKV * HD) + head * HD
++    q = tl.load(
++        q_ptr + row_q[:, None] + offs_d[None, :], mask=tok_ok[:, None], other=0.0
++    )
++    tsh = (offs_m // H) * 4
++    offs_n = tl.arange(0, BLOCK_N)
++    m_i = tl.full((M,), -1.0e30, dtype=tl.float32)
++    l_i = tl.zeros((M,), dtype=tl.float32)
++    acc = tl.zeros((M, HD), dtype=tl.float32)
++    ub = tile.to(tl.int64) * UCAP
++    n_tok = ucnt * 4
++    t0 = 0
++    if NSPLIT > 1:
++        per = tl.cdiv(tl.cdiv(n_tok, BLOCK_N), NSPLIT) * BLOCK_N
++        t0 = tl.program_id(2) * per
++        n_tok = tl.minimum(n_tok, t0 + per)
++    # the index chain (union entry -> block -> position -> K / V row) runs one step
++    # ahead by hand; Triton pipelines the K / V gathers (NUM_STAGES)
++    kv_off_n, mem_n = _union_step(
++        uid_ptr, umask_ptr, ub, t0 + offs_n, n_tok, kv_last, b, k_base_row, r2t_ptr,
++        r2t_stride, req_idx, g, NKV * HD, HD, SLOTS, OFF32, CLAMP,
++    )  # fmt: skip
++    for start in tl.range(t0, n_tok, BLOCK_N, num_stages=NUM_STAGES):
++        kv_off = kv_off_n
++        mem = mem_n
++        kv_off_n, mem_n = _union_step(
++            uid_ptr, umask_ptr, ub, start + BLOCK_N + offs_n, n_tok, kv_last, b,
++            k_base_row, r2t_ptr, r2t_stride, req_idx, g, NKV * HD, HD, SLOTS, OFF32, CLAMP,
++        )  # fmt: skip
++        k = tl.load(k_ptr + kv_off[:, None] + offs_d[None, :])
++        s = tl.dot(q, tl.trans(k))
++        memc = mem >> (offs_n & 3)
++        sel = ((memc[None, :] >> tsh[:, None]) & 1) != 0
++        s = tl.where(sel, s, float("-inf"))
++        m_new = tl.maximum(m_i, tl.max(s, axis=1))
++        # lazy rescale: the running max moves only when some row grew by > LAZY (log2
++        # units), so p <= 2^LAZY (raw q.k scores; the softmax scale enters as one FFMA)
++        if tl.max(m_new - m_i, axis=0) * qk_scale > LAZY:
++            alpha = tl.exp2((m_i - m_new) * qk_scale)
++            l_i = l_i * alpha
++            acc = acc * alpha[:, None]
++            m_i = m_new
++        p = tl.exp2(s * qk_scale - (m_i * qk_scale)[:, None])
++        l_i = l_i + tl.sum(p, axis=1)
++        v = tl.load(v_ptr + kv_off[:, None] + offs_d[None, :])
++        acc = tl.dot(p.to(v.dtype), v, acc)
++    if NSPLIT > 1:
++        pb = ((tile * NKV + g) * NSPLIT + tl.program_id(2)).to(tl.int64) * (
++            M * (HD + 2)
++        )
++        tl.store(part_ptr + pb + offs_m[:, None] * HD + offs_d[None, :], acc)
++        tl.store(part_ptr + pb + M * HD + offs_m, m_i)
++        tl.store(part_ptr + pb + M * HD + M + offs_m, l_i)
++    else:
++        out = acc / tl.where(l_i > 0, l_i, 1.0)[:, None]
++        _store_tile(o_ptr, flag_ptr, out, row_q, q0, j0, q_len, g, G_, H, HD, NKV)
++
++
++@triton.jit(do_not_specialize=["n_tiles", "wide_blocks"])
++def _merge_kernel(
++    o_ptr,
++    part_ptr,
++    flag_ptr,
++    ucnt_ptr,
++    tinfo_ptr,
++    cu_q,
++    n_tiles,
++    qk_scale,
++    wide_blocks,
++    G_: tl.constexpr,
++    H: tl.constexpr,
++    HD: tl.constexpr,
++    NKV: tl.constexpr,
++    NSPLIT: tl.constexpr,
++):
++    # o = sum_s w_s acc_s / sum_s w_s l_s, w_s = 2^((m_s - m) * qk_scale)
++    tile = tl.program_id(0)
++    g = tl.program_id(1)
++    ucnt = tl.load(ucnt_ptr + tile)
++    if ucnt > wide_blocks:
++        return
++    if ucnt == 0:
++        return
++    b = tl.load(tinfo_ptr + 2 * tile)
++    j0 = tl.load(tinfo_ptr + 2 * tile + 1)
++    q0 = tl.load(cu_q + b)
++    q_len = (tl.load(cu_q + b + 1) - q0).to(tl.int32)
++    M: tl.constexpr = G_ * H
++    offs_m = tl.arange(0, M)
++    offs_d = tl.arange(0, HD)
++    tok = j0 + offs_m // H
++    tok_ok = tok < q_len
++    base = ((tile * NKV + g) * NSPLIT).to(tl.int64) * (M * (HD + 2))
++    m = tl.full((M,), -1.0e30, dtype=tl.float32)
++    for sp in tl.static_range(NSPLIT):
++        m = tl.maximum(
++            m, tl.load(part_ptr + base + sp * (M * (HD + 2)) + M * HD + offs_m)
++        )
++    l = tl.zeros((M,), dtype=tl.float32)
++    acc = tl.zeros((M, HD), dtype=tl.float32)
++    for sp in tl.static_range(NSPLIT):
++        pb = base + sp * (M * (HD + 2))
++        w = tl.exp2((tl.load(part_ptr + pb + M * HD + offs_m) - m) * qk_scale)
++        l += w * tl.load(part_ptr + pb + M * HD + M + offs_m)
++        acc += w[:, None] * tl.load(
++            part_ptr + pb + offs_m[:, None] * HD + offs_d[None, :]
++        )
++    out = acc / tl.where(l > 0, l, 1.0)[:, None]
++    row_o = (q0 + tok).to(tl.int64) * (H * NKV * HD) + (g * H + offs_m % H) * HD
++    _store_tile(o_ptr, flag_ptr, out, row_o, q0, j0, q_len, g, G_, H, HD, NKV)
++
++
++@triton.jit(do_not_specialize=["r2t_stride", "n_req", "n_tiles"])
++def _row_kernel(
++    q_ptr,
++    k_ptr,
++    v_ptr,
++    o_ptr,
++    idx_ptr,
++    cnt_ptr,
++    flag_ptr,
++    cu_q,
++    cu_k,
++    kv_lens,
++    r2t_ptr,
++    r2t_stride,
++    req_idx,
++    n_req,
++    n_tiles,
++    scale,
++    G_: tl.constexpr,
++    H: tl.constexpr,
++    HD: tl.constexpr,
++    NKV: tl.constexpr,
++    TOPK: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    SLOTS: tl.constexpr,
++    MODE: tl.constexpr,
++):
++    # The per-row body of sparse_attn._sparse_gqa_chunk_prefill (BLOCK_M = 16 holds the
++    # 8 heads of one KV head, q pre-scaled in bf16), for every row of a tiny call (MODE 0)
++    # or of a per-row call (MODE 1, 2). MODE 2 / 3 also redo, after a union call, a row the
++    # union flagged non-finite, and clear its flag.
++    row = tl.program_id(0)
++    g = tl.program_id(1)
++    BM: tl.constexpr = 16
++    SQ: tl.constexpr = NKV * H * HD
++    SK: tl.constexpr = NKV * HD
++    offs_h = tl.arange(0, BM)
++    h_ok = offs_h < H
++    offs_d = tl.arange(0, HD)
++    q_off = row.to(tl.int64) * SQ + (g * H + offs_h[:, None]) * HD + offs_d[None, :]
++    if MODE != 0:
++        redo = (tl.load(cnt_ptr) * 2 >= n_tiles).to(tl.int32)  # per-row call
++        if MODE != 1:
++            if redo == 0:
++                f_ptr = flag_ptr + row * NKV + g
++                redo = tl.load(f_ptr)
++                if redo != 0:
++                    tl.store(f_ptr, 0)
++            elif MODE == 3:
++                redo = redo * 0  # computed on the side stream
++        if redo == 0:
++            return
++    b, toff = _locate(cu_q, n_req, row, G_, False)
++    q0 = tl.load(cu_q + b)
++    j = (row - q0).to(tl.int32)
++    q_len = (tl.load(cu_q + b + 1) - q0).to(tl.int32)
++    visible = tl.load(kv_lens + b) - q_len + j + 1
++    row_topk = tl.minimum(TOPK, visible)
++    row_limit = tl.minimum(TOPK, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
++    q = tl.load(q_ptr + q_off, mask=h_ok[:, None], other=0.0)
++    q = (q * scale * 1.4426950408).to(q.dtype)
++    if SLOTS:
++        k_base = k_ptr + g * HD
++        v_base = v_ptr + g * HD
++        r2t_row = r2t_ptr + tl.load(req_idx + b) * r2t_stride
++    else:
++        k_start = tl.load(cu_k + b).to(tl.int64)
++        k_base = k_ptr + k_start * SK + g * HD
++        v_base = v_ptr + k_start * SK + g * HD
++    irow = idx_ptr + row.to(tl.int64) * TOPK
++    m_i = tl.full([BM], -float("inf"), tl.float32)
++    l_i = tl.zeros([BM], tl.float32)
++    acc = tl.zeros([BM, HD], tl.float32)
++    offs_n = tl.arange(0, BLOCK_N)
++    for start in range(0, row_limit, BLOCK_N):
++        cur = start + offs_n
++        token = tl.load(irow + cur, mask=cur < TOPK, other=-1)
++        valid = token >= 0
++        if SLOTS:
++            token = tl.load(r2t_row + token, mask=valid, other=0).to(tl.int64)
++        keys = tl.load(
++            k_base + token[None, :] * SK + offs_d[:, None],
++            mask=valid[None, :],
++            other=0.0,
++        )
++        values = tl.load(
++            v_base + token[:, None] * SK + offs_d[None, :],
++            mask=valid[:, None],
++            other=0.0,
++        )
++        s = tl.where(valid[None, :], tl.dot(q, keys), -float("inf"))
++        m_new = tl.maximum(m_i, tl.max(s, 1))
++        alpha = tl.math.exp2(m_i - m_new)
++        p = tl.math.exp2(s - m_new[:, None])
++        acc = tl.dot(p.to(values.dtype), values, acc * alpha[:, None])
++        l_i = l_i * alpha + tl.sum(p, 1)
++        m_i = m_new
++    out = acc / l_i[:, None]
++    tl.store(o_ptr + q_off, out.to(o_ptr.dtype.element_ty), mask=h_ok[:, None])
+diff --git a/python/sglang/kernels/ops/attention/qsa_prefill/tile_union_sm90.py b/python/sglang/kernels/ops/attention/qsa_prefill/tile_union_sm90.py
+new file mode 100644
+index 0000000000000..02faed872b43a
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/qsa_prefill/tile_union_sm90.py
+@@ -0,0 +1,645 @@
++"""QSA sparse GQA prefill for SM90: attention over 8-row tile unions of 4-token blocks.
++
++Contract (the only configuration served; ``tile_union_plan`` rejects anything else):
++16 q heads / 2 KV heads, head_dim 256, bf16 q / K / V, int32 indices [T, 2051] of
++request-relative positions (Qwen4-35B-A3B QSA: 512 selected 4-token blocks + a 0-3
++token causal tail; -1 padding). Every row attends to its own selected positions,
++like ``sparse_attn._sparse_gqa_prefill`` / ``_sparse_gqa_chunk_prefill``. Selections
++must be causal and free of duplicates within a row (the QSA indexer guarantees both):
++an entry past the row's position is dropped on the union path but attended on the
++per-row path. A row that selects nothing is 0 on the union path and NaN on the
++per-row path, like the Triton kernels. The plan is host math on the batch, so a CUDA
++graph may capture a call only for a batch layout it replays unchanged. Verified on H200 for
++contexts up to ``MAX_CONTEXT_TOKENS``. Two K / V modes: packed rows (the extend's own
++K / V when no request has a prefix) or KV-pool slots read in place through
++req_to_token (no packing copy).
++
++A tile is G = 8 consecutive rows of one request; with the 8 q heads of a KV head it
++is a 64-row MMA tile. Tiles are numbered ragged (request b owns
++[off_b, off_b + cdiv(extend_b, G))). Launch chain, no host sync:
++  0. counter memset + _wide_kernel: counts tiles whose neighbouring rows share almost
++     no blocks; with at least half the tiles like that (independent selections) the
++     call is a per-row call: steps 1-3 exit at once and _row_kernel computes every row,
++     otherwise _row_kernel only redoes rows the union flagged non-finite (step 4).
++  1. _scatter_kernel: ORs every entry into its tile's row of the persistent all-zero
++     bitmap [tiles, NB] (bit row * 4 + pos % 4 of word pos // 4).
++  2. _compact_kernel: per tile, the ascending union of blocks + 32-bit membership
++     words; re-zeroes the bitmap row.
++  3. union attention: the CuTe kernel (_tile_union_sm90_cute) for calls with at least
++     two tiles per SM, else _attn_kernel (split over the union walk + _merge_kernel
++     when there are few tiles).
++  4. _row_kernel after 3 (calls of SIDE_STREAM_MIN_ROWS rows also run it on a side stream,
++     overlapping 1-3, for a per-row call). After a union call it reads one flag per row and
++     KV head, set by the union attention when it writes a non-finite output (a NaN / inf
++     V row reaches every row of its tile through p = 0 in P.V), and redoes those rows.
++Tiny extends over short contexts run _row_kernel alone.
++
++Scratch (``TileUnionScratch``) is caller-owned and fixed; ``tile_union_plan`` says
++whether a call fits it. Every kernel specializes only on constexprs and per-server
++constants, so ``tile_union_sm90_precompile`` compiles every variant before serving.
++"""
++
++from __future__ import annotations
++
++import inspect
++import logging
++from concurrent.futures import ThreadPoolExecutor
++from contextlib import nullcontext
++from typing import Optional
++
++import msgspec
++import torch
++import triton
++
++from sglang.kernels.ops.attention.qsa_prefill import _tile_union_sm90_triton as tk
++
++try:
++    from triton import knobs
++    from triton.knobs import HookChain
++except ImportError:
++    knobs = None
++
++logger = logging.getLogger(__name__)
++
++HQ = 16
++HKV = 2
++GROUP = HQ // HKV
++D = 256
++TOPK = 2051  # 512 blocks x 4 tokens + 3-token causal tail
++G = 8  # rows per tile
++BLK = 4  # tokens per union block
++LOG2E = 1.4426950408889634
++# Coverage bound: the bitmap reservation grows with it (verified to this length).
++MAX_CONTEXT_TOKENS = 262144
++
++SCAT_CH = 512  # index entries per scatter program
++COMPACT_CFG = {"CH": 1024, "num_warps": 4}
++COMPACT_CFG_FEW = {
++    "CH": 4096,
++    "num_warps": 8,
++}  # few tiles: shorter serial scan per tile
++ATTN_CFG = {"BLOCK_N": 32, "num_warps": 4, "num_stages": 2}
++ROW_CFG = {"BLOCK_N": 16, "num_warps": 1, "num_stages": 2}
++# Union-size sentinel of a per-row call (above any real union).
++WIDE_BLOCKS = 2**30
++# Sampled adjacent-row overlap below 1/7 marks a tile wide. Measured share of wide
++# tiles: independent random selections 98%, real 128k chunk 2.8%, real 1-32k chunks <1%.
++WIDE_OVERLAP_INV = 7
++# Tiny extends over short contexts skip the union (launch overhead dominates).
++DIRECT_MAX_ROWS = 512
++DIRECT_MAX_KEYS = 256
++# Large calls run the per-row kernel's no-op on a side stream; small ones are host-bound.
++SIDE_STREAM_MIN_ROWS = 2048
++MAX_SPLIT = 64
++# _sparse_gqa_chunk_prefill's _L20_CONFIGS (BLOCK_N, warps, stages) by total rows
++_DIRECT_CFGS = (
++    (32, (32, 8, 2)),
++    (64, (64, 8, 2)),
++    (128, (64, 4, 2)),
++    (512, (32, 4, 2)),
++)
++
++
++class TileUnionScratch(msgspec.Struct, frozen=True):
++    """Fixed buffers of one device; ``bitmap``, ``flags`` and ``counter`` stay all-zero between calls."""
++
++    bitmap: torch.Tensor  # int32 [bitmap_words]: [tiles, NB] block bitmap
++    uid: torch.Tensor  # int32 [union_words]: [tiles, UCAP] union block first tokens
++    umask: torch.Tensor  # int32 [union_words]: membership words
++    ucnt: torch.Tensor  # int32 [max_tiles]
++    tinfo: torch.Tensor  # int32 [2 * max_tiles]: (request, first row) per tile
++    order: torch.Tensor  # int32 [max_tiles]
++    part: torch.Tensor  # fp32: split partials (acc, m, l) per (tile, KV head, split)
++    flags: torch.Tensor  # int32 [max_tokens * HKV]: non-finite (row, KV head) outputs
++    counter: torch.Tensor  # int32 [1]: wide tiles of the current call
++    side_stream: torch.cuda.Stream
++    max_tokens: int
++    max_tiles: int
++    max_context_tokens: int
++    num_sms: int
++
++    def nbytes(self) -> int:
++        bufs = (self.bitmap, self.uid, self.umask, self.ucnt, self.tinfo, self.order, self.part, self.flags, self.counter)  # fmt: skip
++        return sum(b.numel() * b.element_size() for b in bufs)
++
++
++class TileUnionPlan(msgspec.Struct, frozen=True):
++    """Host decisions of one call; ``fallback`` names the first unmet condition ("" = runs)."""
++
++    fallback: str
++    slots: bool = False
++    direct: bool = False
++    attn: str = ""  # "cute" | "triton" | "triton_split"
++    num_tokens: int = 0
++    num_requests: int = 0
++    n_tiles: int = 0
++    nb: int = 0
++    ucap: int = 0
++    nsplit: int = 1
++    clamp: bool = False
++    max_seqlen_k: int = 0
++
++
++def _cdiv(a: int, b: int) -> int:
++    return -(-a // b)
++
++
++def _split_target(num_sms: int) -> int:
++    return 2 * num_sms  # two attention programs per SM
++
++
++def _cute_min_tiles(num_sms: int) -> int:
++    return 2 * num_sms  # below one full wave of two tiles per SM the split path wins
++
++
++def _nsplit(n_tiles: int, num_sms: int) -> int:
++    nsplit = 1
++    while n_tiles * HKV * nsplit * 2 <= _split_target(num_sms) and nsplit < MAX_SPLIT:
++        nsplit *= 2
++    return nsplit
++
++
++def _part_numel(num_sms: int) -> int:
++    # _nsplit keeps n_tiles * nsplit <= split target / 2 whenever nsplit > 1
++    return (_split_target(num_sms) // 2) * HKV * G * GROUP * (D + 2)
++
++
++def tile_union_scratch(
++    *, max_tokens: int, max_requests: int, max_context_tokens: int, device: torch.device
++) -> TileUnionScratch:
++    """Allocates the scratch for calls of up to ``max_tokens`` extend tokens over
++    ``max_requests`` requests and contexts up to ``max_context_tokens``."""
++    device = torch.device(device)
++    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
++    max_context_tokens = min(max_context_tokens, MAX_CONTEXT_TOKENS)
++    # each request adds at most one partial tile
++    max_tiles = _cdiv(max_tokens, G) + min(max_requests, max_tokens)
++    nb = _cdiv(max_context_tokens, BLK)
++    i32 = dict(dtype=torch.int32, device=device)
++    return TileUnionScratch(
++        bitmap=torch.zeros(_cdiv(max_tokens, G) * nb, **i32),
++        uid=torch.empty(max_tiles * min(nb, G * TOPK), **i32),
++        umask=torch.empty(max_tiles * min(nb, G * TOPK), **i32),
++        ucnt=torch.empty(max_tiles, **i32),
++        tinfo=torch.empty(2 * max_tiles, **i32),
++        order=torch.empty(max_tiles, **i32),
++        part=torch.empty(_part_numel(num_sms), dtype=torch.float32, device=device),
++        flags=torch.zeros(max_tokens * HKV, **i32),
++        counter=torch.zeros(1, **i32),
++        side_stream=torch.cuda.Stream(device=device),
++        max_tokens=max_tokens,
++        max_tiles=max_tiles,
++        max_context_tokens=max_context_tokens,
++        num_sms=num_sms,
++    )
++
++
++def _aligned(*tensors: torch.Tensor) -> bool:
++    return all(t.data_ptr() % 16 == 0 for t in tensors)
++
++
++def _kv_ok(t: torch.Tensor) -> bool:
++    return t.dtype == torch.bfloat16 and t.dim() == 3 and tuple(t.shape[1:]) == (HKV, D) and t.is_contiguous()  # fmt: skip
++
++
++# fmt: off
++def tile_union_check_tensors(
++    *, q, k, v, indices, cu_seqlens_q, cu_seqlens_k, kv_lens, req_to_token, req_pool_indices
++) -> str:
++    # fmt: on
++    """Name of the first violated tensor condition of the contract, "" when it holds."""
++    slots = req_to_token is not None
++    conditions = [
++        ("q_bf16_16x256", q.dtype == torch.bfloat16 and q.dim() == 3 and tuple(q.shape[1:]) == (HQ, D)),
++        ("q_contiguous", q.is_contiguous()),
++        ("kv_bf16_2x256_contiguous", _kv_ok(k) and _kv_ok(v) and k.shape[0] == v.shape[0]),
++        ("indices_int32_2051", indices.dtype == torch.int32 and indices.dim() == 2 and indices.shape[1] == TOPK),
++        ("indices_rows", indices.shape[0] == q.shape[0] and indices.is_contiguous()),
++        ("cu_seqlens_int64", cu_seqlens_q.dtype == torch.int64 and cu_seqlens_k.dtype == torch.int64),
++        ("kv_lens_int32", kv_lens.dtype == torch.int32),
++    ]  # fmt: skip
++    tensors = [q, k, v, indices, cu_seqlens_q, cu_seqlens_k, kv_lens]
++    if slots:
++        conditions += [
++            ("req_to_token_int32", req_to_token.dtype == torch.int32 and req_to_token.dim() == 2),
++            ("req_to_token_contiguous", req_to_token.is_contiguous()),
++            ("req_pool_indices_int64", req_pool_indices is not None and req_pool_indices.dtype == torch.int64),
++        ]  # fmt: skip
++        tensors += [req_to_token, req_pool_indices]
++    conditions.append(("aligned_16B", _aligned(*tensors)))
++    return next((name for name, ok in conditions if not ok), "")
++
++
++def tile_union_plan(
++    *,
++    q_lens: list[int],
++    kv_lens_cpu: list[int],
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    indices: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    cu_seqlens_k: torch.Tensor,
++    kv_lens: torch.Tensor,
++    scratch: TileUnionScratch,
++    cute_ready: bool,
++    req_to_token: Optional[torch.Tensor] = None,
++    req_pool_indices: Optional[torch.Tensor] = None,
++) -> TileUnionPlan:
++    """Decides one call; a non-empty ``fallback`` means the caller must take the generic
++    path (the call is outside the contract or the scratch). The tensor checks and the
++    batch plan are also exposed separately: every layer of a forward shares the plan."""
++    bad = tile_union_check_tensors(
++        q=q, k=k, v=v, indices=indices, cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
++        kv_lens=kv_lens, req_to_token=req_to_token, req_pool_indices=req_pool_indices,
++    )  # fmt: skip
++    if bad:
++        return TileUnionPlan(fallback=bad)
++    return tile_union_batch_plan(
++        q_lens=q_lens, kv_lens_cpu=kv_lens_cpu, num_tokens=q.shape[0], kv_rows=k.shape[0],
++        r2t_width=None if req_to_token is None else req_to_token.shape[1], scratch=scratch,
++        cute_ready=cute_ready,
++    )  # fmt: skip
++
++
++def tile_union_batch_plan(
++    *,
++    q_lens: list[int],
++    kv_lens_cpu: list[int],
++    num_tokens: int,
++    kv_rows: int,
++    r2t_width: Optional[int],
++    scratch: TileUnionScratch,
++    cute_ready: bool,
++) -> TileUnionPlan:
++    """The plan of a batch whose tensors passed ``tile_union_check_tensors``;
++    ``r2t_width`` is None in packed mode (``kv_rows`` packed K / V rows)."""
++    T = num_tokens
++    B = len(q_lens)
++    max_k = max(kv_lens_cpu, default=0)
++    slots = r2t_width is not None
++    if (
++        T == 0
++        or B == 0
++        or sum(q_lens) != T
++        or any(ql > kl for ql, kl in zip(q_lens, kv_lens_cpu))
++    ):
++        return TileUnionPlan(fallback="batch_shape")
++    if T > scratch.max_tokens:
++        return TileUnionPlan(fallback="tokens_over_reservation")
++    if max_k > scratch.max_context_tokens:
++        return TileUnionPlan(fallback="context_over_reservation")
++    if slots and r2t_width < max_k:
++        return TileUnionPlan(fallback="req_to_token_width")
++    if not slots and kv_rows < sum(kv_lens_cpu):
++        return TileUnionPlan(fallback="packed_kv_rows")
++    if kv_rows * HKV * D >= 2**31:  # the Triton kernels use int32 K / V element offsets
++        return TileUnionPlan(fallback="kv_rows_over_int32_offsets")
++    if T <= DIRECT_MAX_ROWS and min(TOPK, max_k) <= DIRECT_MAX_KEYS:
++        return TileUnionPlan(
++            fallback="",
++            slots=slots,
++            direct=True,
++            num_tokens=T,
++            num_requests=B,
++            max_seqlen_k=max_k,
++        )
++    n_tiles = sum(_cdiv(ql, G) for ql in q_lens)
++    nb = _cdiv(max_k, BLK)
++    ucap = min(nb, G * TOPK)
++    if (
++        n_tiles > scratch.max_tiles
++        or n_tiles * nb > scratch.bitmap.numel()
++        or n_tiles * ucap > scratch.uid.numel()
++    ):
++        return TileUnionPlan(fallback="tiles_over_reservation")
++    if cute_ready and n_tiles >= _cute_min_tiles(scratch.num_sms):
++        attn, nsplit = "cute", 1
++    else:
++        nsplit = _nsplit(n_tiles, scratch.num_sms)
++        attn = "triton_split" if nsplit > 1 else "triton"
++    return TileUnionPlan(
++        fallback="", slots=slots, attn=attn, num_tokens=T, num_requests=B, n_tiles=n_tiles, nb=nb,
++        ucap=ucap, nsplit=nsplit, clamp=min(kv_lens_cpu) < BLK, max_seqlen_k=max_k,
++    )  # fmt: skip
++
++
++# ---------------------------------------------------------------- launch cache
++# Short calls are host-bound (up to seven launches): after the first JIT call of a
++# variant, launches skip Triton's per-call argument binding. Every runtime integer is
++# do_not_specialize and the plan fixes every tensor argument's dtype and 16-byte
++# alignment, so a kernel's variant is its constexprs: they alone key the cache.
++
++_LCACHE: dict = {}
++_FAST_LAUNCH = [True]  # cleared (with a warning) if Triton's launcher rejects the call
++_COMPILE_ONLY = [False]  # set by tile_union_sm90_precompile: compile, never run
++
++
++class _LaunchCtx(msgspec.Struct, frozen=True):
++    """Per-call launch state: device index, raw stream handle, Triton launch hooks set."""
++
++    device: int
++    stream: int
++    hooked: bool
++
++
++def _launch_hooked() -> bool:
++    """A profiler hooking Triton launches needs the regular runner."""
++    if knobs is None:
++        return True
++    return any(
++        hook is not None and not (isinstance(hook, HookChain) and not hook.calls)
++        for hook in (knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook)
++    )
++
++
++def _launch_ctx(stream: torch.cuda.Stream) -> _LaunchCtx:
++    return _LaunchCtx(
++        device=stream.device_index, stream=stream.cuda_stream, hooked=_launch_hooked()
++    )
++
++
++def _launch(fn, grid, ctx: Optional[_LaunchCtx], *args, **kw):
++    """``fn[grid](*args, **kw)`` on ``ctx.stream``, through a compiled-kernel cache.
++
++    A JIT launch (first use of a variant, a launch hook) runs on the current stream,
++    so the caller makes ``ctx.stream`` current around side-stream launches."""
++    if _COMPILE_ONLY[0]:
++        fn.warmup(*args, grid=grid, **kw)
++        return
++    key = (id(fn), ctx.device, tuple(kw.items()))
++    hit = _LCACHE.get(key)
++    if hit is None or ctx.hooked or not _FAST_LAUNCH[0]:
++        compiled = fn[grid](*args, **kw)
++        if hit is None:
++            params = list(inspect.signature(fn.fn).parameters.values())[len(args) :]
++            tail = tuple(kw[p.name] if p.name in kw else p.default for p in params)
++            _LCACHE[key] = (compiled, tail)
++        return
++    compiled, tail = hit
++    g = tuple(grid) + (1, 1)
++    try:
++        # same argument order as JITFunction.run's kernel.run call
++        compiled.run(
++            g[0], g[1], g[2], ctx.stream, compiled.function, compiled.packed_metadata,
++            None, None, None, *args, *tail,
++        )  # fmt: skip
++    except TypeError:
++        logger.warning(
++            "QSA tile-union: Triton launcher API changed; using the JIT launch path",
++            exc_info=True,
++        )
++        _FAST_LAUNCH[0] = False
++        fn[grid](*args, **kw)
++
++
++# ---------------------------------------------------------------- CuTe kernel
++
++_CUTE: dict = {}
++
++
++def tile_union_cute_ready(device: torch.device) -> bool:
++    """Compiles both CuTe modes once; False (with one warning) if CuTe DSL is unusable."""
++    if "ready" not in _CUTE:
++        try:
++            from sglang.kernels.ops.attention.qsa_prefill import (
++                _tile_union_sm90_cute as ck,
++            )
++
++            for slots in (False, True):
++                _CUTE[slots] = ck.compile_tile_union_attn(slots=slots, device=device)
++            _CUTE["ready"] = True
++        except Exception:
++            logger.warning(
++                "QSA tile-union prefill: the CuTe DSL union attention is unavailable; "
++                "calls of many tiles use the Triton union attention instead",
++                exc_info=True,
++            )
++            _CUTE["ready"] = False
++    return _CUTE["ready"]
++
++
++# ---------------------------------------------------------------- entry point
++
++
++def qsa_tile_union_prefill_sm90(
++    *,
++    plan: TileUnionPlan,
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    indices: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    cu_seqlens_k: torch.Tensor,
++    kv_lens: torch.Tensor,
++    scale: float,
++    scratch: TileUnionScratch,
++    req_to_token: Optional[torch.Tensor] = None,
++    req_pool_indices: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """Sparse GQA prefill of one call admitted by ``tile_union_plan``; returns [T, 16, 256] bf16.
++
++    q [T, 16, 256]; k / v [rows, 2, 256] (packed: token p of request b is row
++    cu_seqlens_k[b] + p; slots: req_to_token[req_pool_indices[b], p]); indices int32
++    [T, 2051] request-relative positions; cu_seqlens_* int64 [B + 1]; kv_lens int32 [B]
++    (request length after this extend; row j sits at kv_lens[b] - q_len_b + j).
++    """
++    if plan.fallback:
++        raise ValueError(f"call outside the tile-union contract: {plan.fallback}")
++    if plan.slots != (req_to_token is not None):
++        raise ValueError("plan and call disagree on the K / V mode")
++    a = _CallArgs(
++        q=q, k=k, v=v, o=torch.empty_like(q), idx=indices, cu_q=cu_seqlens_q, cu_k=cu_seqlens_k,
++        kv_lens=kv_lens, r2t=req_to_token if plan.slots else cu_seqlens_k,
++        r2t_stride=req_to_token.stride(0) if plan.slots else 0,
++        req_idx=req_pool_indices if plan.slots else cu_seqlens_k, scale=scale,
++    )  # fmt: skip
++    main = torch.cuda.current_stream()
++    ctx = None if _COMPILE_ONLY[0] else _launch_ctx(main)
++    if plan.direct:
++        _direct(plan, a, ctx)
++    else:
++        _union_call(plan, a, scratch, ctx, main)
++    return a.o
++
++
++class _CallArgs(msgspec.Struct, frozen=True):
++    """The tensors of one call; r2t / req_idx are cu_k placeholders in packed mode."""
++
++    q: torch.Tensor
++    k: torch.Tensor
++    v: torch.Tensor
++    o: torch.Tensor
++    idx: torch.Tensor
++    cu_q: torch.Tensor
++    cu_k: torch.Tensor
++    kv_lens: torch.Tensor
++    r2t: torch.Tensor
++    r2t_stride: int
++    req_idx: torch.Tensor
++    scale: float
++
++
++def _direct_cfg(total_q: int) -> tuple:
++    return next(cfg for limit, cfg in _DIRECT_CFGS if total_q <= limit)
++
++
++def _direct(plan: TileUnionPlan, a: _CallArgs, ctx: Optional[_LaunchCtx]) -> None:
++    bn, warps, stages = _direct_cfg(plan.num_tokens)
++    _launch(
++        tk._row_kernel, (plan.num_tokens, HKV), ctx,
++        a.q, a.k, a.v, a.o, a.idx, a.cu_q, a.cu_q, a.cu_q, a.cu_k, a.kv_lens, a.r2t, a.r2t_stride,
++        a.req_idx, plan.num_requests, 0, a.scale,
++        G_=G, H=GROUP, HD=D, NKV=HKV, TOPK=TOPK, BLOCK_N=bn, SLOTS=plan.slots, MODE=0,
++        num_warps=warps, num_stages=stages,
++    )  # fmt: skip
++
++
++def _union_call(
++    plan: TileUnionPlan,
++    a: _CallArgs,
++    s: TileUnionScratch,
++    ctx: Optional[_LaunchCtx],
++    main: torch.cuda.Stream,
++) -> None:
++    T, n_tiles, n_req = plan.num_tokens, plan.n_tiles, plan.num_requests
++    use_side = T >= SIDE_STREAM_MIN_ROWS
++    # in-stream reset, so CUDA graph replays and eager calls see the same counter
++    s.counter.zero_()
++    _launch(
++        tk._wide_kernel, (n_tiles,), ctx, a.idx, a.cu_q, s.counter, n_req,
++        TOPK=TOPK, G_=G, S=16, CH=256, MIN_OVERLAP_INV=WIDE_OVERLAP_INV, num_warps=4,
++    )  # fmt: skip
++    if use_side:
++        s.side_stream.wait_stream(main)
++    n_ch = _cdiv(TOPK, SCAT_CH)
++    nch = n_ch if use_side else 1  # few rows: one program per chunk for latency
++    _launch(
++        tk._scatter_kernel, (T, _cdiv(n_ch, nch)), ctx,
++        a.idx, a.cu_q, a.kv_lens, s.bitmap, s.counter, n_req, n_tiles, plan.nb,
++        TOPK=TOPK, CH=SCAT_CH, NCH=nch, G_=G, num_warps=4,
++    )  # fmt: skip
++    row_args = (
++        a.q, a.k, a.v, a.o, a.idx, s.counter, s.flags, a.cu_q, a.cu_k, a.kv_lens, a.r2t,
++        a.r2t_stride, a.req_idx, n_req, n_tiles, a.scale,
++    )  # fmt: skip
++    row_kw = dict(
++        G_=G, H=GROUP, HD=D, NKV=HKV, TOPK=TOPK, BLOCK_N=ROW_CFG["BLOCK_N"], SLOTS=plan.slots,
++        num_warps=ROW_CFG["num_warps"], num_stages=ROW_CFG["num_stages"],
++    )  # fmt: skip
++    if use_side:
++        # after the scatter: its no-op programs (union call) overlap the scatter, not the compaction
++        side_ctx = ctx and msgspec.structs.replace(
++            ctx, stream=s.side_stream.cuda_stream
++        )
++        with torch.cuda.stream(s.side_stream):
++            _launch(tk._row_kernel, (T, HKV), side_ctx, *row_args, **row_kw, MODE=1)
++    ccfg = COMPACT_CFG if n_tiles >= s.num_sms else COMPACT_CFG_FEW
++    _launch(
++        tk._compact_kernel, (n_tiles,), ctx,
++        s.bitmap, s.uid, s.umask, s.ucnt, s.tinfo, s.counter, a.o, a.cu_q, a.kv_lens, n_req,
++        n_tiles, plan.nb, plan.ucap,
++        G_=G, ROW_ELEMS=HQ * D, CH=ccfg["CH"], WIDE=WIDE_BLOCKS + 1, num_warps=ccfg["num_warps"],
++    )  # fmt: skip
++    if plan.attn == "cute":
++        _launch(tk._order_kernel, (n_tiles,), ctx, s.ucnt, s.order, n_tiles, CH=1024, num_warps=4)  # fmt: skip
++        _cute_attention(plan, a, s)
++    else:
++        _triton_attention(plan, a, s, ctx)
++    if not use_side:  # a per-row call, or rows the union flagged non-finite
++        _launch(tk._row_kernel, (T, HKV), ctx, *row_args, **row_kw, MODE=2)
++        return
++    main.wait_stream(s.side_stream)
++    _launch(
++        tk._row_kernel, (T, HKV), ctx, *row_args, **row_kw, MODE=3
++    )  # non-finite rows
++
++
++def _cute_attention(plan: TileUnionPlan, a: _CallArgs, s: TileUnionScratch) -> None:
++    if _COMPILE_ONLY[0]:
++        return
++    _CUTE[plan.slots](
++        a.q, a.k, a.v, a.o, s.flags, s.uid, s.umask, s.ucnt, s.tinfo, s.order, a.cu_q, a.cu_k,
++        a.kv_lens, a.r2t.view(-1) if plan.slots else s.ucnt, a.req_idx, a.r2t_stride, plan.ucap,
++        plan.n_tiles, WIDE_BLOCKS, a.scale * LOG2E,
++    )  # fmt: skip
++
++
++def _triton_attention(
++    plan: TileUnionPlan, a: _CallArgs, s: TileUnionScratch, ctx: Optional[_LaunchCtx]
++) -> None:
++    qk_scale = a.scale * LOG2E
++    part = s.part if plan.nsplit > 1 else a.o
++    _launch(
++        tk._attn_kernel, (plan.n_tiles, HKV, plan.nsplit), ctx,
++        a.q, a.k, a.v, a.o, s.uid, s.umask, s.ucnt, s.tinfo, a.cu_q, a.cu_k, a.kv_lens, a.r2t,
++        a.r2t_stride, a.req_idx, part, s.flags, plan.n_tiles, plan.ucap, qk_scale, WIDE_BLOCKS,
++        G_=G, H=GROUP, HD=D, NKV=HKV, BLOCK_N=ATTN_CFG["BLOCK_N"], SLOTS=plan.slots, OFF32=True,
++        NUM_STAGES=ATTN_CFG["num_stages"], LAZY=8.0, NSPLIT=plan.nsplit, CLAMP=plan.clamp,
++        num_warps=ATTN_CFG["num_warps"],
++    )  # fmt: skip
++    if plan.nsplit > 1:
++        _launch(
++            tk._merge_kernel, (plan.n_tiles, HKV), ctx,
++            a.o, s.part, s.flags, s.ucnt, s.tinfo, a.cu_q, plan.n_tiles, qk_scale, WIDE_BLOCKS,
++            G_=G, H=GROUP, HD=D, NKV=HKV, NSPLIT=plan.nsplit, num_warps=8,
++        )  # fmt: skip
++
++
++# ---------------------------------------------------------------- precompile
++
++
++def _precompile_plans(*, slots: bool, num_sms: int) -> list:
++    base = dict(fallback="", slots=slots, num_tokens=1, num_requests=1, n_tiles=1, nb=1, ucap=1, max_seqlen_k=1)  # fmt: skip
++    plans = [TileUnionPlan(**{**base, "direct": True, "num_tokens": n}) for n, _ in _DIRECT_CFGS]  # fmt: skip
++    for tokens in (1, SIDE_STREAM_MIN_ROWS):  # scatter NCH / side stream variants
++        for n_tiles in (1, num_sms):  # compaction configs
++            for clamp in (False, True):
++                for nsplit in (2**i for i in range(MAX_SPLIT.bit_length())):
++                    attn = "triton_split" if nsplit > 1 else "triton"
++                    plans.append(TileUnionPlan(**{
++                        **base, "num_tokens": tokens, "n_tiles": n_tiles, "attn": attn, "nsplit": nsplit,
++                        "clamp": clamp,
++                    }))  # fmt: skip
++    plans.append(TileUnionPlan(**{**base, "attn": "cute"}))
++    return plans
++
++
++def tile_union_sm90_precompile(*, scratch: TileUnionScratch) -> int:
++    """Compiles every kernel variant a call can launch (Triton in compile-only mode, in
++    parallel; both CuTe modes), so serving never compiles; returns the variants prepared."""
++    dev = scratch.bitmap.device
++    cute_ready = tile_union_cute_ready(dev)
++    bf16 = dict(dtype=torch.bfloat16, device=dev)
++    i32 = dict(dtype=torch.int32, device=dev)
++    i64 = dict(dtype=torch.int64, device=dev)
++    q = torch.zeros((1, HQ, D), **bf16)
++    kv = torch.zeros((1, HKV, D), **bf16)
++    cu = torch.zeros(2, **i64)
++    idx = torch.zeros((1, TOPK), **i32)
++    kv_lens = torch.zeros(1, **i32)
++    r2t = torch.zeros((1, 1), **i32)
++    n = 0
++    async_compile = getattr(triton, "AsyncCompileMode", None)
++    with torch.cuda.device(dev), ThreadPoolExecutor(16) as pool:
++        _COMPILE_ONLY[0] = True
++        try:
++            with async_compile(pool) if async_compile else nullcontext():
++                for slots in (False, True):
++                    a = _CallArgs(
++                        q=q, k=kv, v=kv, o=q, idx=idx, cu_q=cu, cu_k=cu, kv_lens=kv_lens,
++                        r2t=r2t if slots else cu, r2t_stride=0, req_idx=cu, scale=1.0,
++                    )  # fmt: skip
++                    for plan in _precompile_plans(slots=slots, num_sms=scratch.num_sms):
++                        if plan.attn == "cute" and not cute_ready:
++                            continue
++                        if plan.direct:
++                            _direct(plan, a, None)
++                        else:
++                            _union_call(
++                                plan, a, scratch, None, torch.cuda.current_stream()
++                            )
++                        n += 1
++        finally:
++            _COMPILE_ONLY[0] = False
++    return n
+diff --git a/python/sglang/test/kernels/qsa_tile_union.py b/python/sglang/test/kernels/qsa_tile_union.py
+new file mode 100644
+index 0000000000000..da4de93d72dcd
+--- /dev/null
++++ b/python/sglang/test/kernels/qsa_tile_union.py
+@@ -0,0 +1,166 @@
++"""Inputs and references for the SM90 QSA tile-union sparse prefill tests and benchmark.
++
++Indices follow the QSA layout of Qwen4-35B-A3B: rows below position 2051 select every
++visible token, later rows 512 4-token blocks (the 8 local blocks forced, the rest from
++per-request block scores plus per-row noise, which sets how much neighbouring rows
++overlap) and the 0-3 token causal tail.
++"""
++
++from types import SimpleNamespace
++from typing import Optional
++
++import torch
++
++from sglang.kernels.ops.attention.qsa_prefill import tile_union_sm90 as tu
++from sglang.srt.layers.attention.qsa.sparse_attn import (
++    sparse_gqa_fwd_interface_triton,
++    sparse_gqa_paged_prefill_triton,
++)
++
++HQ, HKV, D, TOPK = 16, 2, 256, 2051
++PAGE = 64
++
++
++def qsa_rows(gen, q_len, kv_len, noise, random_tiles=0.0):
++    """QSA indices [q_len, 2051] of one request; ``noise`` is the per-row score noise
++    relative to the per-request block scores (large = independent rows), and a
++    ``random_tiles`` share of 8-row tiles gets independent selections."""
++    pos = torch.arange(kv_len - q_len, kv_len, device="cuda")
++    out = torch.full((q_len, TOPK), -1, dtype=torch.int32, device="cuda")
++    dense = pos < TOPK
++    if dense.any():
++        r = torch.nonzero(dense).flatten()
++        cols = torch.arange(TOPK, device="cuda")
++        out[r] = torch.where(cols[None, :] <= pos[r, None], cols[None, :], -1).int()
++    sparse = torch.nonzero(~dense).flatten()
++    if sparse.numel() == 0:
++        return out
++    nblk_max = (kv_len) // 4
++    base = torch.rand(nblk_max, generator=gen, device="cuda")
++    tile_random = (
++        torch.rand(q_len // 8 + 1, generator=gen, device="cuda") < random_tiles
++    )
++    for c in range(0, sparse.numel(), 512):
++        r = sparse[c : c + 512]
++        p = pos[r]
++        nblk = (p + 1) // 4
++        blocks = torch.arange(nblk_max, device="cuda")
++        row_noise = torch.where(tile_random[r // 8, None], 100.0, noise)
++        score = base[None, :] + row_noise * torch.rand(
++            (r.numel(), nblk_max), generator=gen, device="cuda"
++        )
++        score = torch.where(
++            blocks[None, :] >= nblk[:, None] - 8, 1e9, score
++        )  # local blocks
++        score = torch.where(blocks[None, :] < nblk[:, None], score, -1.0)
++        sel = score.topk(512, dim=1).indices.sort(dim=1).values
++        toks = (sel[:, :, None] * 4 + torch.arange(4, device="cuda")).reshape(
++            r.numel(), 2048
++        )
++        tail = nblk[:, None] * 4 + torch.arange(3, device="cuda")
++        tail = torch.where(tail <= p[:, None], tail, -1)
++        out[r] = torch.cat([toks, tail], dim=1).int()
++    return out
++
++
++def qsa_batch(
++    seed, reqs, *, noise=0.3, random_tiles=0.0, q_scale=1.0, slots=None, single_every=0
++):
++    """reqs: [(q_len, kv_len)]. Slots mode (any prefix, or forced) builds a shuffled paged pool."""
++    gen = torch.Generator(device="cuda").manual_seed(seed)
++    q_lens = [q for q, _ in reqs]
++    kv_lens = [k for _, k in reqs]
++    slots = any(q != k for q, k in reqs) if slots is None else slots
++    T = sum(q_lens)
++    idx = torch.cat([qsa_rows(gen, q, k, noise, random_tiles) for q, k in reqs])
++    if single_every:
++        pos = torch.cat([torch.arange(k - q, k, device="cuda") for q, k in reqs])
++        rows = torch.arange(0, T, single_every, device="cuda")
++        own = idx[rows, (idx[rows] >= 0).sum(1) // 2]
++        idx[rows] = -1
++        idx[rows, 0] = torch.where(rows % 2 == 0, own, pos[rows].int())
++    q = (torch.randn((T, HQ, D), generator=gen, device="cuda") * q_scale).bfloat16()
++    cu = [0]
++    for n in q_lens:
++        cu.append(cu[-1] + n)
++    b = SimpleNamespace(
++        q=q, idx=idx.contiguous(), q_lens=q_lens, kv_lens=kv_lens, slots=slots, T=T
++    )
++    b.cu_q = torch.tensor(cu, dtype=torch.int64, device="cuda")
++    b.cu_q32 = b.cu_q.int()
++    b.kv_lens_t = torch.tensor(kv_lens, dtype=torch.int32, device="cuda")
++    if not slots:
++        b.k = torch.randn((T, HKV, D), generator=gen, device="cuda").bfloat16()
++        b.v = torch.randn((T, HKV, D), generator=gen, device="cuda").bfloat16()
++        b.r2t = b.req = None
++        return b
++    pages = [-(-k // PAGE) for k in kv_lens]
++    n_pages = sum(pages) + 1  # page 0 is never handed out
++    perm = torch.randperm(n_pages - 1, generator=gen, device="cuda") + 1
++    width = PAGE * max(pages)
++    b.r2t = torch.zeros((len(reqs) + 1, width), dtype=torch.int32, device="cuda")
++    off = 0
++    for i, n in enumerate(pages):
++        tok = torch.arange(n * PAGE, device="cuda")
++        b.r2t[i + 1, : n * PAGE] = (perm[off + tok // PAGE] * PAGE + tok % PAGE).int()
++        off += n
++    b.req = torch.arange(1, len(reqs) + 1, dtype=torch.int64, device="cuda")
++    b.slot_table = b.r2t[b.req]
++    b.k = torch.randn((n_pages * PAGE, HKV, D), generator=gen, device="cuda").bfloat16()
++    b.v = torch.randn((n_pages * PAGE, HKV, D), generator=gen, device="cuda").bfloat16()
++    return b
++
++
++def kv_row(b, req, p):
++    return b.r2t[b.req[req], p].long() if b.slots else b.cu_q[req] + p
++
++
++def reference(b, rows, scale):
++    """fp32 attention of the given rows over their selections."""
++    req = torch.searchsorted(b.cu_q, rows, right=True) - 1
++    ii = b.idx[rows].long()
++    valid = ii >= 0
++    tok = kv_row(b, req[:, None], ii.clamp(min=0))
++    k, v = b.k[tok].float(), b.v[tok].float()  # [n, TOPK, HKV, D]
++    q = b.q[rows].float().view(-1, HKV, HQ // HKV, D)
++    s = torch.einsum("ngjd,nkgd->ngjk", q, k) * scale
++    s = s.masked_fill(~valid[:, None, None, :], float("-inf"))
++    o = torch.einsum("ngjk,nkgd->ngjd", torch.softmax(s, -1), v)
++    return o.reshape(-1, HQ, D)
++
++
++def triton_prefill(b, scale):
++    """The Triton kernels the QSA backend runs for prefill (packed rows, or the pool
++    slots read in place through each request's slot-table row)."""
++    if not b.slots:
++        return sparse_gqa_fwd_interface_triton(
++            b.q, b.k, b.v, max(b.kv_lens), b.idx, b.cu_q32, scale
++        )
++    return sparse_gqa_paged_prefill_triton(
++        b.q,
++        b.k,
++        b.v,
++        b.slot_table,
++        b.idx,
++        b.cu_q32,
++        b.kv_lens_t,
++        scale,
++        max_q=max(b.q_lens),
++    )
++
++
++def tile_union_plan(b, scratch, cute_ready):
++    return tu.tile_union_plan(
++        q_lens=b.q_lens, kv_lens_cpu=b.kv_lens, q=b.q, k=b.k, v=b.v, indices=b.idx, cu_seqlens_q=b.cu_q,
++        cu_seqlens_k=b.cu_q, kv_lens=b.kv_lens_t, scratch=scratch, cute_ready=cute_ready,
++        req_to_token=b.r2t, req_pool_indices=b.req,
++    )  # fmt: skip
++
++
++def tile_union_run(b, scratch, plan, scale, q: Optional[torch.Tensor] = None):
++    assert not plan.fallback, plan.fallback
++    return tu.qsa_tile_union_prefill_sm90(
++        plan=plan, q=b.q if q is None else q, k=b.k, v=b.v, indices=b.idx, cu_seqlens_q=b.cu_q,
++        cu_seqlens_k=b.cu_q, kv_lens=b.kv_lens_t, scale=scale, scratch=scratch, req_to_token=b.r2t,
++        req_pool_indices=b.req,
++    )  # fmt: skip
+diff --git a/test/registered/kernels/benchmark/attention/bench_qsa_tile_union_prefill_sm90.py b/test/registered/kernels/benchmark/attention/bench_qsa_tile_union_prefill_sm90.py
+new file mode 100644
+index 0000000000000..2e8240368814d
+--- /dev/null
++++ b/test/registered/kernels/benchmark/attention/bench_qsa_tile_union_prefill_sm90.py
+@@ -0,0 +1,98 @@
++"""Benchmark: QSA sparse prefill of Qwen4-35B-A3B on SM90 (16 q / 2 KV heads, d 256).
++
++``tile_union`` (``qsa_prefill.tile_union_sm90``) attends per 8-row tile over the union
++of the tile's selected blocks and reads prefix K / V from the pool in place.
++``triton`` is the path the QSA backend runs today: ``_sparse_gqa_prefill`` for a fresh
++prompt, ``sparse_gqa_paged_prefill_triton`` (the pool read in place) for an extend over
++a prefix.
++
++Indices follow the QSA layout (``sglang.test.kernels.qsa_tile_union``). With the
++default row noise an 8-row tile's union of blocks is 1.1x / 1.7x / 2.5x / 4.1x one
++row's at 4k / 16k / 32k / 128k context; indices dumped from the model give 1.2x /
++2.0x / 2.3-2.9x / 3.0x, so the 128k case is pessimistic for the tile union.
++Cold cache: the timed graph rotates copies of q / K / V / indices until they exceed
++the L2 several times over.
++"""
++
++import torch
++
++from sglang.kernels.jit.benchmark import marker
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(
++    est_time=120, stage="base-b-kernel-benchmark", runner_config="1-gpu-large"
++)
++
++SCALE = 256**-0.5
++# name: [(extend tokens, context tokens)] per request
++CASES = {
++    "fresh_1k": [(1024, 1024)],
++    "fresh_4k": [(4096, 4096)],
++    "fresh_1k_x8": [(1024, 1024)] * 8,
++    "chunk_8k_at_32k": [(8192, 32768)],
++    "chunk_8k_at_128k": [(8192, 131072)],
++    "turn_200_at_16k_x8": [(200, 16384)] * 8,
++    "extend_512_at_32k": [(512, 32768)],
++}
++
++_SCRATCH = {}
++
++
++def _sm90() -> bool:
++    return torch.cuda.get_device_capability() == (9, 0)
++
++
++def _tile_union_scratch():
++    from sglang.kernels.ops.attention.qsa_prefill import tile_union_sm90 as tu
++
++    if not _SCRATCH:
++        scratch = tu.tile_union_scratch(
++            max_tokens=8192,
++            max_requests=64,
++            max_context_tokens=131072,
++            device=torch.device("cuda"),
++        )
++        _SCRATCH["cute_ready"] = tu.tile_union_cute_ready(scratch.bitmap.device)
++        tu.tile_union_sm90_precompile(scratch=scratch)
++        _SCRATCH["scratch"] = scratch
++    return _SCRATCH["scratch"], _SCRATCH["cute_ready"]
++
++
++@marker.parametrize(
++    "case", list(CASES), ["fresh_4k", "chunk_8k_at_32k", "extend_512_at_32k"]
++)
++@marker.benchmark("impl", ["tile_union", "triton"])
++def benchmark(case: str, impl: str):
++    if not _sm90():
++        marker.skip("SM90 required")
++    from sglang.test.kernels.qsa_tile_union import (
++        qsa_batch,
++        tile_union_plan,
++        tile_union_run,
++        triton_prefill,
++    )
++
++    b = qsa_batch(0, CASES[case])
++    if impl == "tile_union":
++        scratch, cute_ready = _tile_union_scratch()
++        plan = tile_union_plan(b, scratch, cute_ready)
++
++        def call(q, k, v, idx):
++            b.q, b.k, b.v, b.idx = q, k, v, idx
++            return tile_union_run(b, scratch, plan, SCALE)
++
++    else:
++
++        def call(q, k, v, idx):
++            b.q, b.k, b.v, b.idx = q, k, v, idx
++            return triton_prefill(b, SCALE)
++
++    return marker.do_bench(
++        call,
++        input_kwargs=dict(q=b.q, k=b.k, v=b.v, idx=b.idx),
++        disable_log_bandwidth=True,
++    )
++
++
++if __name__ == "__main__":
++    benchmark.run()
+diff --git a/test/registered/kernels/ops/attention/qsa/test_qsa_tile_union_prefill_sm90.py b/test/registered/kernels/ops/attention/qsa/test_qsa_tile_union_prefill_sm90.py
+new file mode 100644
+index 0000000000000..e5a47a0f36672
+--- /dev/null
++++ b/test/registered/kernels/ops/attention/qsa/test_qsa_tile_union_prefill_sm90.py
+@@ -0,0 +1,339 @@
++"""The SM90 QSA tile-union prefill must compute what the Triton sparse prefill computes.
++
++Every dispatch path (tiny direct call, Triton union attention with and without the
++split over the union walk, CuTe union attention, the device-chosen per-row path) in
++both K / V modes (the extend's own rows, KV-pool slots) is held against an fp32
++attention over each row's selection: its error must stay within twice the Triton
++kernels' error on the same inputs (or 2e-3), rows with one key must equal that key's V
++bit for bit, and the persistent scratch must return to all-zero after every call.
++Inputs follow the QSA index layout (``sglang.test.kernels.qsa_tile_union``).
++"""
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from sglang.kernels.ops.attention.qsa_prefill import _tile_union_sm90_triton as tk
++from sglang.kernels.ops.attention.qsa_prefill import tile_union_sm90 as tu
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.kernels.qsa_tile_union import (
++    HKV,
++    HQ,
++    TOPK,
++    D,
++    kv_row,
++)
++from sglang.test.kernels.qsa_tile_union import qsa_batch as _batch
++from sglang.test.kernels.qsa_tile_union import (
++    reference,
++    tile_union_plan,
++    tile_union_run,
++    triton_prefill,
++)
++
++register_cuda_ci(est_time=270, stage="base-b-kernel-unit", runner_config="1-gpu-large")
++
++SCALE = 0.0625
++MAX_TOKENS = 8192
++MAX_CONTEXT = 262144
++
++requires_sm90 = pytest.mark.skipif(
++    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
++    reason="the kernels are SM90-only",
++)
++pytestmark = requires_sm90
++
++
++@pytest.fixture(scope="module")
++def prefill():
++    """The scratch and the compiled kernels, built once per device like the backend does."""
++    scratch = tu.tile_union_scratch(
++        max_tokens=MAX_TOKENS,
++        max_requests=128,
++        max_context_tokens=MAX_CONTEXT,
++        device=torch.device("cuda"),
++    )
++    cute_ready = tu.tile_union_cute_ready(scratch.bitmap.device)
++    tu.tile_union_sm90_precompile(scratch=scratch)
++    return SimpleNamespace(scratch=scratch, cute_ready=cute_ready)
++
++
++def _plan(prefill, b):
++    return tile_union_plan(b, prefill.scratch, prefill.cute_ready)
++
++
++def _run(prefill, b, plan=None):
++    return tile_union_run(b, prefill.scratch, plan or _plan(prefill, b), SCALE)
++
++
++def _per_row_call(prefill, plan) -> bool:
++    return not plan.direct and int(prefill.scratch.counter) * 2 >= plan.n_tiles
++
++
++def _check(prefill, b, *, attn, per_row=False, sample=192):
++    plan = _plan(prefill, b)
++    assert (plan.attn or "direct") == attn, plan
++    o = _run(prefill, b, plan)
++    torch.cuda.synchronize()
++    assert _per_row_call(prefill, plan) == per_row
++    assert int(prefill.scratch.bitmap.count_nonzero()) == 0
++    assert not o.isnan().any()
++    gen = torch.Generator(device="cuda").manual_seed(0)
++    rows = torch.randperm(b.T, generator=gen, device="cuda")[:sample]
++    single = torch.nonzero((b.idx >= 0).sum(1) == 1).flatten()
++    rows = torch.cat([rows, single[:64]]).unique()
++    ref = reference(b, rows, SCALE)
++    err = (o[rows].float() - ref).abs().max().item()
++    err_triton = (triton_prefill(b, SCALE)[rows].float() - ref).abs().max().item()
++    assert err <= max(2 * err_triton, 2e-3), (err, err_triton)
++    if single.numel():
++        key = b.idx[single, 0].long()
++        req = torch.searchsorted(b.cu_q, single, right=True) - 1
++        v_key = b.v[kv_row(b, req, key)]  # [n, HKV, D]
++        assert torch.equal(o[single], v_key.repeat_interleave(HQ // HKV, dim=1))
++    return o
++
++
++# ---------------------------------------------------------------- dispatch paths
++
++
++@pytest.mark.parametrize("slots", [False, True])
++def test_tiny_extend_runs_the_direct_kernel(prefill, slots):
++    _check(
++        prefill,
++        _batch(1, [(92, 92), (40, 200)] if slots else [(92, 92), (100, 100)]),
++        attn="direct",
++    )
++
++
++@pytest.mark.parametrize("q_len", [1, 13, 64, 512])
++def test_short_extend_over_a_long_prefix_splits_the_union_walk(prefill, q_len):
++    _check(prefill, _batch(2, [(q_len, 32768)]), attn="triton_split")
++
++
++@pytest.mark.parametrize(
++    "reqs",
++    [[(1, 9000)] * 48, [(1, 30000)] * 16 + [(2048, 2048)]],
++    ids=["one_token_extends", "one_token_extends_beside_a_chunk"],
++)
++def test_one_token_extends_on_long_contexts(prefill, reqs):
++    """Decode rows relabelled as one-token extends (DP attention) or mixed into a
++    prefill chunk: one-row tiles on long contexts, whichever path the plan picks."""
++    b = _batch(7, reqs)
++    _check(prefill, b, attn=_plan(prefill, b).attn or "direct")
++
++
++def test_extend_of_a_few_hundred_tiles_runs_the_triton_union(prefill):
++    _check(prefill, _batch(3, [(1024, 1024)]), attn="triton")
++    _check(prefill, _batch(3, [(1200, 9000)]), attn="triton")
++
++
++@pytest.mark.parametrize(
++    "reqs", [[(4096, 4096)], [(8192, 32768)], [(2112, 2112), (2000, 30000)]]
++)
++def test_long_extend_runs_the_cute_union(prefill, reqs):
++    _check(prefill, _batch(4, reqs), attn="cute")
++
++
++def test_cute_union_reads_the_pool_in_place_for_a_fresh_prompt(prefill):
++    _check(prefill, _batch(5, [(4096, 4096)], slots=True), attn="cute")
++
++
++def test_independent_row_selections_take_the_per_row_kernel(prefill):
++    _check(prefill, _batch(6, [(2112, 32768)], noise=100.0), attn="cute", per_row=True)
++    _check(
++        prefill,
++        _batch(6, [(512, 32768)], noise=100.0),
++        attn="triton_split",
++        per_row=True,
++    )
++
++
++def test_mixed_overlap_stays_exact_on_both_sides_of_the_vote(prefill):
++    # 40% low-overlap tiles: the union path; 70%: the per-row path. Either must be exact.
++    _check(prefill, _batch(7, [(4096, 32768)], random_tiles=0.4), attn="cute")
++    _check(
++        prefill, _batch(7, [(4096, 32768)], random_tiles=0.7), attn="cute", per_row=True
++    )
++
++
++def test_many_requests_with_partial_tiles(prefill):
++    reqs = [
++        (33 + (i % 5), 3000 + 517 * i) for i in range(66)
++    ]  # 330+ ragged tiles, B = 66
++    _check(prefill, _batch(8, reqs), attn="cute")
++
++
++def test_sharp_softmax_with_rising_scores_matches_the_reference_bound(prefill):
++    # keys aligned with q and growing along the context: the running max moves at almost
++    # every step (the lazy rescale's worst case), by far more than 2^128 in total
++    b = _batch(9, [(2112, 16384)], q_scale=4.0)
++    pos = torch.arange(b.k.shape[0], device="cuda", dtype=torch.float32)
++    slot_pos = torch.empty_like(pos)
++    slot_pos[b.r2t[1, :16384].long()] = torch.arange(
++        16384, device="cuda", dtype=torch.float32
++    )
++    u = torch.nn.functional.normalize(b.q[:, :8].float().mean((0, 1)), dim=0)
++    b.k = (b.k.float() * 0.1 + (slot_pos / 16384 * 512)[:, None, None] * u).bfloat16()
++    _check(prefill, b, attn="cute")
++
++
++def test_context_of_256k_tokens(prefill):
++    _check(prefill, _batch(10, [(2112, 262144)]), attn="cute", sample=96)
++
++
++def test_single_key_rows_are_exact(prefill):
++    _check(prefill, _batch(11, [(4096, 32768)], single_every=3), attn="cute")
++    _check(prefill, _batch(11, [(256, 32768)], single_every=3), attn="triton_split")
++
++
++@pytest.mark.parametrize(
++    "reqs, attn",
++    [
++        ([(8, 1000)], "triton_split"),
++        ([(1024, 9000)], "triton"),
++        ([(4096, 16384)], "cute"),
++    ],
++)
++def test_non_finite_v_stays_in_the_rows_that_select_it(prefill, reqs, attn):
++    """A NaN V row turned every row of its 8-row tile into NaN (p = 0 times NaN in P.V);
++    only the rows that select it may be NaN, the others match the paged Triton prefill."""
++    b = _batch(16, reqs)
++    b.v[kv_row(b, 0, reqs[0][1] - 1)] = float("nan")  # the extend's last token
++    plan = _plan(prefill, b)
++    assert plan.attn == attn
++    o, ref = _run(prefill, b, plan), triton_prefill(b, SCALE)
++    nan_rows = ref.isnan().flatten(1).any(1)
++    assert nan_rows.sum() == 1 and torch.equal(o.isnan().flatten(1).any(1), nan_rows)
++    assert int(prefill.scratch.flags.count_nonzero()) == 0
++    rows = torch.nonzero(~nan_rows).flatten()[-64:]
++    err = (o[rows].float() - reference(b, rows, SCALE)).abs().max().item()
++    err_triton = (ref[rows].float() - reference(b, rows, SCALE)).abs().max().item()
++    assert err <= max(2 * err_triton, 2e-3), (err, err_triton)
++
++
++# ---------------------------------------------------------------- scratch hygiene
++
++
++def test_tile_without_keys_writes_zero_rows(prefill):
++    b = _batch(12, [(2112, 8192)])
++    b.idx[8:16] = -1  # one whole tile selects nothing
++    plan = _plan(prefill, b)
++    o = _run(prefill, b, plan)
++    assert plan.attn == "cute"
++    assert torch.equal(o[8:16], torch.zeros_like(o[8:16]))
++    assert int(prefill.scratch.bitmap.count_nonzero()) == 0
++
++
++def test_non_causal_entries_do_not_leak_into_the_next_call(prefill):
++    """Entries past a row's position were left in the persistent bitmap and corrupted
++    later calls; such entries are ignored and the scratch stays all-zero."""
++    dirty = _batch(13, [(2112, 16384)])
++    pos = torch.arange(16384 - 2112, 16384, device="cuda")
++    dirty.idx[:, -1] = torch.where(pos + 4000 < 16384, pos + 4000, 16383).int()
++    _run(prefill, dirty)
++    torch.cuda.synchronize()
++    assert int(prefill.scratch.bitmap.count_nonzero()) == 0
++    assert int(prefill.scratch.counter) * 2 < prefill.scratch.max_tiles
++    _check(prefill, _batch(14, [(2112, 16384)]), attn="cute")
++
++
++def test_no_compile_after_precompile(prefill):
++    kernels = [getattr(tk, n) for n in dir(tk) if n.endswith("_kernel")]
++    dev = torch.cuda.current_device()
++
++    def compiled():
++        return sum(len(k.device_caches[dev][0]) for k in kernels)
++
++    before, cute_before = compiled(), dict(tu._CUTE)
++    for b in (
++        _batch(20, [(92, 92)]), _batch(20, [(40, 300)]), _batch(21, [(13, 32768)]), _batch(22, [(1024, 1024)]),
++        _batch(23, [(2112, 2112)]), _batch(23, [(2112, 9000)]), _batch(24, [(2, 2), (2200, 6000)]),
++        _batch(25, [(512, 20000)], noise=100.0), _batch(26, [(2, 2), (1000, 6000)]),
++        _batch(26, [(2, 2), (40, 300)]),
++    ):  # fmt: skip
++        _run(prefill, b)
++    torch.cuda.synchronize()
++    assert compiled() == before
++    assert tu._CUTE == cute_before
++
++
++def test_graph_replay_matches_eager(prefill):
++    for b in (
++        _batch(30, [(4096, 16384)]),
++        _batch(31, [(64, 16384)]),
++        _batch(32, [(2112, 32768)], noise=100.0),
++    ):
++        eager = _run(prefill, b).clone()
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            out = _run(prefill, b)
++        for _ in range(2):
++            out.zero_()
++            graph.replay()
++            torch.cuda.synchronize()
++            assert torch.equal(out, eager)
++            assert int(prefill.scratch.bitmap.count_nonzero()) == 0
++
++
++# ---------------------------------------------------------------- CuTe availability
++
++
++def test_compiled_cute_kernel_matches_the_register_split(prefill):
++    if not prefill.cute_ready:
++        pytest.skip("CuTe DSL unavailable")
++    from sglang.kernels.ops.attention.qsa_prefill import _tile_union_sm90_cute as ck
++
++    # setmaxnreg waits forever when the launch register count differs from the split
++    for slots in (False, True):
++        assert ck._num_regs(tu._CUTE[slots].__cubin__) == [ck.LAUNCH_REGS]
++
++
++def test_register_mismatch_disables_the_cute_union(prefill, monkeypatch):
++    if not prefill.cute_ready:
++        pytest.skip("CuTe DSL unavailable")
++    from sglang.kernels.ops.attention.qsa_prefill import _tile_union_sm90_cute as ck
++
++    monkeypatch.setattr(tu, "_CUTE", {})
++    monkeypatch.setattr(ck, "_num_regs", lambda cubin: [ck.LAUNCH_REGS + 8])
++    assert tu.tile_union_cute_ready(prefill.scratch.bitmap.device) is False
++    # without CuTe a call of many tiles takes the Triton union, still exact
++    no_cute = SimpleNamespace(scratch=prefill.scratch, cute_ready=False)
++    _check(no_cute, _batch(15, [(4096, 32768)]), attn="triton")
++
++
++# ---------------------------------------------------------------- contract
++
++
++def test_calls_outside_the_contract_fall_back(prefill):
++    b = _batch(40, [(2112, 8192)])
++    assert _plan(prefill, b).fallback == ""
++    cases = {
++        "q_bf16_16x256": dict(q=b.q[:, :8].contiguous()),
++        "kv_bf16_2x256_contiguous": dict(k=b.k.to(torch.float8_e4m3fn)),
++        "indices_int32_2051": dict(indices=b.idx[:, :2048].contiguous()),
++        "tokens_over_reservation": dict(q_lens=[MAX_TOKENS + 8], kv_lens_cpu=[9000]),
++        "context_over_reservation": dict(kv_lens_cpu=[MAX_CONTEXT + 8]),
++    }
++    for reason, change in cases.items():
++        kw = dict(
++            q_lens=b.q_lens, kv_lens_cpu=b.kv_lens, q=b.q, k=b.k, v=b.v, indices=b.idx, cu_seqlens_q=b.cu_q,
++            cu_seqlens_k=b.cu_q, kv_lens=b.kv_lens_t, scratch=prefill.scratch, cute_ready=True,
++            req_to_token=b.r2t, req_pool_indices=b.req,
++        )  # fmt: skip
++        if reason == "tokens_over_reservation":
++            kw["q"] = torch.empty(
++                (MAX_TOKENS + 8, HQ, D), dtype=torch.bfloat16, device="cuda"
++            )
++            kw["indices"] = torch.empty(
++                (MAX_TOKENS + 8, TOPK), dtype=torch.int32, device="cuda"
++            )
++        kw.update(change)
++        assert tu.tile_union_plan(**kw).fallback == reason
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main([__file__]))
