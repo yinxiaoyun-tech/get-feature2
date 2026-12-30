@@ -13,7 +13,6 @@ from protocol import Problem, compact, loads, positive, require
 from tracking_credentials import REPO, resolve
 
 API = f"https://api.github.com/repos/{REPO}"
-DISPATCH = "/actions/workflows/receive-pr.yml/dispatches"
 BATCH_WORKFLOW = "/actions/workflows/receive-batch.yml"
 SNAPSHOT = "/contents/data/closed-results.json?ref=main"
 RECORDS = "/contents/data/adaptation-records.json?ref=main"
@@ -138,14 +137,6 @@ class GitHub:
             if attempt < 2:
                 time.sleep(delay)
         raise Problem("网络超时或服务不可用，重试次数已用尽")
-
-    def dispatch(self, payload):
-        body = compact({"ref": "main", "inputs": {"payload": compact(payload)}}).encode("utf-8")
-        raw = self.fetch(DISPATCH, body)
-        reply = loads(raw) if raw else None
-        require(isinstance(reply, dict) and positive(reply.get("workflow_run_id")),
-                "未获得 workflow_run_id，无法确认调度")
-        return reply["workflow_run_id"]
 
     def dispatch_batch(self, uid, sha, count):
         inputs = dict(batch_id=uid, commit_sha=sha, expected_count=str(count))

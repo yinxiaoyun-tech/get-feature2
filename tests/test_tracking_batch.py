@@ -170,7 +170,6 @@ class Batch(unittest.TestCase):
         self.client.dispatch_batch.assert_called_once_with(uid, SHA, 2)
         self.client.wait_run.assert_not_called()
         self.cli("submit", "--pr", V, code=1)
-        self.cli("submit", "--legacy", "--pr", S, code=1)
         self.client.wait_run.return_value = None
         self.cli("status")
         self.client.wait_run.assert_called_once_with(123, batch=True, wait=False)

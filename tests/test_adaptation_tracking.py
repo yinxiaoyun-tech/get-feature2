@@ -73,75 +73,28 @@ class Offline(unittest.TestCase):
         self.sleep = stack.enter_context(patch.object(api.time, "sleep"))
         self.opener = stack.enter_context(patch.object(api, "build_opener")).return_value
         self.opener.open.side_effect = self.request
-        self.payloads = {}
-        self.outcomes = {}
-        self.artifact = "formal"
-        self.change = {}
         self.incoming = snapshot()
         self.calls = []
-        self.receipts = {}
-        self.waiting = False
 
     def request(self, req, timeout):
         url = req.full_url
         self.calls.append(url)
-        if url.startswith("https://download.invalid/"):
-            self.assertFalse(req.has_header("Authorization"))
-            run = int(url.split("?")[0].split("/")[-1])
-            return io.BytesIO(packed(p.compact(self.receipts[run])))
         self.assertTrue(url.startswith(api.API))
         self.assertEqual(req.get_header("X-github-api-version"), "2026-03-10")
         self.assertTrue(req.has_header("User-agent"))
         path = url[len(api.API):]
-        if path in (api.SNAPSHOT, api.RECORDS):
-            self.assertEqual(req.get_method(), "GET")
-            self.assertEqual(req.get_header("Authorization"), "Bearer mock-read")
-            self.assertEqual(req.get_header("Accept"), "application/vnd.github.raw+json")
-            if path == api.RECORDS:
-                if self.notes is None:
-                    raise HTTPError(url, 404, "", {}, None)
-                return response(self.notes)
-            return response(self.incoming)
-        self.assertEqual(req.get_header("Authorization"), "Bearer mock-actions")
-        if path == api.DISPATCH:
-            self.assertEqual(req.get_method(), "POST")
-            body = p.loads(req.data)
-            self.assertEqual(set(body), {"ref", "inputs"})
-            self.assertEqual(body["ref"], "main")
-            self.assertEqual(set(body["inputs"]), {"payload"})
-            payload = json.loads(body["inputs"]["payload"])
-            run = len(self.payloads) + 101
-            self.payloads[run] = payload
-            return response({"workflow_run_id": run})
-        if path.startswith("/actions/artifacts/"):
-            run = int(path.split("/")[3]) - 500
-            self.assertEqual(path, f"/actions/artifacts/{run + 500}/zip")
-            raise HTTPError(url, 302, "", {"Location": f"https://download.invalid/{run}?signature=private"}, None)
-        run = int(path.split("/")[3])
-        payload = self.payloads[run]
-        key = payload["tracking_key"]
-        result, conclusion = self.outcomes.get(key, ("created", "success"))
-        if path == f"/actions/runs/{run}":
-            if self.waiting:
-                return response(dict(id=run, status="in_progress"))
-            return response(dict(id=run, status="completed", run_attempt=2, conclusion=conclusion))
-        self.assertEqual(path, f"/actions/runs/{run}/artifacts?per_page=100&page=1")
-        receipt = dict(schema_version=1, tracking_key=key, request_id=payload["request_id"],
-                       result=result, submitted_at=T0)
-        if result == "failed":
-            receipt["error"] = "sensitive remote failure"
-        self.receipts[run] = receipt | self.change
-        name = f"tracking-receipt-{run}-2"
-        entries = [dict(id=1, name="simulation-" + name, expired=False),
-                   dict(id=2, name=f"tracking-receipt-{run}-1", expired=False)]
-        if self.artifact != "simulation":
-            entries.append(dict(id=run + 500, name=name, expired=self.artifact == "expired"))
-        return response(dict(artifacts=entries))
+        if path not in (api.SNAPSHOT, api.RECORDS):
+            raise AssertionError(f"unexpected API request: {path}")
+        self.assertEqual(req.get_method(), "GET")
+        self.assertEqual(req.get_header("Authorization"), "Bearer mock-read")
+        self.assertEqual(req.get_header("Accept"), "application/vnd.github.raw+json")
+        if path == api.RECORDS:
+            if self.notes is None:
+                raise HTTPError(url, 404, "", {}, None)
+            return response(self.notes)
+        return response(self.incoming)
 
     def cli(self, *args, code=0):
-        # This suite exercises the original per-PR wire protocol.
-        if args[0] == "submit":
-            args = (*args, "--legacy")
         entry = a.main if args[0] in ("sync", "status") else s.main
         output = io.StringIO()
         with redirect_stdout(output), redirect_stderr(output):
@@ -151,62 +104,6 @@ class Offline(unittest.TestCase):
         for secret in ("mock-actions", "mock-read", "signature=private", "sensitive remote failure"):
             self.assertNotIn(secret, text)
         return text
-
-    def test_single_and_skip(self):
-        self.cli("submit", "--pr", V)
-        self.assertEqual(jobs.read(self.sent), dict(schema_version=1, items={V: {"submitted_at": T0, "result": "created"}}))
-        self.assertIn("跳过 1", self.cli("submit", "--pr", V))
-        self.assertEqual(len(self.payloads), 1)
-        self.assertEqual(len(list((jobs.LOCAL / "receipts").glob("*/*.json"))), 1)
-
-    def test_same_repo_dedup(self):
-        out = self.cli("submit", "--pr", V, V, "--pr", V2)
-        self.assertIn("去重 1", out)
-        self.assertEqual(set(jobs.read(self.sent)["items"]), {V, V2})
-
-    def test_mixed_batch_same_number_across_dates(self):
-        self.outcomes = {SAME[0]: ("existing", "success"), SAME[1]: ("closed", "success")}
-        out = self.cli("submit", "--pr", *SAME, S)
-        self.assertIn("成功 3", out)
-        self.assertIn("closed", out)
-        self.assertFalse(self.closed.exists())
-        self.assertEqual([x["analysis"]["report_date"] for x in self.payloads.values()],
-                         ["2026-12-06", "2026-12-09", "2026-12-09"])
-        self.assertEqual(len({x["request_id"] for x in self.payloads.values()}), 3)
-        self.assertEqual(set(jobs.read(self.sent)["items"]), {*SAME, S})
-
-    def test_failure_isolation_and_retry(self):
-        self.outcomes = {V: ("failed", "failure")}
-        out = self.cli("submit", "--pr", V, S, "sgl-project/sglang#2147483647", "x/y#1", code=1)
-        self.assertIn("失败 3", out)
-        self.assertEqual(set(jobs.read(self.sent)["items"]), {S})
-        self.assertNotIn("sensitive", next((jobs.LOCAL / "receipts").glob("*/101-2.json")).read_text("utf-8"))
-        prior = self.request
-
-        def replay(req, timeout):
-            if req.full_url.endswith(api.DISPATCH):
-                self.outcomes.clear()
-            return prior(req, timeout)
-
-        self.opener.open.side_effect = replay
-        self.cli("retry", code=1)  # The nonexistent key is still unresolved.
-        self.assertEqual(self.payloads[101], self.payloads[103])
-        self.assertEqual(set(jobs.read(self.sent)["items"]), {S, V})
-
-    def test_dry_run_reads_no_credentials_writes_nothing(self):
-        class NoTokens(dict):
-            def get(self, name, default=None):
-                if name.startswith("ADAPTATION_TRACKING_"):
-                    raise AssertionError("credential lookup")
-                return super().get(name, default)
-
-        with patch.object(creds.os, "environ", NoTokens()), \
-                patch.object(creds, "from_manager", side_effect=AssertionError), \
-                patch.object(jobs, "save", side_effect=AssertionError):
-            out = self.cli("submit", "--pr", V, S, "--dry-run")
-        self.assertIn("预览 2", out)
-        self.assertFalse(self.data.exists())
-        self.opener.open.assert_not_called()
 
     def test_export_projects_selection_without_credentials_or_network(self):
         target = self.reports.parent / "requests.json"
@@ -244,10 +141,6 @@ class Offline(unittest.TestCase):
         self.opener.open.assert_not_called()
         self.assertFalse(self.data.exists())
 
-    def test_no_credentials(self):
-        self.env.clear()
-        self.assertIn("失败 2", self.cli("submit", "--pr", V, V2, code=1))
-        self.opener.open.assert_not_called()
 
     def test_no_implicit_selection_and_exclusive_writer(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -258,16 +151,6 @@ class Offline(unittest.TestCase):
         self.opener.open.assert_not_called()
         self.assertFalse((jobs.LOCAL / "last-batch.json").exists())
 
-    def test_previous_batch_survives_preview(self):
-        self.artifact = "simulation"
-        self.cli("submit", "--pr", V, code=1)
-        original = {f: f.read_bytes() for f in jobs.LOCAL.rglob("*") if f.is_file()}
-        self.cli("submit", "--pr", S, "--dry-run")
-        self.cli("retry", "--dry-run")
-        self.assertEqual(original, {f: f.read_bytes() for f in jobs.LOCAL.rglob("*") if f.is_file()})
-        self.artifact = "formal"
-        self.cli("retry")
-        self.assertEqual(set(jobs.read(self.sent)["items"]), {V})
 
     def test_projection_and_scores(self):
         day, sources, row, base = deepcopy(self.real[V][0])
@@ -309,87 +192,6 @@ class Offline(unittest.TestCase):
         with self.assertRaises(p.Problem):
             p.project(V, day, src | {"repo": p.SOURCES[1]}, {}, {})
 
-    def test_pending_allowlist_is_rechecked(self):
-        payload = s.from_report(V, self.real)
-        payload["source"]["body"] = "private"
-        jobs.save(s.pending_path(V), dict(payload=payload))
-        self.cli("submit", "--pr", V, code=1)
-        self.opener.open.assert_not_called()
-
-    def test_timeout_then_resume_without_redispatch(self):
-        self.waiting = True
-        self.assertIn("等待超时", self.cli("submit", "--pr", V, code=1))
-        self.assertEqual(s.load_pending(V)["workflow_run_id"], 101)
-        self.assertLessEqual(self.sleep.call_count, 33)
-        self.waiting = False
-        self.cli("retry")
-        self.assertEqual(len(self.payloads), 1)
-
-    def test_unconfirmed_artifacts(self):
-        for key, mode in [(V, "simulation"), (S, "expired")]:
-            self.artifact = mode
-            self.cli("submit", "--pr", key, code=1)
-            self.assertFalse(self.sent.exists())
-            self.assertEqual(s.load_pending(key)["run_attempt"], 2)
-        self.assertFalse(any("/zip" in url for url in self.calls))
-
-    def test_wrong_receipt_ids_and_extra_fields(self):
-        for key, change in [(V, {"request_id": "00000000-0000-0000-0000-000000000000"}),
-                            (S, {"tracking_key": V}), (V2, {"owner": "private"})]:
-            self.change = change
-            self.cli("submit", "--pr", key, code=1)
-            self.assertFalse(self.sent.exists())
-        self.change = {}
-        self.cli("retry")
-        self.assertEqual(len(self.payloads), 3)  # Recovered the original attempt.
-        self.assertEqual(set(jobs.read(self.sent)["items"]), {V2})
-
-    def test_cancel_and_bad_conclusion(self):
-        self.outcomes[V] = ("created", "cancelled")
-        self.outcomes[S] = ("existing", "failure")
-        self.cli("submit", "--pr", V, S, code=1)
-        self.assertFalse(self.sent.exists())
-
-    def test_network_retry_same_body_and_rate_limit(self):
-        rate = HTTPError("https://invalid", 429, "", {"Retry-After": "4"}, None)
-        self.opener.open.side_effect = [TimeoutError(), rate, response({"workflow_run_id": 42})]
-        self.assertEqual(api.GitHub().dispatch(s.from_report(V, self.real)), 42)
-        self.assertEqual(len({call.args[0].data for call in self.opener.open.call_args_list}), 1)
-        self.sleep.assert_called_with(4)
-
-    def test_no_run_id_never_guesses(self):
-        self.opener.open.side_effect = [io.BytesIO(b"")]
-        self.cli("submit", "--pr", V, code=1)
-        self.assertEqual(self.opener.open.call_count, 1)
-        state = s.load_pending(V)
-        self.assertNotIn("workflow_run_id", state)
-        self.opener.open.side_effect = self.request
-        self.cli("retry")
-        self.assertEqual(state["payload"], self.payloads[101])
-
-    def test_long_rate_limit_pauses_batch_and_preserves_requests(self):
-        self.opener.open.side_effect = HTTPError("https://invalid", 403, "private", {"Retry-After": "90"}, None)
-        self.assertIn("待确认 2", self.cli("submit", "--pr", V, S, code=1))
-        self.opener.open.assert_called_once()
-        self.sleep.assert_not_called()
-        pending = [s.load_pending(key)["payload"] for key in (V, S)]
-        self.opener.open.side_effect = self.request
-        self.cli("retry")
-        self.assertEqual(pending, list(self.payloads.values()))
-
-    def test_corrupt_receipt_rechecked_before_one_new_run(self):
-        def corrupt(req, timeout):
-            if req.full_url.startswith("https://download.invalid/101?"):
-                return io.BytesIO(b"invalid")
-            return self.request(req, timeout)
-
-        self.opener.open.side_effect = corrupt
-        self.cli("submit", "--pr", V, code=1)
-        self.assertFalse(self.sent.exists())
-        self.cli("retry")
-        self.assertEqual(self.calls.count(api.API + "/actions/runs/101"), 2)
-        self.assertEqual(self.payloads[101], self.payloads[102])
-        self.assertEqual(set(jobs.read(self.sent)["items"]), {V})
 
     def test_paginated_artifact_lookup(self):
         first = dict(artifacts=[{"name": "other"}] * 100, total_count=101)
@@ -415,8 +217,9 @@ class Offline(unittest.TestCase):
         def statuses():
             return json.loads(overlay.read_text(encoding="utf-8").split(" = ", 1)[1].rstrip(";\n"))
 
-        self.outcomes = {V2: ("existing", "success"), S: ("closed", "success")}
-        self.cli("submit", "--pr", V, V2, S)
+        jobs.save(self.sent, dict(schema_version=1, items={
+            V: dict(submitted_at=T0, result="created")}))
+        jobs.write_dashboard_status(self.data)
         initial = {"trackingStatus": "待评估", "closure": "未闭环"}
         self.assertEqual(statuses(), {V: initial})
         self.cli("sync")
