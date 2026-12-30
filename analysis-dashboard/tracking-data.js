@@ -15,6 +15,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "已闭环"
   },
+  "sgl-project/sglang#37208": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
   "sgl-project/sglang#37806": {
     "actualRecord": {
       "markdown": "**结论：已覆盖（默认 safetensors loader 路径），无独立改动。**\n\n配套 vLLM [15ed2a49](https://github.com/vllm-project/vllm/commit/15ed2a49b51113cbb94e5f10b1c2ad35ef31a034) 的 `LoadConfig.safetensors_load_strategy` 默认 `None`：在 NFS/Lustre/WekaFS 上且 checkpoint 不超过可用 RAM 的 90% 时，`safetensors_weights_iterator` 自动启用 page-cache 预取；显式 `lazy` 关闭、`prefetch` 强制。Ascend 的默认 `auto`/`safetensors` 路径复用上游 `DefaultModelLoader`。对应 [SGLang #37806](https://github.com/sgl-project/sglang/pull/37806)。\n\n- [x] 静态核对 `load.py`、`weight_utils.py` 和 Ascend 默认 loader 接线。\n- [x] CPU 探针：NFS4/Lustre/ext4、95%/100%、None/lazy/prefetch 六组分支全部通过，权重值一致。\n- [x] 实机：单张 A3、远程已有 `Qwen3-1.7B`（NFS，3.78 GiB）：日志 `Filesystem type for checkpoints: NFS`，自动 `Prefetching checkpoint files into page cache started (num_threads=8, block_size=16777216)`，4.36 s 完成；3 个请求均返回非空文本，退出 0。\n- 边界：共享 PLE/Engram 的 `filter_unused_checkpoint_weights` 专用补丁要求 lazy 并手工迭代 `safe_open`，不属于默认 loader 覆盖范围；未改该路径，也不宣称其收益。\n\n[上游 SGLang #37806](https://github.com/sgl-project/sglang/pull/37806) · [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7) · [配套 vLLM 15ed2a49](https://github.com/vllm-project/vllm/commit/15ed2a49b51113cbb94e5f10b1c2ad35ef31a034)",
@@ -299,6 +303,14 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "已闭环"
   },
+  "sgl-project/sglang#54949": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
+  "sgl-project/sglang#55084": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
   "sgl-project/sglang#55472": {
     "actualRecord": {
       "markdown": "**实际适配方案**\n\n[NPU 平台](https://github.com/vllm-project/vllm-ascend/blob/72a3fb8bd96d59768ef6d24b00a2b0deeb5d088c/vllm_ascend/platform.py#L241) 沿用 vLLM 的[准入与并发实现](https://github.com/vllm-project/vllm/blob/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51/vllm/v1/executor/multiproc_executor.py#L344)。普通多秩 spawn 在未启用 NUMA 绑定时可并行启动 worker。[CoreEngineProcManager](https://github.com/vllm-project/vllm/blob/c5e0ae883657bf60ef160c7bbd2f49a244a0fb51/vllm/v1/engine/utils.py#L320) 逐秩修改共享设备映射，直接并行启动 DP 核心会引入配置竞争。\n\nCPU 隔离测试用四个真实 spawn 子进程，各携带 140 KiB 参数，退出码均为 0。另在启动函数中注入 rank 2 故障，成功句柄仍按 0、1、3 保留。fork、单秩、CPU 与 NUMA 绑定保护分支通过。\n\n**关联的 Ascend 适配 PR**\n\n无独立 Ascend PR。相关 [vLLM #39414](https://github.com/vllm-project/vllm/pull/39414) 已关闭未合入，[vLLM #67851](https://github.com/vllm-project/vllm/issues/67851) 记录 NUMA 启动竞争。\n\n**阻塞及依赖**\n\n未执行多卡端到端和启动时延对照。若继续优化 DP 启动，需先隔离各秩配置，再核对物理卡映射、NUMA 绑定和失败回收。",
@@ -378,6 +390,14 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
     "closure": "适配中"
+  },
+  "sgl-project/sglang#56282": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
+  "sgl-project/sglang#56503": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#56653": {
     "actualRecord": {
@@ -467,6 +487,14 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "已闭环"
   },
+  "sgl-project/sglang#58559": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
+  "sgl-project/sglang#58809": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
   "sgl-project/sglang#58976": {
     "actualRecord": {
       "markdown": "**结论**　当前不适配。GLM-4.7 的 EBNF 工具约束缓存应在共享 vLLM 服务前端评估，Ascend 插件无需独立补丁。\n\n**不适配原因**　上游扩展 SGLang 的 `ToolCallConstraintCache`，将 full-assistant 能力纳入缓存键，并把两种 EBNF 文本计入缓存占用。vLLM 在[服务前端](https://github.com/vllm-project/vllm/blob/99330f377dc502ffdfeec5a9912aa884f61cf871/vllm/entrypoints/openai/chat_completion/serving.py#L124-L202)创建请求级解析器，通过[结构化输出参数](https://github.com/vllm-project/vllm/blob/99330f377dc502ffdfeec5a9912aa884f61cf871/vllm/entrypoints/openai/chat_completion/protocol.py#L756-L759)传递约束。Ascend 插件不负责生成这些缓存键或管理这份缓存，在设备侧增加缓存无法修复前端的跨请求隔离问题。\n\n**核验依据与范围**\n\n- [x] 已核对解析器能力、缓存键隔离和文本计费。协议字段类型变化属于 [SGLang #47018](https://github.com/sgl-project/sglang/pull/47018)。未执行跨请求隔离和吞吐测试。\n\n**复查条件**　若共享前端出现重复构造开销或跨请求约束串用，交替切换工具定义和解析器设置复现。仅当复现表明 Ascend 插件改变了约束或复用行为时，再评估插件改动。\n\n[上游 SGLang #58976](https://github.com/sgl-project/sglang/pull/58976) · [vLLM-Ascend `fd1141f1`](https://github.com/vllm-project/vllm-ascend/commit/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb) · [配套 vLLM `99330f37`](https://github.com/vllm-project/vllm/commit/99330f377dc502ffdfeec5a9912aa884f61cf871)",
@@ -474,6 +502,18 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "closure": "已闭环"
+  },
+  "sgl-project/sglang#59345": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
+  "sgl-project/sglang#59570": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
+  "sgl-project/sglang#60015": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#60117": {
     "actualRecord": {
@@ -499,6 +539,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "sgl-project/sglang#60182": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
   "sgl-project/sglang#60340": {
     "actualRecord": {
       "markdown": "**结论：不适配。上游 PR 是 SGLang mem_cache/paged allocator 的 unified-decode 路径优化，且合并差异含 98 个文件的 stack 内容；目标插件不实现这套内存池或调度器。**\n\n描述的核心改动在 SGLang `mem_cache/allocation.py`、`capacity.py`、`schedule_batch.py` 等，依赖 SGLang 的请求/页面表和 CUDA gather/store。vLLM-Ascend 的 KV 块管理由共享 vLLM `vllm/v1/core/kv_cache_manager.py` 和调度器负责，插件只做配置构建、传输池和自定义调度包装（如 [`kv_cache_config_builder.py`](https://github.com/vllm-project/vllm-ascend/blob/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1/vllm_ascend/core/kv_cache_config_builder.py)、[`dyntra_lb_scheduler.py`](https://github.com/vllm-project/vllm-ascend/blob/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1/vllm_ascend/core/dyntra_lb_scheduler.py)）；仓库中没有 `python/sglang/srt/mem_cache` 对应实现。该 PR 的 `files.json` 还包含 SGLang NPU/Qwen4 等 98 个文件（stack #60342），不是可直接移植到 vLLM-Ascend 的独立缺口。\n\n- [x] 静态核对上游 98 个文件、stack 关系、目标 KV 管理路径；未发现可直接触发的 Ascend 分支。\n- [ ] 未在 NPU 上运行 SGLang unified-decode 场景；该内存池/调度路径不存在于目标仓库。\n- 复查条件：若 vLLM-Ascend 引入独立 mem_cache 或在共享 vLLM KV 分配器中测得相同的 host 分配开销，再按真实路径做 A/B 验证。\n\n[上游 SGLang #60340](https://github.com/sgl-project/sglang/pull/60340) · [vLLM-Ascend `bfb72e0`](https://github.com/vllm-project/vllm-ascend/commit/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1) · [配套 vLLM `f990bbe`](https://github.com/vllm-project/vllm/commit/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1)",
@@ -523,6 +567,14 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "sgl-project/sglang#60534": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
+  "sgl-project/sglang#60901": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
   "sgl-project/sglang#61081": {
     "actualRecord": {
       "markdown": "**结论：当前不适用，无独立改动。**\n\n上游 [SGLang #61081](https://github.com/sgl-project/sglang/pull/61081) 把 SGLang `multimodal_gen` 的 KL VAE `blend_h/v/t` 逐行循环改为 `common.py` 的 `blend_tile_overlap` 向量化切片，并新增逐位一致测试。目标基线 [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7) 与配套 vLLM 无 `multimodal_gen`、`AutoencoderKL`、`autoencoder_kl`、`blend_tile_overlap`、tiled blend 路径；目标中的 `DiffusionGemma` 是语言模型适配，不是 SGLang 扩散 VAE。无独立改动，不需要 NPU/模型。\n\n- [x] 静态核对上游 4 个文件与两仓库符号。\n- 复查条件：若目标引入 SGLang multimodal_gen VAE 或同类 tiled blend。\n\n[上游 SGLang #61081](https://github.com/sgl-project/sglang/pull/61081) · [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7)",
@@ -530,6 +582,14 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-30T17:32:32+08:00"
     },
     "closure": "适配中"
+  },
+  "sgl-project/sglang#61137": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
+  "sgl-project/sglang#61144": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
   },
   "vllm-project/vllm#57294": {
     "actualRecord": {
@@ -586,6 +646,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "closure": "适配中"
+  },
+  "vllm-project/vllm#68903": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
   },
   "vllm-project/vllm#69678": {
     "actualRecord": {
@@ -762,5 +826,9 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-30T17:32:32+08:00"
     },
     "closure": "适配中"
+  },
+  "vllm-project/vllm#78024": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
   }
 };
