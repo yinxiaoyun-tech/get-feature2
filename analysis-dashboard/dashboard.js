@@ -108,19 +108,13 @@ function trackingState(analysis) {
   const original = recorded(analysis.status);
   const update = globalThis.analysisDashboardTracking?.[`${analysis.repo}#${analysis.number}`];
   const closure = closureOrder.includes(update?.closure) ? update.closure : "未闭环";
-  const closed = closure === "已闭环";
-  const eventTime = timestamp(update?.at);
-  const reportTime = timestamp(analysis.status_updated_at);
-  const useInitial = update?.status === "评估中" && original === "待评估"
-    && eventTime !== null && (reportTime === null || eventTime >= reportTime);
-  // The sync normalizes active organization stages into the radar's 评估中 state.
+  // Only created receipts without a published record use the radar's pending state.
   const normalized = recorded(update?.trackingStatus);
   // Actual records carry the organization project's Status and Markdown for every PR.
   const actual = recorded(update?.actualRecord?.status);
   return {
     status: normalized !== UNRECORDED ? normalized
-      : actual !== UNRECORDED ? actual
-        : useInitial ? update.status : original,
+      : actual !== UNRECORDED ? actual : original,
     closure,
   };
 }

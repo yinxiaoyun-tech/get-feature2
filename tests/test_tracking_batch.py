@@ -138,9 +138,8 @@ class Batch(unittest.TestCase):
         self.client.receipt.assert_called_once_with(123, 2, batch=True)
         self.assertEqual(set(jobs.submitted()["items"]), {V, S})
         data = json.loads(self.overlay.read_text(encoding="utf-8").split(" = ", 1)[1].strip().removesuffix(";"))
-        self.assertEqual({k: v["status"] for k, v in data.items()}, {V: "评估中", S: "评估中"})
         self.assertEqual({k: v["trackingStatus"] for k, v in data.items()},
-                         {V: "评估中", S: "评估中"})
+                         {V: "待评估", S: "待评估"})
         self.publish.assert_called_once()
 
     def test_wait_timeout_resumes_same_run(self):
@@ -198,7 +197,7 @@ class Batch(unittest.TestCase):
         self.publish.assert_called_once()
         self.assertEqual(self.overlay.read_bytes(), before)
         data = json.loads(before.decode().split(" = ", 1)[1].strip().removesuffix(";"))
-        self.assertEqual(data, {V: {"status": "评估中", "at": at, "trackingStatus": "评估中",
+        self.assertEqual(data, {V: {"trackingStatus": "待评估",
                                     "closure": "未闭环"}})
         self.assertEqual(jobs.submitted()["items"][S], old[S])
 

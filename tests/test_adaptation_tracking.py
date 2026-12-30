@@ -408,7 +408,7 @@ class Offline(unittest.TestCase):
             api.GitHub().fetch("/actions/artifacts/1/zip", artifact=True)
         self.assertEqual(self.opener.open.call_count, 1)
 
-    def test_dashboard_tracks_only_confirmed_initial_and_published_statuses(self):
+    def test_dashboard_tracks_only_created_receipts_and_confirmed_closures(self):
         overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
         overlay.parent.mkdir()
 
@@ -417,16 +417,15 @@ class Offline(unittest.TestCase):
 
         self.outcomes = {V2: ("existing", "success"), S: ("closed", "success")}
         self.cli("submit", "--pr", V, V2, S)
-        initial = {"status": "评估中", "at": T0, "trackingStatus": "评估中", "closure": "未闭环"}
+        initial = {"trackingStatus": "待评估", "closure": "未闭环"}
         self.assertEqual(statuses(), {V: initial})
         self.cli("sync")
         closed = {"closure": "已闭环"}
-        self.assertEqual(statuses(), {
-            V: {"status": "评估中", "at": T0} | closed, V2: closed, S: closed})
+        self.assertEqual(statuses(), {V: closed, V2: closed, S: closed})
         self.incoming = dict(schema_version=1, generated_at=T2, items={}, revoked_keys=[V])
         self.cli("sync")
         self.assertEqual(statuses(), {
-            V: {"trackingStatus": "评估中", "closure": "未闭环"}, V2: closed, S: closed})
+            V: {"trackingStatus": "待评估", "closure": "未闭环"}, V2: closed, S: closed})
 
     def test_sync_marks_all_report_occurrences_using_only_the_snapshot(self):
         def row(key):
@@ -566,7 +565,7 @@ class Offline(unittest.TestCase):
         self.cli("sync")
         self.assertEqual(read_overlay()[V], {"closure": "已闭环", "actualRecord": self.notes["items"][V]})
 
-    def test_active_organization_statuses_show_as_evaluating(self):
+    def test_organization_statuses_are_synced_directly(self):
         overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
         overlay.parent.mkdir()
 
@@ -588,7 +587,7 @@ class Offline(unittest.TestCase):
         self.assertIn("适配记录同步：新增 8", self.cli("sync"))
         for key, status in active.items():
             with self.subTest(status=status):
-                self.assertEqual(read_overlay()[key]["trackingStatus"], "评估中")
+                self.assertNotIn("trackingStatus", read_overlay()[key])
                 self.assertEqual(read_overlay()[key]["actualRecord"],
                                  dict(markdown="实际处理记录", status=status, updated_at=T0))
                 self.assertEqual(jobs.read(self.records)["items"][key]["status"], status)
@@ -602,7 +601,7 @@ class Offline(unittest.TestCase):
         for key, status in active.items():
             with self.subTest(status=status, closed=True):
                 self.assertEqual(read_overlay()[key]["closure"], "已闭环")
-                self.assertEqual(read_overlay()[key]["trackingStatus"], "评估中")
+                self.assertNotIn("trackingStatus", read_overlay()[key])
                 self.assertEqual(read_overlay()[key]["actualRecord"]["status"], status)
 
         self.incoming = dict(schema_version=1, generated_at=T2, items={}, revoked_keys=list(active))
@@ -610,11 +609,11 @@ class Offline(unittest.TestCase):
         for key, status in active.items():
             with self.subTest(status=status, revoked=True):
                 self.assertEqual(read_overlay()[key]["closure"], "未闭环")
-                self.assertEqual(read_overlay()[key]["trackingStatus"], "评估中")
+                self.assertNotIn("trackingStatus", read_overlay()[key])
                 self.assertEqual(read_overlay()[key]["actualRecord"]["status"], status)
                 self.assertEqual(jobs.read(self.records)["items"][key]["status"], status)
 
-    def test_created_receipt_without_record_shows_as_evaluating(self):
+    def test_created_receipt_without_record_shows_as_pending(self):
         overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
         overlay.parent.mkdir()
         self.incoming = dict(schema_version=1, generated_at=T0, items={}, revoked_keys=[])
@@ -623,7 +622,7 @@ class Offline(unittest.TestCase):
         self.cli("sync")
         observed = json.loads(overlay.read_text("utf8").split(" = ", 1)[1].rstrip(";\n"))
         self.assertEqual(observed[V], {
-            "status": "评估中", "at": T0, "trackingStatus": "评估中", "closure": "未闭环"})
+            "trackingStatus": "待评估", "closure": "未闭环"})
 
     def test_tracking_status_syncs_with_actual_record(self):
         overlay = self.data.parent / "analysis-dashboard" / "tracking-data.js"
@@ -729,7 +728,7 @@ class Offline(unittest.TestCase):
         self.assertEqual(observed[V2]["closure"], "适配中")
         self.assertEqual(observed[V2]["actualRecord"]["status"], "不适配")
         self.assertEqual(observed[S]["closure"], "未闭环")
-        self.assertEqual(observed[S]["trackingStatus"], "评估中")
+        self.assertEqual(observed[S]["trackingStatus"], "待评估")
         self.assertTrue(all("closed" not in entry for entry in observed.values()))
 
         self.incoming = dict(schema_version=1, generated_at=T1, revoked_keys=[], items={

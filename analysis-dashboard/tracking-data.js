@@ -5,9 +5,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:18:20+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#35441": {
     "actualRecord": {
@@ -17,22 +15,25 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "已闭环"
   },
+  "sgl-project/sglang#37806": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
+  "sgl-project/sglang#39815": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
   "sgl-project/sglang#44321": {
     "actualRecord": {
       "markdown": "**DSA token 分片与 DCP KV 聚合的组合仍在评估。**\n\n[SFA 分派](https://github.com/vllm-project/vllm-ascend/blob/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb/vllm_ascend/attention/context_parallel/sfa_cp.py#L607-L632)已支持 KV gather 和 query gather。[KV 聚合路径](https://github.com/vllm-project/vllm-ascend/blob/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb/vllm_ascend/attention/context_parallel/sfa_cp.py#L970-L1003)与 [V4.1 DSA](https://github.com/vllm-project/vllm-ascend/blob/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb/vllm_ascend/attention/context_parallel/dsa_v41_dcp.py) 的缓存布局及分片所有权不同。现有覆盖不足以确认两项能力可安全组合。\n\n- [x] CPU 单测通过 SFA DCP 124 项、V4.1 DSA 9 项，覆盖已有分支。未触发组合路径的实机通信。\n- [ ] 以 DCP=1 为参考，在 DCP=2 下对照 KV 和 query 两种聚合。覆盖短前缀、跨越 top-k 阈值、单请求和多请求，核对因果裁剪、分片行序、输出与草稿模型回退。\n\n跟进 [TP ShardQ #22503](https://github.com/vllm-project/vllm-ascend/pull/22503)、[DSA-CP #16974](https://github.com/vllm-project/vllm-ascend/pull/16974)、[量化 KV 布局 #19198](https://github.com/vllm-project/vllm-ascend/pull/19198) 和 [DCP 索引缓存 #22215](https://github.com/vllm-project/vllm-ascend/pull/22215)。待布局稳定后决定是否需要独立补丁。\n\n[上游 SGLang #44321](https://github.com/sgl-project/sglang/pull/44321) · [vLLM-Ascend `fd1141f1`](https://github.com/vllm-project/vllm-ascend/commit/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb) · [配套 vLLM `99330f37`](https://github.com/vllm-project/vllm/commit/99330f377dc502ffdfeec5a9912aa884f61cf871)\n\n<!-- batch-20261222-assessment -->\n**结论：暂缓追踪。** 暂缓原因：上游组合了 token 分片与 DCP KV gather，并按前缀和草稿角色限制因果裁剪。Ascend 的 SFA 和 V4.1 DSA 分别管理 query、KV 和压缩索引，尚无将整套组合安全打开的依据。\n\n**已验证与缺口：** 双卡 HCCL 同一组 6 项通过；验证了 query gather 的 rank 与 head 布局，未覆盖 token-shard、短前缀的因果边界或 draft 回退。\n\n**继续追踪条件：** 待 DSA/DCP 关联实现布局稳定，用 DCP=1/2 对拍短长前缀、主模型与草稿 logits。\n\n[上游变更](https://github.com/sgl-project/sglang/pull/44321) · [vllm_ascend/attention/context_parallel/sfa_cp.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/attention/context_parallel/sfa_cp.py) · [vllm_ascend/attention/context_parallel/dsa_v41_dcp.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/attention/context_parallel/dsa_v41_dcp.py) · [关联社区 PR](https://github.com/vllm-project/vllm-ascend/pull/19198)\n<!-- /batch-20261222-assessment -->",
       "status": "待前置",
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
-    "at": "2026-12-21T20:18:41+08:00",
-    "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
   },
   "sgl-project/sglang#44702": {
-    "at": "2026-12-14T17:24:17+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#46906": {
     "actualRecord": {
@@ -48,9 +49,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:18:37+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#48579": {
     "actualRecord": {
@@ -58,9 +57,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T20:59:46+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#50024": {
     "actualRecord": {
@@ -68,9 +65,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:18:12+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#50051": {
     "actualRecord": {
@@ -78,9 +73,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-14T17:24:08+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#51001": {
     "actualRecord": {
@@ -88,21 +81,15 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T20:59:34+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#51059": {
-    "at": "2026-12-24T20:07:30+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#51229": {
-    "at": "2026-12-14T17:23:47+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#51526": {
     "actualRecord": {
@@ -110,9 +97,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:18:07+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#51988": {
     "actualRecord": {
@@ -128,16 +113,15 @@ globalThis.analysisDashboardTracking = {
       "status": "待进一步分析",
       "updated_at": "2026-12-29T17:13:20+08:00"
     },
-    "at": "2026-12-21T20:18:00+08:00",
-    "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
+  },
+  "sgl-project/sglang#52719": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#52849": {
-    "at": "2026-12-24T20:07:33+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#52946": {
     "actualRecord": {
@@ -145,9 +129,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-14T17:24:02+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#52960": {
     "actualRecord": {
@@ -155,14 +137,11 @@ globalThis.analysisDashboardTracking = {
       "status": "待前置",
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
-    "closure": "未闭环",
-    "trackingStatus": "评估中"
+    "closure": "未闭环"
   },
   "sgl-project/sglang#53423": {
-    "at": "2026-12-14T17:23:22+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#53459": {
     "actualRecord": {
@@ -178,10 +157,7 @@ globalThis.analysisDashboardTracking = {
       "status": "验证中",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T20:59:22+08:00",
-    "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
   },
   "sgl-project/sglang#53736": {
     "actualRecord": {
@@ -189,9 +165,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T20:59:42+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#53796": {
     "actualRecord": {
@@ -199,9 +173,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T21:00:10+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#53821": {
     "actualRecord": {
@@ -209,8 +181,7 @@ globalThis.analysisDashboardTracking = {
       "status": "待进一步分析",
       "updated_at": "2026-12-29T17:13:20+08:00"
     },
-    "closure": "适配中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
   },
   "sgl-project/sglang#53920": {
     "actualRecord": {
@@ -218,9 +189,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-14T17:23:19+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#53969": {
     "actualRecord": {
@@ -228,9 +197,7 @@ globalThis.analysisDashboardTracking = {
       "status": "已覆盖",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-14T17:23:37+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#54024": {
     "actualRecord": {
@@ -238,10 +205,7 @@ globalThis.analysisDashboardTracking = {
       "status": "待进一步分析",
       "updated_at": "2026-12-29T17:13:20+08:00"
     },
-    "at": "2026-12-22T20:59:54+08:00",
-    "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
   },
   "sgl-project/sglang#54029": {
     "actualRecord": {
@@ -249,16 +213,15 @@ globalThis.analysisDashboardTracking = {
       "status": "待合入",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-14T17:24:14+08:00",
-    "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
+  },
+  "sgl-project/sglang#54110": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#54294": {
-    "at": "2026-12-14T17:23:59+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#54357": {
     "actualRecord": {
@@ -266,9 +229,7 @@ globalThis.analysisDashboardTracking = {
       "status": "已覆盖",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:18:03+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#54412": {
     "actualRecord": {
@@ -276,14 +237,11 @@ globalThis.analysisDashboardTracking = {
       "status": "验证中",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "closure": "适配中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
   },
   "sgl-project/sglang#54555": {
-    "at": "2026-12-14T17:23:16+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#54560": {
     "actualRecord": {
@@ -291,9 +249,7 @@ globalThis.analysisDashboardTracking = {
       "status": "已覆盖",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:18:57+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#54638": {
     "actualRecord": {
@@ -309,8 +265,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不在本项目修改",
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
-    "closure": "未闭环",
-    "trackingStatus": "评估中"
+    "closure": "未闭环"
   },
   "sgl-project/sglang#55589": {
     "actualRecord": {
@@ -318,9 +273,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:19:18+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#55621": {
     "actualRecord": {
@@ -336,8 +289,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不在本项目修改",
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
-    "closure": "未闭环",
-    "trackingStatus": "评估中"
+    "closure": "未闭环"
   },
   "sgl-project/sglang#55671": {
     "actualRecord": {
@@ -345,10 +297,7 @@ globalThis.analysisDashboardTracking = {
       "status": "待前置",
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
-    "at": "2026-12-22T20:59:18+08:00",
-    "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
   },
   "sgl-project/sglang#55855": {
     "actualRecord": {
@@ -356,16 +305,11 @@ globalThis.analysisDashboardTracking = {
       "status": "待进一步分析",
       "updated_at": "2026-12-29T17:13:20+08:00"
     },
-    "at": "2026-12-22T21:00:14+08:00",
-    "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
   },
   "sgl-project/sglang#55888": {
-    "at": "2026-12-14T17:23:40+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#56011": {
     "actualRecord": {
@@ -373,9 +317,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:19:06+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#56025": {
     "actualRecord": {
@@ -391,10 +333,7 @@ globalThis.analysisDashboardTracking = {
       "status": "待前置",
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
-    "at": "2026-12-21T20:18:45+08:00",
-    "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
   },
   "sgl-project/sglang#56653": {
     "actualRecord": {
@@ -402,28 +341,19 @@ globalThis.analysisDashboardTracking = {
       "status": "待进一步分析",
       "updated_at": "2026-12-29T17:13:20+08:00"
     },
-    "at": "2026-12-22T21:00:27+08:00",
-    "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
   },
   "sgl-project/sglang#56851": {
-    "at": "2026-12-14T17:22:57+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#57246": {
-    "at": "2026-12-14T17:24:11+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#57254": {
-    "at": "2026-12-14T17:24:05+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "sgl-project/sglang#57369": {
     "actualRecord": {
@@ -439,9 +369,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-14T17:23:25+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#57483": {
     "actualRecord": {
@@ -457,9 +385,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:19:14+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#57594": {
     "actualRecord": {
@@ -467,9 +393,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:19:02+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#57637": {
     "actualRecord": {
@@ -477,9 +401,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:19:10+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#57665": {
     "actualRecord": {
@@ -495,10 +417,7 @@ globalThis.analysisDashboardTracking = {
       "status": "验证中",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T20:59:15+08:00",
-    "closure": "已闭环",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#58976": {
     "actualRecord": {
@@ -506,9 +425,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:18:28+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "sgl-project/sglang#60117": {
     "actualRecord": {
@@ -526,6 +443,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "已闭环"
   },
+  "sgl-project/sglang#60167": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
   "sgl-project/sglang#60340": {
     "actualRecord": {
       "markdown": "**结论：不适配。上游 PR 是 SGLang mem_cache/paged allocator 的 unified-decode 路径优化，且合并差异含 98 个文件的 stack 内容；目标插件不实现这套内存池或调度器。**\n\n描述的核心改动在 SGLang `mem_cache/allocation.py`、`capacity.py`、`schedule_batch.py` 等，依赖 SGLang 的请求/页面表和 CUDA gather/store。vLLM-Ascend 的 KV 块管理由共享 vLLM `vllm/v1/core/kv_cache_manager.py` 和调度器负责，插件只做配置构建、传输池和自定义调度包装（如 [`kv_cache_config_builder.py`](https://github.com/vllm-project/vllm-ascend/blob/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1/vllm_ascend/core/kv_cache_config_builder.py)、[`dyntra_lb_scheduler.py`](https://github.com/vllm-project/vllm-ascend/blob/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1/vllm_ascend/core/dyntra_lb_scheduler.py)）；仓库中没有 `python/sglang/srt/mem_cache` 对应实现。该 PR 的 `files.json` 还包含 SGLang NPU/Qwen4 等 98 个文件（stack #60342），不是可直接移植到 vLLM-Ascend 的独立缺口。\n\n- [x] 静态核对上游 98 个文件、stack 关系、目标 KV 管理路径；未发现可直接触发的 Ascend 分支。\n- [ ] 未在 NPU 上运行 SGLang unified-decode 场景；该内存池/调度路径不存在于目标仓库。\n- 复查条件：若 vLLM-Ascend 引入独立 mem_cache 或在共享 vLLM KV 分配器中测得相同的 host 分配开销，再按真实路径做 A/B 验证。\n\n[上游 SGLang #60340](https://github.com/sgl-project/sglang/pull/60340) · [vLLM-Ascend `bfb72e0`](https://github.com/vllm-project/vllm-ascend/commit/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1) · [配套 vLLM `f990bbe`](https://github.com/vllm-project/vllm/commit/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1)",
@@ -542,21 +463,25 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "已闭环"
   },
+  "sgl-project/sglang#60527": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
+  "sgl-project/sglang#61081": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
   "vllm-project/vllm#57294": {
     "actualRecord": {
       "markdown": "**结论**　不适配 Qwen3.8-Flash-Next 的 x86 CPU 后端补丁。配套 vLLM 已包含该提交，Ascend 无需新增 CPU 内核或切换模型入口。\n\n**不适配原因**　上游新增 AMX、AVX-512 的 QSA、GDN、MoE 等内核及 CPU 贪心采样。[模型分派](https://github.com/vllm-project/vllm/blob/99330f377dc502ffdfeec5a9912aa884f61cf871/vllm/models/qwen4_exp/__init__.py#L22-L57) 只在 `current_platform.is_cpu()` 成立时选择 CPU 实现。Ascend 使用 NPU 路径，不满足该条件，也不执行这些指令。该判断仅涉及 CPU 补丁，不能据此推断 NPU 整模验证结果。\n\n**核验依据与范围**\n\n- [x] 已核对合入关系及 CPU、NPU 模型分派。未执行 AMX 或 NPU 整模测试。\n\n**复查条件**　若同一模型在 NPU 上出现异常，先确定实际模型类及 QSA、GDN、PLE 或采样分支，再根据 NPU 复现结果单独评估。\n\n[上游 vLLM #57294](https://github.com/vllm-project/vllm/pull/57294) · [vLLM-Ascend `fd1141f1`](https://github.com/vllm-project/vllm-ascend/commit/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb) · [配套 vLLM `99330f37`](https://github.com/vllm-project/vllm/commit/99330f377dc502ffdfeec5a9912aa884f61cf871)",
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:18:24+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#58625": {
-    "at": "2026-12-14T17:23:10+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "vllm-project/vllm#60779": {
     "actualRecord": {
@@ -564,9 +489,7 @@ globalThis.analysisDashboardTracking = {
       "status": "已覆盖",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:18:53+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#63284": {
     "actualRecord": {
@@ -574,10 +497,7 @@ globalThis.analysisDashboardTracking = {
       "status": "待前置",
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
-    "at": "2026-12-21T20:18:49+08:00",
-    "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
   },
   "vllm-project/vllm#64621": {
     "actualRecord": {
@@ -585,16 +505,11 @@ globalThis.analysisDashboardTracking = {
       "status": "待前置",
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
-    "at": "2026-12-21T20:18:16+08:00",
-    "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
   },
   "vllm-project/vllm#67300": {
-    "at": "2026-12-14T17:23:04+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "vllm-project/vllm#67584": {
     "actualRecord": {
@@ -602,9 +517,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T21:00:31+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#68620": {
     "actualRecord": {
@@ -612,10 +525,7 @@ globalThis.analysisDashboardTracking = {
       "status": "待合入",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-14T17:23:43+08:00",
-    "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
   },
   "vllm-project/vllm#69678": {
     "actualRecord": {
@@ -623,9 +533,7 @@ globalThis.analysisDashboardTracking = {
       "status": "已覆盖",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T20:59:50+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#71228": {
     "actualRecord": {
@@ -633,9 +541,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T20:59:26+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#71298": {
     "actualRecord": {
@@ -643,9 +549,7 @@ globalThis.analysisDashboardTracking = {
       "status": "已覆盖",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T20:59:30+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#71317": {
     "actualRecord": {
@@ -653,15 +557,11 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T20:59:38+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#71321": {
-    "at": "2026-12-14T17:23:53+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "vllm-project/vllm#71322": {
     "actualRecord": {
@@ -669,9 +569,7 @@ globalThis.analysisDashboardTracking = {
       "status": "已覆盖",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-14T17:22:54+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#71362": {
     "actualRecord": {
@@ -679,9 +577,7 @@ globalThis.analysisDashboardTracking = {
       "status": "已覆盖",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-14T17:23:32+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#71498": {
     "actualRecord": {
@@ -689,15 +585,11 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-14T17:23:56+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#71660": {
-    "at": "2026-12-14T17:23:28+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "vllm-project/vllm#72602": {
     "actualRecord": {
@@ -705,21 +597,15 @@ globalThis.analysisDashboardTracking = {
       "status": "已覆盖",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-14T17:23:07+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#72925": {
-    "at": "2026-12-14T17:23:34+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "vllm-project/vllm#73096": {
-    "at": "2026-12-14T17:22:51+08:00",
     "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "trackingStatus": "待评估"
   },
   "vllm-project/vllm#73112": {
     "actualRecord": {
@@ -727,9 +613,7 @@ globalThis.analysisDashboardTracking = {
       "status": "已覆盖",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-14T17:22:48+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#73265": {
     "actualRecord": {
@@ -737,10 +621,11 @@ globalThis.analysisDashboardTracking = {
       "status": "验证中",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-21T20:18:33+08:00",
-    "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
+  },
+  "vllm-project/vllm#73673": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
   },
   "vllm-project/vllm#74259": {
     "actualRecord": {
@@ -748,9 +633,7 @@ globalThis.analysisDashboardTracking = {
       "status": "已覆盖",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T21:00:23+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#74478": {
     "actualRecord": {
@@ -758,10 +641,7 @@ globalThis.analysisDashboardTracking = {
       "status": "待进一步分析",
       "updated_at": "2026-12-29T17:13:20+08:00"
     },
-    "at": "2026-12-22T21:00:18+08:00",
-    "closure": "适配中",
-    "status": "评估中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
   },
   "vllm-project/vllm#74600": {
     "actualRecord": {
@@ -769,9 +649,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T21:00:06+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#74666": {
     "actualRecord": {
@@ -779,9 +657,7 @@ globalThis.analysisDashboardTracking = {
       "status": "不适配",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T21:00:02+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#75084": {
     "actualRecord": {
@@ -789,9 +665,7 @@ globalThis.analysisDashboardTracking = {
       "status": "已覆盖",
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
-    "at": "2026-12-22T20:59:58+08:00",
-    "closure": "已闭环",
-    "status": "评估中"
+    "closure": "已闭环"
   },
   "vllm-project/vllm#75382": {
     "actualRecord": {
@@ -799,7 +673,14 @@ globalThis.analysisDashboardTracking = {
       "status": "待前置",
       "updated_at": "2026-12-26T18:44:42+08:00"
     },
-    "closure": "适配中",
-    "trackingStatus": "评估中"
+    "closure": "适配中"
+  },
+  "vllm-project/vllm#76566": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
+  },
+  "vllm-project/vllm#77720": {
+    "closure": "未闭环",
+    "trackingStatus": "待评估"
   }
 };

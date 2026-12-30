@@ -7,12 +7,6 @@ from project_status import load_closed_snapshot
 from protocol import (CLOSED_STATE, SUCCESS, UNCLOSED_STATE, fields, key_parts, loads, require,
                       timestamp, validate_snapshot)
 
-# Keep the legacy value for snapshots published before the organization split.
-EVALUATING_STATUSES = frozenset({
-    "评估中", "验证中", "待合入", "待前置", "不在本项目修改", "待进一步分析", "暂缓追踪",
-})
-
-
 def load_submitted(data_dir):
     path = data_dir / "submitted.json"
     if not path.exists():
@@ -34,11 +28,7 @@ def write_dashboard_status(data_dir):
         return False
     output = directory / "tracking-data.js"
     submitted = load_submitted(data_dir)["items"]
-    statuses = {
-        key: {"status": "评估中", "at": record["submitted_at"]}
-        for key, record in submitted.items()
-        if record.get("result") == "created"
-    }
+    statuses = {}
     snapshot = load_closed_snapshot(data_dir)
     closures = {}
     if snapshot is not None:
@@ -61,19 +51,16 @@ def write_dashboard_status(data_dir):
         validate_snapshot(records, records=True)
         record_keys = set(records["items"])
         for key, item in records["items"].items():
-            # The radar folds active organization stages into its one initial
-            # evaluation state. This also applies after a closure withdrawal.
-            if item.get("status") in EVALUATING_STATUSES:
-                statuses.setdefault(key, {})["trackingStatus"] = "评估中"
+            # The radar mirrors the organization Project Status verbatim.
             statuses.setdefault(key, {})["actualRecord"] = item
 
-    # A created receipt is the local evidence for an active organization task
-    # that has no published technical record yet. Closed tasks are governed by
-    # the closure and record snapshots instead.
+    # A created receipt without a published technical record keeps the radar's
+    # pending state. Closed tasks are governed by the closure and record
+    # snapshots instead.
     for key, record in submitted.items():
         if (record.get("result") == "created" and key not in closed_keys
                 and key not in record_keys):
-            statuses.setdefault(key, {})["trackingStatus"] = "评估中"
+            statuses.setdefault(key, {})["trackingStatus"] = "待评估"
 
     for entry in statuses.values():
         entry.setdefault("closure", UNCLOSED_STATE)
