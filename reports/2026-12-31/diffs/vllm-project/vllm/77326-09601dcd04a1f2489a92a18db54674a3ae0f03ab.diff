@@ -1,0 +1,869 @@
+diff --git a/tests/models/deepseek_v41/nvidia/specialized_decode/test_kernels.py b/tests/models/deepseek_v41/nvidia/specialized_decode/test_kernels.py
+index 00f78c0b08de..990b0dde5fca 100644
+--- a/tests/models/deepseek_v41/nvidia/specialized_decode/test_kernels.py
++++ b/tests/models/deepseek_v41/nvidia/specialized_decode/test_kernels.py
+@@ -72,6 +72,7 @@
+ )
+ from vllm.models.deepseek_v41.nvidia.specialized_decode.sampling.sharded_markov import (  # noqa: E501
+     RANK_DIM,
++    ShardedMarkovSampling,
+     make_sharded_sampler,
+ )
+ from vllm.platforms import current_platform
+@@ -1314,7 +1315,8 @@ def tensors(metadata):
+         return {(name, k): v for name, m in metadata.items() for k, v in m.items()}
+ 
+     graphs = AttnMetadataCudaGraphs(
+-        SimpleNamespace(use_cumem_cudagraph_pool=False), query_len
++        SimpleNamespace(use_cumem_cudagraph_pool=False, speculative_config=None),
++        query_len,
+     )
+     key = (num_reqs, num_reqs, tokens, tokens)
+     graphs.capture(key, attn_groups, block_tables, build)
+@@ -1423,9 +1425,9 @@ def _markov_eager(case, cache, tokens):
+ 
+ @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+ def test_sharded_markov_chain_matches_eager(dtype):
+-    """The vocabulary-sharded chain on one rank (the whole head) draws the
+-    eager loop's tokens and caches its logits bitwise, eagerly and replayed
+-    from a CUDA graph."""
++    """The vocabulary-sharded chain on one rank (the whole head), called as the
++    draft model's hook, draws the eager loop's tokens, caches its logits bitwise
++    and writes the drafts' confidences, eagerly and replayed from a CUDA graph."""
+     case = _markov_case(dtype)
+     want_cache, want_tokens = _markov_outputs(case)
+     _markov_eager(case, want_cache, want_tokens)
+@@ -1435,29 +1437,51 @@ def test_sharded_markov_chain_matches_eager(dtype):
+     assert sampler is not None and sampler.supports(case.rows, case.base)
+     cache, tokens = _markov_outputs(case)
+ 
+-    def run():
+-        sampler.fork_noise(case.idx_mapping, case.sample_pos, case.seeds)
+-        sampler.join_noise()
+-        sampler.sample(
+-            case.base,
+-            case.input_ids,
+-            MARKOV_QUERY,
+-            case.idx_mapping,
+-            case.temperature,
+-            cache,
+-            tokens,
++    def confidence(hidden, embeds, shape):
++        return torch.sigmoid(hidden[:, 0] + embeds.flatten(0, 1)[:, 0].float()).view(
++            shape
+         )
+ 
+-    graph, _ = _capture(run)
++    hidden = torch.randn(case.rows * MARKOV_STEPS, 1, device=DEVICE)
++    anchor_idx = torch.arange(case.rows, device=DEVICE) * MARKOV_QUERY
++    prev = torch.cat(
++        (case.input_ids[anchor_idx, None], want_tokens[: case.rows, :-1]), dim=1
++    )
++    want_confidence = confidence(hidden, case.embed[prev], prev.shape)
++    spec = SimpleNamespace(
++        model=SimpleNamespace(
++            compute_draft_logits=lambda _: case.base,
++            markov_embed=lambda ids: case.embed[ids],
++        ),
++        num_speculative_steps=MARKOV_STEPS,
++        num_query_per_req=MARKOV_QUERY,
++        sample_indices=torch.arange(len(hidden), device=DEVICE),
++        sample_idx_mapping=case.idx_mapping,
++        sample_pos=case.sample_pos,
++        seeds=case.seeds,
++        temperature=case.temperature,
++        input_buffers=SimpleNamespace(input_ids=case.input_ids),
++        _anchor_idx=anchor_idx,
++        draft_logits=SimpleNamespace(values=cache, row_mapping=None),
++        draft_tokens=tokens,
++        use_confidence_head=True,
++        _confidence=confidence,
++        draft_token_confidence_probs=torch.zeros(tokens.shape, device=DEVICE),
++    )
++    hook = ShardedMarkovSampling(sampler, fallback=None, local_logits=False)
++    graph, _ = _capture(lambda: hook(spec, case.rows, hidden))
+     # Padding rows draw nothing that is read.
+     real = case.rows - 1
+     for replay in range(3):
+         if replay:
+             cache.zero_()
+             tokens.zero_()
++            spec.draft_token_confidence_probs.zero_()
+             graph.replay()
+             torch.accelerator.synchronize()
+         assert torch.equal(tokens[:real], want_tokens[:real]), replay
++        got_confidence = spec.draft_token_confidence_probs
++        assert torch.equal(got_confidence[:real], want_confidence[:real]), replay
+         assert torch.equal(cache, want_cache), replay
+ 
+ 
+diff --git a/tests/models/deepseek_v41/nvidia/specialized_decode/test_layers.py b/tests/models/deepseek_v41/nvidia/specialized_decode/test_layers.py
+index d74710276aa8..3e716d98c806 100644
+--- a/tests/models/deepseek_v41/nvidia/specialized_decode/test_layers.py
++++ b/tests/models/deepseek_v41/nvidia/specialized_decode/test_layers.py
+@@ -28,7 +28,7 @@
+ positions are compared before the decoder's bounded replay only, which runs
+ the later layers of a prefill step on each request's last tokens.
+ 
+-Needs four B200 or GB300 GPUs; about 10 minutes, mostly two engine starts.
++Needs four B200 or GB300 GPUs; about 10 minutes, mostly three engine starts.
+ """
+ 
+ import zlib
+@@ -322,7 +322,7 @@ def record_steps(self, prompt_lens: list[int]) -> None:
+             return
+         self._prompt_lens = prompt_lens
+         self._steps: list[dict] = []
+-        self._full = False
++        self._full = self._replayed_metadata = False
+         manager = runner.cudagraph_manager
+         assert manager is not None
+         run_fullgraph = manager.run_fullgraph
+@@ -332,10 +332,20 @@ def run_and_flag(desc):
+             return run_fullgraph(desc)
+ 
+         manager.run_fullgraph = run_and_flag  # type: ignore[method-assign]
++        graphs = getattr(runner.model_state, "graphs", None)
++        if graphs is not None:
++            replay = graphs.replay
++
++            def replay_and_flag(key):
++                metadata = replay(key)
++                self._replayed_metadata = metadata is not None
++                return metadata
++
++            graphs.replay = replay_and_flag
+         execute_model = runner.execute_model
+ 
+         def execute_and_record(*args, **kwargs):
+-            self._full = False
++            self._full = self._replayed_metadata = False
+             output = execute_model(*args, **kwargs)
+             state = runner.execute_model_state
+             if not kwargs.get("dummy_run") and state is not None:
+@@ -350,18 +360,21 @@ def _record(self, batch) -> None:
+         n, padded = batch.num_tokens, batch.num_tokens_after_padding
+         positions = batch.positions[:n].tolist()
+         input_ids = batch.input_ids[:n].tolist()
++        # Adaptive verification splits the drafts over the requests on the device.
++        query_starts = batch.query_start_loc.tolist()
+         step = {
+             "rows": n,
+             "padded_rows": padded,
+             "requests": batch.num_reqs,
+             "full": self._full,
++            "replayed_metadata": self._replayed_metadata,
+             "has_prefill": batch.has_prefill,
+         }
+         kept = []
+         for i in range(batch.num_reqs):
+             prompt = self._prompt_lens.index(int(batch.prefill_len_np[i]))
+             decode = not batch.is_prefilling_np[i]
+-            start, end = batch.query_start_loc_np[i : i + 2]
++            start, end = query_starts[i : i + 2]
+             for row in range(start, end):
+                 key = (prompt, positions[row])
+                 if decode:
+@@ -388,7 +401,14 @@ def save_steps(self, path: str) -> None:
+             torch.save(self._steps, path)
+ 
+ 
+-def _serve(vllm_runner, specialized_decode: bool, prompts, max_tokens, path: str):
++def _serve(
++    vllm_runner,
++    specialized_decode: bool,
++    adaptive: bool,
++    prompts,
++    max_tokens,
++    path: str,
++):
+     """Greedy decode of `prompts`: each prompt's output tokens and the
+     paths each rank took; the steps' rows saved under `path`."""
+     from vllm import SamplingParams
+@@ -407,7 +427,7 @@ def _serve(vllm_runner, specialized_decode: bool, prompts, max_tokens, path: str
+             "method": "dspark",
+             "num_speculative_tokens": DRAFTS,
+             "draft_sample_method": "probabilistic",
+-            "enable_adaptive_verification": False,
++            "enable_adaptive_verification": adaptive,
+         },
+         attention_config={
+             "backend": "FLASHINFER_MLA_SPARSE_DSV41",
+@@ -491,15 +511,9 @@ def _check_close(got: dict, want: dict, keys: list, layers, output: bool) -> Non
+     assert len(flipped) <= len(keys) // 4, sorted(flipped)
+ 
+ 
+-@pytest.mark.distributed(num_gpus=4)
+-@pytest.mark.skipif(
+-    not (
+-        current_platform.is_device_capability(100)
+-        or current_platform.is_device_capability(103)
+-    ),
+-    reason="decode_backend=latency_specialized runs on SM100 or SM103",
+-)
+-def test_specialized_decode_matches_the_model(vllm_runner, tmp_path):
++@pytest.fixture(scope="module")
++def stock(vllm_runner, tmp_path_factory):
++    """The prompts, their output lengths and the stock decode path's run of them."""
+     if torch.accelerator.device_count() < 4:
+         pytest.skip("needs four GPUs")
+     g = torch.Generator().manual_seed(0)
+@@ -510,8 +524,26 @@ def test_specialized_decode_matches_the_model(vllm_runner, tmp_path):
+     # requests decode together; the last runs on alone.
+     max_tokens = [60 + 2 * i for i in range(len(prompts) - 1)] + [120]
+ 
+-    on, paths_on = _serve(vllm_runner, True, prompts, max_tokens, f"{tmp_path}/on")
+-    off, paths_off = _serve(vllm_runner, False, prompts, max_tokens, f"{tmp_path}/off")
++    path = f"{tmp_path_factory.mktemp('stock')}/off"
++    off, paths_off = _serve(vllm_runner, False, False, prompts, max_tokens, path)
++    return prompts, max_tokens, off, paths_off, torch.load(path)
++
++
++@pytest.mark.distributed(num_gpus=4)
++@pytest.mark.skipif(
++    not (
++        current_platform.is_device_capability(100)
++        or current_platform.is_device_capability(103)
++    ),
++    reason="decode_backend=latency_specialized runs on SM100 or SM103",
++)
++@pytest.mark.parametrize("adaptive", [False, True])
++def test_specialized_decode_matches_the_model(vllm_runner, tmp_path, stock, adaptive):
++    prompts, max_tokens, off, paths_off, want_steps = stock
++    lens = [len(p) for p in prompts]
++    on, paths_on = _serve(
++        vllm_runner, True, adaptive, prompts, max_tokens, f"{tmp_path}/on"
++    )
+ 
+     # The executors run the target and DSpark draft models over their stock
+     # layers, with every MoE layer on the low-batch GEMMs (the target's
+@@ -547,16 +579,19 @@ def test_specialized_decode_matches_the_model(vllm_runner, tmp_path):
+     assert paths_on[0]["attention"] == ["DeepseekV4FlashInferMLAAttention"] * 5
+ 
+     got_steps = torch.load(f"{tmp_path}/on")
+-    want_steps = torch.load(f"{tmp_path}/off")
+ 
+     # The decode steps covered every per-step gate on the specialized-decode run.
+     full = [s for s in got_steps if s["full"]]
+     assert {s["requests"] for s in full} >= {1, 12}, full
+-    # 5 to 8 requests replay the 48-row graph, the largest whose next mHC
+-    # coefficients run on the side stream.
+-    assert any(5 <= s["requests"] <= 8 for s in full), "no 48-row FULL step"
+-    assert any(s["padded_rows"] > s["rows"] for s in full), "no padded FULL step"
+-    assert any(s["rows"] > 48 for s in full), "no FULL step above 48 rows"
++    if adaptive:
++        # How many drafts a step verifies follows from measured step times.
++        assert any(s["rows"] % s["requests"] and s["replayed_metadata"] for s in full)
++    else:
++        # 5 to 8 requests replay the 48-row graph, the largest whose next mHC
++        # coefficients run on the side stream.
++        assert any(5 <= s["requests"] <= 8 for s in full), "no 48-row FULL step"
++        assert any(s["padded_rows"] > s["rows"] for s in full), "no padded FULL step"
++        assert any(s["rows"] > 48 for s in full), "no FULL step above 48 rows"
+ 
+     def merged(steps):
+         rows: dict = {}
+diff --git a/tests/models/deepseek_v41/nvidia/specialized_decode/test_numerics.py b/tests/models/deepseek_v41/nvidia/specialized_decode/test_numerics.py
+index db69f453c5e0..a0931d8e7687 100644
+--- a/tests/models/deepseek_v41/nvidia/specialized_decode/test_numerics.py
++++ b/tests/models/deepseek_v41/nvidia/specialized_decode/test_numerics.py
+@@ -444,10 +444,10 @@ def _check_logits_gather(rank, all_gather):
+ MAX_MODEL_LEN = 655_360
+ PAGE_TOKENS = 128
+ ROPE_POSITIONS = 2048
+-# (requests, of which trailing padding requests): one request (replicated),
+-# requests split across ranks (the last rank idles), a short last slice, whole
+-# requests.
+-INDEX_BATCHES = ((1, 0), (2, 0), (5, 0), (8, 0), (32, 10))
++# (requests, of which trailing padding requests, rows the last request lacks): one
++# request (replicated), requests split across ranks (the last rank idles), requests
++# of different lengths and a short last slice, whole requests.
++INDEX_BATCHES = ((1, 0, 0), (2, 0, 0), (5, 0, 4), (8, 0, 0), (32, 10, 0))
+ # A dense index source (ratio 2) and the candidate source (ratio 1).
+ INDEX_LAYERS = ((2, False), (1, True))
+ 
+@@ -481,9 +481,10 @@ def _index_keys(ratio: int, generator):
+     )
+ 
+ 
+-def _decode_step(requests, padding, ratio, keys, generator):
++def _decode_step(requests, padding, short, ratio, keys, generator):
+     """The indexer metadata and queries of a pure-decode step of `NEXT_N`
+-    rows per request; padding requests have rows of length 0."""
++    rows per request, the last with `short` fewer; padding requests have rows
++    of length 0."""
+     from vllm.models.deepseek_v41.common.ops import fused_indexer_q_rope_quant
+     from vllm.utils.deep_gemm import get_paged_mqa_logits_metadata
+     from vllm.utils.platform_utils import num_compute_units
+@@ -492,7 +493,7 @@ def _decode_step(requests, padding, ratio, keys, generator):
+         DeepseekV32IndexerMetadata,
+     )
+ 
+-    rows = requests * NEXT_N
++    rows = requests * NEXT_N - short
+     real = requests - padding
+     lens, tables, indices = [], [], []
+     for request in range(real):
+@@ -501,11 +502,11 @@ def _decode_step(requests, padding, ratio, keys, generator):
+         table[: keys.pages[i]] = torch.arange(
+             keys.starts[i], keys.starts[i] + keys.pages[i]
+         )
+-        for j in range(NEXT_N):
++        for j in range(NEXT_N - (short if request == real - 1 else 0)):
+             lens.append((CONTEXTS[i] - NEXT_N + j + 1) // ratio)
+             tables.append(table)
+             indices.append(request)
+-    for row in range(real * NEXT_N, rows):
++    for row in range(len(lens), rows):
+         # Padding rows: no context, each its own index.
+         lens.append(0)
+         tables.append(torch.zeros(max(keys.pages), dtype=torch.int32))
+@@ -552,7 +553,7 @@ def _indexer(keys, ratio, candidates):
+     """The decode indexer of a layer, writing `topk` (and `candidates`)."""
+     from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+ 
+-    rows = max(r for r, _ in INDEX_BATCHES) * NEXT_N
++    rows = max(r for r, *_ in INDEX_BATCHES) * NEXT_N
+     return SparseAttnIndexer(
+         SimpleNamespace(prefix="indexer", kv_cache=keys.cache),
+         quant_block_size=128,
+@@ -583,7 +584,9 @@ def _run_indexer(indexer, step, stock=False, all_gather=None):
+     wrote."""
+     from vllm.forward_context import ForwardContext, override_forward_context
+     from vllm.models.deepseek_v41.nvidia.specialized_decode.attention.indexer import (
++        ROW_SHARD_MIN_ROWS,
+         decode_rows,
++        plan_decode_rows,
+     )
+ 
+     hidden = torch.empty(step.rows, 1, device="cuda")
+@@ -591,6 +594,9 @@ def _run_indexer(indexer, step, stock=False, all_gather=None):
+         if stock:
+             indexer.forward_cuda(hidden, step.q, None, step.weights)
+         else:
++            plan = plan_decode_rows(indexer, step.rows)
++            sharded = plan is not None and plan.shard is not None
++            assert sharded == (step.rows >= ROW_SHARD_MIN_ROWS), step.rows
+             decode_rows(indexer, hidden, step.q, step.weights, all_gather)
+     candidates = indexer.candidate_blocks
+     return (
+@@ -661,11 +667,13 @@ def _assert_same_sets(got, want, scores, limits, k, what):
+ def _check_row_sharded_indexer(rank, all_gather):
+     generator = torch.Generator(device="cuda").manual_seed(0)  # equal on all ranks
+     keys = {ratio: _index_keys(ratio, generator) for ratio, _ in INDEX_LAYERS}
+-    for requests, padding in INDEX_BATCHES:
++    for requests, padding, short in INDEX_BATCHES:
+         for ratio, candidates in INDEX_LAYERS:
+-            what = f"{requests} requests ({padding} padding), ratio {ratio}"
++            what = (
++                f"{requests} requests ({padding} padding, {short} short), ratio {ratio}"
++            )
+             generator.manual_seed(1000 * requests + ratio)
+-            step = _decode_step(requests, padding, ratio, keys[ratio], generator)
++            step = _decode_step(requests, padding, short, ratio, keys[ratio], generator)
+             indexer = _indexer(keys[ratio], ratio, candidates)
+             want = [
+                 t if t is None else t.clone()
+@@ -706,7 +714,9 @@ def _check_replays(arm, publisher, keys, rank, replays, all_gather):
+     quantized = empty_quantized_layer_input(6, HIDDEN, qa.data.device)
+     mixes = {rows: _mix(rows) for rows in (6, 48, CAPACITY)}
+     partials = {rows: _partial(rows, rank, seed=rows) for rows in (48, CAPACITY)}
+-    step = _decode_step(8, 0, 2, keys[2], torch.Generator(device="cuda").manual_seed(1))
++    step = _decode_step(
++        8, 0, 0, 2, keys[2], torch.Generator(device="cuda").manual_seed(1)
++    )
+     indexer = _indexer(keys[2], 2, candidates=False)
+     generator = torch.Generator(device="cuda").manual_seed(rank)
+     vocab_shards = [_randn(generator, rows, VOCAB // TP) for rows in (1, 6)]
+diff --git a/tests/models/deepseek_v41/nvidia/test_fused_markov.py b/tests/models/deepseek_v41/nvidia/test_fused_markov.py
+index c38bd7573739..bb1363542ebf 100644
+--- a/tests/models/deepseek_v41/nvidia/test_fused_markov.py
++++ b/tests/models/deepseek_v41/nvidia/test_fused_markov.py
+@@ -1,7 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """DeepSeek-V4.1's fused DSpark Markov sampling against DSparkSpeculator's loop:
+-greedy tokens and the cached logits match, sampled tokens follow the softmax."""
++greedy tokens, their confidences and the cached logits match, sampled tokens
++follow the softmax."""
+ 
+ from types import SimpleNamespace
+ 
+@@ -32,10 +33,11 @@ def _sample(fused: bool, temps: torch.Tensor, base: torch.Tensor, seed: int):
+         compute_draft_logits=lambda h: base,
+         markov_embed=lambda ids: F.embedding(ids, w1),
+         markov_bias=lambda e: F.linear(e, w2),
++        compute_confidence=lambda h, e: torch.sigmoid(h[:, 0] + e[:, 0].float()),
+     )
+     s.num_speculative_steps, s.temperature = N_SPEC, temps
+     s._draft_topk = s.acceptance_estimator = s.draft_watermarker = None
+-    s._d2t_scatter_index, s.use_confidence_head, s.use_fp64_gumbel = None, False, False
++    s._d2t_scatter_index, s.use_confidence_head, s.use_fp64_gumbel = None, True, False
+     s._fuse_markov_bias = False
+     cache = torch.zeros(REQS, N_SPEC, VOCAB, dtype=base.dtype, device="cuda")
+     s.draft_logits = SimpleNamespace(values=cache, row_mapping=None)
+@@ -49,23 +51,26 @@ def _sample(fused: bool, temps: torch.Tensor, base: torch.Tensor, seed: int):
+     s.input_buffers = SimpleNamespace(input_ids=ids)
+     s._anchor_idx = torch.arange(REQS, device="cuda") * N_SPEC
+     s.draft_tokens = torch.zeros(REQS, N_SPEC, dtype=torch.int64, device="cuda")
+-    hidden = torch.empty(REQS * N_SPEC, 1, device="cuda")
++    s.draft_token_confidence_probs = torch.zeros(REQS, N_SPEC, device="cuda")
++    hidden = torch.randn(REQS * N_SPEC, 1, generator=g, device="cuda")
+     if fused:
+         with torch.device("cuda"):
+             sampler = FusedMarkovSampler(REQS, VOCAB, RANK, base.dtype)
+         assert sampler(s, REQS, hidden)
+     else:
+         DSparkSpeculator._sample_sequential(s, REQS, hidden)
+-    return s.draft_tokens, cache, s.sample_idx_mapping[::N_SPEC]
++    confidence = s.draft_token_confidence_probs
++    return s.draft_tokens, confidence, cache, s.sample_idx_mapping[::N_SPEC]
+ 
+ 
+-def test_greedy_and_cache_match_loop():
++def test_greedy_confidence_and_cache_match_loop():
+     base = (torch.randn(REQS * N_SPEC, VOCAB, device="cuda") * 3).to(torch.bfloat16)
+     temps = torch.tensor([0.0, 1.0], device="cuda").repeat(REQS // 2)
+-    ref_tok, ref_cache, slots = _sample(False, temps, base, 1)
+-    tok, cache, _ = _sample(True, temps, base, 1)
++    ref_tok, ref_confidence, ref_cache, slots = _sample(False, temps, base, 1)
++    tok, confidence, cache, _ = _sample(True, temps, base, 1)
+     greedy = temps[slots] == 0
+     assert torch.equal(tok[greedy], ref_tok[greedy])
++    assert torch.equal(confidence[greedy], ref_confidence[greedy])
+     assert torch.equal(cache[temps == 0], ref_cache[temps == 0])
+     # Sampled requests draw other tokens than Gumbel-max, so only step 0 agrees.
+     assert torch.equal(cache[:, 0], ref_cache[:, 0])
+@@ -79,7 +84,7 @@ def test_sampled_tokens_follow_softmax():
+     counts = torch.zeros(VOCAB, device="cuda")
+     expected = torch.zeros(VOCAB, device="cuda")
+     for seed in range(40):
+-        tok, cache, slots = _sample(True, temps, base, seed)
++        tok, _, cache, slots = _sample(True, temps, base, seed)
+         counts += torch.bincount(tok[:, 0], minlength=VOCAB)
+         expected += torch.softmax(cache[slots, 0].float() / temp, -1).sum(0)
+     n = counts.sum()
+diff --git a/tests/v1/cudagraph/test_cudagraph_manager.py b/tests/v1/cudagraph/test_cudagraph_manager.py
+index 9d3e3a600b67..d0f710f7b14e 100644
+--- a/tests/v1/cudagraph/test_cudagraph_manager.py
++++ b/tests/v1/cudagraph/test_cudagraph_manager.py
+@@ -976,6 +976,48 @@ def test_deepseek_v41_metadata_graphs_match_the_forward_graphs(
+     assert sorted(n for n, _, _, _ in keys) == list(range(1, max(forward) + 1))
+ 
+ 
++def test_deepseek_v41_varlen_metadata_graphs_match_the_forward_graphs(monkeypatch):
++    """Under adaptive verification, a FULL decode step that fills its graph or
++    verifies every draft has a recorded metadata build, whatever its requests."""
++    from vllm.models.deepseek_v41.nvidia.specialized_decode.runtime import (
++        metadata_graphs,
++    )
++
++    manager = _make_spec_decode_manager(
++        monkeypatch,
++        decode_query_len=4,
++        capture_sizes=[8, 16, 32, 64],
++        max_num_seqs=16,
++        varlen_decode=True,
++    )
++    vllm_config = manager.vllm_config
++    vllm_config.speculative_config = MagicMock(enable_adaptive_verification=True)
++    vllm_config.speculative_config.uses_dynamic_speculative_decoding.return_value = (
++        False
++    )
++    graphs = metadata_graphs.AttnMetadataCudaGraphs(vllm_config, 4)
++    keys = graphs.capture_keys()
++
++    for num_tokens in range(1, 65):
++        for num_reqs in range(-(-num_tokens // 4), min(num_tokens, 16) + 1):
++            desc = manager.dispatch(
++                num_reqs=num_reqs,
++                num_tokens=num_tokens,
++                uniform_token_count=None,
++                num_active_loras=0,
++                max_query_len=4,
++            )
++            assert desc.cg_mode == CUDAGraphMode.FULL
++            batch = SimpleNamespace(
++                has_prefill=False,
++                max_query_len=4,
++                num_tokens=num_tokens,
++                num_tokens_after_padding=desc.num_tokens,
++            )
++            recorded = num_tokens == desc.num_tokens or num_tokens % 4 == 0
++            assert (graphs.key(batch, desc.cg_mode) in keys) == recorded
++
++
+ def test_decode_graph_must_hold_every_request(monkeypatch):
+     """A decode batch with more requests than its tokens imply (prefill context
+     parallel shards the tokens) takes no decode graph too small for it, and
+diff --git a/vllm/models/deepseek_v41/nvidia/dspark.py b/vllm/models/deepseek_v41/nvidia/dspark.py
+index 89791c45751f..896d52a17af4 100644
+--- a/vllm/models/deepseek_v41/nvidia/dspark.py
++++ b/vllm/models/deepseek_v41/nvidia/dspark.py
+@@ -362,7 +362,11 @@ def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+                 or (isinstance(extra, dict) and extra.get("dspark_fused_markov", False))
+             )
+             and spec_config.draft_sample_method == "probabilistic"
+-            and not spec_config.enable_adaptive_verification
++            # Under adaptive verification, validated for the specialized decode only.
++            and (
++                specialized_decode_requested
++                or not spec_config.enable_adaptive_verification
++            )
+             and not vllm_config.model_config.use_fp64_gumbel
+             and getattr(vllm_config, "watermark_config", None) is None
+             and not vllm_config.parallel_config.enable_batch_sharded_sampling
+diff --git a/vllm/models/deepseek_v41/nvidia/ops/fused_markov.py b/vllm/models/deepseek_v41/nvidia/ops/fused_markov.py
+index cff97e323462..bb6acca9a508 100644
+--- a/vllm/models/deepseek_v41/nvidia/ops/fused_markov.py
++++ b/vllm/models/deepseek_v41/nvidia/ops/fused_markov.py
+@@ -139,6 +139,19 @@ def _markov_select_kernel(
+     tl.store(embed_ptr + req * RANK + r, tl.load(embed_weight_ptr + token * RANK + r))
+ 
+ 
++def write_draft_confidences(spec, num_reqs: int, sample_hidden: torch.Tensor) -> None:
++    """The confidence head's output for the sampled drafts, as the speculator's
++    loop writes it: a position's reads its hidden state and the token before it."""
++    if not spec.use_confidence_head:
++        return
++    anchor = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
++    drafts = spec.draft_tokens[:num_reqs]
++    prev = torch.cat((anchor[:, None], drafts[:, :-1]), dim=1)
++    spec.draft_token_confidence_probs[:num_reqs] = spec._confidence(
++        sample_hidden, spec.model.markov_embed(prev), drafts.shape
++    )
++
++
+ class FusedMarkovSampler:
+     """`DSparkSpeculator._sample_sequential`'s hook. Its scratch is allocated
+     at model init, so CUDA graphs keep the addresses."""
+@@ -159,9 +172,8 @@ def __init__(
+ 
+     def __call__(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
+         model, n_spec = spec.model, spec.num_speculative_steps
+-        base_logits = model.compute_draft_logits(
+-            head_hidden[spec.sample_indices[: num_reqs * n_spec]]
+-        )
++        sample_hidden = head_hidden[spec.sample_indices[: num_reqs * n_spec]]
++        base_logits = model.compute_draft_logits(sample_hidden)
+         markov_embed = model.markov_embed(
+             spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
+         )
+@@ -204,4 +216,5 @@ def __call__(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
+                 **consts,
+             )
+             markov_embed = self.markov_embed[:num_reqs]
++        write_draft_confidences(spec, num_reqs, sample_hidden)
+         return True
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/AGENTS.md b/vllm/models/deepseek_v41/nvidia/specialized_decode/AGENTS.md
+index 0f8a6f820f11..8951a9484648 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/AGENTS.md
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/AGENTS.md
+@@ -15,7 +15,8 @@ startup on every TP rank with the missing requirements:
+ - GPU: B200 or GB300 (SM100 or SM103).
+ - Parallelism: TP=4; no pipeline, data, expert or context parallelism, no
+   micro-batching.
+-- Speculative decoding: DSpark, without adaptive verification.
++- Speculative decoding: DSpark; adaptive verification only with the checkpoint's
++  confidence head.
+ - Attention: `FLASHINFER_MLA_SPARSE_DSV41`, fp8 KV cache, MXFP4 indexer with
+   sparse logits.
+ - CUDA graphs: FULL graphs for decode batches only (`FULL_AND_PIECEWISE` or
+@@ -32,8 +33,8 @@ are therefore combined with a MIN all-reduce over the TP group: if any rank
+ misses a requirement, every rank raises, rather than some ranks running the
+ specialized decode and others the stock one, which issue different
+ collectives and would hang. Which forward steps use the executor depends
+-only on the batch, which every TP rank receives identically, so that needs no
+-collective.
++only on the batch, which every TP rank receives identically (under adaptive
++verification, rank 0 broadcasts its size), so that needs no collective here.
+ 
+ The check does not cover the toolchain: the warm-up builds a CUDA extension
+ with `torch.utils.cpp_extension` (`attention/sparse_topk_small.py`), so the
+@@ -108,7 +109,7 @@ graph.
+ | The fused kernel's consumers let their PDL dependents launch early: the MXFP8 one at its start, the plain one after its poll, the MoE finalize-publish after its wait | steps below `BT_MIN_ROWS` rows; the finalize-publish up to 8 rows |
+ | A boundary's main-stream successor is captured before the side-stream kernels forked beside it: the router GEMM before the shared expert, `fused_wqa_wkv` before the side projections | the router GEMM: 1-192 rows (the draft's: 1-8 rows); `fused_wqa_wkv`: up to `VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD` rows |
+ | DSpark draft layers through the same steps, finalizing their MoE in the layer; the last layer's output in the fused kernel's residual-only variant | all draft executor steps |
+-| DSpark Markov sampling on the fused loop of `ops/fused_markov.py`, as with `dspark_fused_markov` | probabilistic drafting without adaptive verification, watermarking, FP64 Gumbel or batch-sharded sampling |
++| DSpark Markov sampling on the fused loop of `ops/fused_markov.py`, as with `dspark_fused_markov` | probabilistic drafting without watermarking, FP64 Gumbel or batch-sharded sampling |
+ | The whole Markov chain in one cooperative kernel per rank, the Markov head sharded by vocabulary over the TP ranks (`sampling/sharded_markov.py`) | the same, at up to 8 request rows (4 at 8 ranks) |
+ | Aux hidden-state means on the mHC side stream | all executor steps |
+ | Routed experts on CuTe DSL routing and `tcgen05` GEMM kernels (`moe/routed_expert_gemm.py`); the persistent GEMMs leave `RESERVED_SMS` SMs to the shared expert, and GEMM1 lets GEMM2 launch after `GEMM1_TRIGGER_K_TILE` k tiles | 1-192 rows; the DSpark draft's, with a finalize kernel, 1-8 rows |
+@@ -121,7 +122,7 @@ graph.
+ | The embedding and the first layer's hc streams looked up from a full copy of the table on every rank (1.32 GB a GPU), without the all-reduce | all executor steps |
+ | Indexer query, compressor and index key on side streams, each joined at its first reader | all executor steps; the side projections up to `VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD` rows |
+ | Candidate consumers' candidate expansion and MQA-logits schedule on a side stream after the candidate source's indexer | all executor steps |
+-| Dense indexer rows sharded over the TP ranks, a contiguous even slice per rank (the last ones may be short or empty), and all-gathered with the executor's Lamport all-gather (`ops/cute_dsl/all_gather.py`), over NCCL above its 4 MiB a rank | uniform decode steps of at least 12 rows |
++| Dense indexer rows sharded over the TP ranks, a contiguous even slice per rank (the last ones may be short or empty), and all-gathered with the executor's Lamport all-gather (`ops/cute_dsl/all_gather.py`), over NCCL above its 4 MiB a rank | decode steps of at least 12 rows |
+ | Token top-k, and the candidate source's blocks, selected from the BF16 logits with `decode_topk` (`attention/decode_topk_cute.py`) | up to 64 rows per rank; the candidate source while its 16-CTA rows fit two waves (14 rows on a GB300) |
+ | Otherwise the candidate blocks selected with `cooperative_topk` on the upcast logits | up to 64 rows per rank |
+ | The candidate source's block selection on the expansion's side stream, after the token top-k, in launches of `DEFERRED_BLOCKS_MAX_ROWS` rows without PDL | replicated steps whose expansion forks |
+@@ -134,7 +135,7 @@ graph.
+ | A compressed run's first layer attends on the indexer's request-local top-k (`LocalIndices`); the run's sparse-index tables build on the side stream | the same |
+ | A layer whose table an earlier layer built prefetches its KV rows into L2 on a side stream (`SparseMlaPrefetch`) | the same |
+ | Engram WKV chain on a side stream right after each layer's lookup | all executor steps, with host-offloaded TP-only tables and a CuTe DSL MXFP8 `wkv` |
+-| Attention metadata builds recorded at CUDA graph capture, one per batch shape the FULL decode graphs serve, and replayed | FULL-graph uniform decode |
++| Attention metadata builds recorded at CUDA graph capture, one per batch shape the FULL decode graphs serve, and replayed | FULL-graph uniform decode; under adaptive verification, steps that fill their graph or verify every draft |
+ | LM head on FlashInfer's CuTe DSL BF16 GEMM | 1-16 rows |
+ | Logits gathered with the executor's Lamport all-gather | up to 4 MiB a rank (at TP4, 32 FP32 or 64 BF16 rows) |
+ 
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/__init__.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/__init__.py
+index 652090a9a9e9..b0ba472833de 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/__init__.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/__init__.py
+@@ -100,10 +100,16 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
+             and parallel.prefill_context_parallel_size == 1
+             and not parallel.use_ubatching
+         ),
+-        "DSpark speculative decoding without adaptive verification": (
++        "DSpark speculative decoding, with a confidence head under adaptive "
++        "verification": (
+             spec is not None
+             and spec.method == "dspark"
+-            and not spec.enable_adaptive_verification
++            and (
++                not spec.enable_adaptive_verification
++                or getattr(
++                    spec.draft_model_config.hf_config, "enable_confidence_head", True
++                )
++            )
+         ),
+         "the FLASHINFER_MLA_SPARSE_DSV41 attention backend, an fp8 KV cache "
+         "and the MXFP4 indexer with sparse logits": (
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/indexer.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/indexer.py
+index 96458c637923..c78202034b9a 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/indexer.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/indexer.py
+@@ -5,7 +5,7 @@
+ `decode_rows` runs a dense indexer (`SparseAttnIndexer`) on a copy of the
+ varlen decode branch of `sparse_attn_indexer`, with two additions:
+ 
+-- Row sharding. The indexer is replicated across the TP ranks. In a uniform
++- Row sharding. The indexer is replicated across the TP ranks. In a
+   decode step of at least `ROW_SHARD_MIN_ROWS` rows, each rank scores,
+   selects candidates for and top-k's only its contiguous slice of the rows
+   (an even number of them, so the last ranks' slices may be short or empty);
+@@ -37,7 +37,7 @@
+ pure-decode step in one kernel (`sparse_topk_small`).
+ 
+ The row-sharded path issues TP collectives, so its gates read only host state
+-that every TP rank shares: the step's row and request counts.
++that every TP rank shares: the step's row count.
+ """
+ 
+ from collections.abc import Callable
+@@ -103,31 +103,28 @@
+ DEFERRED_BLOCKS_MAX_ROWS = 2
+ 
+ 
+-def row_shard_rows(num_rows: int, num_requests: int, world_size: int) -> int | None:
++def row_shard_rows(num_rows: int, world_size: int) -> int | None:
+     """Rows each rank's slice spans in a pure-decode step, or None when the
+     step stays replicated. Rank `r` scores rows `[r n, (r + 1) n)`
+     clipped to the step's rows.
+ 
+     Slices start on an even row: DeepGEMM's paged MQA logits needs its int32
+     `indices` 8-byte aligned. Varlen rows are independent, so a slice may
+-    split a request. Steps whose rows are not a multiple of their requests
+-    (some capture and profiling runs) stay replicated.
++    split a request.
+     """
+-    if world_size < 2 or not num_requests or num_rows % num_requests:
+-        return None
+-    if num_rows < ROW_SHARD_MIN_ROWS:
++    if world_size < 2 or num_rows < ROW_SHARD_MIN_ROWS:
+         return None
+     rows = -(-num_rows // world_size)
+     return rows + rows % 2
+ 
+ 
+ def row_shard_bounds(
+-    num_rows: int, num_requests: int, world_size: int, rank: int
++    num_rows: int, world_size: int, rank: int
+ ) -> tuple[int, int] | None:
+     """Rows `[start, end)` that `rank` scores in a pure-decode step (an
+     empty range for a rank past the last row), or None when the step stays
+     replicated."""
+-    rows = row_shard_rows(num_rows, num_requests, world_size)
++    rows = row_shard_rows(num_rows, world_size)
+     if rows is None:
+         return None
+     start = min(rank * rows, num_rows)
+@@ -246,7 +243,7 @@ def plan_decode_rows(op: SparseAttnIndexer, num_tokens: int) -> DecodeRowsPlan |
+         return None
+     num_rows = metadata.num_decode_tokens
+     tp_group = get_tp_group()
+-    shard = row_shard_rows(num_rows, metadata.num_decodes, tp_group.world_size)
++    shard = row_shard_rows(num_rows, tp_group.world_size)
+     if shard is not None and any(
+         buffer is not None and buffer.shape[0] < tp_group.world_size * shard
+         for buffer in (op.topk_indices_buffer, op.candidate_blocks)
+@@ -256,9 +253,7 @@ def plan_decode_rows(op: SparseAttnIndexer, num_tokens: int) -> DecodeRowsPlan |
+     bounds = (
+         None
+         if shard is None
+-        else row_shard_bounds(
+-            num_rows, metadata.num_decodes, tp_group.world_size, tp_group.rank_in_group
+-        )
++        else row_shard_bounds(num_rows, tp_group.world_size, tp_group.rank_in_group)
+     )
+     start, end = bounds or (0, num_rows)
+     fast_candidates = (
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/metadata_graphs.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/metadata_graphs.py
+index a60a044b092a..9afe3923e7f4 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/metadata_graphs.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/metadata_graphs.py
+@@ -9,9 +9,12 @@
+ capture, the build of every uniform decode batch shape that a FULL decode graph
+ serves, and replays it on the steps of that shape, returning the metadata
+ objects captured with it. A step of a shape without a recording builds its
+-metadata eagerly.
++metadata eagerly. Under adaptive verification the requests of a step verify
++different numbers of drafts, split on the device: the shapes are then the
++steps' token counts.
+ """
+ 
++from bisect import bisect_left
+ from collections.abc import Callable, Sequence
+ from typing import Any
+ 
+@@ -39,9 +42,10 @@
+ 
+ logger = init_logger(__name__)
+ 
+-# Builders whose build() of a uniform decode batch launches only capture-safe
+-# work (no device-to-host reads, no pageable host-to-device copies) into
+-# persistent buffers, with host arguments set by the batch shape.
++# Builders whose build() of a decode batch launches only capture-safe work (no
++# device-to-host reads, no pageable host-to-device copies) into persistent
++# buffers, with host arguments set by the batch shape. They read how a varlen
++# batch splits its tokens over its requests only from the device.
+ _RECORDABLE_BUILDERS = frozenset(
+     {
+         CompressorMetadataBuilder,
+@@ -75,25 +79,26 @@ class AttnMetadataCudaGraphs:
+     def __init__(self, vllm_config: VllmConfig, decode_query_len: int) -> None:
+         self._vllm_config = vllm_config
+         self._decode_query_len = decode_query_len
++        spec_config = vllm_config.speculative_config
++        self._varlen = bool(spec_config and spec_config.enable_adaptive_verification)
+         self._graphs: dict[GraphKey, tuple[torch.cuda.CUDAGraph, dict[str, Any]]] = {}
+         self._side_streams: list[torch.cuda.Stream] = []
+         self._recordable: bool | None = None
+ 
+-    @staticmethod
+-    def key(input_batch: InputBatch, cudagraph_mode: CUDAGraphMode) -> GraphKey | None:
++    def key(
++        self, input_batch: InputBatch, cudagraph_mode: CUDAGraphMode
++    ) -> GraphKey | None:
+         """The graph key of a step whose metadata build can be recorded, or None.
+ 
+-        Only FULL steps of uniform decodes qualify; their key fixes every host
+-        value the build reads. Under adaptive verification (`max_query_len`
+-        set) the device splits the drafts, so the host query lengths are only
+-        bounds.
++        Only FULL steps of decodes qualify, and without adaptive verification
++        only uniform ones; their key fixes every host value the build reads.
+         """
+-        if (
+-            cudagraph_mode != CUDAGraphMode.FULL
+-            or input_batch.has_prefill
+-            or input_batch.max_query_len is not None
+-        ):
++        if cudagraph_mode != CUDAGraphMode.FULL or input_batch.has_prefill:
+             return None
++        if self._varlen:
++            return self._varlen_key(
++                input_batch.num_tokens, input_batch.num_tokens_after_padding
++            )
+         query_lens = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
+         if not (query_lens == query_lens[0]).all():
+             return None
+@@ -104,6 +109,18 @@ def key(input_batch: InputBatch, cudagraph_mode: CUDAGraphMode) -> GraphKey | No
+             input_batch.num_tokens_after_padding,
+         )
+ 
++    def _varlen_key(self, num_tokens: int, num_tokens_padded: int) -> GraphKey:
++        """The key of adaptive verification's steps of `num_tokens` tokens. The
++        device splits them over the requests, so it names the most requests that
++        they, and the graph's tokens, can fill, whatever the step's."""
++        max_reqs = self._vllm_config.scheduler_config.max_num_seqs
++        return (
++            min(num_tokens, max_reqs),
++            min(num_tokens_padded, max_reqs),
++            num_tokens,
++            num_tokens_padded,
++        )
++
+     def capture_keys(self) -> list[GraphKey]:
+         """The keys of the decode steps the FULL decode graphs serve, largest
+         first.
+@@ -112,9 +129,21 @@ def capture_keys(self) -> list[GraphKey]:
+         the smallest graph that holds its requests. Under dynamic speculative
+         decoding only the widest query length is recorded; steps of the
+         narrower tiers build their metadata eagerly.
++
++        Under adaptive verification the graphs are sized by tokens. Padding up
++        to a graph's size costs nothing, so a step's budget either fills a graph
++        or verifies every draft: only these token counts are recorded, and the
++        rare other steps build eagerly.
+         """
+         config = self._vllm_config.compilation_config
+         query_len = self._decode_query_len
++        if self._varlen:
++            sizes = self._vllm_config.get_varlen_decode_cudagraph_token_sizes(query_len)
++            all_drafts = range(query_len, max(sizes, default=0) + 1, query_len)
++            return [
++                self._varlen_key(n, sizes[bisect_left(sizes, n)])
++                for n in sorted({*sizes, *all_drafts}, reverse=True)
++            ]
+         max_reqs = self._vllm_config.get_decode_cudagraph_query_lens(query_len).get(
+             query_len, 0
+         )
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/model_state.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/model_state.py
+index d7bd5cca5b2a..669a83f18b67 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/model_state.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/model_state.py
+@@ -43,9 +43,10 @@
+ def padded_decode_batch(
+     key: GraphKey, input_buffers: InputBuffers, max_model_len: int
+ ) -> InputBatch:
+-    """A dummy uniform decode batch padded like a runtime step of `key`. Like
+-    a capture, it takes worst-case sequence lengths, which bound host values
+-    only, so its recorded build serves every step of the key."""
++    """A dummy decode batch, its tokens spread evenly over its requests, padded
++    like a runtime step of `key`. Like a capture, it takes worst-case sequence
++    lengths, which bound host values only, so its recorded build serves every
++    step of the key."""
+     num_reqs, num_reqs_padded, num_tokens, num_tokens_padded = key
+     input_batch = InputBatch.make_dummy(num_reqs, num_tokens, input_buffers)
+     # The padded requests are empty.
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/sampling/sharded_markov.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/sampling/sharded_markov.py
+index c359361e7b97..a13f1ab9c1f2 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/sampling/sharded_markov.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/sampling/sharded_markov.py
+@@ -62,7 +62,6 @@
+     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+ 
+     from ...dspark import DSparkDeepseekV4ForCausalLM
+-    from ...ops.fused_markov import FusedMarkovSampler
+ from vllm.triton_utils import tl, triton
+ from vllm.v1.worker.gpu.sample.gumbel import (
+     _DRAFT_NOISE_SALT,
+@@ -71,6 +70,8 @@
+     spec_step_seed,
+ )
+ 
++from ...ops.fused_markov import FusedMarkovSampler, write_draft_confidences
++
+ logger = init_logger(__name__)
+ 
+ RANK_DIM = 256
+@@ -518,6 +519,7 @@ def __call__(
+             spec.draft_logits.values,
+             spec.draft_tokens,
+         )
++        write_draft_confidences(spec, num_reqs, sample_hidden)
+         return True
+ 
+ 

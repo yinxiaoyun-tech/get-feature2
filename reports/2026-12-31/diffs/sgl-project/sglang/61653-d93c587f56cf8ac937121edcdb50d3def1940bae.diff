@@ -1,0 +1,1777 @@
+diff --git a/python/sglang/kernels/jit/csrc/kimi_k3/attn_res/fused_tma.cuh b/python/sglang/kernels/jit/csrc/kimi_k3/attn_res/fused_tma.cuh
+index fee12259ae312..c89c71f55bbcb 100644
+--- a/python/sglang/kernels/jit/csrc/kimi_k3/attn_res/fused_tma.cuh
++++ b/python/sglang/kernels/jit/csrc/kimi_k3/attn_res/fused_tma.cuh
+@@ -1,6 +1,7 @@
+ #include <sgl_kernel/tensor.h>
+ #include <sgl_kernel/utils.h>
+ 
++#include <sgl_kernel/atomic.cuh>
+ #include <sgl_kernel/math.cuh>
+ #include <sgl_kernel/runtime.cuh>
+ #include <sgl_kernel/type.cuh>
+@@ -68,18 +69,22 @@ struct AttnResTMAParams {
+   // row snapshot, bank row nvb (strided by stride_bm like the read rows).
+   // The kernel never reads row nvb, so the write races with nothing.
+   bf16_t* __restrict__ prefix_dst;
+-  // Optional fused NVLS reduce-scatter source. When input_mc is non-null,
+-  // the producer warp materializes this rank's reduced token shard plus the
+-  // local residual into prefix_sum/prefix_out before TMA consumes it.
++  // Optional fused NVLS reduce-scatter / wave-pipelined pull AR fields.
+   const uint8_t* input_mc;
+   const bf16_t* residual;
+   bf16_t* prefix_out;
++  uint8_t* prefix_mc;  // multicast VA of full [T, H] prefix_out (may alias input_mc in-place)
+   device::distributed::Semaphore* sem_local;
+   device::distributed::Semaphore* sem_mc;
+   uint8_t* output_mc;
++  uint32_t* scratch;  // rank-local [>=128] u32 workspace for wave-pipelined pull AR
+   uint32_t world_size;
+   uint32_t rank;
+-  int64_t stride_bm;  // bank stride along T (in elements)
++  uint32_t token_start;         // first global token index (direct AG)
++  uint32_t num_ar_blocks;       // Role-A NVLS pull CTA count (wave-pipelined pull AR)
++  uint32_t num_macros;          // number of macro-waves (1..8)
++  uint32_t macro_wave_ends[8];  // exclusive wave end index of each macro-wave
++  int64_t stride_bm;            // bank stride along T (in elements)
+   float eps;
+   uint32_t num_tokens;
+ };
+@@ -129,6 +134,9 @@ struct KimiK3AttnResTrait {
+   static_assert(kNumRows >= 1, "need at least one bank row");
+   static_assert(kChunkRows >= 1, "need at least one chunk row");
+ 
++  // Pure bank-row chunk count used when prefix is materialized in consumer registers (fused pull AR).
++  static constexpr uint32_t kNumBankChunks = host::div_ceil(kNumRows, kChunkRows);
++
+   struct Smem {
+     uint64_t bar_full[kNumStages];
+     uint64_t bar_free[kNumStages];
+@@ -142,6 +150,7 @@ struct KimiK3AttnResTrait {
+   };
+ 
+   static SGL_DEVICE void forward(const AttnResTMAParams& params, Smem* smem);
++  static SGL_DEVICE void forward_pull_ar(const AttnResTMAParams& params, Smem* smem);
+ };
+ 
+ template <int64_t kDim_, uint32_t kNumBankRows_, uint32_t kChunkRows_, uint32_t kConsumerRegs_>
+@@ -203,7 +212,7 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
+     const auto group = warp_id / (kNumConsumerWarps / kNumGroups);
+     const auto tid_in_group = tx % kGroupThreads;
+     // taddr bits 31-16 name the warp's own lane quadrant; ld/st must use it as the base lane (§9.7.18.8.1).
+-    const uint32_t tmem_lane = (__shfl_sync(0xffffffffu, warp_id, 0) % 4) * 32 << 16;
++    const uint32_t tmem_lane = (warp::broadcast(warp_id, 0) % 4) * 32 << 16;
+     const auto tmem_cw = smem->tmem_base + tmem_lane + group * kTmemColsPerGroup;
+     const auto tmem_ow = tmem_cw + kNumGroups * kTmemColsPerGroup;
+ 
+@@ -351,7 +360,7 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
+         float logit[kChunkRows];
+ #pragma unroll
+         for (uint32_t r = 0; r < an; ++r) {
+-          logit[r] = __shfl_sync(0xffffffffu, lane_logit, r);
++          logit[r] = warp::broadcast(lane_logit, r);
+         }
+ 
+         // Online-softmax fold of the chunk into the running accumulator.
+@@ -436,7 +445,7 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
+         }
+         const auto row_vid = tile * (kTile / kVecElems) + tid_in_group;
+         if (params.output_mc != nullptr) {
+-          const auto global_token = static_cast<int64_t>(params.rank) * params.num_tokens + token;
++          const auto global_token = static_cast<int64_t>(params.token_start) + token;
+           const auto global_vid = global_token * (kDim / kVecElems) + row_vid;
+           ptx::st_multimem_16B(out_vec, params.output_mc, global_vid);
+         } else {
+@@ -454,6 +463,482 @@ SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerR
+   }
+ }
+ 
++namespace device::ptx {
++
++SGL_DEVICE void store_release_gpu(uint32_t* ptr, uint32_t val) {
++  asm volatile("st.release.gpu.global.u32 [%0], %1;" : : "l"(ptr), "r"(val) : "memory");
++}
++
++SGL_DEVICE void fence_proxy_alias() {
++  asm volatile("fence.proxy.alias;" ::: "memory");
++}
++
++template <typename V>
++SGL_DEVICE void st_multimem_relaxed_sys_16B(const V& x, void* mc_addr, int64_t vec_offset) {
++#if SGL_ARCH_HOPPER_OR_GREATER
++  static_assert(alignof(V) == 16 && sizeof(V) == 16);
++  const auto val = *reinterpret_cast<const float4*>(&x);
++  mc_addr = static_cast<uint8_t*>(mc_addr) + vec_offset * 16;
++  asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%4], {%0, %1, %2, %3};"
++               :
++               : "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w), "l"(mc_addr)
++               : "memory");
++#else
++  assert(false && "multimem store is only supported on Hopper or later architecture");
++#endif
++}
++
++}  // namespace device::ptx
++
++// Scratch layout (rank-local u32 array, zero-initialized, reset by last exiting CTA):
++inline constexpr uint32_t kPullArExitCntIdx = 0;
++inline constexpr uint32_t kPullArWaveReadyIdx = 1;
++inline constexpr uint32_t kPullArMaxMacros = 8;
++inline constexpr uint32_t kPullArDefaultMaxBlocks = 12;
++// Reserve 8 SMs (matching MXFP4 prefill MoE / FlashInfer TRT-LLM overlap headroom)
++// so concurrent side-stream kernels (`alt_stream`, Green Context, multi-stream CUDA
++// Graphs) never starve co-resident Role-A / Role-B CTAs.
++inline constexpr uint32_t kPullArReservedSms = 8;
++
++// Geometric macro-wave, single-multicast, SM-role-partitioned fused NVLS Pull AR + TMA AttnRes + RMSNorm.
++//
++// Why geometric macro-wave single-multicast overlap beats both sequential and dual-multicast:
++//   - Standard NVLS 2-shot pull AR saturates NVLink 5 using only ~8-12 SMs (out of 148 on B300)
++//     and issues 2x message traffic (1x ld_reduce + 1x multimem.st). Adding a second multicast
++//     store for `out` increases NVLink traffic by 1.5x, erasing the HBM savings.
++//   - Issuing a `multimem.red.release.sys` per 1-wave (~140 tokens) drains the NVLink pipeline
++//     ~60 times at T=8192. Grouping waves into 1..8 macro-waves (keeping each wave's prefix
++//     slice L2-resident) amortizes pipeline drains to <= 8 releases while shrinking the
++//     final Role-B tail drain and keeping all 8 bank rows hidden.
++//   - Role A (blockIdx.x < num_ar_blocks): streams NVLS pull AR (ld_reduce + residual -> single
++//     multimem.st into prefix_mc, optionally in-place on input_mc) and publishes each macro-wave
++//     via `sem_mc[num_ar_blocks + m].put_release_multicast()`.
++//   - Role B (blockIdx.x >= num_ar_blocks, up to SM - num_ar_blocks CTAs): starts TMA-loading
++//     `bank[t, 0..nvb-1]` immediately at t=0 (zero barrier stall!), synchronizes only at the
++//     start of each macro-wave (<= 8 times total), reads `prefix[t]` straight from local L2,
++//     folds into the online-softmax accumulator, applies fused RMSNorm, and writes local `out`.
++template <int64_t kDim_, uint32_t kNumBankRows_, uint32_t kChunkRows_, uint32_t kConsumerRegs_>
++SGL_DEVICE void KimiK3AttnResTrait<kDim_, kNumBankRows_, kChunkRows_, kConsumerRegs_>::forward_pull_ar(
++    const AttnResTMAParams& params, Smem* smem) {
++  using namespace device;
++  using tcgen05 = ptx::TCGen05<1>;
++  using row_vec_t = AlignedVector<bf16x2_t, kVecElems / 2>;  // 16 bytes
++  using SumOp = device::ReductionTrait<device::ReductionOp::SUM, bf16x2_t>;
++  constexpr uint32_t kRowVecs = kDim / kVecElems;
++  const auto tx = threadIdx.x;
++  const auto warp_id = tx / kWarpThreads;
++  const auto lane_id = tx % kWarpThreads;
++  const uint32_t k_ar = params.num_ar_blocks;
++  const uint32_t k_bank = gridDim.x - k_ar;
++  const uint32_t num_waves = (params.num_tokens + k_bank - 1) / k_bank;
++  const uint32_t num_macros = params.num_macros;
++
++  if (blockIdx.x < k_ar) {
++    // -----------------------------------------------------------------------
++    // Role A: Dedicated NVLS Pull AllReduce CTAs (geometric macro-wave stream)
++    // -----------------------------------------------------------------------
++    const uint32_t ar_cta_id = blockIdx.x;
++    constexpr uint32_t kPullUnroll = 4;
++    constexpr uint32_t kNumWarpVecs = kPullUnroll * kWarpThreads;
++    static_assert(kRowVecs % kNumWarpVecs == 0);
++    constexpr uint32_t kWarpsPerBlock = kNumThreads / kWarpThreads;
++    const uint32_t global_warp_id = ar_cta_id + k_ar * warp_id;
++    const uint32_t num_warps = k_ar * kWarpsPerBlock;
++
++    // Entry cross-rank barrier: ensures every rank finished writing input before ld_reduce.
++    distributed::McBarrier(params.sem_local, params.sem_mc, params.world_size, ar_cta_id).arrive_relaxed();
++    __syncthreads();
++
++    uint32_t w_start = 0;
++    for (uint32_t m = 0; m < num_macros; ++m) {
++      const uint32_t w_end = params.macro_wave_ends[m];
++      const uint32_t m_start = w_start * k_bank;
++      const uint32_t m_end_raw = w_end * k_bank;
++      const uint32_t m_end = m_end_raw < params.num_tokens ? m_end_raw : params.num_tokens;
++      const uint32_t m_tokens = m_end - m_start;
++      w_start = w_end;
++
++      const uint32_t avg = m_tokens / params.world_size;
++      const uint32_t rem = m_tokens % params.world_size;
++      const uint32_t rank_tok_start = m_start + params.rank * avg + (params.rank < rem ? params.rank : rem);
++      const uint32_t rank_tok_count = avg + (params.rank < rem ? 1u : 0u);
++      const uint32_t num_vecs = rank_tok_count * kRowVecs;
++      const int64_t base_vid = static_cast<int64_t>(rank_tok_start) * kRowVecs;
++
++      const uint32_t num_whole_chunks = num_vecs / kNumWarpVecs;
++      for (uint32_t chunk = global_warp_id; chunk < num_whole_chunks; chunk += num_warps) {
++        row_vec_t vecs[kPullUnroll];
++        const int64_t cbase = base_vid + static_cast<int64_t>(chunk) * kNumWarpVecs + lane_id;
++#pragma unroll
++        for (uint32_t i = 0; i < kPullUnroll; ++i) {
++          ptx::ld_multimem_16B(vecs[i], params.input_mc, cbase + i * kWarpThreads);
++        }
++        if (params.residual != nullptr) {
++          row_vec_t res[kPullUnroll];
++#pragma unroll
++          for (uint32_t i = 0; i < kPullUnroll; ++i) {
++            res[i].load(params.residual, cbase + i * kWarpThreads);
++          }
++#pragma unroll
++          for (uint32_t i = 0; i < kPullUnroll; ++i) {
++#pragma unroll
++            for (uint32_t j = 0; j < kVecElems / 2; ++j) {
++              vecs[i][j] = SumOp::reduce(vecs[i][j], res[i][j]);
++            }
++          }
++        }
++#pragma unroll
++        for (uint32_t i = 0; i < kPullUnroll; ++i) {
++          ptx::st_multimem_relaxed_sys_16B(vecs[i], params.prefix_mc, cbase + i * kWarpThreads);
++        }
++      }
++
++      // Order multicast VA writes before publishing to local unicast prefix_out readers.
++      ptx::fence_proxy_alias();
++      __syncthreads();
++      if (tx == 0) {
++        params.sem_mc[k_ar + m].put_release_multicast();
++      }
++    }
++    return;
++  }
++
++  // -------------------------------------------------------------------------
++  // Role B: Warp-Specialized TMA Bank-Fold + L2 Prefix Fold + Fused RMSNorm
++  // -------------------------------------------------------------------------
++  const uint32_t bank_cta_id = blockIdx.x - k_ar;
++  if (warp_id == 0 && lane_id < kNumStages) {
++    ptx::mbar_init(&smem->bar_full[lane_id], 1);
++    ptx::mbar_init(&smem->bar_free[lane_id], kNumConsumerWarps * kWarpThreads);
++    ptx::fence_barrier_init();
++  } else if (warp_id == 1) {
++    tcgen05::alloc(&smem->tmem_base, kTmemCols);
++    tcgen05::relinquish_alloc_permit();
++    tcgen05::fence_before_thread_sync();
++  }
++
++  __syncthreads();
++  if (warp_id >= kNumConsumerWarps) {
++    if constexpr (kConsumerRegs > 0) ptx::setmaxnreg_dec<kProducerRegs>();
++    if (warp_id == kNumConsumerWarps && warp::elect_one_lane()) {
++      uint32_t global_chunks = 0;
++      constexpr uint32_t kRowBytes = kDim * sizeof(bf16_t);
++      for (uint32_t w = 0; w < num_waves; ++w) {
++        const uint32_t token = w * k_bank + bank_cta_id;
++        if (token >= params.num_tokens) break;
++        const auto* const bank_tok = params.bank + static_cast<int64_t>(token) * params.stride_bm;
++#pragma unroll
++        for (uint32_t ci = 0; ci < kNumBankChunks; ++ci, ++global_chunks) {
++          const uint32_t base_row = ci * kChunkRows;
++          const uint32_t an = (kNumRows - base_row) < kChunkRows ? (kNumRows - base_row) : kChunkRows;
++          const auto slot = global_chunks % kNumStages;
++          const auto phase = (global_chunks / kNumStages) & 1;
++          if (global_chunks >= kNumStages) {
++            ptx::mbar_wait_parity(&smem->bar_free[slot], phase ^ 1);
++          }
++          ptx::mbar_arrive_expect_tx(&smem->bar_full[slot], an * kRowBytes);
++#pragma unroll
++          for (uint32_t r = 0; r < an; ++r) {
++            ptx::cp_async_bulk_g2s(
++                &smem->buf[slot][r], bank_tok + (base_row + r) * kDim, kRowBytes, &smem->bar_full[slot]);
++          }
++        }
++      }
++    }
++  } else {
++    if constexpr (kConsumerRegs > 0) ptx::setmaxnreg_inc<kConsumerRegs>();
++    tcgen05::fence_after_thread_sync();
++    const auto group = warp_id / (kNumConsumerWarps / kNumGroups);
++    const auto tid_in_group = tx % kGroupThreads;
++    const uint32_t tmem_lane = (warp::broadcast(warp_id, 0) % 4) * 32 << 16;
++    const auto tmem_cw = smem->tmem_base + tmem_lane + group * kTmemColsPerGroup;
++    const auto tmem_ow = tmem_cw + kNumGroups * kTmemColsPerGroup;
++
++    // Stage cw and ow into TMEM (once per CTA, overlapped with Role A's entry barrier).
++    {
++      float staged[kAccPerThread];
++#pragma unroll
++      for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
++        const auto tile = si * kNumGroups + group;
++        if (tile >= kNumTiles) continue;
++        const auto h_base = tile * kTile + tid_in_group * kVecElems;
++#pragma unroll
++        for (uint32_t j = 0; j < kVecElems; ++j) {
++          staged[si * kVecElems + j] = __bfloat162float(params.cw[h_base + j]);
++        }
++      }
++#pragma unroll
++      for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
++        tcgen05::st_32x32b<kVecElems>(tmem_cw + si * kVecElems, &staged[si * kVecElems]);
++      }
++#pragma unroll
++      for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
++        const auto tile = si * kNumGroups + group;
++        if (tile >= kNumTiles) continue;
++        const auto h_base = tile * kTile + tid_in_group * kVecElems;
++#pragma unroll
++        for (uint32_t j = 0; j < kVecElems; ++j) {
++          staged[si * kVecElems + j] = __bfloat162float(params.ow[h_base + j]);
++        }
++      }
++#pragma unroll
++      for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
++        tcgen05::st_32x32b<kVecElems>(tmem_ow + si * kVecElems, &staged[si * kVecElems]);
++      }
++      tcgen05::wait_st();
++    }
++
++    uint32_t global_chunks = 0;
++    uint32_t cur_macro = 0;
++    uint32_t next_macro_start = 0;
++    for (uint32_t w = 0; w < num_waves; ++w) {
++      const uint32_t token = w * k_bank + bank_cta_id;
++      if (token >= params.num_tokens) break;
++      float run_max = -FLT_MAX;
++      float run_sum = 0.f;
++      float2 acc[kAccPerThread / 2] = {};
++
++      // 1. Stream and online-softmax fold all nvb bank rows (runs concurrently with Role A NVLink!).
++#pragma unroll
++      for (uint32_t ci = 0; ci < kNumBankChunks; ++ci, ++global_chunks) {
++        const uint32_t base_row = ci * kChunkRows;
++        const uint32_t an = (kNumRows - base_row) < kChunkRows ? (kNumRows - base_row) : kChunkRows;
++        const auto slot = global_chunks % kNumStages;
++        const auto phase = (global_chunks / kNumStages) & 1;
++        ptx::mbar_wait_parity(&smem->bar_full[slot], phase);
++
++        row_vec_t rows[kSlicesPerGroup][kChunkRows];
++        float2 acc_rms2[kChunkRows] = {};
++        float2 acc_dot2[kChunkRows] = {};
++#pragma unroll
++        for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
++          const auto tile = si * kNumGroups + group;
++          if (tile >= kNumTiles) continue;
++          float2 q2[kVecElems / 2];
++          tcgen05::ld_32x32b<kVecElems>(tmem_cw + si * kVecElems, q2);
++          const auto offset = tile * kTile + tid_in_group * kVecElems;
++#pragma unroll
++          for (uint32_t r = 0; r < an; ++r) {
++            rows[si][r].load(&smem->buf[slot][r][offset]);
++          }
++#pragma unroll
++          for (uint32_t r = 0; r < an; ++r) {
++#pragma unroll
++            for (uint32_t j = 0; j < kVecElems / 2; ++j) {
++              const auto f = cast<float2>(rows[si][r][j]);
++              acc_rms2[r] = math::fma_f32x2(f, f, acc_rms2[r]);
++              acc_dot2[r] = math::fma_f32x2(f, q2[j], acc_dot2[r]);
++            }
++          }
++        }
++        ptx::mbar_arrive(&smem->bar_free[slot]);
++
++        float acc_rms[kChunkRows];
++        float acc_dot[kChunkRows];
++#pragma unroll
++        for (uint32_t r = 0; r < an; ++r) {
++          acc_rms[r] = warp::reduce_sum(acc_rms2[r].x + acc_rms2[r].y);
++          acc_dot[r] = warp::reduce_sum(acc_dot2[r].x + acc_dot2[r].y);
++        }
++        if (ci > 0) ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
++        if (lane_id == 0) {
++#pragma unroll
++          for (uint32_t r = 0; r < an; ++r) {
++            smem->warp_rms[warp_id][r] = acc_rms[r];
++            smem->warp_dot[warp_id][r] = acc_dot[r];
++          }
++        }
++        ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
++
++        float lane_logit = 0.f;
++        if (lane_id < an) {
++          float total_rms = 0.f;
++          float total_dot = 0.f;
++#pragma unroll
++          for (uint32_t wp = 0; wp < kNumConsumerWarps; ++wp) {
++            total_rms += smem->warp_rms[wp][lane_id];
++            total_dot += smem->warp_dot[wp][lane_id];
++          }
++          constexpr float kScale = 1.f / static_cast<float>(kDim);
++          lane_logit = total_dot * rsqrtf(total_rms * kScale + params.eps);
++        }
++        float logit[kChunkRows];
++#pragma unroll
++        for (uint32_t r = 0; r < an; ++r) {
++          logit[r] = warp::broadcast(lane_logit, r);
++        }
++
++        float chunk_max = -FLT_MAX;
++#pragma unroll
++        for (uint32_t r = 0; r < an; ++r) {
++          chunk_max = fmaxf(chunk_max, logit[r]);
++        }
++        const float new_max = fmaxf(run_max, chunk_max);
++        const float correction = exp2f((run_max - new_max) * math::log2e);
++        float weight[kChunkRows];
++        float weight_sum = 0.f;
++#pragma unroll
++        for (uint32_t r = 0; r < an; ++r) {
++          weight[r] = exp2f((logit[r] - new_max) * math::log2e);
++          weight_sum += weight[r];
++        }
++        run_sum = run_sum * correction + weight_sum;
++        run_max = new_max;
++
++        const float2 correction2 = make_float2(correction, correction);
++        float2 weight2[kChunkRows];
++#pragma unroll
++        for (uint32_t r = 0; r < an; ++r) {
++          weight2[r] = make_float2(weight[r], weight[r]);
++        }
++#pragma unroll
++        for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
++          const auto tile = si * kNumGroups + group;
++          if (tile >= kNumTiles) continue;
++          float2 a[kVecElems / 2];
++#pragma unroll
++          for (uint32_t j = 0; j < kVecElems / 2; ++j) {
++            a[j] = math::mul_f32x2(acc[si * (kVecElems / 2) + j], correction2);
++          }
++#pragma unroll
++          for (uint32_t r = 0; r < an; ++r) {
++#pragma unroll
++            for (uint32_t j = 0; j < kVecElems / 2; ++j) {
++              a[j] = math::fma_f32x2(weight2[r], cast<float2>(rows[si][r][j]), a[j]);
++            }
++          }
++#pragma unroll
++          for (uint32_t j = 0; j < kVecElems / 2; ++j) {
++            acc[si * (kVecElems / 2) + j] = a[j];
++          }
++        }
++      }
++
++      // 2. Wait for all ranks' NVLS multicast stores for macro-wave `cur_macro` to land in local L2.
++      //    Synchronizes at most `num_macros <= 8` times across the entire kernel!
++      const bool entered_macro = (w == next_macro_start);
++      if (entered_macro) {
++        const uint32_t m = cur_macro;
++        next_macro_start = params.macro_wave_ends[m];
++        ++cur_macro;
++        if (tx == 0) {
++          if (bank_cta_id == 0) {
++            params.sem_local[k_ar + m].take_acquire(params.world_size * k_ar);
++            ptx::store_release_gpu(&params.scratch[kPullArWaveReadyIdx], m + 1u);
++          } else {
++            while (atomic::ptx::load_acquire_u32(&params.scratch[kPullArWaveReadyIdx]) < m + 1u) {
++              __nanosleep(64);
++            }
++          }
++        }
++      }
++      ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
++      if (entered_macro) {
++        ptx::fence_proxy_alias();
++      }
++
++      // 3. Load prefix[token] straight from local L2 (bypassing SM L1 via ld.relaxed.sys),
++      //    score against cw, and fold into (run_max, run_sum, acc).
++      const int64_t row_base_vid = static_cast<int64_t>(token) * kRowVecs;
++      row_vec_t prefix_v[kSlicesPerGroup];
++      float2 pr_rms2 = make_float2(0.f, 0.f);
++      float2 pr_dot2 = make_float2(0.f, 0.f);
++#pragma unroll
++      for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
++        const auto tile = si * kNumGroups + group;
++        if (tile >= kNumTiles) continue;
++        const auto row_vid = tile * (kTile / kVecElems) + tid_in_group;
++        ptx::ld_relaxed_16B(prefix_v[si], params.prefix_out, row_base_vid + row_vid);
++        float2 q2[kVecElems / 2];
++        tcgen05::ld_32x32b<kVecElems>(tmem_cw + si * kVecElems, q2);
++#pragma unroll
++        for (uint32_t j = 0; j < kVecElems / 2; ++j) {
++          const auto f = cast<float2>(prefix_v[si][j]);
++          pr_rms2 = math::fma_f32x2(f, f, pr_rms2);
++          pr_dot2 = math::fma_f32x2(f, q2[j], pr_dot2);
++        }
++      }
++
++      const float pr_rms = warp::reduce_sum(pr_rms2.x + pr_rms2.y);
++      const float pr_dot = warp::reduce_sum(pr_dot2.x + pr_dot2.y);
++      // bar_sync above already ensured prior bank chunk's warp_rms/warp_dot reads finished.
++      if (lane_id == 0) {
++        smem->warp_rms[warp_id][0] = pr_rms;
++        smem->warp_dot[warp_id][0] = pr_dot;
++      }
++      ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
++      float pr_logit = 0.f;
++      if (lane_id == 0) {
++        float tot_rms = 0.f, tot_dot = 0.f;
++#pragma unroll
++        for (uint32_t wp = 0; wp < kNumConsumerWarps; ++wp) {
++          tot_rms += smem->warp_rms[wp][0];
++          tot_dot += smem->warp_dot[wp][0];
++        }
++        constexpr float kScale = 1.f / static_cast<float>(kDim);
++        pr_logit = tot_dot * rsqrtf(tot_rms * kScale + params.eps);
++      }
++      pr_logit = warp::broadcast(pr_logit, 0);
++
++      const float new_max = fmaxf(run_max, pr_logit);
++      const float correction = exp2f((run_max - new_max) * math::log2e);
++      const float pr_weight = exp2f((pr_logit - new_max) * math::log2e);
++      run_sum = run_sum * correction + pr_weight;
++      const float2 correction2 = make_float2(correction, correction);
++      const float2 pr_weight2 = make_float2(pr_weight, pr_weight);
++
++      float2 acc_sq2 = make_float2(0.f, 0.f);
++#pragma unroll
++      for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
++        const auto tile = si * kNumGroups + group;
++        if (tile >= kNumTiles) continue;
++#pragma unroll
++        for (uint32_t j = 0; j < kVecElems / 2; ++j) {
++          const uint32_t idx = si * (kVecElems / 2) + j;
++          acc[idx] = math::fma_f32x2(pr_weight2, cast<float2>(prefix_v[si][j]), math::mul_f32x2(acc[idx], correction2));
++          acc_sq2 = math::fma_f32x2(acc[idx], acc[idx], acc_sq2);
++        }
++      }
++
++      // 4. Fused output RMSNorm + local store to out[token].
++      const float inv_sum = 1.f / run_sum;
++      const float acc_sq = warp::reduce_sum(acc_sq2.x + acc_sq2.y);
++      if (lane_id == 0) smem->warp_ssq[warp_id] = acc_sq;
++      ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
++      float total_sq = 0.f;
++#pragma unroll
++      for (uint32_t wp = 0; wp < kNumConsumerWarps; ++wp) {
++        total_sq += smem->warp_ssq[wp];
++      }
++      const float scale = inv_sum * rsqrtf(total_sq * inv_sum * inv_sum / static_cast<float>(kDim) + params.eps);
++      const float2 scale2 = make_float2(scale, scale);
++
++      const auto out_ptr = params.out + static_cast<int64_t>(token) * kDim;
++#pragma unroll
++      for (uint32_t si = 0; si < kSlicesPerGroup; ++si) {
++        const auto tile = si * kNumGroups + group;
++        if (tile >= kNumTiles) continue;
++        float2 q2[kVecElems / 2];
++        tcgen05::ld_32x32b<kVecElems>(tmem_ow + si * kVecElems, q2);
++        row_vec_t out_vec;
++#pragma unroll
++        for (uint32_t j = 0; j < kVecElems / 2; ++j) {
++          const auto scaled = math::mul_f32x2(acc[si * (kVecElems / 2) + j], scale2);
++          out_vec[j] = cast<bf16x2_t>(math::mul_f32x2(scaled, q2[j]));
++        }
++        out_vec.store(out_ptr, tile * (kTile / kVecElems) + tid_in_group);
++      }
++    }
++    tcgen05::wait_ld();
++    tcgen05::fence_before_thread_sync();
++    ptx::bar_sync(kConsumerBarId, kNumConsumerThreads);
++    if (warp_id == 1) {
++      tcgen05::fence_after_thread_sync();
++      tcgen05::dealloc(smem->tmem_base, kTmemCols);
++    }
++  }
++}
++
+ // kOccupancy > 1 caps the register budget (65536 / (kOccupancy * kNumThreads))
+ // so that many CTAs actually co-reside; smem must also fit kOccupancy copies.
+ template <typename Trait, uint32_t kOccupancy>
+@@ -463,6 +948,26 @@ __global__ void __launch_bounds__(Trait::kNumThreads, kOccupancy)
+   Trait::forward(params, reinterpret_cast<typename Trait::Smem*>(smem_raw));
+ }
+ 
++template <typename Trait, uint32_t kOccupancy>
++__global__ void __launch_bounds__(Trait::kNumThreads, kOccupancy)
++    attn_res_fused_pull_ar_kernel(const __grid_constant__ AttnResTMAParams params) {
++  device::PDLWaitPrimary<true>();
++
++  extern __shared__ char smem_raw[];
++  Trait::forward_pull_ar(params, reinterpret_cast<typename Trait::Smem*>(smem_raw));
++
++  // Reset rank-local scratch from the very last retiring CTA before hinting PDL secondary.
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    if (device::ptx::atomic_add_acq_rel_gpu(&params.scratch[kPullArExitCntIdx], 1u) + 1u == gridDim.x) {
++      device::ptx::store_release_gpu(&params.scratch[kPullArWaveReadyIdx], 0u);
++      device::ptx::store_release_gpu(&params.scratch[kPullArExitCntIdx], 0u);
++      __threadfence();
++      device::PDLTriggerSecondary<true>();
++    }
++  }
++}
++
+ // Fused NVLS pull RS + local residual + attention-residual aggregation.
+ // The entry/exit barriers make local o_proj writes visible before the
+ // producer's multimem reduction and preserve the shared pull-semaphore
+@@ -555,6 +1060,10 @@ struct AttnResFusedTmaKernel {
+         nullptr, attn_res_fused_direct_ag_kernel<Trait<I + 1>, kOccupancy>...};
+   }
+   static constexpr auto kAgTable = make_ag_table(std::make_index_sequence<kMaxBankRows>{});
++  template <std::size_t... I>
++  static constexpr auto make_pull_ar_table(std::index_sequence<I...>) {
++    return std::array<KernelFn, kMaxBankRows + 1>{nullptr, attn_res_fused_pull_ar_kernel<Trait<I + 1>, kOccupancy>...};
++  }
+ 
+   static void
+   run(const tvm::ffi::TensorView prefix_sum,
+@@ -617,11 +1126,17 @@ struct AttnResFusedTmaKernel {
+         .input_mc = nullptr,
+         .residual = nullptr,
+         .prefix_out = nullptr,
++        .prefix_mc = nullptr,
+         .sem_local = nullptr,
+         .sem_mc = nullptr,
+         .output_mc = nullptr,
++        .scratch = nullptr,
+         .world_size = 0,
+         .rank = 0,
++        .token_start = 0,
++        .num_ar_blocks = 0,
++        .num_macros = 0,
++        .macro_wave_ends = {},
+         .stride_bm = NB * kDim,
+         .eps = static_cast<float>(eps),
+         .num_tokens = static_cast<uint32_t>(num_tokens),
+@@ -698,11 +1213,17 @@ struct AttnResFusedTmaKernel {
+                     pull.rank * local_elems * sizeof(bf16_t),
+         .residual = residual.has_value() ? static_cast<const bf16_t*>(residual.value().data_ptr()) : nullptr,
+         .prefix_out = static_cast<bf16_t*>(prefix_out.data_ptr()),
++        .prefix_mc = nullptr,
+         .sem_local = pull.semaphores[pull.rank],
+         .sem_mc = pull.mc_semaphore,
+         .output_mc = nullptr,
++        .scratch = nullptr,
+         .world_size = pull.world_size,
+         .rank = pull.rank,
++        .token_start = 0,
++        .num_ar_blocks = 0,
++        .num_macros = 0,
++        .macro_wave_ends = {},
+         .stride_bm = NB * H,
+         .eps = static_cast<float>(eps),
+         .num_tokens = static_cast<uint32_t>(num_tokens),
+@@ -773,17 +1294,198 @@ struct AttnResFusedTmaKernel {
+         .input_mc = nullptr,
+         .residual = nullptr,
+         .prefix_out = nullptr,
++        .prefix_mc = nullptr,
+         .sem_local = pull.semaphores[pull.rank],
+         .sem_mc = pull.mc_semaphore,
+         .output_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(output_mc_ptr)),
++        .scratch = nullptr,
+         .world_size = pull.world_size,
+         .rank = pull.rank,
++        .token_start = static_cast<uint32_t>(pull.rank * num_tokens),
++        .num_ar_blocks = 0,
++        .num_macros = 0,
++        .macro_wave_ends = {},
+         .stride_bm = NB * H,
+         .eps = static_cast<float>(eps),
+         .num_tokens = static_cast<uint32_t>(num_tokens),
+     };
+     LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes).enable_pdl(true)(kAgTable[nvb], params);
+   }
++
++  static void run_pull_ar(
++      CommunicatorRef ref,
++      const tvm::ffi::TensorView input,
++      std::optional<tvm::ffi::TensorView> residual,
++      const tvm::ffi::TensorView bank,
++      const tvm::ffi::TensorView cw,
++      const tvm::ffi::TensorView ow,
++      const tvm::ffi::TensorView out,
++      const tvm::ffi::TensorView prefix_out,
++      const tvm::ffi::TensorView scratch,
++      int64_t nvb,
++      double eps,
++      int64_t input_mc_ptr,
++      int64_t prefix_mc_ptr) {
++    using namespace host;
++    static_assert(kOccupancy == 1, "fused pull AR requires kOccupancy == 1 for co-residency");
++    static constexpr auto kPullArTable = make_pull_ar_table(std::make_index_sequence<kMaxBankRows>{});
++    const auto& pull = ref.get()->get_pull_obj();
++    auto GT_ = SymbolicSize{"global_tokens"};
++    auto H_ = SymbolicSize{"hidden_size"};
++    auto NB_ = SymbolicSize{"num_bank_slots"};
++    auto S_ = SymbolicSize{"scratch_len"};
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++
++    TensorMatcher({GT_, H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(input);
++    TensorMatcher({GT_, H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(out).verify(
++        prefix_out);
++    if (residual.has_value()) {
++      TensorMatcher({GT_, H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(residual.value());
++    }
++    TensorMatcher({GT_, NB_, H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(bank);
++    TensorMatcher({H_}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(cw).verify(ow);
++    TensorMatcher({S_}).with_dtype<int32_t>().with_device(device).verify(scratch);
++
++    const auto global_tokens = static_cast<int64_t>(GT_.unwrap());
++    const auto H = static_cast<int64_t>(H_.unwrap());
++    const auto NB = static_cast<int64_t>(NB_.unwrap());
++    RuntimeCheck(pull.world_size > 1, "fused pull AR requires world_size > 1");
++    RuntimeCheck(H == kDim, "fused pull AR: H must be ", kDim, ", got ", H);
++    RuntimeCheck(1 <= nvb && nvb <= kMaxBankRows && nvb <= NB, "fused pull AR: invalid nvb=", nvb, " NB=", NB);
++    RuntimeCheck(input_mc_ptr != 0 && prefix_mc_ptr != 0, "fused pull AR requires multicast input & prefix ptrs");
++    RuntimeCheck(pull.mc_semaphore != nullptr, "fused pull AR requires a multicast-capable pull plane");
++    RuntimeCheck(static_cast<int64_t>(S_.unwrap()) >= 2, "fused pull AR scratch too small");
++    if (global_tokens == 0) return;
++
++    const void* in_ptr = input.data_ptr();
++    const void* pref_ptr = prefix_out.data_ptr();
++    const void* out_ptr = out.data_ptr();
++    const void* res_ptr = residual.has_value() ? residual.value().data_ptr() : nullptr;
++    RuntimeCheck(pref_ptr != res_ptr, "fused pull AR: prefix_out must not alias residual");
++    RuntimeCheck(
++        out_ptr != in_ptr && out_ptr != pref_ptr && out_ptr != res_ptr,
++        "fused pull AR: out must not alias input, prefix_out, or residual");
++
++    runtime::init_per_device(device.unwrap(), [] {
++      for (uint32_t i = 1; i <= kMaxBankRows; ++i) {
++        runtime::set_max_dynamic_smem(kPullArTable[i], kSmemBytes);
++        const auto blocks_per_sm = runtime::get_blocks_per_sm(kPullArTable[i], kNumThreads, kSmemBytes);
++        RuntimeCheck(
++            blocks_per_sm >= 1u, "fused pull AR requires >= 1 active CTA per SM for co-residency, got ", blocks_per_sm);
++      }
++    });
++
++    const auto num_sm = static_cast<uint32_t>(runtime::get_sm_count(device.unwrap().device_id));
++    const auto cap = pull.capacity;
++    RuntimeCheck(
++        num_sm >= kPullArReservedSms + 2u && cap >= 2u,
++        "fused pull AR requires >= ",
++        kPullArReservedSms + 2u,
++        " SMs (for ",
++        kPullArReservedSms,
++        "-SM overlap headroom) and >= 2 pull semaphores, got num_sm=",
++        num_sm,
++        " cap=",
++        cap);
++    const uint32_t active_sm = num_sm - kPullArReservedSms;
++    const uint32_t req_ar = global_tokens <= 1024 ? kPullArDefaultMaxBlocks : 8u;
++    const uint32_t max_ar_for_cap = cap > kPullArMaxMacros ? cap - kPullArMaxMacros : 1u;
++    const uint32_t k_ar = std::max<uint32_t>(1u, std::min<uint32_t>({req_ar, active_sm / 2u, max_ar_for_cap}));
++    const uint32_t k_bank =
++        std::max<uint32_t>(1u, std::min<uint32_t>(active_sm - k_ar, static_cast<uint32_t>(global_tokens)));
++    const uint32_t num_waves = (static_cast<uint32_t>(global_tokens) + k_bank - 1u) / k_bank;
++    const uint32_t max_macros = std::min<uint32_t>({kPullArMaxMacros, cap - k_ar, num_waves});
++
++    // Macro-wave schedule: balances early Role-B wakeup, L2 prefix residency,
++    // multicast-release amortization, and low final Role-B tail drain.
++    uint32_t num_macros = 1u;
++    uint32_t macro_ends[8] = {num_waves, num_waves, num_waves, num_waves, num_waves, num_waves, num_waves, num_waves};
++    if (num_waves >= 40u && max_macros >= 8u) {
++      // 8 uniform macro-waves (~12.5% each): keeps prefix slice <= 15 MB (L2-resident) at T >= 8192
++      num_macros = 8u;
++      for (uint32_t i = 0; i < 7u; ++i) {
++        const uint32_t target = ((i + 1u) * num_waves + 4u) / 8u;
++        macro_ends[i] = i == 0 ? std::max<uint32_t>(1u, target) : std::max<uint32_t>(macro_ends[i - 1] + 1u, target);
++      }
++      macro_ends[7] = num_waves;
++    } else if (num_waves >= 20u && max_macros >= 6u) {
++      // 10% / 18% / 22% / 22% / 18% / 10% (T ~ 2800..5500, incl. 4096)
++      num_macros = 6u;
++      macro_ends[0] = std::max<uint32_t>(1u, (num_waves * 10u) / 100u);
++      macro_ends[1] = std::max<uint32_t>(macro_ends[0] + 1u, (num_waves * 28u) / 100u);
++      macro_ends[2] = std::max<uint32_t>(macro_ends[1] + 1u, (num_waves * 50u) / 100u);
++      macro_ends[3] = std::max<uint32_t>(macro_ends[2] + 1u, (num_waves * 72u) / 100u);
++      macro_ends[4] = std::max<uint32_t>(macro_ends[3] + 1u, (num_waves * 90u) / 100u);
++      macro_ends[5] = num_waves;
++    } else if (num_waves >= 9u && max_macros >= 4u) {
++      // 15% / 35% / 35% / 15% (T ~ 1200..2800, incl. 2048)
++      num_macros = 4u;
++      macro_ends[0] = std::max<uint32_t>(1u, (num_waves * 15u) / 100u);
++      macro_ends[1] = std::max<uint32_t>(macro_ends[0] + 1u, (num_waves * 50u) / 100u);
++      macro_ends[2] = std::max<uint32_t>(macro_ends[1] + 1u, (num_waves * 85u) / 100u);
++      macro_ends[3] = num_waves;
++    } else if (num_waves >= 5u && max_macros >= 3u) {
++      // 20% / 55% / 25% (T ~ 650..1200, incl. 1024)
++      num_macros = 3u;
++      macro_ends[0] = std::max<uint32_t>(1u, (num_waves * 20u) / 100u);
++      macro_ends[1] = std::max<uint32_t>(macro_ends[0] + 1u, (num_waves * 75u) / 100u);
++      macro_ends[2] = num_waves;
++    } else if (num_waves >= 4u && max_macros >= 2u) {
++      // 35% / 65% (T ~ 512)
++      num_macros = 2u;
++      macro_ends[0] = std::max<uint32_t>(1u, (num_waves * 35u) / 100u);
++      macro_ends[1] = num_waves;
++    }
++    const uint32_t grid = k_ar + k_bank;
++    RuntimeCheck(
++        grid <= active_sm && k_ar + num_macros <= cap,
++        "fused pull AR co-residency/semaphore bound violated: grid=",
++        grid,
++        " active_sm=",
++        active_sm,
++        " k_ar=",
++        k_ar,
++        " num_macros=",
++        num_macros,
++        " cap=",
++        cap);
++
++    const auto params = AttnResTMAParams{
++        .prefix_sum = nullptr,
++        .bank = static_cast<const bf16_t*>(bank.data_ptr()),
++        .cw = static_cast<const bf16_t*>(cw.data_ptr()),
++        .ow = static_cast<const bf16_t*>(ow.data_ptr()),
++        .out = static_cast<bf16_t*>(out.data_ptr()),
++        .prefix_dst = nullptr,
++        .input_mc = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(input_mc_ptr)),
++        .residual = residual.has_value() ? static_cast<const bf16_t*>(residual.value().data_ptr()) : nullptr,
++        .prefix_out = static_cast<bf16_t*>(prefix_out.data_ptr()),
++        .prefix_mc = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(prefix_mc_ptr)),
++        .sem_local = pull.semaphores[pull.rank],
++        .sem_mc = pull.mc_semaphore,
++        .output_mc = nullptr,
++        .scratch = static_cast<uint32_t*>(scratch.data_ptr()),
++        .world_size = pull.world_size,
++        .rank = pull.rank,
++        .token_start = 0,
++        .num_ar_blocks = k_ar,
++        .num_macros = num_macros,
++        .macro_wave_ends =
++            {macro_ends[0],
++             macro_ends[1],
++             macro_ends[2],
++             macro_ends[3],
++             macro_ends[4],
++             macro_ends[5],
++             macro_ends[6],
++             macro_ends[7]},
++        .stride_bm = NB * H,
++        .eps = static_cast<float>(eps),
++        .num_tokens = static_cast<uint32_t>(global_tokens),
++    };
++    LaunchKernel(grid, kNumThreads, device.unwrap(), kSmemBytes).enable_pdl(true)(kPullArTable[nvb], params);
++  }
+ };
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/python/sglang/kernels/ops/attention/attn_res.py b/python/sglang/kernels/ops/attention/attn_res.py
+index 9f8f46ec86354..64ff9cdd11546 100644
+--- a/python/sglang/kernels/ops/attention/attn_res.py
++++ b/python/sglang/kernels/ops/attention/attn_res.py
+@@ -45,15 +45,20 @@ def _jit_fused_tma_module(
+         occupancy,
+         consumer_regs,
+     )
++    cuda_wrappers = [
++        ("run", f"AttnResFusedTmaKernel<{args}>::run"),
++        ("run_pull_rs", f"AttnResFusedTmaKernel<{args}>::run_pull_rs"),
++        ("run_direct_ag", f"AttnResFusedTmaKernel<{args}>::run_direct_ag"),
++    ]
++    if occupancy == 1:
++        cuda_wrappers.append(
++            ("run_pull_ar", f"AttnResFusedTmaKernel<{args}>::run_pull_ar")
++        )
+     return load_jit(
+         _make_name("fused_tma"),
+         *args,
+         cuda_files=["kimi_k3/attn_res/fused_tma.cuh"],
+-        cuda_wrappers=[
+-            ("run", f"AttnResFusedTmaKernel<{args}>::run"),
+-            ("run_pull_rs", f"AttnResFusedTmaKernel<{args}>::run_pull_rs"),
+-            ("run_direct_ag", f"AttnResFusedTmaKernel<{args}>::run_direct_ag"),
+-        ],
++        cuda_wrappers=cuda_wrappers,
+         extra_cuda_cflags=["-O3", "--use_fast_math"],
+     )
+ 
+diff --git a/python/sglang/kernels/ops/communication/__init__.py b/python/sglang/kernels/ops/communication/__init__.py
+index 3305f1c6f245b..51dc3375a3389 100644
+--- a/python/sglang/kernels/ops/communication/__init__.py
++++ b/python/sglang/kernels/ops/communication/__init__.py
+@@ -74,6 +74,7 @@
+     ("attn_res_collective", "attn_res_fused_pull_rs"),
+     ("attn_res_collective", "attn_res_fused_direct_ag"),
+     ("attn_res_collective", "attn_res_fused_lamport"),
++    ("attn_res_collective", "attn_res_fused_pull_ar"),
+     ("gemm_ag", "gather_add3"),
+ ]:
+     register_op(f"communication.{_fn}", KernelBackend.JIT, spec.CUDA_ONLY, module=_mod)
+diff --git a/python/sglang/kernels/ops/communication/attn_res_collective.py b/python/sglang/kernels/ops/communication/attn_res_collective.py
+index 4692adbfef23f..c00a01bcf0149 100644
+--- a/python/sglang/kernels/ops/communication/attn_res_collective.py
++++ b/python/sglang/kernels/ops/communication/attn_res_collective.py
+@@ -25,6 +25,25 @@
+ LAMPORT_ONE_SHOT_MAX_TOKENS = 16
+ LAMPORT_CLUSTER4_MAX_TOKENS = 80
+ 
++# attn_res_fused_pull_ar resource & SM-headroom bounds (must match fused_tma.cuh):
++# up to 12 Role-A NVLS pull CTAs + up to 8 macro-wave release semaphores = 20 slots,
++# and 8 SMs reserved for concurrent side-stream overlap (requiring >= 10 SMs total).
++PULL_AR_MAX_AR_BLOCKS = 12
++PULL_AR_MAX_MACROS = 8
++PULL_AR_MAX_SEMAPHORES = PULL_AR_MAX_AR_BLOCKS + PULL_AR_MAX_MACROS
++PULL_AR_RESERVED_SMS = 8
++PULL_AR_MIN_SMS = PULL_AR_RESERVED_SMS + 2
++
++
++def _same_storage_ptr(a: torch.Tensor, b: torch.Tensor) -> bool:
++    if a is b:
++        return True
++    if torch._subclasses.fake_tensor.is_fake(
++        a
++    ) or torch._subclasses.fake_tensor.is_fake(b):
++        return False
++    return a.data_ptr() == b.data_ptr()
++
+ 
+ def register_comm(provider: Callable[[], Communicator], *, world_size: int) -> None:
+     """Register the provider of the communicator these ops launch over; it runs on
+@@ -177,6 +196,106 @@ def attn_res_fused_pull_rs(
+     return out, prefix_out
+ 
+ 
++_PULL_AR_SCRATCH: dict[torch.device, torch.Tensor] = {}
++
++
++def _get_pull_ar_scratch(device: torch.device) -> torch.Tensor:
++    buf = _PULL_AR_SCRATCH.get(device)
++    if buf is None:
++        # Outside inference mode so CUDA graph capture allows in-place device writes.
++        with torch.inference_mode(False):
++            buf = torch.zeros(128, dtype=torch.int32, device=device)
++        _PULL_AR_SCRATCH[device] = buf
++    return buf
++
++
++@register_custom_op(mutates_args=["out", "prefix_out"])
++def _attn_res_fused_pull_ar_op(
++    world_size: int,
++    input: torch.Tensor,
++    residual: torch.Tensor | None,
++    bank: torch.Tensor,
++    cw: torch.Tensor,
++    ow: torch.Tensor,
++    out: torch.Tensor,
++    prefix_out: torch.Tensor,
++    nvb: int,
++    eps: float,
++    input_mc_ptr: int,
++    prefix_mc_ptr: int,
++    chunk_rows: int,
++    occupancy: int,
++    consumer_regs: int,
++) -> None:
++    _jit_fused_tma_module(chunk_rows, occupancy, consumer_regs).run_pull_ar(
++        _COMMS.get(world_size),
++        input,
++        residual,
++        bank,
++        cw,
++        ow,
++        out,
++        prefix_out,
++        _get_pull_ar_scratch(input.device),
++        nvb,
++        eps,
++        input_mc_ptr,
++        prefix_mc_ptr,
++    )
++
++
++def attn_res_fused_pull_ar(
++    world_size: int,
++    input: torch.Tensor,
++    residual: torch.Tensor | None,
++    bank: torch.Tensor,
++    cw: torch.Tensor,
++    ow: torch.Tensor,
++    out: torch.Tensor,
++    prefix_out: torch.Tensor,
++    nvb: int,
++    eps: float,
++    *,
++    input_mc_ptr: int,
++    prefix_mc_ptr: int | None = None,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Wave-pipelined, single-multicast fused NVLS pull AR + TMA AttnRes + RMSNorm.
++
++    Partitions SMs into co-resident Role-A NVLS pull CTAs (streaming 1x ld_reduce +
++    1x multimem.st into `prefix_out`, which may alias `input` in-place) and Role-B
++    TMA bank-fold CTAs that immediately read `bank` while NVLink is busy, then fold
++    `prefix_out` straight from local L2 and store normalized `out` locally.
++    """
++    if prefix_mc_ptr is None:
++        if not _same_storage_ptr(prefix_out, input):
++            raise ValueError(
++                "prefix_mc_ptr is required unless prefix_out aliases input in-place"
++            )
++        prefix_mc_ptr = input_mc_ptr
++    # Always use occupancy=1 so Role-A and Role-B CTAs are guaranteed 100% co-resident.
++    chunk_rows, occupancy, consumer_regs = _tuning(nvb, input.shape[0])
++    if occupancy > 1:
++        chunk_rows, occupancy, consumer_regs = (4, 1, 200)
++    _attn_res_fused_pull_ar_op(
++        world_size,
++        input,
++        residual,
++        bank,
++        cw,
++        ow,
++        out,
++        prefix_out,
++        nvb,
++        eps,
++        input_mc_ptr,
++        prefix_mc_ptr,
++        chunk_rows,
++        occupancy,
++        consumer_regs,
++    )
++    return out, prefix_out
++
++
+ @register_custom_op(mutates_args=["out", "prefix_out"])
+ def _attn_res_fused_lamport_op(
+     world_size: int,
+diff --git a/python/sglang/srt/layers/communication/k3_ar_fusion.py b/python/sglang/srt/layers/communication/k3_ar_fusion.py
+index b6a38ec2b8523..bdaa916a641bd 100644
+--- a/python/sglang/srt/layers/communication/k3_ar_fusion.py
++++ b/python/sglang/srt/layers/communication/k3_ar_fusion.py
+@@ -428,18 +428,47 @@ def all_reduce_low_sm(
+     return x
+ 
+ 
+-# Largest batches where the fused Lamport attn-res read beats CARv2 + attn_res_fused_tma
+-# (H=7168 bf16, 2x4 MNNVL); with nvb >= 8 it loses above 256 rows.
+-_ATTN_RES_LAMPORT_MAX_TOKENS = 512
+-_ATTN_RES_LAMPORT_NVB8_MAX_TOKENS = 256
++# Largest batches where the fused Lamport attn-res read beats CARv2 + attn_res_fused_tma.
++# Auto-enabled only on SM107 (2x4 MNNVL, Lamport up to 512 rows / 256 at nvb >= 8);
++# opt-in on SM100/SM103 (8x NVLink 5) via `SGLANG_K3_AR_FUSION=1` (or
++# `SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION=1`), where Lamport covers
++# small batches (T <= 48 all nvb, T <= 240 for nvb <= 5) and the 8-SM-headroom
++# macro-wave pull AR (`attn_res_fused_pull_ar`) overlaps NVLS pull with TMA bank
++# folds in-place on `x`'s SymmBuffer for medium high-nvb decode (48 < T <= 384)
++# and prefill (T >= 3072).
++_ATTN_RES_LAMPORT_MAX_TOKENS_SM107 = 512
++_ATTN_RES_LAMPORT_NVB8_MAX_TOKENS_SM107 = 256
++_ATTN_RES_LAMPORT_MAX_TOKENS_SM100 = 240
++_ATTN_RES_LAMPORT_HIGH_NVB_MAX_TOKENS_SM100 = 48
++_ATTN_RES_PULL_DECODE_MAX_TOKENS = 384
++_ATTN_RES_PULL_PREFILL_MIN_TOKENS = 3072
++_ATTN_RES_PULL_PREFILL_ALL_NVB_MIN_TOKENS = 6144
++
++
++def _explicit_k3_ar_fusion_enabled() -> bool:
++    """Whether K3 AR fusion was explicitly enabled via ``SGLANG_K3_AR_FUSION=1``
++    or ``SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION=1`` (without
++    ``SGLANG_K3_AR_FUSION=0`` overriding it)."""
++    return bool(envs.SGLANG_K3_AR_FUSION.get())
+ 
+ 
+ @cache_once
+ def _attn_res_lamport_lease() -> Optional[WorkspaceLease]:
+-    """The TP workspace the fused Lamport attn-res read pushes through, on SM107
+-    only; registers it with the attn-res collectives."""
++    """The TP workspace used by fused attn-res all-reduce.
++
++    Auto-enabled by default only on SM107 (Lamport push); opt-in on SM100/SM103
++    (and for macro-wave NVLS pull AR) via ``SGLANG_K3_AR_FUSION=1`` or
++    ``SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION=1``.
++    """
+     if envs.SGLANG_K3_AR_FUSION.is_set() and not envs.SGLANG_K3_AR_FUSION.get():
+         return None
++    arch = current_arch()
++    is_sm107 = arch.is_sm(10, 7)
++    if _explicit_k3_ar_fusion_enabled():
++        if not (arch.is_sm(10, 0) or arch.is_sm(10, 3) or is_sm107):
++            return None
++    elif not is_sm107:
++        return None
+     from sglang.srt.distributed.device_communicators.symm_workspace import (
+         V2_PUSH_SLOT,
+         WorkspaceRequest,
+@@ -447,19 +476,24 @@ def _attn_res_lamport_lease() -> Optional[WorkspaceLease]:
+     )
+ 
+     parallel = ctx.get_parallel()
+-    if not current_arch().is_sm(10, 7) or parallel.tp_size <= 1:
++    if parallel.tp_size <= 1:
+         return None
+     lease = request_group_workspace(
+         parallel.tp_group,
+-        WorkspaceRequest(owner="k3_attn_res_lamport", push_slot_bytes=V2_PUSH_SLOT),
++        WorkspaceRequest(
++            owner="k3_attn_res_lamport",
++            push_slot_bytes=V2_PUSH_SLOT,
++            semaphores=0 if is_sm107 else attn_res_collective.PULL_AR_MAX_SEMAPHORES,
++        ),
+     )
+     if lease is not None:
+         attn_res_collective.register_comm(
+             lease.get_communicator, world_size=lease.world_size
+         )
+         logger.info(
+-            "K3 attn-res Lamport all-reduce fusion enabled (TP%d)",
++            "K3 attn-res fused all-reduce enabled (TP%d, multicast=%s)",
+             lease.world_size,
++            lease.has_multicast,
+         )
+     return lease
+ 
+@@ -468,6 +502,39 @@ def attn_res_lamport_enabled() -> bool:
+     return _attn_res_lamport_lease() is not None
+ 
+ 
++def _use_attn_res_lamport(
++    num_tokens: int, nvb: int, world_size: int, push_slot_bytes: int, row_bytes: int
++) -> bool:
++    if current_arch().is_sm(10, 7):
++        if num_tokens > _ATTN_RES_LAMPORT_MAX_TOKENS_SM107:
++            return False
++        if nvb >= 8 and num_tokens > _ATTN_RES_LAMPORT_NVB8_MAX_TOKENS_SM107:
++            return False
++    else:
++        if num_tokens > _ATTN_RES_LAMPORT_MAX_TOKENS_SM100:
++            return False
++        if nvb >= 6 and num_tokens > _ATTN_RES_LAMPORT_HIGH_NVB_MAX_TOKENS_SM100:
++            return False
++    # 1-shot stages every row, 2-shot two halves of this rank's rows.
++    if num_tokens <= attn_res_collective.LAMPORT_ONE_SHOT_MAX_TOKENS:
++        staged_rows = num_tokens
++    else:
++        staged_rows = 2 * -(-num_tokens // world_size)
++    return staged_rows * row_bytes <= push_slot_bytes
++
++
++def _use_attn_res_pull_ar(num_tokens: int, nvb: int) -> bool:
++    if num_tokens <= _ATTN_RES_PULL_DECODE_MAX_TOKENS:
++        if num_tokens > _ATTN_RES_LAMPORT_HIGH_NVB_MAX_TOKENS_SM100 and nvb >= 6:
++            return True
++        if num_tokens > _ATTN_RES_LAMPORT_MAX_TOKENS_SM100 and nvb >= 4:
++            return True
++        return False
++    if num_tokens >= _ATTN_RES_PULL_PREFILL_ALL_NVB_MIN_TOKENS:
++        return True
++    return num_tokens >= _ATTN_RES_PULL_PREFILL_MIN_TOKENS and nvb >= 4
++
++
+ def attn_res_all_reduce(
+     x: torch.Tensor,
+     residual: Optional[torch.Tensor],
+@@ -478,8 +545,9 @@ def attn_res_all_reduce(
+     eps: float,
+ ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+     """``prefix = allreduce(x) [+ residual]`` and its attn-res read over
+-    ``bank`` in one Lamport push + finish; returns (normed, prefix), or None
+-    when the batch is not one the fused kernels take."""
++    ``bank`` in one fused collective kernel (Lamport push for small batches or
++    macro-wave SM-partitioned NVLS pull in-place on ``x`` for medium high-nvb
++    decode and large prefill); returns (normed, prefix), or None to fall back."""
+     from sglang.kernels.ops.attention import attn_res
+ 
+     lease = _attn_res_lamport_lease()
+@@ -513,22 +581,47 @@ def attn_res_all_reduce(
+     ):
+         return None
+     num_tokens, world_size = x.shape[0], lease.world_size
+-    # 1-shot stages every row, 2-shot two halves of this rank's rows.
+-    if num_tokens <= attn_res_collective.LAMPORT_ONE_SHOT_MAX_TOKENS:
+-        staged_rows = num_tokens
+-    else:
+-        staged_rows = 2 * -(-num_tokens // world_size)
++    if num_tokens <= 0 or not 1 <= nvb <= min(attn_res._MAX_BANK_ROWS, bank.shape[1]):
++        return None
++    if _use_attn_res_lamport(
++        num_tokens,
++        nvb,
++        world_size,
++        lease.request.push_slot_bytes,
++        x.shape[1] * x.element_size(),
++    ):
++        normed, prefix = torch.empty_like(x), torch.empty_like(x)
++        return attn_res_collective.attn_res_fused_lamport(
++            world_size, x, residual, bank, cw, ow, normed, prefix, nvb, eps
++        )
+     if (
+-        not 0 < num_tokens <= _ATTN_RES_LAMPORT_MAX_TOKENS
+-        or not 1 <= nvb <= min(attn_res._MAX_BANK_ROWS, bank.shape[1])
+-        or (nvb >= 8 and num_tokens > _ATTN_RES_LAMPORT_NVB8_MAX_TOKENS)
+-        or staged_rows * x.shape[1] * x.element_size() > lease.request.push_slot_bytes
++        _explicit_k3_ar_fusion_enabled()
++        and lease.has_multicast
++        and _use_attn_res_pull_ar(num_tokens, nvb)
+     ):
+-        return None
+-    normed, prefix = torch.empty_like(x), torch.empty_like(x)
+-    return attn_res_collective.attn_res_fused_lamport(
+-        world_size, x, residual, bank, cw, ow, normed, prefix, nvb, eps
+-    )
++        arch = current_arch()
++        if (
++            (arch.is_sm(10, 0) or arch.is_sm(10, 3))
++            and arch.num_sms >= attn_res_collective.PULL_AR_MIN_SMS
++            and (residual is None or residual.data_ptr() != x.data_ptr())
++        ):
++            x_mc = find_mc_ptr(x)
++            if x_mc is not None:
++                normed = torch.empty_like(x)
++                return attn_res_collective.attn_res_fused_pull_ar(
++                    world_size,
++                    x,
++                    residual,
++                    bank,
++                    cw,
++                    ow,
++                    normed,
++                    x,
++                    nvb,
++                    eps,
++                    input_mc_ptr=x_mc,
++                )
++    return None
+ 
+ 
+ @overload
+diff --git a/test/registered/kernels/ops/communication/test_collectives.py b/test/registered/kernels/ops/communication/test_collectives.py
+index 28058a68e500f..259fffe74784b 100644
+--- a/test/registered/kernels/ops/communication/test_collectives.py
++++ b/test/registered/kernels/ops/communication/test_collectives.py
+@@ -463,6 +463,260 @@ def test_attention_residual_lamport_all_reduce(
+         torch.testing.assert_close(out, out_ref, rtol=2e-2, atol=3e-2)
+ 
+ 
++@pytest.mark.parametrize(
++    "num_tokens,num_bank_rows,with_residual,inplace",
++    [
++        (1, 1, True, True),
++        (17, 6, False, True),
++        (136, 4, True, True),
++        (320, 8, True, True),
++        (512, 6, True, False),
++        (4096, 8, True, True),
++    ],
++)
++@torch.inference_mode()
++def test_attention_residual_pull_all_reduce(
++    num_tokens, num_bank_rows, with_residual, inplace
++):
++    _require_sm100()
++    comm = _init_comm()
++    local = torch.Generator(device="cuda").manual_seed(70 + dist.get_rank())
++    shared = torch.Generator(device="cuda").manual_seed(70)
++    shape = (num_tokens, _HIDDEN_SIZE)
++    residual = (
++        torch.randn(shape, generator=shared, device=_device(), dtype=torch.bfloat16)
++        if with_residual
++        else None
++    )
++    bank = torch.randn(
++        (num_tokens, attn_res._MAX_BANK_ROWS, _HIDDEN_SIZE),
++        generator=shared,
++        device=_device(),
++        dtype=torch.bfloat16,
++    )
++    combine_weight = torch.linspace(
++        -0.01, 0.01, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
++    )
++    output_weight = torch.linspace(
++        1.25, 0.75, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
++    )
++    x_sym, x_handle, x_mc = _symmetric_tensor(shape)
++    if inplace:
++        pref_sym, pref_handle, pref_mc = x_sym, x_handle, x_mc
++    else:
++        pref_sym, pref_handle, pref_mc = _symmetric_tensor(shape)
++    out = torch.empty(shape, device=_device(), dtype=torch.bfloat16)
++    out_ref = torch.empty_like(out)
++
++    for _ in range(3):
++        x_orig = torch.randn(
++            shape, generator=local, device=_device(), dtype=torch.bfloat16
++        )
++        # Hardware-identical reference: nvlink_comm.all_reduce_pull + attn_res_fused_tma.
++        x_sym.copy_(x_orig)
++        torch.cuda.synchronize()
++        nvlink_comm.all_reduce_pull(
++            comm.obj,
++            _rows(x_sym),
++            _rows(x_sym),
++            _rows(residual),
++            in_mc_ptr=x_mc,
++            out_mc_ptr=x_mc,
++            num_unroll=4,
++            num_blocks_hint=0,
++        )
++        prefix_ref = x_sym.clone()
++        attn_res.attn_res_fused_tma(
++            prefix_ref,
++            bank,
++            combine_weight,
++            output_weight,
++            out_ref,
++            num_bank_rows,
++            1e-6,
++        )
++
++        x_sym.copy_(x_orig)
++        if not inplace:
++            pref_sym.fill_(float("nan"))
++        out.fill_(float("nan"))
++        torch.cuda.synchronize()
++        attn_res_collective.attn_res_fused_pull_ar(
++            comm.world_size,
++            x_sym,
++            residual,
++            bank,
++            combine_weight,
++            output_weight,
++            out,
++            pref_sym,
++            num_bank_rows,
++            1e-6,
++            input_mc_ptr=x_mc,
++            prefix_mc_ptr=pref_mc,
++        )
++        torch.cuda.synchronize()
++        assert torch.equal(pref_sym, prefix_ref)
++        torch.testing.assert_close(out, out_ref, rtol=2e-2, atol=3e-2)
++    assert x_handle is not None and pref_handle is not None
++
++
++def test_attention_residual_pull_all_reduce_cuda_graph():
++    _require_sm100()
++    comm = _init_comm()
++    num_tokens, num_bank_rows = 320, 8
++    shape = (num_tokens, _HIDDEN_SIZE)
++    local = torch.Generator(device="cuda").manual_seed(80 + dist.get_rank())
++    shared = torch.Generator(device="cuda").manual_seed(80)
++    x_orig = torch.randn(shape, generator=local, device=_device(), dtype=torch.bfloat16)
++    residual = torch.randn(
++        shape, generator=shared, device=_device(), dtype=torch.bfloat16
++    )
++    bank = torch.randn(
++        (num_tokens, attn_res._MAX_BANK_ROWS, _HIDDEN_SIZE),
++        generator=shared,
++        device=_device(),
++        dtype=torch.bfloat16,
++    )
++    combine_weight = torch.linspace(
++        -0.01, 0.01, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
++    )
++    output_weight = torch.linspace(
++        1.25, 0.75, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
++    )
++    x_sym, x_handle, x_mc = _symmetric_tensor(shape)
++    out = torch.empty(shape, device=_device(), dtype=torch.bfloat16)
++
++    # Warmup outside capture.
++    x_sym.copy_(x_orig)
++    attn_res_collective.attn_res_fused_pull_ar(
++        comm.world_size,
++        x_sym,
++        residual,
++        bank,
++        combine_weight,
++        output_weight,
++        out,
++        x_sym,
++        num_bank_rows,
++        1e-6,
++        input_mc_ptr=x_mc,
++    )
++    torch.cuda.synchronize()
++    prefix_ref, out_ref = x_sym.clone(), out.clone()
++
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        x_sym.copy_(x_orig)
++        attn_res_collective.attn_res_fused_pull_ar(
++            comm.world_size,
++            x_sym,
++            residual,
++            bank,
++            combine_weight,
++            output_weight,
++            out,
++            x_sym,
++            num_bank_rows,
++            1e-6,
++            input_mc_ptr=x_mc,
++        )
++    for _ in range(20):
++        graph.replay()
++    torch.cuda.synchronize()
++    assert torch.equal(x_sym, prefix_ref)
++    assert torch.equal(out, out_ref)
++    assert x_handle is not None
++
++
++@pytest.mark.parametrize("num_tokens", [320, 4096])
++@torch.inference_mode()
++def test_attention_residual_pull_all_reduce_concurrent_stream_overlap(num_tokens):
++    """Stress the 8-SM headroom of attn_res_fused_pull_ar under concurrent
++    side-stream (`alt_stream`) GEMMs so co-resident Role-A / Role-B CTAs never
++    deadlock when another stream occupies SMs."""
++    _require_sm100()
++    comm = _init_comm()
++    num_bank_rows = 8
++    shape = (num_tokens, _HIDDEN_SIZE)
++    local = torch.Generator(device="cuda").manual_seed(90 + dist.get_rank())
++    shared = torch.Generator(device="cuda").manual_seed(90)
++    x_orig = torch.randn(shape, generator=local, device=_device(), dtype=torch.bfloat16)
++    residual = torch.randn(
++        shape, generator=shared, device=_device(), dtype=torch.bfloat16
++    )
++    bank = torch.randn(
++        (num_tokens, attn_res._MAX_BANK_ROWS, _HIDDEN_SIZE),
++        generator=shared,
++        device=_device(),
++        dtype=torch.bfloat16,
++    )
++    combine_weight = torch.linspace(
++        -0.01, 0.01, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
++    )
++    output_weight = torch.linspace(
++        1.25, 0.75, _HIDDEN_SIZE, device=_device(), dtype=torch.bfloat16
++    )
++    side_a = torch.randn(
++        (512, 2048), generator=local, device=_device(), dtype=torch.bfloat16
++    )
++    side_b = torch.randn(
++        (2048, 512), generator=local, device=_device(), dtype=torch.bfloat16
++    )
++    alt_stream = torch.cuda.Stream(device=_device())
++
++    x_sym, x_handle, x_mc = _symmetric_tensor(shape)
++    out = torch.empty(shape, device=_device(), dtype=torch.bfloat16)
++
++    x_sym.copy_(x_orig)
++    torch.cuda.synchronize()
++    attn_res_collective.attn_res_fused_pull_ar(
++        comm.world_size,
++        x_sym,
++        residual,
++        bank,
++        combine_weight,
++        output_weight,
++        out,
++        x_sym,
++        num_bank_rows,
++        1e-6,
++        input_mc_ptr=x_mc,
++    )
++    torch.cuda.synchronize()
++    prefix_ref, out_ref = x_sym.clone(), out.clone()
++    side_ref = side_a @ side_b
++
++    for _ in range(10):
++        x_sym.copy_(x_orig)
++        out.fill_(float("nan"))
++        ready = torch.cuda.Event()
++        ready.record()
++        with torch.cuda.stream(alt_stream):
++            alt_stream.wait_event(ready)
++            for _ in range(4):
++                side_out = side_a @ side_b
++        attn_res_collective.attn_res_fused_pull_ar(
++            comm.world_size,
++            x_sym,
++            residual,
++            bank,
++            combine_weight,
++            output_weight,
++            out,
++            x_sym,
++            num_bank_rows,
++            1e-6,
++            input_mc_ptr=x_mc,
++        )
++        torch.cuda.current_stream().wait_stream(alt_stream)
++        torch.cuda.synchronize()
++        assert torch.equal(x_sym, prefix_ref)
++        torch.testing.assert_close(out, out_ref, rtol=2e-2, atol=3e-2)
++        torch.testing.assert_close(side_out, side_ref, rtol=1e-2, atol=1e-2)
++    assert x_handle is not None
++
++
+ def _precompile(num_gpus):
+     cap = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+     has_sm100 = cap >= (10, 0) and cap[0] != 12
+@@ -475,7 +729,8 @@ def _precompile(num_gpus):
+             for two_shot, cluster_size in ((False, 4), (True, 4), (True, 1)):
+                 attn_res._jit_fused_lamport_module(world_size, two_shot, cluster_size)
+     if has_sm100:
+-        attn_res._jit_fused_tma_module(4, 1, 200)
++        for cfg in ((4, 1, 200), (5, 1, 200)):
++            attn_res._jit_fused_tma_module(*cfg)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/test/registered/unit/layer_boundary/test_kimi_k3_stage_kernels.py b/test/registered/unit/layer_boundary/test_kimi_k3_stage_kernels.py
+index f695b8d51cc6c..b89ff453fdbb0 100644
+--- a/test/registered/unit/layer_boundary/test_kimi_k3_stage_kernels.py
++++ b/test/registered/unit/layer_boundary/test_kimi_k3_stage_kernels.py
+@@ -5,7 +5,18 @@
+ from types import SimpleNamespace
+ from unittest.mock import patch
+ 
++import torch
++
++from sglang.kernels.arch.base import DeviceArch
++from sglang.kernels.ops.attention import attn_res
++from sglang.kernels.ops.communication import attn_res_collective
++from sglang.srt.distributed.device_communicators.symm_workspace import (
++    V2_PUSH_SLOT,
++    WorkspaceCapacity,
++    WorkspaceRequest,
++)
+ from sglang.srt.environ import envs
++from sglang.srt.layers.communication import k3_ar_fusion
+ from sglang.srt.models import kimi_k3
+ from sglang.test.ci.ci_register import register_cpu_ci
+ from sglang.test.test_utils import CustomTestCase
+@@ -67,5 +78,259 @@ def test_the_shard_mode_is_decided_at_construction(self):
+                 self.assertEqual(kimi_k3._carries_bank_slices(config), carries)
+ 
+ 
++class _FakeBlackwellArch(DeviceArch):
++    def __init__(self, major: int, minor: int, num_sms: int = 148) -> None:
++        self._major = major
++        self._minor = minor
++        self.__dict__["num_sms"] = num_sms
++        self.__dict__["name"] = f"FakeSM{major}{minor}"
++
++    def is_sm(self, major: int, minor: int | None = None) -> bool:
++        return self._major == major and (minor is None or self._minor == minor)
++
++    def is_sm_at_least(self, major: int, minor: int = 0) -> bool:
++        return (self._major, self._minor) >= (major, minor)
++
++
++class TestKimiK3AttnResArFusion(CustomTestCase):
++    @staticmethod
++    def _fake_lease(*, world_size: int = 8, has_multicast: bool = True):
++        req = WorkspaceRequest(
++            owner="k3_attn_res_lamport",
++            push_slot_bytes=V2_PUSH_SLOT,
++            semaphores=attn_res_collective.PULL_AR_MAX_SEMAPHORES,
++        )
++        return SimpleNamespace(
++            world_size=world_size,
++            rank=0,
++            has_multicast=has_multicast,
++            request=req,
++            get_communicator=lambda: "comm",
++        )
++
++    @staticmethod
++    def _sample_inputs(num_tokens: int, nvb: int = 8):
++        dim = attn_res._DIM
++        return (
++            torch.ones((num_tokens, dim), dtype=torch.bfloat16),
++            torch.full((num_tokens, dim), 2.0, dtype=torch.bfloat16),
++            torch.ones((num_tokens, nvb, dim), dtype=torch.bfloat16),
++            torch.ones((dim,), dtype=torch.bfloat16),
++            torch.ones((dim,), dtype=torch.bfloat16),
++        )
++
++    def test_lease_arch_gating_and_semaphore_sizing(self):
++        fake_lease = self._fake_lease()
++        self.assertFalse(
++            WorkspaceCapacity(
++                push_slot_bytes=V2_PUSH_SLOT, pull_bytes=0, semaphores=19
++            ).fits(fake_lease.request)
++        )
++        self.assertTrue(
++            WorkspaceCapacity(
++                push_slot_bytes=V2_PUSH_SLOT, pull_bytes=0, semaphores=20
++            ).fits(fake_lease.request)
++        )
++
++        for sm, fusion_override, k31_opt, expected in (
++            ((10, 0), None, False, False),
++            ((10, 3), None, False, False),
++            ((10, 7), None, False, True),
++            ((10, 0), True, False, True),
++            ((10, 3), True, False, True),
++            ((9, 0), True, False, False),
++            ((10, 3), None, True, True),
++            ((10, 3), False, True, False),
++            ((10, 7), False, False, False),
++        ):
++            with self.subTest(sm=sm, fusion=fusion_override, k31_opt=k31_opt):
++                captured: list[WorkspaceRequest] = []
++                ctx_stack = [
++                    envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.override(
++                        k31_opt
++                    ),
++                    patch.object(
++                        k3_ar_fusion,
++                        "current_arch",
++                        return_value=_FakeBlackwellArch(*sm),
++                    ),
++                    patch.object(
++                        k3_ar_fusion.ctx,
++                        "get_parallel",
++                        return_value=SimpleNamespace(tp_size=8, tp_group="tp_group"),
++                    ),
++                    patch(
++                        "sglang.srt.distributed.device_communicators.symm_workspace.request_group_workspace",
++                        side_effect=lambda _g, req: (captured.append(req), fake_lease)[
++                            1
++                        ],
++                    ),
++                    patch.object(attn_res_collective, "register_comm"),
++                ]
++                if fusion_override is not None:
++                    ctx_stack.append(envs.SGLANG_K3_AR_FUSION.override(fusion_override))
++                with (
++                    ctx_stack[0],
++                    ctx_stack[1],
++                    ctx_stack[2],
++                    ctx_stack[3],
++                    ctx_stack[4],
++                ):
++                    if len(ctx_stack) == 6:
++                        with ctx_stack[5]:
++                            lease = k3_ar_fusion._attn_res_lamport_lease.__wrapped__()
++                    else:
++                        lease = k3_ar_fusion._attn_res_lamport_lease.__wrapped__()
++                if expected:
++                    self.assertIs(lease, fake_lease)
++                    expected_semaphores = (
++                        0
++                        if sm == (10, 7)
++                        else attn_res_collective.PULL_AR_MAX_SEMAPHORES
++                    )
++                    self.assertEqual(captured[0].semaphores, expected_semaphores)
++                else:
++                    self.assertIsNone(lease)
++
++    def test_pull_ar_dispatch_opt_in_headroom_and_aliasing_guards(self):
++        x, residual, bank, cw, ow = self._sample_inputs(num_tokens=320, nvb=8)
++
++        # SM107 stays on its existing path even when SGLANG_K3_AR_FUSION is explicitly enabled.
++        for fusion_override in (None, True):
++            with self.subTest(sm107_fusion=fusion_override):
++                ctx_stack = [
++                    envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.override(
++                        False
++                    ),
++                    patch.object(
++                        k3_ar_fusion,
++                        "_attn_res_lamport_lease",
++                        return_value=self._fake_lease(),
++                    ),
++                    patch.object(
++                        k3_ar_fusion,
++                        "current_arch",
++                        return_value=_FakeBlackwellArch(10, 7, 148),
++                    ),
++                    patch.object(k3_ar_fusion, "find_mc_ptr", return_value=0xABCD0000),
++                ]
++                with ctx_stack[0], ctx_stack[1], ctx_stack[2], ctx_stack[3]:
++                    if fusion_override is not None:
++                        with envs.SGLANG_K3_AR_FUSION.override(fusion_override):
++                            res = k3_ar_fusion.attn_res_all_reduce(
++                                x, residual, bank, cw, ow, 8, 1e-6
++                            )
++                    else:
++                        res = k3_ar_fusion.attn_res_all_reduce(
++                            x, residual, bank, cw, ow, 8, 1e-6
++                        )
++                self.assertIsNone(res)
++
++        def fake_pull_ar(
++            world_size,
++            in_x,
++            _res,
++            _bank,
++            _cw,
++            _ow,
++            normed,
++            prefix_out,
++            _nvb,
++            _eps,
++            *,
++            input_mc_ptr,
++        ):
++            self.assertIs(prefix_out, in_x)
++            self.assertEqual(input_mc_ptr, 0xABCD0000)
++            normed.copy_(in_x * float(world_size))
++            return normed, prefix_out
++
++        with (
++            envs.SGLANG_K3_AR_FUSION.override(True),
++            patch.object(
++                k3_ar_fusion, "_attn_res_lamport_lease", return_value=self._fake_lease()
++            ),
++            patch.object(
++                k3_ar_fusion,
++                "current_arch",
++                return_value=_FakeBlackwellArch(10, 3, 148),
++            ),
++            patch.object(k3_ar_fusion, "find_mc_ptr", return_value=0xABCD0000),
++            patch.object(
++                attn_res_collective, "attn_res_fused_pull_ar", side_effect=fake_pull_ar
++            ),
++        ):
++            out = k3_ar_fusion.attn_res_all_reduce(x, residual, bank, cw, ow, 8, 1e-6)
++            self.assertIsNotNone(out)
++            normed, prefix = out
++            self.assertIs(prefix, x)
++            self.assertTrue(torch.equal(normed, torch.full_like(x, 8.0)))
++            self.assertIsNone(
++                k3_ar_fusion.attn_res_all_reduce(x, x, bank, cw, ow, 8, 1e-6)
++            )
++            self.assertIsNone(
++                k3_ar_fusion.attn_res_all_reduce(x, x.view_as(x), bank, cw, ow, 8, 1e-6)
++            )
++
++        # Unsupported token count (e.g. T=1024) short-circuits before arch/pointer queries.
++        x_1k, res_1k, bank_1k, cw_1k, ow_1k = self._sample_inputs(
++            num_tokens=1024, nvb=8
++        )
++        with (
++            envs.SGLANG_K3_AR_FUSION.override(True),
++            patch.object(
++                k3_ar_fusion, "_attn_res_lamport_lease", return_value=self._fake_lease()
++            ),
++            patch.object(
++                k3_ar_fusion,
++                "current_arch",
++                return_value=_FakeBlackwellArch(10, 3, 148),
++            ),
++            patch.object(
++                k3_ar_fusion,
++                "find_mc_ptr",
++                side_effect=AssertionError("find_mc_ptr should not run at T=1024"),
++            ),
++        ):
++            self.assertIsNone(
++                k3_ar_fusion.attn_res_all_reduce(
++                    x_1k, res_1k, bank_1k, cw_1k, ow_1k, 8, 1e-6
++                )
++            )
++
++        # Insufficient SM count after 8-SM headroom reservation falls back.
++        with (
++            envs.SGLANG_K3_AR_FUSION.override(True),
++            patch.object(
++                k3_ar_fusion, "_attn_res_lamport_lease", return_value=self._fake_lease()
++            ),
++            patch.object(
++                k3_ar_fusion, "current_arch", return_value=_FakeBlackwellArch(10, 3, 9)
++            ),
++            patch.object(k3_ar_fusion, "find_mc_ptr", return_value=0xABCD0000),
++        ):
++            self.assertIsNone(
++                k3_ar_fusion.attn_res_all_reduce(x, residual, bank, cw, ow, 8, 1e-6)
++            )
++
++        # Non-in-place prefix_out requires an explicit prefix_mc_ptr.
++        out_buf = torch.empty_like(x)
++        sep_prefix = torch.empty_like(x)
++        with self.assertRaisesRegex(ValueError, "prefix_mc_ptr is required"):
++            attn_res_collective.attn_res_fused_pull_ar(
++                8,
++                x,
++                residual,
++                bank,
++                cw,
++                ow,
++                out_buf,
++                sep_prefix,
++                8,
++                1e-6,
++                input_mc_ptr=0x1000,
++            )
++
++
+ if __name__ == "__main__":
+     unittest.main()

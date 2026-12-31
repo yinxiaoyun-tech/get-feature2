@@ -1,0 +1,3351 @@
+diff --git a/docs/docs/sglang-diffusion/deployment_cookbook.mdx b/docs/docs/sglang-diffusion/deployment_cookbook.mdx
+index ca40d180b9d8a..10277b60eefac 100644
+--- a/docs/docs/sglang-diffusion/deployment_cookbook.mdx
++++ b/docs/docs/sglang-diffusion/deployment_cookbook.mdx
+@@ -138,6 +138,8 @@ See [OpenAI API: Served model name](/docs/sglang-diffusion/api/openai_api#served
+ 
+ `auto` checks selected GPU memory before applying FSDP. In multi-GPU runs it uses the least available memory across selected GPUs, and only turns on FSDP automatically when doing so can replace DiT offload. For image workloads with at least 45 GiB available per selected GPU, it keeps the repeatedly reused DiT resident and uses layerwise offload for large auxiliary encoders; below that threshold it keeps the DiT offloaded. Model-specific components such as VAEs become resident only when their configured memory threshold is met. `memory` instead keeps the VAE in its default layerwise set to maximize memory headroom; use `--component-residency vae=resident` for a measured recipe with sufficient capacity. Video DiT residency remains model- and workload-specific because frame count and resolution change its peak memory substantially. When the model default uses CFG and the user did not set a parallelism policy, `auto` may also enable CFG parallelism. `speed` is the mode for users who prefer latency/throughput and accept OOM risk. It checks only whether the weights it would keep resident fit what the smallest selected GPU can allocate (its capacity, not its free memory); where they do not, it places components as `auto` does instead of failing at load. Explicit placement flags still win, and activation memory is not checked. It keeps `torch.compile` disabled by default because its effect varies by model and workload. A model-specific deployment config may enable a validated compile path, and `--enable-torch-compile true` always opts in explicitly.
+ 
++On a single-GPU CUDA server in `auto` mode, residency also follows free VRAM at runtime using measurements only: if a shape already measured on the current placement no longer fits the live budget, or a request hits CUDA out of memory during forward, the planner moves weights to a lower-memory placement and retries an OOM request from its pre-forward state. Once VRAM returns, the startup placement is restored round-by-round while idle (or after consecutive roomy requests). Multi-GPU replicas keep their startup placement. Set `SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY=1` to disable runtime residency changes.
++
+ The modes tune native pipeline components declared to the component residency manager. DiTs, text/image encoders, VAEs, vocoders, adapters, and upsamplers can use layerwise offload when their native module declares its executable layer structure. Explicitly selecting an unsupported component fails at startup instead of falling back to another residency mode.
+ 
+ For direct control, assign one of `resident`, `component-offload`, `snapshot-offload`, or `layerwise-offload` with `--component-residency COMPONENT=MODE`:
+diff --git a/python/sglang/multimodal_gen/runtime/managers/gpu_worker.py b/python/sglang/multimodal_gen/runtime/managers/gpu_worker.py
+index a3a6c77a530b2..83a8aff3d007d 100644
+--- a/python/sglang/multimodal_gen/runtime/managers/gpu_worker.py
++++ b/python/sglang/multimodal_gen/runtime/managers/gpu_worker.py
+@@ -5,8 +5,10 @@
+ import logging
+ import multiprocessing as mp
+ import os
++import pickle
+ import tempfile
+ import time
++import traceback
+ from contextlib import ExitStack, suppress
+ from dataclasses import dataclass, field, replace
+ from functools import partial
+@@ -77,6 +79,7 @@
+ )
+ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+     LayerwiseUsageTracker,
++    is_layerwise_offloaded_module,
+ )
+ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.setup import (
+     configure_layerwise_offload_modules,
+@@ -84,10 +87,34 @@
+ from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
+     MemoryOccupationController,
+ )
++from sglang.multimodal_gen.runtime.managers.memory_managers.residency.apply import (
++    apply_residency_changes,
++    rollback_residency_changes,
++)
++from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
++    plan_auto_residency,
++)
+ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+     COMPONENT_OFFLOAD,
++    RESIDENT,
+     SNAPSHOT_OFFLOAD,
+ )
++from sglang.multimodal_gen.runtime.managers.memory_managers.residency.runtime import (
++    MAX_OOM_RETRIES,
++    MIN_ALLOCATOR_MARGIN_BYTES,
++    MIN_OOM_CORRECTION_BYTES,
++    RESTORE_POLL_S,
++    ForwardOOM,
++    RuntimeResidencyGovernor,
++    RuntimeRound,
++    WorkloadShape,
++    failed_allocation_bytes,
++    format_runtime_change,
++    format_workload_shape,
++    matching_stage_phases,
++    plan_peak_vram_savings_bytes,
++    prepare_runtime_report,
++)
+ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets import (
+     collect_residency_targets,
+     component_current_device_weight_bytes,
+@@ -98,11 +125,13 @@
+ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
+     DEFAULT_H2D_BANDWIDTH,
+     GIB_BYTES,
++    AutoResidencyRollbackError,
+     DefaultWorkload,
+     H2DBandwidth,
+     RankResidencyReport,
+     ResidencyTarget,
+     WarmupMemoryRecord,
++    describe_error,
+ )
+ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
+     estimate_allocator_headroom_bytes,
+@@ -113,6 +142,7 @@
+     estimate_workload_phase_peaks,
+     measured_failed_workload_phase_peaks,
+     resolve_default_workload,
++    resolve_measured_default_workload,
+ )
+ from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cancelled
+ from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
+@@ -166,6 +196,7 @@
+ from sglang.multimodal_gen.runtime.server_args import PortArgs, ServerArgs
+ from sglang.multimodal_gen.runtime.server_args.auto_tune import (
+     fixed_loading_residency_components,
++    runtime_residency_args_skip_reason,
+ )
+ from sglang.multimodal_gen.runtime.utils.common import set_cuda_arch, set_musa_arch
+ from sglang.multimodal_gen.runtime.utils.device_errors import (
+@@ -312,6 +343,16 @@ def _probe_workload_units(req: Req) -> int:
+     )
+ 
+ 
++def _workload_shape(source: Req | DefaultWorkload) -> WorkloadShape | None:
++    if not source.width or not source.height:
++        return None
++    return (
++        max(1, int(source.width)),
++        max(1, int(source.height)),
++        max(1, int(source.num_frames or 1)),
++    )
++
++
+ class _FatalDeviceError(SystemExit):
+     """Escape request-level recovery when the device can no longer be trusted."""
+ 
+@@ -322,6 +363,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
+     """
+ 
+     metrics: DiffusionMetrics | None = None
++    _auto_residency_warmup_budget_bytes: int = 0
++    _runtime_residency: RuntimeResidencyGovernor | None = None
++    _runtime_residency_initialized: bool = False
++    _last_forward_oom: ForwardOOM | None = None
+ 
+     def __init__(
+         self,
+@@ -401,6 +446,10 @@ def __init__(
+         self._auto_residency_reference_component_stages: dict[str, tuple[str, ...]] = {}
+         self._auto_residency_repeated_components: set[str] = set()
+         self._auto_residency_h2d_bandwidth: H2DBandwidth | None = None
++        self._auto_residency_warmup_budget_bytes = 0
++        self._runtime_residency = RuntimeResidencyGovernor()
++        self._runtime_residency_initialized = False
++        self._last_forward_oom = None
+         # default workload resolved once for the per-request residency hint
+         self._cached_default_workload: DefaultWorkload | None = None
+         self._cached_default_workload_failed = False
+@@ -714,7 +763,41 @@ def execute_forward(
+             request_gc.mark_warmup()
+         if req.is_warmup and req.extra.get("auto_residency_full_shape_probe"):
+             self._fit_auto_residency_probe(req)
+-        result = self._execute_forward_common(
++        retry_snapshot = None
++        if not warming_up and self._runtime_residency_active():
++            self._adapt_runtime_residency(req)
++            if not return_req:
++                retry_snapshot = self._runtime_residency_snapshot(req)
++        result = self._execute_single_forward(
++            req,
++            return_req=return_req,
++            defer_finalize=defer_finalize,
++            retry_on_oom=retry_snapshot is not None,
++        )
++        if retry_snapshot is not None:
++            result = self._handle_runtime_residency_result(
++                req=req,
++                result=result,
++                retry_snapshot=retry_snapshot,
++                return_req=return_req,
++                defer_finalize=defer_finalize,
++            )
++        if warming_up and (
++            req.extra.get("warmup_last")
++            or (isinstance(result, OutputBatch) and result.error is not None)
++        ):
++            request_gc.collect_after_warmup()
++        return result
++
++    def _execute_single_forward(
++        self,
++        req: Req,
++        *,
++        return_req: bool,
++        defer_finalize: bool,
++        retry_on_oom: bool,
++    ) -> OutputBatch | Req:
++        return self._execute_forward_common(
+             req,
+             forward_fn=lambda: self.forward_request(req),
+             log_reqs=[req],
+@@ -724,12 +807,57 @@ def execute_forward(
+             ),
+             error_context=f"request {req.request_id}",
+             defer_finalize=defer_finalize,
++            retry_on_oom=retry_on_oom,
+         )
+-        if warming_up and (
+-            req.extra.get("warmup_last")
+-            or (isinstance(result, OutputBatch) and result.error is not None)
+-        ):
+-            request_gc.collect_after_warmup()
++
++    def _handle_runtime_residency_result(
++        self,
++        *,
++        req: Req,
++        result: OutputBatch | Req,
++        retry_snapshot: bytes,
++        return_req: bool,
++        defer_finalize: bool,
++    ) -> OutputBatch | Req:
++        assert self._runtime_residency is not None
++        for _ in range(MAX_OOM_RETRIES):
++            if self._last_forward_oom is None:
++                break
++            # InputValidationStage resolves effective output dimensions (e.g.
++            # Wan I2V aspect ratios), and ProgressiveDenoisingStage restores
++            # its temporary overrides in finally, so req holds the true shape.
++            workload = self._runtime_residency_workload(req)
++            shape = _workload_shape(req) or _workload_shape(workload)
++            # The scheduler still holds this Req; resetting it in place drops
++            # the failed attempt's tensors before the live budget is read.
++            fresh = pickle.loads(retry_snapshot)
++            req.__dict__.clear()
++            req.__dict__.update(fresh.__dict__)
++            del fresh
++            gc.collect()
++            torch.get_device_module().empty_cache()
++            if shape is None or not self._demote_after_oom(
++                workload=workload, shape=shape
++            ):
++                break
++            result = self._execute_single_forward(
++                req,
++                return_req=return_req,
++                defer_finalize=defer_finalize,
++                retry_on_oom=True,
++            )
++        if self._last_forward_oom is not None:
++            logger.error("%s\n%s", result.error, self._last_forward_oom.traceback)
++            logger.warning(OOM_MSG)
++        elif isinstance(result, OutputBatch) and result.error is None:
++            shape = _workload_shape(req)
++            if shape is not None:
++                self._runtime_residency.record_request_peak(
++                    shape=shape,
++                    peak_allocated_bytes=int(
++                        torch.get_device_module().max_memory_allocated()
++                    ),
++                )
+         return result
+ 
+     def execute_forward_sequentially(self, batch: list[Req]) -> Iterator[OutputBatch]:
+@@ -883,14 +1011,24 @@ def _execute_forward_common(
+         propagate_forward_errors: bool = False,
+         defer_finalize: bool = False,
+         check_cancelled: bool = True,
++        retry_on_oom: bool = False,
+     ) -> OutputBatch | Req:
+         """
+         Args:
+             forward_fn: the actual forward function for reqs
+             check_cancelled: skip the forward when the client cancelled log_reqs
++            retry_on_oom: caller retries a forward OOM after lowering residency,
++                so record it in _last_forward_oom instead of logging an error
+         """
+         output_batch = None
+         forward_failed = False
++        self._last_forward_oom = None
++        prior_residency_manager = peek_global_component_residency_manager()
++        prior_residency_state = (
++            prior_residency_manager.state
++            if prior_residency_manager is not None
++            else None
++        )
+         # A closure left behind by an aborted dispatch must not pair with this
+         # request's output.
+         self._deferred_finalize = None
+@@ -915,6 +1053,7 @@ def _execute_forward_common(
+         )
+         warmup_baseline_allocated_bytes = 0
+         warmup_baseline_reserved_bytes = 0
++        warmup_budget_bytes = 0
+         layerwise_usage_tracker: LayerwiseUsageTracker | None = None
+         try:
+             if measure_server_warmup:
+@@ -932,6 +1071,7 @@ def _execute_forward_common(
+                 warmup_baseline_reserved_bytes = (
+                     torch.get_device_module().memory_reserved()
+                 )
++                warmup_budget_bytes = self._auto_residency_budget_bytes()
+                 layerwise_usage_tracker = self._layerwise_usage_tracker(req)
+ 
+             start_time = (
+@@ -1077,12 +1217,38 @@ def _execute_forward_common(
+                         "Grouped pipeline returned fewer outputs than requests."
+                     ) from e
+                 raise
+-            logger.error(
+-                f"Error executing {error_context}: {e}",
+-                exc_info=True,
+-            )
+-            if isinstance(e, _oom_exceptions()):
+-                logger.warning(OOM_MSG)
++            if retry_on_oom and forward_failed and is_out_of_memory_error(e):
++                device = torch.get_device_module()
++                residency_manager = peek_global_component_residency_manager()
++                state = (
++                    residency_manager.state
++                    if residency_manager is not None
++                    and residency_manager.state is not prior_residency_state
++                    else None
++                )
++                stage_index = (
++                    state.stage_index
++                    if state is not None and state.stage_index >= 0
++                    else None
++                )
++                stage_name = state.stage_name if state is not None else None
++                self._last_forward_oom = ForwardOOM(
++                    failed_bytes=failed_allocation_bytes(e),
++                    observed_peak_bytes=int(device.max_memory_allocated()),
++                    live_allocated_bytes=int(device.memory_allocated()),
++                    budget_bytes=self._auto_residency_budget_bytes(),
++                    stage_name=stage_name,
++                    stage_index=stage_index,
++                    traceback=traceback.format_exc(),
++                )
++                logger.warning("%s ran out of device memory: %s", error_context, e)
++            else:
++                logger.error(
++                    f"Error executing {error_context}: {e}",
++                    exc_info=True,
++                )
++                if is_out_of_memory_error(e):
++                    logger.warning(OOM_MSG)
+             if output_batch is None:
+                 output_batch = OutputBatch()
+             output_batch.error = f"Error executing {error_context}: {e}"
+@@ -1111,6 +1277,7 @@ def _execute_forward_common(
+                     succeeded=output_batch is not None and output_batch.error is None,
+                     layerwise_layer_uses=layerwise_layer_uses,
+                     layerwise_layer_uses_by_stage=layerwise_layer_uses_by_stage,
++                    budget_bytes=warmup_budget_bytes,
+                 )
+         return output_batch
+ 
+@@ -1235,6 +1402,17 @@ def release_cache_if_idle(self) -> float | None:
+         self._cache_release_due = None
+         with maybe_record_function("EMPTY_CACHE"):
+             torch.get_device_module().empty_cache()
++        governor = self._runtime_residency
++        if governor is not None and governor.demoted and not self.is_sleeping():
++            try:
++                self._restore_runtime_residency_if_free()
++            except Exception as e:  # _FatalDeviceError inherits BaseException and exits
++                logger.warning(
++                    "Runtime residency: idle restore failed: %s", describe_error(e)
++                )
++        if governor is not None and governor.demoted:
++            # A co-tenant may release its memory long after the last request.
++            self._cache_release_due = time.monotonic() + RESTORE_POLL_S
+         return None
+ 
+     def take_deferred_finalize(self) -> Callable[[], None] | None:
+@@ -1254,7 +1432,10 @@ def _record_server_warmup_memory(
+         layerwise_layer_uses_by_stage: (
+             dict[str, dict[str, dict[str, tuple[int, ...]]]] | None
+         ) = None,
++        budget_bytes: int = 0,
+     ) -> None:
++        if succeeded and budget_bytes > 0:
++            self._auto_residency_warmup_budget_bytes = budget_bytes
+         # Warmup phases reset the device peak at every boundary, so the request
+         # peak is the largest per-phase peak or what ran after the last phase.
+         residency_manager = peek_global_component_residency_manager()
+@@ -2397,6 +2578,7 @@ def _build_auto_residency_report(
+         records: List[WarmupMemoryRecord],
+         include_candidates: bool = True,
+         h2d_bandwidth: H2DBandwidth | None = None,
++        peak_weight_bytes_by_component: Mapping[str, int] | None = None,
+     ) -> RankResidencyReport:
+         skip_reason = None
+         if self.pipeline is None:
+@@ -2426,6 +2608,11 @@ def _build_auto_residency_report(
+             for record in records
+         )
+         runtime_weights_by_component = component_runtime_weight_bytes(modules)
++        peak_weights_by_component = (
++            dict(peak_weight_bytes_by_component)
++            if peak_weight_bytes_by_component is not None
++            else runtime_weights_by_component
++        )
+         allocator_headroom_bytes = estimate_allocator_headroom_bytes(
+             records=records, target_units=target_units
+         )
+@@ -2439,7 +2626,7 @@ def _build_auto_residency_report(
+         ) = self._estimate_residency_peaks(
+             records=records,
+             target_units=target_units,
+-            runtime_weights_by_component=runtime_weights_by_component,
++            runtime_weights_by_component=peak_weights_by_component,
+             warmup_oom=warmup_oom,
+         )
+         self._record_reference_peak_limits(
+@@ -2613,6 +2800,337 @@ def _fixed_custom_residency_strategy_names(self) -> set[str]:
+         )
+         return fixed
+ 
++    @staticmethod
++    def _invalidate_component_strategies(component_names: List[str]) -> None:
++        manager = peek_global_component_residency_manager()
++        if manager is not None:
++            manager.invalidate_component_strategies(component_names)
++
++    def _runtime_residency_active(self) -> bool:
++        """Whether this single-GPU rank follows free VRAM between requests."""
++        governor = self._runtime_residency
++        if governor is None:
++            return False
++        if not self._runtime_residency_initialized:
++            self._runtime_residency_initialized = True
++            records = self._auto_residency_warmup_records
++            if (
++                records
++                and self.pipeline is not None
++                and runtime_residency_args_skip_reason(self.server_args) is None
++                and get_replica_group().world_size == 1
++            ):
++                try:
++                    self._calibrate_runtime_residency(records)
++                except Exception as e:
++                    logger.warning("Runtime residency disabled: %s", describe_error(e))
++        return governor.calibrated
++
++    def _runtime_default_workload(
++        self, records: list[WarmupMemoryRecord]
++    ) -> DefaultWorkload:
++        return resolve_measured_default_workload(
++            resolve_default_workload(self.server_args), records
++        )
++
++    def _calibrate_runtime_residency(self, records: list[WarmupMemoryRecord]) -> None:
++        assert self._runtime_residency is not None
++        modules = self._auto_residency_modules()
++        self._runtime_residency.calibrate(
++            records,
++            budget_bytes=(
++                self._auto_residency_warmup_budget_bytes
++                or self._auto_residency_budget_bytes()
++            ),
++            component_weights=component_runtime_weight_bytes(modules),
++            residents=frozenset(
++                name
++                for name, module in modules.items()
++                if self.server_args.residency_mode(name) == RESIDENT
++                and not is_layerwise_offloaded_module(module)
++            ),
++        )
++
++    def _runtime_residency_workload(self, req: Req) -> DefaultWorkload:
++        workload = DefaultWorkload(
++            width=req.width,
++            height=req.height,
++            num_frames=req.num_frames or 1,
++            num_inference_steps=req.num_inference_steps or 0,
++        )
++        if workload.workload_units() is not None and workload.num_inference_steps:
++            return workload
++        assert self._runtime_residency is not None
++        default = self._runtime_default_workload(self._runtime_residency.records)
++        return DefaultWorkload(
++            width=workload.width or default.width,
++            height=workload.height or default.height,
++            num_frames=workload.num_frames,
++            num_inference_steps=(
++                workload.num_inference_steps or default.num_inference_steps
++            ),
++        )
++
++    @staticmethod
++    def _runtime_residency_snapshot(req: Req) -> bytes | None:
++        try:
++            return pickle.dumps(req)
++        except Exception as e:
++            logger.debug("request %s cannot be retried: %s", req.request_id, e)
++            return None
++
++    def _adapt_runtime_residency(self, req: Req) -> None:
++        assert self._runtime_residency is not None
++        governor = self._runtime_residency
++        shape = _workload_shape(req)
++        if shape is None:
++            return
++        budget_bytes = self._auto_residency_budget_bytes()
++        margin_bytes = MIN_ALLOCATOR_MARGIN_BYTES
++        if governor.should_restore(
++            shape=shape, budget_bytes=budget_bytes, margin_bytes=margin_bytes
++        ):
++            self._restore_runtime_residency(budget_bytes)
++            return
++        shortfall_bytes = governor.shortfall_bytes(
++            shape=shape, budget_bytes=budget_bytes, margin_bytes=margin_bytes
++        )
++        if shortfall_bytes <= 0 or governor.demotion_known_to_fail(
++            shape=shape, budget_bytes=budget_bytes
++        ):
++            return
++        measured_need_bytes = governor.measured_need_bytes(shape) or 0
++        if not self._demote_runtime_residency(
++            workload=self._runtime_residency_workload(req),
++            measured_need_bytes=measured_need_bytes,
++            required_savings_bytes=shortfall_bytes,
++            reason=(
++                f"{budget_bytes / GIB_BYTES:.1f} GiB of VRAM is available, "
++                f"{shortfall_bytes / GIB_BYTES:.1f} GiB short of the peak "
++                f"{format_workload_shape(shape)} measured on the current placement"
++            ),
++        ):
++            # The request still runs; a forward OOM triggers a corrected attempt.
++            governor.record_failed_demotion(shape=shape, budget_bytes=budget_bytes)
++
++    def _restore_runtime_residency_if_free(self) -> None:
++        """Restore while idle so serving requests do not pay the transition."""
++        assert self._runtime_residency is not None
++        governor = self._runtime_residency
++        shape = governor.last_shape
++        if shape is None:
++            shape = _workload_shape(self._runtime_default_workload(governor.records))
++        if shape is None:
++            return
++        budget_bytes = self._auto_residency_budget_bytes()
++        if governor.calibrated_placement_fits(
++            shape=shape,
++            budget_bytes=budget_bytes,
++            margin_bytes=MIN_ALLOCATOR_MARGIN_BYTES,
++        ):
++            self._restore_runtime_residency(budget_bytes)
++
++    def _demote_after_oom(
++        self, *, workload: DefaultWorkload, shape: WorkloadShape
++    ) -> bool:
++        assert self._runtime_residency is not None
++        assert self._last_forward_oom is not None
++        oom = self._last_forward_oom
++        shape_label = format_workload_shape(shape)
++        # Record the failure-time budget on startup evidence so a co-tenant
++        # exiting during request reset cannot pin the restore gate too high;
++        # read a fresh budget only for sizing the demotion.
++        needed_bytes = self._runtime_residency.record_oom(
++            shape=shape,
++            observed_peak_bytes=oom.observed_peak_bytes,
++            live_allocated_bytes=oom.live_allocated_bytes,
++            failed_bytes=oom.failed_bytes,
++            budget_bytes=oom.budget_bytes,
++        )
++        planning_budget_bytes = self._auto_residency_budget_bytes()
++        required_savings_bytes = max(
++            self._runtime_residency.shortfall_bytes(
++                shape=shape,
++                budget_bytes=planning_budget_bytes,
++                margin_bytes=MIN_ALLOCATOR_MARGIN_BYTES,
++            ),
++            MIN_OOM_CORRECTION_BYTES,
++        )
++        demoted = self._demote_runtime_residency(
++            workload=workload,
++            measured_need_bytes=needed_bytes,
++            required_savings_bytes=required_savings_bytes,
++            constrained_stage=(oom.stage_index, oom.stage_name),
++            reason=(
++                f"a {shape_label} request ran out of memory at "
++                f"{oom.observed_peak_bytes / GIB_BYTES:.1f} GiB peak "
++                f"({oom.live_allocated_bytes / GIB_BYTES:.1f} GiB live)"
++            ),
++        )
++        if demoted:
++            logger.info("Runtime residency: retrying the %s request.", shape_label)
++        return demoted
++
++    def _demote_runtime_residency(
++        self,
++        *,
++        workload: DefaultWorkload,
++        measured_need_bytes: int,
++        required_savings_bytes: int,
++        reason: str,
++        constrained_stage: tuple[int | None, str | None] = (None, None),
++    ) -> bool:
++        assert self._runtime_residency is not None
++        governor = self._runtime_residency
++        # A component prefetch may still be copying on a side stream.
++        torch.get_device_module().synchronize()
++        try:
++            raw_report = self._build_auto_residency_report(
++                workload=workload,
++                records=governor.records,
++                peak_weight_bytes_by_component=(
++                    governor.calibrated_component_weights or None
++                ),
++            )
++            constrained_phases = (
++                matching_stage_phases(
++                    raw_report.estimated_peak_bytes_by_phase,
++                    stage_index=constrained_stage[0],
++                    stage_name=constrained_stage[1],
++                )
++                or None
++            )
++            report = prepare_runtime_report(
++                raw_report,
++                calibrated_residents=governor.calibrated_residents,
++                applied_rounds=governor.rounds,
++                measured_need_bytes=measured_need_bytes,
++                required_savings_bytes=required_savings_bytes,
++                constrained_phases=constrained_phases,
++            )
++            plan = plan_auto_residency(reports=[report])
++        except Exception as e:
++            logger.warning(
++                "Runtime residency: %s, but planning failed: %s",
++                reason,
++                describe_error(e),
++                exc_info=True,
++            )
++            return False
++        if plan.skip_reason is not None or not plan.changes:
++            logger.warning(
++                "Runtime residency: %s, and no lower-memory placement exists (%s)",
++                reason,
++                plan.skip_reason or "the current placement is already the lowest",
++            )
++            return False
++        freed_bytes = plan_peak_vram_savings_bytes(
++            report, plan, constrained_phases=constrained_phases
++        )
++        if freed_bytes < required_savings_bytes:
++            logger.warning(
++                "Runtime residency: %s, and the best placement only frees "
++                "%.2f GiB (need %.2f GiB)",
++                reason,
++                freed_bytes / GIB_BYTES,
++                required_savings_bytes / GIB_BYTES,
++            )
++            return False
++        try:
++            applied = apply_residency_changes(
++                plan=plan,
++                modules=self._auto_residency_modules(),
++                server_args=self.server_args,
++                rank=self.rank,
++            )
++        except AutoResidencyRollbackError as e:
++            logger.error(
++                "Runtime residency: could not undo a failed placement change: %s",
++                describe_error(e),
++                exc_info=True,
++            )
++            raise _FatalDeviceError(
++                "Mixed residency state after a failed change; restart the server."
++            ) from e
++        except Exception as e:
++            logger.warning(
++                "Runtime residency: %s, but the placement change failed and was "
++                "undone: %s",
++                reason,
++                describe_error(e),
++            )
++            return False
++        self._invalidate_component_strategies(
++            [candidate.component_name for candidate in plan.changes]
++        )
++        governor.record_round(plan, applied)
++        torch.get_device_module().empty_cache()
++        if self.defer_cache_release:
++            self._cache_release_due = time.monotonic() + RESTORE_POLL_S
++        logger.info(
++            "Runtime residency: %s; moved %s. The startup placement returns "
++            "when the VRAM is free again.",
++            reason,
++            ", ".join(format_runtime_change(candidate) for candidate in plan.changes),
++        )
++        return True
++
++    def _restore_runtime_residency(self, budget_bytes: int) -> None:
++        """Roll runtime rounds back newest-first; re-apply on failure."""
++        assert self._runtime_residency is not None
++        governor = self._runtime_residency
++        modules = self._auto_residency_modules()
++        torch.get_device_module().synchronize()
++        while governor.rounds:
++            current = governor.rounds[-1]
++            names = sorted({change.component_name for change in current.applied})
++            try:
++                rollback_residency_changes(
++                    applied=current.applied,
++                    modules=modules,
++                    server_args=self.server_args,
++                )
++            except Exception as e:
++                self._reapply_runtime_round(current, names, error=e)
++                return
++            governor.pop_round()
++            self._invalidate_component_strategies(names)
++        logger.info(
++            "Runtime residency: %.1f GiB of VRAM is available again; restored the "
++            "startup placement.",
++            budget_bytes / GIB_BYTES,
++        )
++
++    def _reapply_runtime_round(
++        self, current: RuntimeRound, names: list[str], *, error: Exception
++    ) -> None:
++        logger.warning(
++            "Runtime residency: restoring %s failed (%s); keeping the lowered "
++            "placement.",
++            ", ".join(names),
++            describe_error(error),
++        )
++        try:
++            # Keep the round's original snapshots so a later restore still
++            # returns to the placement before this round.
++            apply_residency_changes(
++                plan=current.plan,
++                modules=self._auto_residency_modules(),
++                server_args=self.server_args,
++                rank=self.rank,
++            )
++        except Exception as e:
++            logger.error(
++                "Runtime residency: could not return to the lowered placement "
++                "either: %s",
++                describe_error(e),
++                exc_info=True,
++            )
++            raise _FatalDeviceError(
++                "Mixed residency state after a failed restore; restart the server."
++            ) from e
++        self._invalidate_component_strategies(names)
++
+     def set_lora(
+         self,
+         lora_nickname: Union[str, List[str]],
+diff --git a/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/planner.py b/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/planner.py
+index ebb2ff5d71c0e..b348d038e5842 100644
+--- a/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/planner.py
++++ b/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/planner.py
+@@ -4,7 +4,7 @@
+ from __future__ import annotations
+ 
+ import time
+-from typing import Iterable
++from collections.abc import Collection, Iterable
+ 
+ from sglang.multimodal_gen.runtime.managers.memory_managers.budget.placement import (
+     NoFeasiblePlacementError,
+@@ -69,7 +69,7 @@ def _skip_plan(
+     )
+ 
+ 
+-def _vram_reserve_bytes(budget_bytes: int, *, target_workload_measured: bool) -> int:
++def vram_reserve_bytes(budget_bytes: int, *, target_workload_measured: bool) -> int:
+     reserve_fraction = (
+         MEASURED_VRAM_RESERVE_FRACTION
+         if target_workload_measured
+@@ -113,7 +113,7 @@ def current_placement_reserve_shortfall_bytes(
+     for report in reports:
+         if report.estimated_peak_bytes is None:
+             continue
+-        reserve = _vram_reserve_bytes(
++        reserve = vram_reserve_bytes(
+             report.budget_bytes,
+             target_workload_measured=target_workload_measured,
+         )
+@@ -479,6 +479,56 @@ def _layerwise_policy_preference_cost(candidate: ResidencyTarget) -> int:
+     return int(any(policy != RESIDENCY_POLICY_STRIDED for policy in policies))
+ 
+ 
++def candidate_phase_device_delta_bytes(
++    candidate: ResidencyTarget,
++    *,
++    present_components: Collection[str],
++    measured_components: Collection[str],
++    used_components: Collection[str],
++    prefetched_components: Collection[str],
++    full_weight_transition_components: Collection[str],
++    current_mode: str | None = None,
++    full_device_weight_bytes: int = 0,
++) -> int:
++    """Device-memory delta of ``candidate`` in one measured execution phase."""
++    name = candidate.component_name
++    # ``present_components`` also includes request-end placement carried into
++    # this phase. Only the measured set proves that the phase peak already
++    # captured a complete materialization.
++    transition_measured_full_weights = name in full_weight_transition_components and (
++        name in measured_components or current_mode in (LAYERWISE_OFFLOAD, RESIDENT)
++    )
++    if transition_measured_full_weights:
++        return 0
++    if (
++        name in full_weight_transition_components
++        and candidate.target_mode() == LAYERWISE_OFFLOAD
++    ):
++        # Coarse offload can update CPU weights without putting the component
++        # on the device. Layerwise offload must materialize every layer for the
++        # same update, including non-resident ones.
++        return full_device_weight_bytes
++    if name in used_components:
++        return candidate.active_device_delta_bytes
++    if name in prefetched_components:
++        return (
++            candidate.concurrent_prefetch_delta()
++            if used_components
++            else candidate.active_device_delta_bytes
++        )
++    if name in present_components:
++        return candidate.present_device_delta_bytes
++    if candidate.permanent_residency:
++        # This phase observed none of the component. A permanent target
++        # introduces its complete footprint, including unmanaged weights.
++        return max(
++            candidate.target_device_weight_bytes,
++            candidate.target_resident_weight_bytes,
++            0,
++        )
++    return candidate.inactive_device_delta_bytes
++
++
+ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyPlan:
+     """Turn gathered rank reports into one deterministic placement plan."""
+     if not reports:
+@@ -505,7 +555,7 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
+         report.target_workload_measured for report in reports
+     )
+     reserves_by_rank = {
+-        report.rank: _vram_reserve_bytes(
++        report.rank: vram_reserve_bytes(
+             report.budget_bytes,
+             target_workload_measured=target_workload_measured,
+         )
+@@ -580,7 +630,9 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
+             # different: preserving the negative shortfall forces the complete
+             # target-state solve to release enough memory before retrying.
+             enforce_rank_feasibility = (
+-                report.warmup_oom or report.require_feasible_placement
++                report.warmup_oom
++                or report.require_feasible_placement
++                or report.enforce_measured_budget
+             )
+             resource_budgets[resource_name] = (
+                 available if enforce_rank_feasibility else max(0, available)
+@@ -688,53 +740,22 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
+                 prefetched_components,
+                 full_weight_transition_components,
+             ) in phase_constraints[report.rank]:
+-                # ``present_components`` also includes request-end placement
+-                # carried into this phase. Only the measured set proves that
+-                # the phase peak already captured a complete materialization.
+-                transition_measured_full_weights = (
+-                    candidate.component_name in full_weight_transition_components
+-                    and (
+-                        candidate.component_name in measured_components
+-                        or (
+-                            current_rank_candidate is not None
+-                            and current_rank_candidate.target_mode()
+-                            in (LAYERWISE_OFFLOAD, RESIDENT)
+-                        )
+-                    )
++                resource_deltas[resource_name] = candidate_phase_device_delta_bytes(
++                    rank_candidate,
++                    present_components=present_components,
++                    measured_components=measured_components,
++                    used_components=used_components,
++                    prefetched_components=prefetched_components,
++                    full_weight_transition_components=full_weight_transition_components,
++                    current_mode=(
++                        current_rank_candidate.target_mode()
++                        if current_rank_candidate is not None
++                        else None
++                    ),
++                    full_device_weight_bytes=rank_full_device_weight_bytes[
++                        candidate.component_name
++                    ],
+                 )
+-                if transition_measured_full_weights:
+-                    # The measured phase already contains the complete weights.
+-                    phase_cost = 0
+-                elif (
+-                    candidate.component_name in full_weight_transition_components
+-                    and rank_candidate.target_mode() == LAYERWISE_OFFLOAD
+-                ):
+-                    # Coarse offload can update CPU weights without putting the
+-                    # component on the device. Layerwise offload must materialize
+-                    # every layer for the same update, including non-resident ones.
+-                    phase_cost = rank_full_device_weight_bytes[candidate.component_name]
+-                elif candidate.component_name in used_components:
+-                    phase_cost = rank_candidate.active_device_delta_bytes
+-                elif candidate.component_name in prefetched_components:
+-                    phase_cost = (
+-                        rank_candidate.concurrent_prefetch_delta()
+-                        if used_components
+-                        else rank_candidate.active_device_delta_bytes
+-                    )
+-                elif candidate.component_name in present_components:
+-                    phase_cost = rank_candidate.present_device_delta_bytes
+-                elif rank_candidate.permanent_residency:
+-                    # This phase observed none of the component. A permanent
+-                    # target introduces its complete footprint, including the
+-                    # unmanaged weights of a formerly layerwise component.
+-                    phase_cost = max(
+-                        rank_candidate.target_device_weight_bytes,
+-                        rank_candidate.target_resident_weight_bytes,
+-                        0,
+-                    )
+-                else:
+-                    phase_cost = rank_candidate.inactive_device_delta_bytes
+-                resource_deltas[resource_name] = phase_cost
+             if has_device_transition_options:
+                 resource_deltas[f"gpu:rank{report.rank}:placement-transition"] = (
+                     rank_candidate.device_transition_delta_bytes
+diff --git a/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/runtime.py b/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/runtime.py
+new file mode 100644
+index 0000000000000..f41c3aab293fa
+--- /dev/null
++++ b/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/runtime.py
+@@ -0,0 +1,545 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Follow free VRAM at runtime on single-GPU replicas using measurements only."""
++
++from __future__ import annotations
++
++import re
++from collections.abc import Collection, Iterable, Mapping, Sequence
++
++import msgspec
++
++from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
++    candidate_phase_device_delta_bytes,
++    vram_reserve_bytes,
++)
++from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
++    RESIDENT,
++)
++from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
++    AppliedResidencyChange,
++    AutoResidencyPlan,
++    RankResidencyReport,
++    ResidencyTarget,
++    WarmupMemoryRecord,
++)
++
++# Wait for two consecutive roomy request boundaries and 5% budget headroom
++# before restoring, so a co-tenant flickering memory does not cause thrashing.
++RESTORE_CONFIRMATIONS = 2
++RESTORE_MARGIN_FRACTION = 0.05
++# Allocator rounding and library workspace slack above the measured allocated
++# peak; warmup's reserved-allocated gap is mostly reusable cache.
++MIN_ALLOCATOR_MARGIN_BYTES = 256 * 1024**2
++# Demote-and-retry attempts per request; stops immediately when no lower
++# placement exists for the current budget.
++MAX_OOM_RETRIES = 2
++MIN_OOM_CORRECTION_BYTES = 256 * 1024**2
++# Idle polling cadence while demoted so memory freed after the last request
++# still triggers rollback.
++RESTORE_POLL_S = 5.0
++
++WorkloadShape = tuple[int, int, int]
++
++_TRIED_TO_ALLOCATE = re.compile(
++    r"tried to allocate\s+([0-9.]+)\s*(b|kib|mib|gib|tib)", re.IGNORECASE
++)
++_UNIT_BYTES = {"b": 1, "kib": 1024, "mib": 1024**2, "gib": 1024**3, "tib": 1024**4}
++
++
++def format_workload_shape(shape: WorkloadShape) -> str:
++    return f"{shape[0]}x{shape[1]}x{shape[2]}f"
++
++
++def record_workload_shape(record: WarmupMemoryRecord) -> WorkloadShape:
++    return (max(1, record.width), max(1, record.height), max(1, record.num_frames))
++
++
++def _shape_covers(larger: WorkloadShape, smaller: WorkloadShape) -> bool:
++    return (
++        larger[0] >= smaller[0] and larger[1] >= smaller[1] and larger[2] >= smaller[2]
++    )
++
++
++def failed_allocation_bytes(error: BaseException | str) -> int:
++    """Size of the allocation reported by an allocator OOM, or 0 when absent."""
++    match = _TRIED_TO_ALLOCATE.search(str(error))
++    if match is None:
++        return 0
++    return int(float(match.group(1)) * _UNIT_BYTES[match.group(2).lower()])
++
++
++def format_runtime_change(candidate: ResidencyTarget) -> str:
++    mode = candidate.target_mode()
++    if candidate.target_layerwise_resident_layers is not None and mode != RESIDENT:
++        layers = "+".join(str(n) for n in candidate.target_layerwise_resident_layers)
++        return f"{candidate.component_name} to {mode} ({layers} layers resident)"
++    return f"{candidate.component_name} to {mode}"
++
++
++class ForwardOOM(msgspec.Struct, frozen=True):
++    """Allocator state captured when a retryable forward hits CUDA OOM."""
++
++    failed_bytes: int
++    observed_peak_bytes: int
++    live_allocated_bytes: int
++    traceback: str
++    budget_bytes: int = 0
++    stage_name: str | None = None
++    stage_index: int | None = None
++
++
++class RuntimeRound(msgspec.Struct, frozen=True):
++    """One applied runtime demotion and the snapshots that undo it."""
++
++    plan: AutoResidencyPlan
++    applied: list[AppliedResidencyChange]
++
++
++def matching_stage_phases(
++    phase_names: Iterable[str],
++    *,
++    stage_index: int | None = None,
++    stage_name: str | None = None,
++) -> frozenset[str]:
++    """Return warmup phase keys belonging to the stage that ran out of memory."""
++    if stage_name is None:
++        return frozenset()
++    names = list(phase_names)
++    if stage_index is not None:
++        prefix = f"{stage_index}:{stage_name}:"
++        indexed = frozenset(name for name in names if name.startswith(prefix))
++        if indexed:
++            return indexed
++    matched = []
++    for name in names:
++        if name == stage_name or name.startswith(f"{stage_name}:"):
++            matched.append(name)
++            continue
++        parts = name.split(":", 2)
++        if len(parts) >= 3 and parts[0].isdigit() and parts[1] == stage_name:
++            matched.append(name)
++    return frozenset(matched)
++
++
++def _unphased_change_delta(change: ResidencyTarget) -> int:
++    return max(
++        change.active_device_delta_bytes,
++        change.present_device_delta_bytes,
++        change.inactive_device_delta_bytes,
++    )
++
++
++def _phase_components(
++    report: RankResidencyReport, phase: str
++) -> tuple[set[str], set[str], set[str], set[str]]:
++    return (
++        set(report.active_components_by_phase.get(phase, ())),
++        set(report.used_components_by_phase.get(phase, ())),
++        set(report.prefetched_components_by_phase.get(phase, ())),
++        set(report.full_weight_transition_components_by_phase.get(phase, ())),
++    )
++
++
++def _full_device_weight_bytes_by_component(
++    report: RankResidencyReport,
++) -> dict[str, int]:
++    full_weights = dict(report.current_active_weight_bytes_by_component)
++    for candidate in report.candidates:
++        name = candidate.component_name
++        full_weights[name] = max(
++            full_weights.get(name, 0), candidate.target_device_weight_bytes
++        )
++    return full_weights
++
++
++def _rebase_runtime_report(
++    report: RankResidencyReport,
++    *,
++    calibrated_residents: frozenset[str],
++    applied_rounds: Sequence[RuntimeRound],
++) -> tuple[int | None, dict[str, int], dict[str, tuple[str, ...]]]:
++    """Shift startup phase peaks and resident sets through applied rounds."""
++    phase_peaks = dict(report.estimated_peak_bytes_by_phase)
++    phase_sets = {phase: _phase_components(report, phase) for phase in phase_peaks}
++    for active, _, _, _ in phase_sets.values():
++        active.update(calibrated_residents)
++    full_weights = _full_device_weight_bytes_by_component(report)
++    estimated_peak = report.estimated_peak_bytes
++    untracked_gap = (
++        max(0, estimated_peak - max(phase_peaks.values()))
++        if phase_peaks and estimated_peak is not None
++        else 0
++    )
++
++    for runtime_round in applied_rounds:
++        for change in runtime_round.plan.changes:
++            name = change.component_name
++            if phase_peaks:
++                for phase, (active, used, prefetched, fwt) in phase_sets.items():
++                    delta = candidate_phase_device_delta_bytes(
++                        change,
++                        present_components=active,
++                        measured_components=active,
++                        used_components=used,
++                        prefetched_components=prefetched,
++                        full_weight_transition_components=fwt,
++                        current_mode=change.residency_mode,
++                        full_device_weight_bytes=full_weights.get(name, 0),
++                    )
++                    phase_peaks[phase] = max(0, phase_peaks[phase] + delta)
++                    if change.permanent_residency:
++                        active.add(name)
++                    elif name not in used and name not in prefetched:
++                        active.discard(name)
++            elif estimated_peak is not None:
++                estimated_peak = max(0, estimated_peak + _unphased_change_delta(change))
++
++    if phase_peaks and estimated_peak is not None:
++        estimated_peak = max(phase_peaks.values()) + untracked_gap
++    return (
++        estimated_peak,
++        phase_peaks,
++        {
++            phase: tuple(sorted(active))
++            for phase, (active, _, _, _) in phase_sets.items()
++        },
++    )
++
++
++def _target_phases(
++    phase_peaks: Mapping[str, int], constrained_phases: Collection[str] | None
++) -> list[str]:
++    if not constrained_phases:
++        return list(phase_peaks)
++    matched = [phase for phase in phase_peaks if phase in constrained_phases]
++    return matched or list(phase_peaks)
++
++
++def prepare_runtime_report(
++    report: RankResidencyReport,
++    *,
++    calibrated_residents: frozenset[str],
++    applied_rounds: Sequence[RuntimeRound] = (),
++    measured_need_bytes: int = 0,
++    required_savings_bytes: int = 0,
++    constrained_phases: Collection[str] | None = None,
++) -> RankResidencyReport:
++    """Adapt a warmup-derived report for runtime demotion planning.
++
++    Rebases startup phase peaks through prior runtime rounds, drops startup
++    peak caps, enforces the live physical budget, and raises the constrained
++    phase(s) once to cover ``measured_need_bytes`` and ``required_savings_bytes``.
++    """
++    estimated_peak, phase_peaks, active_by_phase = _rebase_runtime_report(
++        report,
++        calibrated_residents=calibrated_residents,
++        applied_rounds=applied_rounds,
++    )
++    untracked_gap = (
++        max(0, estimated_peak - max(phase_peaks.values()))
++        if phase_peaks and estimated_peak is not None
++        else 0
++    )
++    target_phases = _target_phases(phase_peaks, constrained_phases)
++    max_target_peak = (
++        max(phase_peaks[phase] for phase in target_phases)
++        if target_phases
++        else estimated_peak
++    )
++    if max_target_peak is not None:
++        shift = max(0, measured_need_bytes - max_target_peak)
++        if required_savings_bytes > 0:
++            reserve = vram_reserve_bytes(
++                report.budget_bytes,
++                target_workload_measured=(
++                    not report.warmup_oom and report.target_workload_measured
++                ),
++            )
++            tightest_available = (
++                report.budget_bytes
++                - (max_target_peak + shift)
++                - reserve
++                - report.planning_headroom_correction_bytes
++            )
++            shift += max(0, tightest_available + required_savings_bytes)
++        if shift > 0:
++            if target_phases:
++                for phase in target_phases:
++                    phase_peaks[phase] += shift
++                if estimated_peak is not None:
++                    estimated_peak = max(phase_peaks.values()) + untracked_gap
++            elif estimated_peak is not None:
++                estimated_peak += shift
++    return msgspec.structs.replace(
++        report,
++        estimated_peak_bytes=estimated_peak,
++        estimated_peak_bytes_by_phase=phase_peaks,
++        active_components_by_phase=active_by_phase,
++        enforce_measured_budget=True,
++        peak_allocation_limit_bytes=None,
++        phase_allocation_limit_bytes={},
++    )
++
++
++def plan_peak_vram_savings_bytes(
++    report: RankResidencyReport,
++    plan: AutoResidencyPlan,
++    *,
++    constrained_phases: Collection[str] | None = None,
++) -> int:
++    """Net peak VRAM reduction across ``report``'s constrained phases under ``plan``."""
++    phase_peaks = report.estimated_peak_bytes_by_phase
++    if not phase_peaks:
++        if report.estimated_peak_bytes is None:
++            return 0
++        resource_name = f"gpu:rank{report.rank}:request"
++        delta = plan.resource_delta_bytes.get(
++            resource_name,
++            sum(_unphased_change_delta(change) for change in plan.changes),
++        )
++        return report.estimated_peak_bytes - max(0, report.estimated_peak_bytes + delta)
++
++    target_phases = _target_phases(phase_peaks, constrained_phases)
++    full_weights = _full_device_weight_bytes_by_component(report)
++    current_modes = {
++        candidate.component_name: candidate.target_mode()
++        for candidate in report.candidates
++        if candidate.current_placement
++    }
++    peak_before = max(phase_peaks[phase] for phase in target_phases)
++    peak_after = 0
++    for phase in target_phases:
++        phase_peak = phase_peaks[phase]
++        resource_name = f"gpu:rank{report.rank}:{phase}"
++        if resource_name in plan.resource_delta_bytes:
++            delta = plan.resource_delta_bytes[resource_name]
++        else:
++            active, used, prefetched, fwt = _phase_components(report, phase)
++            delta = sum(
++                candidate_phase_device_delta_bytes(
++                    change,
++                    present_components=active,
++                    measured_components=active,
++                    used_components=used,
++                    prefetched_components=prefetched,
++                    full_weight_transition_components=fwt,
++                    current_mode=current_modes.get(
++                        change.component_name, change.residency_mode
++                    ),
++                    full_device_weight_bytes=full_weights.get(change.component_name, 0),
++                )
++                for change in plan.changes
++            )
++        peak_after = max(peak_after, max(0, phase_peak + delta))
++    return peak_before - peak_after
++
++
++class RuntimeResidencyGovernor:
++    """Per-rank state for runtime placement changes after server warmup.
++
++    Pre-request demotion uses only exact-shape measurements on the current
++    placement; restoration checks live startup peaks and startup OOM bounds
++    before trusting warmed shapes, with 5% budget headroom.
++    """
++
++    def __init__(self) -> None:
++        self.records: list[WarmupMemoryRecord] = []
++        self.calibrated_budget_bytes = 0
++        self.calibrated_residents: frozenset[str] = frozenset()
++        self.calibrated_component_weights: dict[str, int] = {}
++        self.rounds: list[RuntimeRound] = []
++        self.last_shape: WorkloadShape | None = None
++        self._warmed_shapes: tuple[WorkloadShape, ...] = ()
++        # Measurements on the current placement (cleared on placement change).
++        self._measured_peaks: dict[WorkloadShape, int] = {}
++        self._current_oom_needs: dict[WorkloadShape, int] = {}
++        # Evidence about the startup placement that survives runtime rounds.
++        self._calibrated_peaks: dict[WorkloadShape, int] = {}
++        self._startup_oom_needs: dict[WorkloadShape, int] = {}
++        self._startup_oom_budgets: dict[WorkloadShape, int] = {}
++        self._restore_streak = 0
++        # (shape, budget) at which the last demotion found no lower placement.
++        self._failed_demotion: tuple[WorkloadShape, int] | None = None
++
++    @property
++    def calibrated(self) -> bool:
++        return bool(self._warmed_shapes)
++
++    @property
++    def demoted(self) -> bool:
++        return bool(self.rounds)
++
++    def calibrate(
++        self,
++        records: list[WarmupMemoryRecord],
++        *,
++        budget_bytes: int,
++        component_weights: Mapping[str, int] | None = None,
++        residents: frozenset[str] = frozenset(),
++    ) -> None:
++        self.records = list(records)
++        self.calibrated_budget_bytes = budget_bytes
++        self.calibrated_component_weights = dict(component_weights or {})
++        self._warmed_shapes = tuple(
++            dict.fromkeys(
++                record_workload_shape(record) for record in records if record.succeeded
++            )
++        )
++        self.calibrated_residents = residents
++        self.rounds = []
++        self.last_shape = None
++        self._measured_peaks = {}
++        self._current_oom_needs = {}
++        self._calibrated_peaks = {}
++        self._startup_oom_needs = {}
++        self._startup_oom_budgets = {}
++        self._restore_streak = 0
++        self._failed_demotion = None
++
++    @staticmethod
++    def _max_covering(
++        values: dict[WorkloadShape, int], shape: WorkloadShape
++    ) -> int | None:
++        return max(
++            (
++                value
++                for recorded_shape, value in values.items()
++                if _shape_covers(shape, recorded_shape)
++            ),
++            default=None,
++        )
++
++    def _warmed_covers(self, shape: WorkloadShape) -> bool:
++        return any(_shape_covers(warmed, shape) for warmed in self._warmed_shapes)
++
++    def measured_need_bytes(self, shape: WorkloadShape) -> int | None:
++        """Measured need on the current placement for exactly ``shape``."""
++        peaks, ooms = (
++            (self._measured_peaks, self._current_oom_needs)
++            if self.rounds
++            else (self._calibrated_peaks, self._startup_oom_needs)
++        )
++        needs = [
++            need for need in (peaks.get(shape), ooms.get(shape)) if need is not None
++        ]
++        return max(needs) if needs else None
++
++    def shortfall_bytes(
++        self, *, shape: WorkloadShape, budget_bytes: int, margin_bytes: int
++    ) -> int:
++        """Budget deficit for ``shape`` from same-shape measurements; 0 if unmeasured."""
++        need = self.measured_need_bytes(shape)
++        if need is None:
++            return 0
++        return max(0, need + margin_bytes - budget_bytes)
++
++    def record_oom(
++        self,
++        *,
++        shape: WorkloadShape,
++        observed_peak_bytes: int,
++        live_allocated_bytes: int,
++        failed_bytes: int,
++        budget_bytes: int = 0,
++    ) -> int:
++        """Record an OOM at ``shape`` and return its measured memory lower bound."""
++        self.last_shape = shape
++        # Earlier phase peaks and the failing allocation may not overlap.
++        needed = max(observed_peak_bytes, live_allocated_bytes + failed_bytes)
++        self._current_oom_needs[shape] = max(
++            needed, self._current_oom_needs.get(shape, 0)
++        )
++        if not self.rounds:
++            self._startup_oom_needs[shape] = max(
++                needed, self._startup_oom_needs.get(shape, 0)
++            )
++            if budget_bytes > 0:
++                self._startup_oom_budgets[shape] = max(
++                    budget_bytes, self._startup_oom_budgets.get(shape, 0)
++                )
++        return needed
++
++    def calibrated_placement_fits(
++        self, *, shape: WorkloadShape, budget_bytes: int, margin_bytes: int
++    ) -> bool:
++        """Whether startup-placement evidence justifies restoring for ``shape``.
++
++        Checks live startup measurements and startup OOM bounds first so a
++        shape that exceeded warmup never restores into another OOM. Keeps
++        completed warmup shapes eligible to restore once VRAM recovers above
++        any transient startup OOM.
++        """
++        restore_ceiling = budget_bytes * (1 - RESTORE_MARGIN_FRACTION)
++        lower_need = max(
++            (
++                need
++                for source in (self._startup_oom_needs, self._calibrated_peaks)
++                if (need := self._max_covering(source, shape)) is not None
++            ),
++            default=0,
++        )
++        if lower_need and lower_need + margin_bytes > restore_ceiling:
++            return False
++        oom_budget = self._max_covering(self._startup_oom_budgets, shape) or 0
++        if oom_budget and oom_budget > restore_ceiling:
++            return False
++        if shape in self._calibrated_peaks:
++            return True
++        return (
++            self._warmed_covers(shape) and budget_bytes >= self.calibrated_budget_bytes
++        )
++
++    def should_restore(
++        self, *, shape: WorkloadShape, budget_bytes: int, margin_bytes: int
++    ) -> bool:
++        """Request-boundary restore gate for servers that never go idle."""
++        if not self.rounds:
++            self._restore_streak = 0
++            return False
++        fits = self.calibrated_placement_fits(
++            shape=shape, budget_bytes=budget_bytes, margin_bytes=margin_bytes
++        )
++        self._restore_streak = self._restore_streak + 1 if fits else 0
++        return self._restore_streak >= RESTORE_CONFIRMATIONS
++
++    def _placement_changed(self) -> None:
++        self._measured_peaks = {}
++        self._current_oom_needs = {}
++        self._restore_streak = 0
++        self._failed_demotion = None
++
++    def record_round(
++        self, plan: AutoResidencyPlan, applied: list[AppliedResidencyChange]
++    ) -> None:
++        self.rounds.append(RuntimeRound(plan=plan, applied=applied))
++        self._placement_changed()
++
++    def pop_round(self) -> RuntimeRound:
++        self._placement_changed()
++        return self.rounds.pop()
++
++    def record_failed_demotion(
++        self, *, shape: WorkloadShape, budget_bytes: int
++    ) -> None:
++        self._failed_demotion = (shape, budget_bytes)
++
++    def demotion_known_to_fail(
++        self, *, shape: WorkloadShape, budget_bytes: int
++    ) -> bool:
++        """Avoid replanning until the request shrinks or VRAM grows back."""
++        if self._failed_demotion is None:
++            return False
++        failed_shape, failed_budget = self._failed_demotion
++        return _shape_covers(shape, failed_shape) and budget_bytes <= failed_budget * (
++            1 + RESTORE_MARGIN_FRACTION
++        )
++
++    def record_request_peak(
++        self, *, shape: WorkloadShape, peak_allocated_bytes: int
++    ) -> None:
++        self.last_shape = shape
++        self._measured_peaks[shape] = max(
++            peak_allocated_bytes, self._measured_peaks.get(shape, 0)
++        )
++        if not self.rounds:
++            self._calibrated_peaks[shape] = self._measured_peaks[shape]
+diff --git a/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/types.py b/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/types.py
+index 974daab5a0991..b87f0cd75a11a 100644
+--- a/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/types.py
++++ b/python/sglang/multimodal_gen/runtime/managers/memory_managers/residency/types.py
+@@ -273,6 +273,9 @@ class RankResidencyReport(msgspec.Struct, frozen=True):
+     # measured zero-delta placement as feasible.
+     warmup_oom: bool = False
+     require_feasible_placement: bool = False
++    # Free VRAM shrank after startup: enforce the live budget on measured
++    # phases without adding synthetic full-weight phases for observed components.
++    enforce_measured_budget: bool = False
+     skip_reason: str | None = None
+ 
+ 
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/composed_pipeline_base.py b/python/sglang/multimodal_gen/runtime/pipelines_core/composed_pipeline_base.py
+index be4dd6fa8c952..1933085a6adeb 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/composed_pipeline_base.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/composed_pipeline_base.py
+@@ -118,6 +118,7 @@ class ComposedPipelineBase(ABC):
+     # the name of the pipeline it associated with, in diffusers
+     pipeline_name: str
+     default_model_subfolder: str | None = None
++    component_residency_manager: ComponentResidencyManager | None = None
+ 
+     def is_lora_effective(self):
+         return False
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/lora/pipeline.py b/python/sglang/multimodal_gen/runtime/pipelines_core/lora/pipeline.py
+index 3db1118c44222..cd8777d1f3be7 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/lora/pipeline.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/lora/pipeline.py
+@@ -553,23 +553,36 @@ def _temporarily_disable_offload(
+             yield []
+             return
+ 
+-        current_platform.synchronize()
+-        current_platform.empty_cache()
++        # Record every target, including coarse component offload, so the
++        # planner preserves full-weight materialization if it picks layerwise.
++        residency_manager = (
++            self.component_residency_manager
++            if isinstance(self, ComposedPipelineBase)
++            else None
++        )
++        residency_transition = (
++            residency_manager.full_weight_transition(module_names)
++            if residency_manager is not None
++            else nullcontext()
++        )
++        with residency_transition:
++            current_platform.synchronize()
++            current_platform.empty_cache()
+ 
+-        offload_disabled_modules = []
+-        try:
+-            for module_name in module_names:
+-                module = self._lora_module(module_name)
+-                if isinstance(module, torch.nn.Module):
+-                    restore_weight_snapshot(module)
+-                if module is not None and is_layerwise_offloaded_module(module):
+-                    module.disable_offload()
+-                    offload_disabled_modules.append(module)
+-            yield offload_disabled_modules
+-        finally:
+-            # Re-enable layerwise offload: sync weights to CPU and restore hooks
+-            for module in offload_disabled_modules:
+-                module.enable_offload()
++            offload_disabled_modules = []
++            try:
++                for module_name in module_names:
++                    module = self._lora_module(module_name)
++                    if isinstance(module, torch.nn.Module):
++                        restore_weight_snapshot(module)
++                    if module is not None and is_layerwise_offloaded_module(module):
++                        module.disable_offload()
++                        offload_disabled_modules.append(module)
++                yield offload_disabled_modules
++            finally:
++                # Re-enable layerwise offload: sync weights to CPU and restore hooks
++                for module in offload_disabled_modules:
++                    module.enable_offload()
+ 
+     def _needs_lora_weight_update_context(
+         self,
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/progressive_resolution/denoising.py b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/progressive_resolution/denoising.py
+index 2ad985a85dc97..6970d11fae298 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/progressive_resolution/denoising.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/progressive_resolution/denoising.py
+@@ -506,148 +506,150 @@ def forward(self, batch: Req, server_args: ServerArgs) -> Req:
+         # Save the full-res dimensions that were set by LatentPreparationStage.
+         orig_h, orig_w = batch.height, batch.width
+ 
+-        # Override batch with low-res initial noise; _prepare_denoising_loop
+-        # reads batch.latents and batch.height/width to build freqs_cis.
+-        batch.height = init_h_lat * latent_scale
+-        batch.width = init_w_lat * latent_scale
+-        batch.latents = self._generate_initial_noise(
+-            batch, server_args, init_h_lat, init_w_lat, seed
+-        )
+-        batch.raw_latent_shape = batch.latents.shape
+-
+-        ctx = self._prepare_denoising_loop(batch, server_args)
+-        self._before_denoising_loop(ctx, batch, server_args)
+-
+-        scheduler = ctx.scheduler
+-        n_steps = int(batch.num_inference_steps)
+-        timesteps_cpu = ctx.timesteps.cpu()
+-
+-        transition_steps = find_transition_steps(
+-            scheduler.sigmas, stage_sigmas, n_steps
+-        )
+-        rewind = mode.endswith("_rewind")
+-
+-        # For rewind mode we patch scheduler.sigmas/timesteps and ctx.timesteps
+-        # in-place at transition points.  The scheduler tensors may be inference
+-        # tensors (created inside torch.inference_mode), so clone them once now
+-        # to obtain normal mutable tensors.  timesteps_cpu is already a fresh
+-        # CPU tensor from .cpu(), so no clone is needed there.
+-        if rewind:
+-            scheduler.sigmas = scheduler.sigmas.clone()
+-            scheduler.timesteps = scheduler.timesteps.clone()
+-            ctx.timesteps = ctx.timesteps.clone()
+-
+-        denoising_start = time.time()
+-        stage_start = 0
+-        cur_h_lat = init_h_lat
+-        cur_w_lat = init_w_lat
+-
+-        # ── Stage loop ────────────────────────────────────────────────────────
+-        # DenoisingStage.forward() wraps its denoising loop in torch.autocast;
+-        # we bypass that path, so we must apply the same context here.
+-        with precision_autocast_context(
+-            ctx.target_dtype,
+-            server_args.disable_autocast,
+-            enabled=ctx.autocast_enabled,
+-        ):
+-            for stage in range(1, num_stages + 1):
+-                stage_end = transition_steps.get(stage + 1, n_steps)
+-
+-                logger.info(
+-                    "Stage %d/%d: %dx%d latent, steps [%d, %d)",
+-                    stage,
+-                    num_stages,
+-                    cur_h_lat,
+-                    cur_w_lat,
+-                    stage_start,
+-                    stage_end,
+-                )
+-
+-                self._run_stage_steps(
+-                    ctx, batch, server_args, timesteps_cpu, stage_start, stage_end
+-                )
+-
+-                if stage == num_stages:
+-                    break
++        try:
++            # Override batch with low-res initial noise; _prepare_denoising_loop
++            # reads batch.latents and batch.height/width to build freqs_cis.
++            batch.height = init_h_lat * latent_scale
++            batch.width = init_w_lat * latent_scale
++            batch.latents = self._generate_initial_noise(
++                batch, server_args, init_h_lat, init_w_lat, seed
++            )
++            batch.raw_latent_shape = batch.latents.shape
+ 
+-                # ── Resolution transition ──────────────────────────────────────
+-                sigma_t = float(scheduler.sigmas[stage_end])
+-                upsample_seed = [item + stage * 10_000 for item in seeds]
++            ctx = self._prepare_denoising_loop(batch, server_args)
++            self._before_denoising_loop(ctx, batch, server_args)
+ 
+-                # Unpack → spatial, upsample, repack
+-                x_spatial = self._unpack_latent(ctx.latents, cur_h_lat, cur_w_lat)
++            scheduler = ctx.scheduler
++            n_steps = int(batch.num_inference_steps)
++            timesteps_cpu = ctx.timesteps.cpu()
+ 
+-                result = apply_upsample(x_spatial, sigma_t, upsample_seed, mode)
++            transition_steps = find_transition_steps(
++                scheduler.sigmas, stage_sigmas, n_steps
++            )
++            rewind = mode.endswith("_rewind")
++
++            # For rewind mode we patch scheduler.sigmas/timesteps and ctx.timesteps
++            # in-place at transition points.  The scheduler tensors may be inference
++            # tensors (created inside torch.inference_mode), so clone them once now
++            # to obtain normal mutable tensors.  timesteps_cpu is already a fresh
++            # CPU tensor from .cpu(), so no clone is needed there.
++            if rewind:
++                scheduler.sigmas = scheduler.sigmas.clone()
++                scheduler.timesteps = scheduler.timesteps.clone()
++                ctx.timesteps = ctx.timesteps.clone()
++
++            denoising_start = time.time()
++            stage_start = 0
++            cur_h_lat = init_h_lat
++            cur_w_lat = init_w_lat
++
++            # ── Stage loop ────────────────────────────────────────────────────────
++            # DenoisingStage.forward() wraps its denoising loop in torch.autocast;
++            # we bypass that path, so we must apply the same context here.
++            with precision_autocast_context(
++                ctx.target_dtype,
++                server_args.disable_autocast,
++                enabled=ctx.autocast_enabled,
++            ):
++                for stage in range(1, num_stages + 1):
++                    stage_end = transition_steps.get(stage + 1, n_steps)
+ 
+-                if rewind:
+-                    x_spatial_up, t_eff = result
+-                    # Patch scheduler sigma/timestep at transition point for rewind
+-                    scheduler.sigmas[stage_end] = t_eff
+-                    scheduler.timesteps[stage_end] = t_eff * 1000
+-                    ctx.timesteps[stage_end] = t_eff * 1000
+-                    timesteps_cpu[stage_end] = t_eff * 1000
+                     logger.info(
+-                        "  rewind: sigma=%.4f → t_eff=%.4f at step %d",
+-                        sigma_t,
+-                        t_eff,
++                        "Stage %d/%d: %dx%d latent, steps [%d, %d)",
++                        stage,
++                        num_stages,
++                        cur_h_lat,
++                        cur_w_lat,
++                        stage_start,
+                         stage_end,
+                     )
+-                else:
+-                    x_spatial_up = result
+ 
+-                new_h_lat = cur_h_lat * 2
+-                new_w_lat = cur_w_lat * 2
+-                ctx.latents = self._repack_latent(
+-                    x_spatial_up, new_h_lat, new_w_lat, batch, server_args
+-                )
+-
+-                # Update batch dimensions and model-specific state
+-                new_h_pixel = new_h_lat * latent_scale
+-                new_w_pixel = new_w_lat * latent_scale
+-                batch.height = new_h_pixel
+-                batch.width = new_w_pixel
+-                self._on_resolution_change(
+-                    ctx, batch, server_args, new_h_pixel, new_w_pixel
+-                )
+-
+-                reset_scheduler_at_step(scheduler, stage_end)
+-
+-                # Refresh cache-dit context so its step counter and cached
+-                # activations start clean for the new resolution.  The coarse-
+-                # stage activations have the wrong shape and would corrupt the
+-                # residual-diff decision for the first full-res steps.
+-                if self._cache_dit_enabled:
+-                    n_remaining = n_steps - stage_end
+-                    self._refresh_cache_dit_context(
+-                        n_remaining, self._effective_scm_preset(), ctx
+-                    )
+-                    logger.info(
+-                        "cache-dit context refreshed at stage transition "
+-                        "(step %d, %d steps remaining)",
+-                        stage_end,
+-                        n_remaining,
++                    self._run_stage_steps(
++                        ctx, batch, server_args, timesteps_cpu, stage_start, stage_end
+                     )
+ 
+-                cur_h_lat = new_h_lat
+-                cur_w_lat = new_w_lat
+-                stage_start = stage_end
++                    if stage == num_stages:
++                        break
++
++                    # ── Resolution transition ──────────────────────────────────────
++                    sigma_t = float(scheduler.sigmas[stage_end])
++                    upsample_seed = [item + stage * 10_000 for item in seeds]
++
++                    # Unpack → spatial, upsample, repack
++                    x_spatial = self._unpack_latent(ctx.latents, cur_h_lat, cur_w_lat)
++
++                    result = apply_upsample(x_spatial, sigma_t, upsample_seed, mode)
++
++                    if rewind:
++                        x_spatial_up, t_eff = result
++                        # Patch scheduler sigma/timestep at transition point for rewind
++                        scheduler.sigmas[stage_end] = t_eff
++                        scheduler.timesteps[stage_end] = t_eff * 1000
++                        ctx.timesteps[stage_end] = t_eff * 1000
++                        timesteps_cpu[stage_end] = t_eff * 1000
++                        logger.info(
++                            "  rewind: sigma=%.4f → t_eff=%.4f at step %d",
++                            sigma_t,
++                            t_eff,
++                            stage_end,
++                        )
++                    else:
++                        x_spatial_up = result
++
++                    new_h_lat = cur_h_lat * 2
++                    new_w_lat = cur_w_lat * 2
++                    ctx.latents = self._repack_latent(
++                        x_spatial_up, new_h_lat, new_w_lat, batch, server_args
++                    )
+ 
+-        denoising_end = time.time()
+-        if not ctx.is_warmup:
+-            logger.info(
+-                "Progressive denoising done in %.2fs (avg %.4fs/step)",
+-                denoising_end - denoising_start,
+-                (denoising_end - denoising_start) / max(n_steps, 1),
+-            )
++                    # Update batch dimensions and model-specific state
++                    new_h_pixel = new_h_lat * latent_scale
++                    new_w_pixel = new_w_lat * latent_scale
++                    batch.height = new_h_pixel
++                    batch.width = new_w_pixel
++                    self._on_resolution_change(
++                        ctx, batch, server_args, new_h_pixel, new_w_pixel
++                    )
+ 
+-        # raw_latent_shape was set to the low-res initial noise shape when we
+-        # replaced batch.latents.  Update it to the final full-res latent so
+-        # maybe_unpad_latents in post_denoising_loop does not truncate tokens.
+-        batch.raw_latent_shape = ctx.latents.shape
++                    reset_scheduler_at_step(scheduler, stage_end)
++
++                    # Refresh cache-dit context so its step counter and cached
++                    # activations start clean for the new resolution.  The coarse-
++                    # stage activations have the wrong shape and would corrupt the
++                    # residual-diff decision for the first full-res steps.
++                    if self._cache_dit_enabled:
++                        n_remaining = n_steps - stage_end
++                        self._refresh_cache_dit_context(
++                            n_remaining, self._effective_scm_preset(), ctx
++                        )
++                        logger.info(
++                            "cache-dit context refreshed at stage transition "
++                            "(step %d, %d steps remaining)",
++                            stage_end,
++                            n_remaining,
++                        )
++
++                    cur_h_lat = new_h_lat
++                    cur_w_lat = new_w_lat
++                    stage_start = stage_end
++
++            denoising_end = time.time()
++            if not ctx.is_warmup:
++                logger.info(
++                    "Progressive denoising done in %.2fs (avg %.4fs/step)",
++                    denoising_end - denoising_start,
++                    (denoising_end - denoising_start) / max(n_steps, 1),
++                )
+ 
+-        # Ensure batch resolution reflects the final full-res output
+-        batch.height = orig_h
+-        batch.width = orig_w
++            # raw_latent_shape was set to the low-res initial noise shape when we
++            # replaced batch.latents.  Update it to the final full-res latent so
++            # maybe_unpad_latents in post_denoising_loop does not truncate tokens.
++            batch.raw_latent_shape = ctx.latents.shape
++        finally:
++            # Restore validated full-res dims even on OOM so retries plan the
++            # real request shape rather than a temporary coarse stage.
++            batch.height = orig_h
++            batch.width = orig_w
+ 
+         self._finish_active_component_use()
+         self._finalize_denoising_loop(ctx, batch, server_args)
+diff --git a/python/sglang/multimodal_gen/runtime/server_args/auto_tune.py b/python/sglang/multimodal_gen/runtime/server_args/auto_tune.py
+index d1e4e0eb3ce52..e65e810e6012e 100644
+--- a/python/sglang/multimodal_gen/runtime/server_args/auto_tune.py
++++ b/python/sglang/multimodal_gen/runtime/server_args/auto_tune.py
+@@ -114,8 +114,7 @@ def _uses_svdquant(nunchaku_config) -> bool:
+     return True
+ 
+ 
+-def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
+-    """Return why args cannot use warmup-calibrated residency."""
++def _common_auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
+     if envs.SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY:
+         return "disabled via SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY"
+     if server_args.performance_mode != "auto":
+@@ -153,10 +152,29 @@ def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
+         return "dynamic batching enabled"
+     if not current_platform.is_cuda():
+         return "requires CUDA"
++    return None
++
++
++def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
++    """Return why args cannot use warmup-calibrated residency."""
++    reason = _common_auto_residency_args_skip_reason(server_args)
++    if reason is not None:
++        return reason
+     # nothing applies calibrated placements yet, so warmup skips the probe and step floor
+     return "residency planner not available"
+ 
+ 
++def runtime_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
++    """Return why args cannot adjust residency between serving requests."""
++    reason = _common_auto_residency_args_skip_reason(server_args)
++    if reason is not None:
++        return reason
++    replica_gpus = max(1, server_args.num_gpus // max(1, server_args.dp_size or 1))
++    if replica_gpus > 1:
++        return "requires a single-GPU replica"
++    return None
++
++
+ def fixed_loading_residency_components(
+     server_args: ServerArgs, component_names: Iterable[str]
+ ) -> set[str]:
+diff --git a/python/sglang/multimodal_gen/runtime/warmup/request_builder.py b/python/sglang/multimodal_gen/runtime/warmup/request_builder.py
+index e8e30c6f56584..820e5e416d232 100644
+--- a/python/sglang/multimodal_gen/runtime/warmup/request_builder.py
++++ b/python/sglang/multimodal_gen/runtime/warmup/request_builder.py
+@@ -39,6 +39,7 @@
+ )
+ from sglang.multimodal_gen.runtime.server_args.auto_tune import (
+     auto_residency_args_skip_reason,
++    runtime_residency_args_skip_reason,
+ )
+ from sglang.multimodal_gen.runtime.utils.common import parse_size
+ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+@@ -647,12 +648,20 @@ def build_warmup_reqs(
+         if warmup_resolutions is None
+         else None
+     )
+-    collect_auto_residency_metrics = (
++    startup_auto_residency = (
+         warmup_resolutions is None
+         and server_based_warmup
+         and auto_residency_args_skip_reason(server_args) is None
+     )
+-    if collect_auto_residency_metrics and sampling_defaults.num_inference_steps:
++    collect_auto_residency_metrics = (
++        warmup_resolutions is None
++        and server_based_warmup
++        and (
++            startup_auto_residency
++            or runtime_residency_args_skip_reason(server_args) is None
++        )
++    )
++    if startup_auto_residency and sampling_defaults.num_inference_steps:
+         warmup_steps = min(
+             int(sampling_defaults.num_inference_steps),
+             max(warmup_steps, AUTO_RESIDENCY_TIMING_STEPS),
+diff --git a/python/sglang/multimodal_gen/test/unit/memory/test_runtime_residency.py b/python/sglang/multimodal_gen/test/unit/memory/test_runtime_residency.py
+new file mode 100644
+index 0000000000000..743ea6f603af5
+--- /dev/null
++++ b/python/sglang/multimodal_gen/test/unit/memory/test_runtime_residency.py
+@@ -0,0 +1,1349 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Invariants for single-GPU runtime residency adaptation and OOM fallback."""
++
++from __future__ import annotations
++
++from contextlib import nullcontext
++from types import SimpleNamespace
++from unittest import mock
++
++import pytest
++import torch
++
++from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
++from sglang.multimodal_gen.configs.task_type import ModelTaskType
++from sglang.multimodal_gen.runtime.managers import gpu_worker as gw
++from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
++from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
++    plan_auto_residency,
++)
++from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
++    COMPONENT_OFFLOAD,
++    LAYERWISE_OFFLOAD,
++    RESIDENT,
++)
++from sglang.multimodal_gen.runtime.managers.memory_managers.residency.runtime import (
++    RESTORE_POLL_S,
++    ForwardOOM,
++    RuntimeResidencyGovernor,
++    RuntimeRound,
++    WorkloadShape,
++    failed_allocation_bytes,
++    matching_stage_phases,
++    plan_peak_vram_savings_bytes,
++    prepare_runtime_report,
++)
++from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
++    GIB_BYTES,
++    AppliedResidencyChange,
++    AutoResidencyPlan,
++    AutoResidencyRollbackError,
++    DefaultWorkload,
++    RankResidencyReport,
++    ResidencyTarget,
++    WarmupMemoryRecord,
++)
++from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
++    estimate_default_workload_peak_bytes,
++)
++from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
++from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.denoising import (
++    ProgressiveDenoisingStage,
++)
++from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_module
++from sglang.multimodal_gen.runtime.server_args.auto_tune import (
++    auto_residency_args_skip_reason,
++    runtime_residency_args_skip_reason,
++)
++from sglang.multimodal_gen.runtime.warmup.request_builder import (
++    SERVER_WARMUP_VIDEO_STEPS,
++    build_warmup_reqs,
++)
++
++SHAPE = (1024, 1024, 1)
++SMALL_SHAPE = (512, 512, 1)
++LARGE_SHAPE = (2048, 2048, 1)
++
++
++def _gib(value: float) -> int:
++    return int(value * GIB_BYTES)
++
++
++class _Req(SimpleNamespace):
++    def log(self, **_kwargs) -> None:
++        pass
++
++
++def _record(
++    side: int = 1024,
++    peak_gib: float = 20.0,
++    *,
++    height: int | None = None,
++    num_frames: int = 1,
++    baseline_gib: float = 8.0,
++    succeeded: bool = True,
++    phase_peaks: dict[str, int] | None = None,
++    phase_active: dict[str, tuple[str, ...]] | None = None,
++    phase_used: dict[str, tuple[str, ...]] | None = None,
++) -> WarmupMemoryRecord:
++    return WarmupMemoryRecord(
++        width=side,
++        height=side if height is None else height,
++        num_frames=num_frames,
++        baseline_allocated_bytes=_gib(baseline_gib),
++        peak_allocated_bytes=_gib(peak_gib),
++        succeeded=succeeded,
++        phase_peak_allocated_bytes=phase_peaks or {},
++        phase_active_components=phase_active or {},
++        phase_used_components=phase_used or {},
++    )
++
++
++def _governor(
++    peak_gib: float = 20.0,
++    *,
++    budget_gib: float = 22.0,
++    warmup_side: int = 1024,
++    records: list[WarmupMemoryRecord] | None = None,
++    component_weights: dict[str, int] | None = None,
++    residents: frozenset[str] = frozenset(),
++) -> RuntimeResidencyGovernor:
++    gov = RuntimeResidencyGovernor()
++    gov.calibrate(
++        records if records is not None else [_record(warmup_side, peak_gib)],
++        budget_bytes=_gib(budget_gib),
++        component_weights=component_weights,
++        residents=residents,
++    )
++    return gov
++
++
++def _req(**overrides) -> _Req:
++    return _Req(
++        **(
++            dict(
++                request_id="r0",
++                is_warmup=False,
++                extra={},
++                width=1024,
++                height=1024,
++                num_frames=1,
++                num_inference_steps=8,
++                metrics=None,
++                trace_ctx=None,
++                suppress_logs=True,
++                return_raw_frames=False,
++                return_file_paths_only=False,
++                save_output=False,
++                return_image_bytes=False,
++                perf_dump_path=None,
++            )
++            | overrides
++        )
++    )
++
++
++def _args(**overrides) -> SimpleNamespace:
++    return SimpleNamespace(
++        **(
++            dict(
++                performance_mode="auto",
++                warmup_mode="server",
++                warmup_resolutions=None,
++                warmup_steps=1,
++                disagg_role="monolithic",
++                backend="sglang",
++                enable_breakable_cuda_graph=False,
++                enable_torch_compile=False,
++                enable_cfg_parallel=False,
++                batching_max_size=1,
++                num_gpus=1,
++                dp_size=1,
++                node_rank=0,
++                node_local_gpu_worker_count=1,
++                ltx2_two_stage_device_mode=None,
++                pipeline_class_name=None,
++                is_arg_explicitly_set=lambda _name: False,
++                host_pin_budget=lambda: SimpleNamespace(planning_capacity_bytes=0),
++                pipeline_config=SimpleNamespace(
++                    task_type=ModelTaskType.T2V,
++                    supports_auto_residency=True,
++                    adjust_num_frames=lambda value: value,
++                    vae_stride=None,
++                    vae_scale_factor=8,
++                    vae_config=SimpleNamespace(
++                        arch_config=SimpleNamespace(vae_scale_factor=8)
++                    ),
++                ),
++            )
++            | overrides
++        )
++    )
++
++
++def _set_cuda_env(monkeypatch, *, is_cuda: bool = True, **env: str) -> None:
++    monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
++    monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
++    for key, value in env.items():
++        monkeypatch.setenv(key, value)
++    # Scope the CUDA patch to auto_tune so lazy imports stay on the real platform.
++    monkeypatch.setattr(
++        auto_tune_module, "current_platform", SimpleNamespace(is_cuda=lambda: is_cuda)
++    )
++
++
++def _fake_device(
++    *,
++    max_allocated_gib: float = 14.0,
++    live_allocated_gib: float = 10.0,
++    free_gib: float = 20.0,
++    reserved_gib: float = 2.0,
++) -> SimpleNamespace:
++    return SimpleNamespace(
++        empty_cache=mock.Mock(),
++        synchronize=mock.Mock(),
++        reset_peak_memory_stats=mock.Mock(),
++        max_memory_allocated=lambda: _gib(max_allocated_gib),
++        memory_allocated=lambda: _gib(live_allocated_gib),
++        memory_reserved=lambda: _gib(reserved_gib),
++        mem_get_info=lambda: (_gib(free_gib), _gib(24.0)),
++    )
++
++
++def _worker(*, governor: RuntimeResidencyGovernor | None = None) -> GPUWorker:
++    worker = GPUWorker.__new__(GPUWorker)
++    worker.__dict__.update(
++        pipeline=SimpleNamespace(
++            modules={}, stages=[], component_residency_strategies={}
++        ),
++        rank=0,
++        is_output_rank=True,
++        server_args=_args(),
++        _auto_residency_warmup_records=[_record(1024, 20.0)],
++        _auto_residency_warmup_budget_bytes=_gib(22),
++        _auto_residency_reference_peak_bytes=None,
++        _auto_residency_reference_phase_peaks={},
++        _auto_residency_reference_request_duration_ns=None,
++        _auto_residency_reference_stage_duration_ns={},
++        _auto_residency_reference_component_stages={},
++        _auto_residency_repeated_components=set(),
++        _runtime_residency=governor or _governor(20.0, budget_gib=22.0),
++        _runtime_residency_initialized=True,
++        _last_forward_oom=None,
++        _deferred_finalize=None,
++        _realtime_sessions=SimpleNamespace(attach=lambda _req: None),
++        defer_cache_release=False,
++        _cache_release_due=None,
++        memory_occupation=None,
++    )
++    return worker
++
++
++def _transformer_layerwise_candidate(
++    *,
++    layers: int,
++    residency_mode: str,
++    target_weight_gib: float,
++    active_delta_gib: float,
++    inactive_delta_gib: float,
++    present_delta_gib: float | None = None,
++    current_placement: bool = False,
++    h2d_gib: float = -64.0,
++) -> ResidencyTarget:
++    present_delta = (
++        inactive_delta_gib if present_delta_gib is None else present_delta_gib
++    )
++    return ResidencyTarget(
++        "transformer",
++        residency_mode,
++        _gib(target_weight_gib),
++        _gib(h2d_gib),
++        target_layerwise_resident_layers=(layers,),
++        active_device_delta_bytes=_gib(active_delta_gib),
++        present_device_delta_bytes=_gib(present_delta),
++        inactive_device_delta_bytes=_gib(inactive_delta_gib),
++        target_residency_mode=LAYERWISE_OFFLOAD,
++        current_placement=current_placement,
++        target_device_weight_bytes=_gib(target_weight_gib),
++    )
++
++
++def _shrunken_report(**overrides) -> RankResidencyReport:
++    candidates = [
++        ResidencyTarget(
++            "transformer",
++            RESIDENT,
++            _gib(10),
++            0,
++            current_placement=True,
++            permanent_residency=True,
++            target_residency_mode=RESIDENT,
++            target_device_weight_bytes=_gib(10),
++        ),
++        _transformer_layerwise_candidate(
++            layers=4,
++            residency_mode=RESIDENT,
++            target_weight_gib=2,
++            active_delta_gib=-8,
++            inactive_delta_gib=-8,
++        ),
++        ResidencyTarget(
++            "text_encoder",
++            LAYERWISE_OFFLOAD,
++            0,
++            0,
++            target_layerwise_resident_layers=(0,),
++            current_placement=True,
++            target_residency_mode=LAYERWISE_OFFLOAD,
++        ),
++    ]
++    fields = dict(
++        rank=0,
++        budget_bytes=_gib(12),
++        estimated_peak_bytes=_gib(13),
++        target_workload_measured=True,
++        estimated_peak_bytes_by_phase={"text": _gib(12), "denoise": _gib(13)},
++        active_components_by_phase={"text": ("text_encoder",), "denoise": ()},
++        used_components_by_phase={
++            "text": ("text_encoder",),
++            "denoise": ("transformer",),
++        },
++        current_device_weight_bytes_by_component={"transformer": _gib(10)},
++        current_active_weight_bytes_by_component={
++            "transformer": _gib(10),
++            "text_encoder": _gib(7),
++        },
++        peak_allocation_limit_bytes=_gib(13),
++        phase_allocation_limit_bytes={"denoise": _gib(13)},
++        planning_headroom_correction_bytes=_gib(1),
++        candidates=candidates,
++    )
++    return RankResidencyReport(**(fields | overrides))
++
++
++def _two_round_demotion_reports() -> tuple[RankResidencyReport, RankResidencyReport]:
++    """Startup -> 4 layers (20->14 GiB) -> 0 layers (14->10 GiB) reports."""
++    text_current = ResidencyTarget(
++        "text_encoder",
++        LAYERWISE_OFFLOAD,
++        0,
++        0,
++        target_layerwise_resident_layers=(0,),
++        current_placement=True,
++        target_residency_mode=LAYERWISE_OFFLOAD,
++    )
++    common = dict(
++        estimated_peak_bytes=_gib(20),
++        estimated_peak_bytes_by_phase={"text": _gib(14), "denoise": _gib(20)},
++        planning_headroom_correction_bytes=0,
++    )
++    round1_report = _shrunken_report(
++        **common,
++        budget_bytes=_gib(16),
++        candidates=[
++            ResidencyTarget(
++                "transformer",
++                RESIDENT,
++                _gib(10),
++                0,
++                current_placement=True,
++                permanent_residency=True,
++                target_residency_mode=RESIDENT,
++                target_device_weight_bytes=_gib(10),
++            ),
++            _transformer_layerwise_candidate(
++                layers=4,
++                residency_mode=RESIDENT,
++                target_weight_gib=4,
++                active_delta_gib=-6,
++                present_delta_gib=-6,
++                inactive_delta_gib=-10,
++            ),
++            text_current,
++        ],
++    )
++    round2_report = _shrunken_report(
++        **common,
++        budget_bytes=_gib(12),
++        current_device_weight_bytes_by_component={"transformer": _gib(4)},
++        candidates=[
++            _transformer_layerwise_candidate(
++                layers=4,
++                residency_mode=LAYERWISE_OFFLOAD,
++                target_weight_gib=4,
++                active_delta_gib=0,
++                inactive_delta_gib=0,
++                current_placement=True,
++                h2d_gib=0,
++            ),
++            _transformer_layerwise_candidate(
++                layers=0,
++                residency_mode=LAYERWISE_OFFLOAD,
++                target_weight_gib=0,
++                active_delta_gib=-4,
++                inactive_delta_gib=0,
++                h2d_gib=-32,
++            ),
++            text_current,
++        ],
++    )
++    return round1_report, round2_report
++
++
++def _shortfall(
++    gov: RuntimeResidencyGovernor,
++    shape: WorkloadShape,
++    budget_gib: float,
++    margin: int = 0,
++) -> int:
++    return gov.shortfall_bytes(
++        shape=shape, budget_bytes=_gib(budget_gib), margin_bytes=margin
++    )
++
++
++def _fits(
++    gov: RuntimeResidencyGovernor,
++    shape: WorkloadShape,
++    budget_gib: float,
++    margin: int = 0,
++) -> bool:
++    return gov.calibrated_placement_fits(
++        shape=shape, budget_bytes=_gib(budget_gib), margin_bytes=margin
++    )
++
++
++class TestRuntimeResidencyGovernor:
++    def test_failed_allocation_size_is_parsed_from_oom_message(self):
++        error = torch.OutOfMemoryError(
++            "CUDA out of memory. Tried to allocate 1.50 GiB. GPU 0 has 812.00 MiB free."
++        )
++        assert failed_allocation_bytes(error) == _gib(1.5)
++        assert failed_allocation_bytes("out of memory") == 0
++
++    def test_pre_request_shortfall_uses_only_exact_same_shape_measurement(self):
++        gov = _governor(20.0, budget_gib=22.0)
++        gov.record_request_peak(shape=SHAPE, peak_allocated_bytes=_gib(18))
++        margin = GIB_BYTES // 4
++
++        assert _shortfall(gov, SHAPE, 18.5, margin) == 0
++        assert _shortfall(gov, SHAPE, 16.0) == _gib(2)
++        # Unseen larger shapes extrapolate past budget yet never demote before OOM.
++        extrapolated = estimate_default_workload_peak_bytes(
++            records=gov.records,
++            target_units=LARGE_SHAPE[0] * LARGE_SHAPE[1],
++            constant_weight_bytes=_gib(8),
++        )
++        assert extrapolated is not None and extrapolated > _gib(22)
++        for budget in (22.0, 12.0):
++            assert _shortfall(gov, LARGE_SHAPE, budget, margin) == 0
++
++    def test_equal_product_distinct_shapes_do_not_collide(self):
++        # 1280*640*9 == 768*384*25 == 7_372_800, but latent sizes differ.
++        wide_short = (1280, 640, 9)
++        narrow_long = (768, 384, 25)
++        gov = _governor(
++            records=[_record(768, 16.0, height=384, num_frames=25)], budget_gib=22.0
++        )
++
++        gov.record_oom(
++            shape=wide_short,
++            observed_peak_bytes=_gib(20),
++            live_allocated_bytes=_gib(20),
++            failed_bytes=_gib(1),
++            budget_bytes=_gib(21),
++        )
++        gov.record_failed_demotion(shape=wide_short, budget_bytes=_gib(18))
++
++        assert _shortfall(gov, wide_short, 18.0) == _gib(3)
++        assert _shortfall(gov, narrow_long, 18.0) == 0
++        assert _fits(gov, narrow_long, 22.0)
++        assert not gov.demotion_known_to_fail(shape=narrow_long, budget_bytes=_gib(18))
++
++    def test_static_placement_trusts_only_measured_warmup_shapes(self):
++        # Bounded warmup ran at 512x512; unmeasured 1024x1024 is not trusted.
++        static_gov = _governor(12.0, budget_gib=24.0, warmup_side=512)
++        assert _fits(static_gov, SMALL_SHAPE, 24.0)
++        assert not _fits(static_gov, SHAPE, 24.0)
++
++        static_gov.record_request_peak(shape=SHAPE, peak_allocated_bytes=_gib(18))
++        assert _fits(static_gov, SHAPE, 24.0)
++
++    def test_oom_uses_live_allocation_instead_of_adding_non_overlapping_peak(self):
++        gov = _governor(20.0, budget_gib=22.0)
++        # Denoise peaked at 18 GiB; later VAE fails allocating 10 GiB with 11 GiB live.
++        needed = gov.record_oom(
++            shape=SHAPE,
++            observed_peak_bytes=_gib(18),
++            live_allocated_bytes=_gib(11),
++            failed_bytes=_gib(10),
++        )
++        assert needed == _gib(21) and gov.measured_need_bytes(SHAPE) == _gib(21)
++
++        # Earlier phase peak remains the lower bound when live + failed is smaller.
++        gov2 = _governor(20.0, budget_gib=22.0)
++        needed2 = gov2.record_oom(
++            shape=SHAPE,
++            observed_peak_bytes=_gib(18),
++            live_allocated_bytes=_gib(5),
++            failed_bytes=_gib(2),
++        )
++        assert needed2 == _gib(18) and gov2.measured_need_bytes(SHAPE) == _gib(18)
++
++    def test_restore_checks_live_peak_before_warmup_budget_and_recovers_after_oom(self):
++        # Live request exceeded warmup budget: must not restore into the 22 GiB budget.
++        live_gov = _governor(20.0, budget_gib=22.0)
++        live_gov.record_request_peak(shape=SHAPE, peak_allocated_bytes=_gib(24))
++        live_gov.record_round(
++            AutoResidencyPlan(), [AppliedResidencyChange("transformer", RESIDENT)]
++        )
++        assert not _fits(live_gov, SHAPE, 22.0)
++        assert _fits(live_gov, SHAPE, 26.0)
++
++        # First live request at a warmed shape OOMs under a shrunken 16 GiB budget;
++        # retry only populates _measured_peaks, yet recovery still restores at 22 GiB.
++        transient_gov = _governor(20.0, budget_gib=22.0)
++        transient_gov.record_oom(
++            shape=SHAPE,
++            observed_peak_bytes=_gib(15),
++            live_allocated_bytes=_gib(15),
++            failed_bytes=_gib(1),
++            budget_bytes=_gib(16),
++        )
++        transient_gov.record_round(
++            AutoResidencyPlan(), [AppliedResidencyChange("transformer", RESIDENT)]
++        )
++        transient_gov.record_request_peak(shape=SHAPE, peak_allocated_bytes=_gib(12))
++        assert not _fits(transient_gov, SHAPE, 16.0)
++        assert _fits(transient_gov, SHAPE, 22.0)
++
++        # OOM at the warmup budget itself does not thrash back into 22 GiB,
++        # and an unwarmed shape never restores from an OOM lower bound alone.
++        tight_gov = _governor(20.0, budget_gib=22.0)
++        assert tight_gov.record_oom(
++            shape=SHAPE,
++            observed_peak_bytes=_gib(21),
++            live_allocated_bytes=_gib(21),
++            failed_bytes=_gib(1),
++            budget_bytes=_gib(22),
++        ) == _gib(22)
++        assert _shortfall(tight_gov, SHAPE, 21.5) == _gib(0.5)
++        assert not _fits(tight_gov, SHAPE, 22.5)
++        assert _fits(tight_gov, SHAPE, 24.0)
++
++        tight_gov.record_oom(
++            shape=LARGE_SHAPE,
++            observed_peak_bytes=_gib(21),
++            live_allocated_bytes=_gib(21),
++            failed_bytes=_gib(1),
++            budget_bytes=_gib(22),
++        )
++        assert not _fits(tight_gov, LARGE_SHAPE, 200.0)
++
++    def test_demoted_oom_does_not_pollute_startup_restore_evidence(self):
++        gov = _governor(20.0, budget_gib=22.0)
++        gov.record_request_peak(shape=SHAPE, peak_allocated_bytes=_gib(20))
++        gov.record_round(
++            AutoResidencyPlan(), [AppliedResidencyChange("transformer", RESIDENT)]
++        )
++
++        gov.record_oom(
++            shape=SHAPE,
++            observed_peak_bytes=_gib(24),
++            live_allocated_bytes=_gib(24),
++            failed_bytes=_gib(2),
++            budget_bytes=_gib(24),
++        )
++        # Current demoted placement sees the OOM shortfall, while startup evidence stays intact.
++        assert _shortfall(gov, SHAPE, 20.0) == _gib(6)
++        assert _fits(gov, SHAPE, 22.0)
++
++    def test_restore_hysteresis_requires_two_consecutive_roomy_boundaries(self):
++        gov = _governor(20.0, budget_gib=22.0)
++        gov.record_round(
++            AutoResidencyPlan(), [AppliedResidencyChange("transformer", RESIDENT)]
++        )
++        tight = dict(shape=SHAPE, budget_bytes=_gib(20.5), margin_bytes=0)
++        roomy = dict(shape=SHAPE, budget_bytes=_gib(24), margin_bytes=0)
++
++        assert [
++            gov.should_restore(**args) for args in (tight, roomy, tight, roomy, roomy)
++        ] == [False, False, False, False, True]
++        gov.pop_round()
++        assert not gov.demoted and not gov.should_restore(**roomy)
++
++
++class TestShrunkenBudgetPlanning:
++    def test_prepare_runtime_report_enforces_measured_budget_and_solves_demotion(self):
++        prepared = prepare_runtime_report(
++            _shrunken_report(),
++            calibrated_residents=frozenset({"transformer"}),
++        )
++        assert (
++            prepared.enforce_measured_budget and not prepared.require_feasible_placement
++        )
++        assert prepared.peak_allocation_limit_bytes is None
++        assert prepared.phase_allocation_limit_bytes == {}
++        assert prepared.active_components_by_phase == {
++            "text": ("text_encoder", "transformer"),
++            "denoise": ("transformer",),
++        }
++
++        plan = plan_auto_residency(reports=[prepared])
++        assert plan.skip_reason is None
++        assert [c.option_key() for c in plan.changes] == [
++            "transformer:stage:layers=4:pins="
++        ]
++
++    def test_prepare_runtime_report_feeds_measured_deficit_past_low_warmup_peak(self):
++        # Warmup peaked at 12 GiB while live serving needed 20 GiB on an 18 GiB budget.
++        report = _shrunken_report(
++            budget_bytes=_gib(18),
++            estimated_peak_bytes=_gib(12),
++            estimated_peak_bytes_by_phase={"text": _gib(10), "denoise": _gib(12)},
++            planning_headroom_correction_bytes=0,
++        )
++        prepared = prepare_runtime_report(
++            report,
++            calibrated_residents=frozenset({"transformer"}),
++            measured_need_bytes=_gib(20),
++            required_savings_bytes=_gib(2.25),
++        )
++        plan = plan_auto_residency(reports=[prepared])
++        assert plan.skip_reason is None
++        assert [c.option_key() for c in plan.changes] == [
++            "transformer:stage:layers=4:pins="
++        ]
++        assert plan_peak_vram_savings_bytes(prepared, plan) >= _gib(2.25)
++
++    def test_prepare_runtime_report_rebases_phase_peaks_for_second_demotion(self):
++        round1_report, round2_report = _two_round_demotion_reports()
++        round1_change = round1_report.candidates[1]
++        round1 = RuntimeRound(
++            plan=AutoResidencyPlan(changes=[round1_change]),
++            applied=[AppliedResidencyChange("transformer", RESIDENT)],
++        )
++        rebased = prepare_runtime_report(
++            round2_report,
++            calibrated_residents=frozenset({"transformer"}),
++            applied_rounds=[round1],
++        )
++        assert rebased.estimated_peak_bytes_by_phase == {
++            "text": _gib(8),
++            "denoise": _gib(14),
++        }
++        assert rebased.estimated_peak_bytes == _gib(14)
++        assert rebased.active_components_by_phase == {
++            "text": ("text_encoder",),
++            "denoise": ("transformer",),
++        }
++
++        plan = plan_auto_residency(reports=[rebased])
++        assert plan.skip_reason is None
++        assert [c.option_key() for c in plan.changes] == [
++            "transformer:stage:layers=0:pins="
++        ]
++        assert plan_peak_vram_savings_bytes(rebased, plan) == _gib(4)
++
++    def test_round_replay_shares_planner_full_weight_transition_accounting(self):
++        # Component offload -> layerwise offload must materialize full weights
++        # during an unmeasured full-weight transition phase (e.g. LoRA merge).
++        change = _transformer_layerwise_candidate(
++            layers=0,
++            residency_mode=COMPONENT_OFFLOAD,
++            target_weight_gib=2,
++            active_delta_gib=-8,
++            inactive_delta_gib=0,
++        )
++        report = _shrunken_report(
++            budget_bytes=_gib(24),
++            estimated_peak_bytes=_gib(10),
++            estimated_peak_bytes_by_phase={"lora_merge": _gib(4), "denoise": _gib(10)},
++            active_components_by_phase={"lora_merge": (), "denoise": ()},
++            used_components_by_phase={
++                "lora_merge": (),
++                "denoise": ("transformer",),
++            },
++            full_weight_transition_components_by_phase={"lora_merge": ("transformer",)},
++            current_active_weight_bytes_by_component={"transformer": _gib(10)},
++            planning_headroom_correction_bytes=0,
++        )
++        rebased = prepare_runtime_report(
++            report,
++            calibrated_residents=frozenset(),
++            applied_rounds=[
++                RuntimeRound(
++                    plan=AutoResidencyPlan(changes=[change]),
++                    applied=[AppliedResidencyChange("transformer", COMPONENT_OFFLOAD)],
++                )
++            ],
++        )
++        assert rebased.estimated_peak_bytes_by_phase["lora_merge"] == _gib(14)
++
++    def test_stage_scoped_oom_offloads_dit_without_requiring_denoise_to_shrink(self):
++        # Denoise is the warmup peak (18 GiB), while a long prompt OOMs at 21 GiB
++        # in text encoding on a 20 GiB budget; offloading the DiT between uses
++        # fixes text encoding without changing denoise.
++        text_phase = "1:text_encoding_stage:use:text_encoder"
++        denoise_phase = "2:denoising_stage:use:transformer"
++        report = _shrunken_report(
++            budget_bytes=_gib(20),
++            estimated_peak_bytes=_gib(18),
++            estimated_peak_bytes_by_phase={
++                text_phase: _gib(10),
++                denoise_phase: _gib(18),
++            },
++            active_components_by_phase={
++                text_phase: ("text_encoder",),
++                denoise_phase: (),
++            },
++            used_components_by_phase={
++                text_phase: ("text_encoder",),
++                denoise_phase: ("transformer",),
++            },
++            planning_headroom_correction_bytes=0,
++            candidates=[
++                ResidencyTarget(
++                    "transformer",
++                    RESIDENT,
++                    _gib(10),
++                    0,
++                    current_placement=True,
++                    permanent_residency=True,
++                    target_residency_mode=RESIDENT,
++                    target_device_weight_bytes=_gib(10),
++                ),
++                ResidencyTarget(
++                    "transformer",
++                    RESIDENT,
++                    0,
++                    -_gib(10),
++                    active_device_delta_bytes=0,
++                    present_device_delta_bytes=-_gib(10),
++                    inactive_device_delta_bytes=-_gib(10),
++                    target_residency_mode=COMPONENT_OFFLOAD,
++                    target_device_weight_bytes=0,
++                ),
++                ResidencyTarget(
++                    "text_encoder",
++                    COMPONENT_OFFLOAD,
++                    0,
++                    0,
++                    current_placement=True,
++                    target_residency_mode=COMPONENT_OFFLOAD,
++                ),
++            ],
++        )
++        constrained = matching_stage_phases(
++            report.estimated_peak_bytes_by_phase,
++            stage_index=1,
++            stage_name="text_encoding_stage",
++        )
++        assert constrained == frozenset({text_phase})
++        prepared = prepare_runtime_report(
++            report,
++            calibrated_residents=frozenset({"transformer"}),
++            measured_need_bytes=_gib(21),
++            required_savings_bytes=_gib(1.25),
++            constrained_phases=constrained,
++        )
++        assert prepared.estimated_peak_bytes_by_phase == {
++            text_phase: _gib(21),
++            denoise_phase: _gib(18),
++        }
++        plan = plan_auto_residency(reports=[prepared])
++        assert plan.skip_reason is None
++        assert [c.option_key() for c in plan.changes] == [
++            "transformer:component-offload"
++        ]
++        assert plan_peak_vram_savings_bytes(
++            prepared, plan, constrained_phases=constrained
++        ) == _gib(10)
++
++
++class TestRuntimeResidencyEligibility:
++    def test_route_a_gate_enables_single_gpu_replica_without_startup_calibration(
++        self, monkeypatch
++    ):
++        _set_cuda_env(monkeypatch)
++        single = _args(num_gpus=1, dp_size=1)
++        assert (
++            auto_residency_args_skip_reason(single) == "residency planner not available"
++        )
++        assert runtime_residency_args_skip_reason(single) is None
++        assert runtime_residency_args_skip_reason(_args(num_gpus=2, dp_size=2)) is None
++        assert (
++            runtime_residency_args_skip_reason(_args(num_gpus=2, dp_size=1))
++            == "requires a single-GPU replica"
++        )
++
++    def test_runtime_gate_reuses_shared_exclusions(self, monkeypatch):
++        cases = (
++            ({}, {"SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY": "1"}, True, "DISABLE"),
++            ({"performance_mode": "speed"}, {}, True, "performance_mode=speed"),
++            ({"warmup_mode": "request"}, {}, True, "server warmup"),
++            ({"disagg_role": "denoiser"}, {}, True, "server warmup"),
++            ({"backend": "diffusers"}, {}, True, "diffusers"),
++            ({"enable_breakable_cuda_graph": True}, {}, True, "CUDA graph"),
++            ({"enable_torch_compile": True}, {}, True, "stripped memory layout"),
++            ({"batching_max_size": 4}, {}, True, "batching"),
++            ({}, {"SGLANG_CACHE_DIT_ENABLED": "true"}, True, "cache-dit"),
++            ({"pipeline_class_name": "LTX2TwoStagePipeline"}, {}, True, "LTX-2"),
++            ({}, {}, False, "requires CUDA"),
++        )
++        for overrides, env, is_cuda, expected in cases:
++            _set_cuda_env(monkeypatch, is_cuda=is_cuda, **env)
++            reason = runtime_residency_args_skip_reason(_args(**overrides))
++            assert reason is not None and expected in reason
++
++    @pytest.mark.parametrize("num_gpus, expect_metrics", [(1, True), (2, False)])
++    def test_warmup_collects_runtime_metrics_only_for_single_gpu_auto(
++        self, monkeypatch, num_gpus, expect_metrics
++    ):
++        _set_cuda_env(monkeypatch)
++        monkeypatch.setattr(
++            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
++            lambda _args: SamplingParams(
++                width=1280,
++                height=720,
++                num_frames=81,
++                num_inference_steps=35,
++                adjust_frames=False,
++                supported_resolutions=[(1280, 720), (832, 480)],
++            ),
++        )
++        (req,) = build_warmup_reqs(
++            _args(num_gpus=num_gpus, dp_size=1),
++            warmup_resolutions=None,
++            server_based_warmup=True,
++        )
++        assert not req.extra.get("auto_residency_full_shape_probe")
++        assert req.num_inference_steps == SERVER_WARMUP_VIDEO_STEPS
++        assert req.metrics.auto_residency_calibration is expect_metrics
++        assert req.metrics.suppress_stage_breakdown is (not expect_metrics)
++
++
++class TestRuntimeResidencyWorker:
++    @staticmethod
++    def _patch_device(
++        monkeypatch,
++        *,
++        max_allocated_gib: float = 14.0,
++        live_allocated_gib: float = 10.0,
++        free_gib: float = 20.0,
++        reserved_gib: float = 2.0,
++    ):
++        device = _fake_device(
++            max_allocated_gib=max_allocated_gib,
++            live_allocated_gib=live_allocated_gib,
++            free_gib=free_gib,
++            reserved_gib=reserved_gib,
++        )
++        monkeypatch.setattr(torch, "get_device_module", lambda: device)
++        monkeypatch.setattr(gw.request_gc, "collect_after_warmup", lambda: None)
++        return device
++
++    def test_worker_activates_from_warmup_records_only_on_single_gpu_replica(
++        self, monkeypatch
++    ):
++        _set_cuda_env(monkeypatch)
++        monkeypatch.setattr(gw, "peek_global_component_residency_manager", lambda: None)
++        monkeypatch.setattr(gw, "trace_slice", lambda *_a, **_kw: nullcontext())
++        # Calibration must not resolve the default workload unused on this path.
++        resolve_mock = mock.Mock(side_effect=AssertionError("unexpected resolve"))
++        monkeypatch.setattr(gw, "resolve_default_workload", resolve_mock)
++
++        for ws, expected in ((2, False), (1, True)):
++            w = _worker(governor=RuntimeResidencyGovernor())
++            w._runtime_residency_initialized = False
++            w.pipeline = SimpleNamespace(modules={"transformer": torch.nn.Linear(2, 2)})
++            w.server_args.residency_mode = lambda _n: RESIDENT
++            monkeypatch.setattr(
++                gw, "get_replica_group", lambda s=ws: SimpleNamespace(world_size=s)
++            )
++            assert w._runtime_residency_active() is expected
++            if expected:
++                assert w._runtime_residency.calibrated_budget_bytes == _gib(22)
++                assert w._runtime_residency.calibrated_residents == frozenset(
++                    {"transformer"}
++                )
++                assert (
++                    w._runtime_residency.calibrated_component_weights["transformer"] > 0
++                )
++        resolve_mock.assert_not_called()
++
++    @pytest.mark.parametrize("demote_ok", [True, False])
++    def test_forward_oom_retries_clean_req_only_when_demotion_succeeds(
++        self, monkeypatch, demote_ok
++    ):
++        w = _worker()
++        w._adapt_runtime_residency = mock.Mock()
++        seen = []
++
++        def forward(req, **kwargs):
++            seen.append((req, kwargs["retry_on_oom"], dict(req.extra)))
++            req.extra["mutated_by_stage"] = True
++            req.latents = object()
++            if len(seen) == 1:
++                w._last_forward_oom = ForwardOOM(
++                    _gib(1), _gib(21), _gib(21), "tb", budget_bytes=_gib(20)
++                )
++                return OutputBatch(error="CUDA out of memory")
++            w._last_forward_oom = None
++            return OutputBatch(output="frames")
++
++        w._execute_single_forward = mock.Mock(side_effect=forward)
++        w._demote_after_oom = mock.Mock(return_value=demote_ok)
++        self._patch_device(monkeypatch, max_allocated_gib=14.0)
++
++        req = _req(extra={"seed": 3})
++        result = w.execute_forward([req])
++
++        if not demote_ok:
++            assert result.error == "CUDA out of memory" and len(seen) == 1
++            return
++        assert result.output == "frames"
++        assert [retry for _, retry, _ in seen] == [True, True]
++        retried, _, extra_at_retry = seen[1]
++        assert (
++            retried is req
++            and extra_at_retry == {"seed": 3}
++            and retried.request_id == "r0"
++        )
++        assert w._runtime_residency.measured_need_bytes(SHAPE) == _gib(14)
++
++    def test_wan_i2v_resolved_dimensions_are_preserved_for_peaks_and_oom_retry(
++        self, monkeypatch
++    ):
++        self._patch_device(monkeypatch, max_allocated_gib=15.0)
++        w = _worker()
++        w._adapt_runtime_residency = mock.Mock()
++        demote_calls = []
++
++        # Wan I2V can turn the same 832x480 request into distinct output shapes
++        # based on the conditioning image; peaks and retries key by resolved dims.
++        def forward_portrait(req, **kwargs):
++            req.width, req.height = 480, 832
++            if not demote_calls:
++                w._last_forward_oom = ForwardOOM(_gib(1), _gib(18), _gib(18), "tb")
++                return OutputBatch(error="CUDA out of memory")
++            w._last_forward_oom = None
++            return OutputBatch(output="frames")
++
++        w._execute_single_forward = mock.Mock(side_effect=forward_portrait)
++        w._demote_after_oom = mock.Mock(
++            side_effect=lambda **kw: demote_calls.append(kw) or True
++        )
++        res = w.execute_forward([_req(width=832, height=480, num_frames=81)])
++        assert res.output == "frames"
++        assert demote_calls[0]["shape"] == (480, 832, 81)
++        assert (
++            demote_calls[0]["workload"].width,
++            demote_calls[0]["workload"].height,
++        ) == (480, 832)
++        assert w._runtime_residency.measured_need_bytes((480, 832, 81)) == _gib(15)
++        assert w._runtime_residency.measured_need_bytes((832, 480, 81)) is None
++
++    def test_progressive_denoising_restores_validated_dimensions_on_oom(
++        self, monkeypatch
++    ):
++        monkeypatch.setattr(
++            "sglang.multimodal_gen.runtime.pipelines_core.stages."
++            "progressive_resolution.denoising.get_sp_world_size",
++            lambda: 1,
++        )
++        stage = ProgressiveDenoisingStage(transformer=None, scheduler=None)
++        batch = _req(
++            width=1024,
++            height=1024,
++            num_inference_steps=4,
++            progressive_mode="dct",
++            progressive_levels=1,
++            progressive_delta=0.1,
++            seeds=[0],
++            latents=torch.zeros(1, 4, 128, 128),
++        )
++        stage._generate_initial_noise = lambda *a, **kw: torch.zeros(1, 4, 64, 64)
++        stage._prepare_denoising_loop = lambda *a, **kw: SimpleNamespace(
++            scheduler=SimpleNamespace(sigmas=torch.linspace(1.0, 0.0, 5)),
++            timesteps=torch.arange(4),
++            target_dtype=torch.float32,
++            autocast_enabled=False,
++            is_warmup=False,
++            latents=torch.zeros(1, 4, 64, 64),
++        )
++        stage._before_denoising_loop = lambda *a, **kw: None
++        stage._run_stage_steps = mock.Mock(
++            side_effect=torch.OutOfMemoryError("CUDA out of memory")
++        )
++
++        with pytest.raises(torch.OutOfMemoryError):
++            stage.forward(batch, _args(disable_autocast=False))
++        assert (batch.width, batch.height) == (1024, 1024)
++
++    def test_oom_records_failure_budget_separately_from_recovered_planning_budget(
++        self, monkeypatch
++    ):
++        # Co-tenant drops budget to 16 GiB at OOM time, then exits before reset finishes
++        # (fresh budget returns to 22 GiB); startup restore gate must record 16 GiB.
++        gov = _governor(20.0, budget_gib=22.0, residents=frozenset({"transformer"}))
++        w = _worker(governor=gov)
++        self._patch_device(monkeypatch, max_allocated_gib=15.0, live_allocated_gib=15.0)
++        monkeypatch.setattr(
++            gw, "get_replica_group", lambda: SimpleNamespace(world_size=1)
++        )
++        monkeypatch.setattr(gw, "peek_global_component_residency_manager", lambda: None)
++        monkeypatch.setattr(gw, "trace_slice", lambda *_a, **_kw: nullcontext())
++        monkeypatch.setattr(
++            gw,
++            "current_platform",
++            SimpleNamespace(
++                is_cpu=lambda: False, is_mps=lambda: False, is_cuda=lambda: True
++            ),
++        )
++        w._release_warmup_pool = lambda _req: None
++        w._record_output_peak_memory = lambda *a, **kw: None
++        budgets = iter((_gib(16), _gib(22)))
++        w._auto_residency_budget_bytes = lambda: next(budgets)
++        w.forward_request = mock.Mock(
++            side_effect=torch.OutOfMemoryError(
++                "CUDA out of memory. Tried to allocate 1.00 GiB."
++            )
++        )
++
++        req = _req()
++        out = w._execute_single_forward(
++            req, return_req=False, defer_finalize=False, retry_on_oom=True
++        )
++        assert out.error is not None
++        assert w._last_forward_oom is not None
++        assert w._last_forward_oom.budget_bytes == _gib(16)
++
++        w._demote_runtime_residency = mock.Mock(return_value=True)
++        assert w._demote_after_oom(
++            workload=DefaultWorkload(1024, 1024, 1, 8), shape=SHAPE
++        )
++        gov.record_round(
++            AutoResidencyPlan(), [AppliedResidencyChange("transformer", RESIDENT)]
++        )
++        assert not _fits(gov, SHAPE, 16.0)
++        assert _fits(gov, SHAPE, 22.0)
++
++    def test_adapt_skips_roomy_and_unseen_shapes_and_backs_off_failed_demotion(
++        self, monkeypatch
++    ):
++        w = _worker()
++        w._runtime_residency.record_request_peak(
++            shape=SHAPE, peak_allocated_bytes=_gib(20)
++        )
++        demotions = []
++        w._demote_runtime_residency = lambda **kw: demotions.append(kw) or False
++        default_wl = DefaultWorkload(1024, 1024, 1, 8)
++        monkeypatch.setattr(gw, "resolve_default_workload", lambda _a: default_wl)
++
++        # Sufficient VRAM and unseen larger shapes never trigger pre-request demotion.
++        w._auto_residency_budget_bytes = lambda: _gib(22)
++        w._adapt_runtime_residency(_req())
++        w._auto_residency_budget_bytes = lambda: _gib(16)
++        w._adapt_runtime_residency(_req(width=2048, height=2048))
++        assert demotions == []
++
++        # Measured shape: fails at 16, backs off at 16.5 and 12, retries at 18.
++        budgets = iter((16.0, 16.5, 12.0, 18.0))
++        w._auto_residency_budget_bytes = lambda: _gib(next(budgets))
++        for _ in range(4):
++            w._adapt_runtime_residency(_req())
++        assert len(demotions) == 2
++        assert all(c["measured_need_bytes"] == _gib(20) for c in demotions)
++        assert [c["required_savings_bytes"] for c in demotions] == [
++            _gib(4.25),
++            _gib(2.25),
++        ]
++
++    def test_restore_rolls_back_newest_first_and_reapplies_on_failure(
++        self, monkeypatch
++    ):
++        w = _worker()
++        w._auto_residency_modules = lambda: {}
++        invalidated = []
++        w._invalidate_component_strategies = invalidated.append
++        self._patch_device(monkeypatch)
++
++        first = [AppliedResidencyChange("text_encoder", COMPONENT_OFFLOAD)]
++        second = [AppliedResidencyChange("transformer", COMPONENT_OFFLOAD)]
++        w._runtime_residency.record_round(AutoResidencyPlan(), first)
++        w._runtime_residency.record_round(AutoResidencyPlan(), second)
++
++        rolled_back = []
++        monkeypatch.setattr(
++            gw,
++            "rollback_residency_changes",
++            lambda *, applied, **_: rolled_back.append(applied),
++        )
++        w._restore_runtime_residency(_gib(30))
++        assert rolled_back == [second, first] and not w._runtime_residency.demoted
++        assert invalidated == [["transformer"], ["text_encoder"]]
++
++        plan = AutoResidencyPlan()
++        w._runtime_residency.record_round(plan, second)
++        reapplied = []
++        monkeypatch.setattr(
++            gw,
++            "rollback_residency_changes",
++            mock.Mock(side_effect=torch.OutOfMemoryError("CUDA out of memory")),
++        )
++        monkeypatch.setattr(
++            gw, "apply_residency_changes", lambda *, plan, **_: reapplied.append(plan)
++        )
++        w._restore_runtime_residency(_gib(30))
++        assert reapplied == [plan] and w._runtime_residency.rounds[0].applied == second
++
++    def test_idle_cache_release_polls_while_tight_and_restores_when_free(
++        self, monkeypatch
++    ):
++        w = _worker()
++        w._runtime_residency.record_round(
++            AutoResidencyPlan(),
++            [AppliedResidencyChange("transformer", COMPONENT_OFFLOAD)],
++        )
++        w._runtime_residency.record_request_peak(
++            shape=SHAPE, peak_allocated_bytes=_gib(12)
++        )
++        budgets = iter((_gib(18), _gib(24)))
++        w._auto_residency_budget_bytes = lambda: next(budgets)
++        restored = []
++        w._restore_runtime_residency = lambda b: (
++            w._runtime_residency.pop_round(),
++            restored.append(b),
++        )
++        self._patch_device(monkeypatch)
++        monkeypatch.setattr(gw.time, "monotonic", lambda: 100.0)
++
++        w._cache_release_due = 0.0
++        w.release_cache_if_idle()
++        assert restored == [] and w._cache_release_due == 100.0 + RESTORE_POLL_S
++
++        w._cache_release_due = 0.0
++        w.release_cache_if_idle()
++        assert restored == [_gib(24)]
++        assert not w._runtime_residency.demoted and w._cache_release_due is None
++
++    def test_demote_verifies_vram_savings_records_round_and_exits_on_rollback_error(
++        self, monkeypatch
++    ):
++        w = _worker()
++        w.defer_cache_release = True
++        w._auto_residency_modules = lambda: {}
++        invalidated = []
++        w._invalidate_component_strategies = invalidated.append
++        w._build_auto_residency_report = lambda **_: _shrunken_report()
++        change = _transformer_layerwise_candidate(
++            layers=4,
++            residency_mode=RESIDENT,
++            target_weight_gib=2,
++            active_delta_gib=-8,
++            inactive_delta_gib=-8,
++        )
++        insufficient_plan = AutoResidencyPlan(
++            changes=[change],
++            resource_delta_bytes={
++                "gpu:rank0:text": -_gib(1),
++                "gpu:rank0:denoise": -_gib(1),
++            },
++        )
++        sufficient_plan = AutoResidencyPlan(
++            changes=[change],
++            resource_delta_bytes={
++                "gpu:rank0:text": -_gib(8),
++                "gpu:rank0:denoise": -_gib(8),
++            },
++        )
++        applied = [AppliedResidencyChange("transformer", RESIDENT)]
++        device = self._patch_device(monkeypatch)
++        seen = []
++        monkeypatch.setattr(gw.time, "monotonic", lambda: 200.0)
++        apply_mock = mock.Mock(return_value=applied)
++        monkeypatch.setattr(gw, "apply_residency_changes", apply_mock)
++
++        wl = DefaultWorkload(1024, 1024, 1, 8)
++        # Rejects a plan that frees less than the required VRAM deficit.
++        monkeypatch.setattr(
++            gw, "plan_auto_residency", lambda *, reports: insufficient_plan
++        )
++        assert not w._demote_runtime_residency(
++            workload=wl,
++            measured_need_bytes=_gib(15),
++            required_savings_bytes=_gib(2.25),
++            reason="t",
++        )
++        apply_mock.assert_not_called()
++        assert not w._runtime_residency.demoted
++
++        # Applies a plan that meets the savings threshold and records the round.
++        monkeypatch.setattr(
++            gw,
++            "plan_auto_residency",
++            lambda *, reports: (seen.extend(reports), sufficient_plan)[1],
++        )
++        assert w._demote_runtime_residency(
++            workload=wl,
++            measured_need_bytes=_gib(15),
++            required_savings_bytes=_gib(2.25),
++            reason="t",
++        )
++        assert seen[0].enforce_measured_budget
++        assert seen[0].peak_allocation_limit_bytes is None
++        assert seen[0].estimated_peak_bytes_by_phase["denoise"] == _gib(15)
++        assert invalidated == [["transformer"]]
++        assert w._runtime_residency.rounds[0].applied == applied
++        assert w._cache_release_due == 200.0 + RESTORE_POLL_S
++        assert device.synchronize.call_count == 2 and device.empty_cache.call_count == 1
++
++        # Rollback error goes through the same positive savings verification path.
++        monkeypatch.setattr(
++            gw,
++            "apply_residency_changes",
++            mock.Mock(side_effect=AutoResidencyRollbackError("mixed placement")),
++        )
++        with pytest.raises(gw._FatalDeviceError):
++            w._demote_runtime_residency(
++                workload=wl,
++                measured_need_bytes=_gib(15),
++                required_savings_bytes=_gib(2.25),
++                reason="t",
++            )
++
++    def test_worker_second_demotion_via_demote_after_oom_does_not_double_count_deficit(
++        self, monkeypatch
++    ):
++        # Round 1 lowers startup 20 GiB -> 14 GiB; retry OOMs at 14 GiB on a
++        # 12 GiB budget, and the 4 GiB demotion (14->10 GiB) must fit with reserve.
++        gov = _governor(20.0, budget_gib=22.0, residents=frozenset({"transformer"}))
++        w = _worker(governor=gov)
++        w._auto_residency_modules = lambda: {}
++        w._invalidate_component_strategies = mock.Mock()
++        self._patch_device(monkeypatch)
++
++        reports = iter(_two_round_demotion_reports())
++        w._build_auto_residency_report = lambda **_: next(reports)
++        monkeypatch.setattr(
++            gw,
++            "apply_residency_changes",
++            lambda *, plan, **_: [
++                AppliedResidencyChange(c.component_name, c.residency_mode)
++                for c in plan.changes
++            ],
++        )
++
++        wl = DefaultWorkload(1024, 1024, 1, 8)
++        w._auto_residency_budget_bytes = lambda: _gib(16)
++        w._last_forward_oom = ForwardOOM(
++            _gib(1), _gib(19), _gib(19), "tb", budget_bytes=_gib(16)
++        )
++        assert w._demote_after_oom(workload=wl, shape=SHAPE)
++
++        w._auto_residency_budget_bytes = lambda: _gib(12)
++        w._last_forward_oom = ForwardOOM(
++            _gib(1), _gib(13), _gib(13), "tb", budget_bytes=_gib(12)
++        )
++        assert w._demote_after_oom(workload=wl, shape=SHAPE)
++        assert [[c.option_key() for c in r.plan.changes] for r in gov.rounds] == [
++            ["transformer:stage:layers=4:pins="],
++            ["transformer:stage:layers=0:pins="],
++        ]
++
++    def test_capped_warmup_extrapolation_after_demotion_uses_startup_weight_floors(
++        self, monkeypatch
++    ):
++        # Warmup ran capped at 512x512 (baseline 0, peak 12 GiB, startup 8 GiB
++        # layerwise floor). After Round 1 lowers weights to 4 GiB, extrapolating
++        # a larger 1024x1024 request must still use the 8 GiB startup floor.
++        warmup_record = _record(
++            512,
++            12.0,
++            baseline_gib=0.0,
++            phase_peaks={"denoise": _gib(12)},
++            phase_active={"denoise": ("transformer",)},
++            phase_used={"denoise": ("transformer",)},
++        )
++        gov = _governor(
++            records=[warmup_record],
++            budget_gib=32.0,
++            component_weights={"transformer": _gib(8)},
++        )
++        round1_change = _transformer_layerwise_candidate(
++            layers=4,
++            residency_mode=LAYERWISE_OFFLOAD,
++            target_weight_gib=4,
++            active_delta_gib=-4,
++            inactive_delta_gib=0,
++        )
++        gov.record_round(
++            AutoResidencyPlan(changes=[round1_change]),
++            [AppliedResidencyChange("transformer", LAYERWISE_OFFLOAD)],
++        )
++
++        w = _worker(governor=gov)
++        self._patch_device(monkeypatch, free_gib=26.0, reserved_gib=0.0)
++        w._auto_residency_modules = lambda: {"transformer": torch.nn.Linear(2, 2)}
++        # Live module footprint already dropped to 4 GiB after Round 1.
++        monkeypatch.setattr(
++            gw, "component_runtime_weight_bytes", lambda _m: {"transformer": _gib(4)}
++        )
++        monkeypatch.setattr(
++            gw,
++            "component_current_device_weight_bytes",
++            lambda _m: {"transformer": _gib(4)},
++        )
++        monkeypatch.setattr(gw, "layerwise_pinned_host_bytes", lambda *a, **kw: 0)
++        monkeypatch.setattr(gw, "layerwise_host_pin_capacity_bytes", lambda *a, **kw: 0)
++        w._host_transition_headroom_bytes = lambda: 0
++        w._collect_auto_residency_targets = lambda *a, **kw: [
++            _transformer_layerwise_candidate(
++                layers=4,
++                residency_mode=LAYERWISE_OFFLOAD,
++                target_weight_gib=4,
++                active_delta_gib=0,
++                inactive_delta_gib=0,
++                current_placement=True,
++                h2d_gib=0,
++            ),
++            _transformer_layerwise_candidate(
++                layers=0,
++                residency_mode=LAYERWISE_OFFLOAD,
++                target_weight_gib=0,
++                active_delta_gib=-4,
++                inactive_delta_gib=0,
++                h2d_gib=-32,
++            ),
++        ]
++        seen_reports = []
++        monkeypatch.setattr(
++            gw,
++            "plan_auto_residency",
++            lambda *, reports: (
++                seen_reports.extend(reports),
++                plan_auto_residency(reports=reports),
++            )[1],
++        )
++        monkeypatch.setattr(
++            gw,
++            "apply_residency_changes",
++            lambda *, plan, **_: [
++                AppliedResidencyChange(c.component_name, c.residency_mode)
++                for c in plan.changes
++            ],
++        )
++        w._invalidate_component_strategies = mock.Mock()
++
++        # 8 + (12 - 8) * 4 * 1.2 = 27.2 GiB startup -> 23.2 GiB after -4 GiB round 1.
++        # Under the buggy 4 GiB live floor this blew up to 4 + 8 * 4 * 1.2 - 4 = 38.4 GiB.
++        assert w._demote_runtime_residency(
++            workload=DefaultWorkload(1024, 1024, 1, 8),
++            measured_need_bytes=0,
++            required_savings_bytes=_gib(1),
++            reason="larger-shape",
++        )
++        expected_rebased = _gib(8) + int(_gib(4) * 4 * 1.2) - _gib(4)
++        assert (
++            seen_reports[0].estimated_peak_bytes_by_phase["denoise"] == expected_rebased
++        )
+diff --git a/python/sglang/multimodal_gen/test/unit/test_idle_cache_release.py b/python/sglang/multimodal_gen/test/unit/test_idle_cache_release.py
+index 7dbf9b86afe3a..181b602d1a846 100644
+--- a/python/sglang/multimodal_gen/test/unit/test_idle_cache_release.py
++++ b/python/sglang/multimodal_gen/test/unit/test_idle_cache_release.py
+@@ -10,6 +10,9 @@
+ from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+ from sglang.multimodal_gen.runtime.managers import gpu_worker as gpu_worker_module
+ from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
++from sglang.multimodal_gen.runtime.managers.memory_managers.residency.runtime import (
++    RuntimeResidencyGovernor,
++)
+ from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
+ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+ from sglang.multimodal_gen.runtime.server_args import ServerArgs
+@@ -40,6 +43,7 @@ def worker(monkeypatch):
+     worker = GPUWorker.__new__(GPUWorker)
+     worker.defer_cache_release = False
+     worker._cache_release_due = None
++    worker._runtime_residency = RuntimeResidencyGovernor()
+     worker.is_output_rank = True
+     worker._materialize_output_transport = lambda *args: None
+     worker._record_output_peak_memory = lambda *args, **kwargs: None
+diff --git a/python/sglang/multimodal_gen/test/unit/test_lora_pipeline.py b/python/sglang/multimodal_gen/test/unit/test_lora_pipeline.py
+index a9bff4ae72dca..1b91d56d2f19e 100644
+--- a/python/sglang/multimodal_gen/test/unit/test_lora_pipeline.py
++++ b/python/sglang/multimodal_gen/test/unit/test_lora_pipeline.py
+@@ -1,7 +1,7 @@
+ from collections import defaultdict
+ from contextlib import contextmanager, nullcontext
+ from types import SimpleNamespace
+-from unittest.mock import patch
++from unittest.mock import Mock, patch
+ 
+ import pytest
+ import torch
+@@ -74,6 +74,7 @@ def _make_pipeline(layer: BaseLayerWithLoRA) -> _TestLoRAPipeline:
+     pipeline.lora_layers_transformer_2 = {}
+     pipeline.lora_layers_critic = {}
+     pipeline.is_lora_merged = {}
++    pipeline.component_residency_manager = None
+     pipeline._request_registry = RequestLoRARegistry({}, capacity=8)
+ 
+     pipeline.lora_adapters["adapter"]["linear.lora_A"] = torch.ones(1, 2)
+@@ -81,6 +82,42 @@ def _make_pipeline(layer: BaseLayerWithLoRA) -> _TestLoRAPipeline:
+     return pipeline
+ 
+ 
++@pytest.mark.parametrize("layerwise", [True, False])
++def test_temporary_offload_transition_reports_to_residency_manager(layerwise):
++    pipeline = _make_pipeline(_make_layer())
++    module = Mock()
++    pipeline.modules = {"transformer": module}
++    events = []
++
++    @contextmanager
++    def record_transition(names):
++        events.append(("enter", list(names)))
++        yield
++        events.append(("exit", list(names)))
++
++    pipeline.component_residency_manager = SimpleNamespace(
++        full_weight_transition=record_transition
++    )
++    module.disable_offload.side_effect = lambda: events.append(("disable", None))
++    module.enable_offload.side_effect = lambda: events.append(("enable", None))
++
++    with patch(
++        "sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline."
++        "is_layerwise_offloaded_module",
++        return_value=layerwise,
++    ):
++        with pipeline._temporarily_disable_offload(
++            target="transformer", use_module_names_only=True
++        ) as disabled:
++            assert disabled == ([module] if layerwise else [])
++
++    expected = [("enter", ["transformer"])]
++    if layerwise:
++        expected += [("disable", None), ("enable", None)]
++    expected.append(("exit", ["transformer"]))
++    assert events == expected
++
++
+ def test_worker_metrics_count_individual_adapters_in_multi_lora():
+     pipeline = _make_pipeline(_make_layer())
+     pipeline._temporarily_disable_offload = lambda *args, **kwargs: nullcontext([])

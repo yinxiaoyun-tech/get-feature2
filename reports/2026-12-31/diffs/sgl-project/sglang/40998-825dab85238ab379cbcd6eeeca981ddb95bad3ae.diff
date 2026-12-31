@@ -1,0 +1,780 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/dwdp/buffer.py b/python/sglang/srt/hardware_backend/npu/dwdp/buffer.py
+new file mode 100644
+index 0000000000000..6c6880c94809c
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/dwdp/buffer.py
+@@ -0,0 +1,86 @@
++"""Composite ND/NZ expert views with resident local shards and two remote page pools."""
++
++import torch
++
++from sglang.srt.layers.moe.dwdp.layout import PageAlignedLayout
++
++
++def shard_layout(tensor):
++    """Get the physical size, including padding within each NZ expert."""
++    from sglang.srt.hardware_backend.npu.eplb import _expert_storage_layout
++
++    fmt = torch.ops.npu.get_npu_format(tensor)
++    if fmt in (0, 2):
++        return tensor.nbytes, 2
++    layout = _expert_storage_layout(tensor)
++    return layout.expert_byte_shape[1] * tensor.shape[0], layout.npu_format
++
++
++def tensor_from_pointer(pointer, nbytes, shape, dtype, device, fmt):
++    import torch_npu
++
++    # ModelSlim packs four INT8 storage bytes into each W4A8 INT32 element.
++    # Rebuild the NZ descriptor in its storage dtype before restoring the view.
++    packed = fmt != 2 and dtype == torch.int32
++    if packed:
++        shape = (*shape[:-1], shape[-1] * 4)
++        dtype = torch.int8
++    storage = torch_npu._C._construct_storage_from_data_pointer(pointer, device, nbytes)
++    tensor = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
++        {
++            "size": tuple(shape),
++            "stride": torch.empty(shape, device="meta").stride(),
++            "dtype": dtype,
++            "storage_offset": 0,
++            "npu_format": fmt,
++        },
++        storage,
++    )
++    if torch_npu.get_storage_size(tensor) * tensor.element_size() != nbytes:
++        raise ValueError("NPU DWDP: incompatible physical weight size")
++    return tensor.view(torch.int32) if packed else tensor
++
++
++def bind_expert_weights(layers, specs, transport, buffer_slots) -> None:
++    """Grow each slot to its largest layer, reusing pages in mapping order."""
++    page_size = 8 * transport.granularity
++    pools = ([], [])
++    for layer, experts in layers.items():
++        pool = pools[buffer_slots[layer]]
++        used = 0
++        weights = {}
++        for name, spec in specs[layer].items():
++            handle, size, nbytes, fmt = transport.handles[layer, name]
++            start = transport.rank * spec.local_experts
++            layout = PageAlignedLayout.compute(
++                expert_bytes=nbytes // spec.local_experts,
++                num_experts=spec.num_experts,
++                local_start=start,
++                local_end=start + spec.local_experts,
++                granularity=transport.granularity,
++                pool_granularity=page_size,
++                handle_phys_size=size,
++            )
++            ptr = transport.views.reserve(layout.total_size)
++            local = ptr + layout.pre_size
++            transport.views.map(local, layout.mnnvl_size, handle)
++            for base, count in (
++                (ptr, layout.pre_pages),
++                (local + layout.mnnvl_size, layout.post_pages),
++            ):
++                for page in range(count):
++                    if used == len(pool):
++                        pool.append(transport.allocate(page_size))
++                    transport.views.map(base + page * page_size, page_size, pool[used])
++                    used += 1
++            weights[name] = tensor_from_pointer(
++                ptr + layout.pre_padding,
++                layout.expert_bytes * spec.num_experts,
++                spec.full_shape,
++                spec.dtype,
++                transport.device,
++                fmt,
++            )
++            if spec.dtype == torch.float8_e4m3fn:
++                weights[name] = weights[name].transpose(1, 2)
++        experts.bind_full_expert_weights(weights)
+diff --git a/python/sglang/srt/hardware_backend/npu/dwdp/manager.py b/python/sglang/srt/hardware_backend/npu/dwdp/manager.py
+new file mode 100644
+index 0000000000000..57a2c7db49ce6
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/dwdp/manager.py
+@@ -0,0 +1,226 @@
++"""NPU DWDP with resident expert shards and two remote-only VMM page slots.
++
++All ranks keep their own tokens. Peer shards are immutable for the manager's
++lifetime; only local stream events coordinate slot readers and writers.
++"""
++
++import logging
++
++import torch
++import torch.distributed as dist
++
++from sglang.srt.runtime_context import get_parallel
++
++logger = logging.getLogger(__name__)
++_WEIGHTS = ("w13_weight", "w2_weight")
++_DTYPES = (torch.bfloat16, torch.float16, torch.int8)
++
++
++class NpuDwdpManager:
++    def __init__(self, server_args):
++        parallel = get_parallel()
++        self.dwdp_size = parallel.dwdp_size
++        self.dwdp_rank = parallel.tp_rank
++        self._group = parallel.tp_group
++        self.device = torch.device("npu", torch.npu.current_device())
++        self._transport = None
++        self._setup_complete = False
++        self._imports_started = False
++
++    def _collect_weight_specs(self, model):
++        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
++            NPUMXFP8MoEMethod,
++            NPUW4A8Int8MoEMethod,
++        )
++        from sglang.srt.layers.moe.dwdp.layout import (
++            build_layer_weight_specs,
++            collect_moe_layers,
++        )
++
++        layers = dict(collect_moe_layers(model))
++        if not layers:
++            raise ValueError("NPU DWDP found no FusedMoE layers")
++        counts = {experts.num_global_routed_experts for experts in layers.values()}
++        if len(counts) != 1 or next(iter(counts)) % self.dwdp_size:
++            raise ValueError("NPU DWDP requires uniform experts divisible by dwdp_size")
++        num_experts = counts.pop()
++        self._local_experts = num_experts // self.dwdp_size
++        params = {}
++        for li, experts in layers.items():
++            for name in _WEIGHTS:
++                weight = getattr(experts, name)
++                kernel = getattr(experts, name.replace("_weight", "_kernel"), None)
++                if weight.dtype == torch.float8_e4m3fn and isinstance(
++                    kernel, NPUMXFP8MoEMethod
++                ):
++                    # Describe the loader's [E, N, K] storage, not its GMM view.
++                    weight = weight.transpose(1, 2)
++                elif weight.dtype not in _DTYPES and not (
++                    weight.dtype == torch.int32
++                    and isinstance(kernel, NPUW4A8Int8MoEMethod)
++                ):
++                    raise ValueError(
++                        f"NPU DWDP unsupported {name} dtype: {weight.dtype}"
++                    )
++                if (
++                    weight.device != self.device
++                    or weight.ndim != 3
++                    or weight.shape[0] != self._local_experts
++                ):
++                    raise ValueError(
++                        f"NPU DWDP invalid {name} shard: {weight.shape} on {weight.device}"
++                    )
++                params[li, name] = weight
++        return layers, build_layer_weight_specs(params, num_experts)
++
++    def _setup_stage(self, function, *args):
++        value, error = None, None
++        try:
++            value = function(*args)
++        except Exception as exc:  # noqa: BLE001 - all ranks must exchange failures
++            error = f"{type(exc).__name__}: {exc}"
++        errors = self._group.all_gather_object(error)
++        if any(errors):
++            raise RuntimeError(f"NPU DWDP {function.__name__} failed: {errors}")
++        return value
++
++    def setup(self, model) -> None:
++        if self._setup_complete:
++            return
++        from sglang.srt.hardware_backend.npu.dwdp.transport import NpuWeightTransport
++        from sglang.srt.model_executor.cuda_graph_config import (
++            cuda_graph_fully_disabled,
++        )
++
++        # Explicit phase configuration can override the automatic graph-off
++        # flag. DCP would introduce collectives between independent DWDP ranks.
++        if not cuda_graph_fully_disabled():
++            raise ValueError("NPU DWDP requires graphs disabled")
++        if get_parallel().attn_dcp_size != 1:
++            raise ValueError("NPU DWDP requires DCP1")
++        layers, specs = self._setup_stage(self._collect_weight_specs, model)
++        self._layer_indices = list(layers)
++        self._positions = {li: i for i, li in enumerate(layers)}
++        self._buffer_slots = {li: i % 2 for li, i in self._positions.items()}
++        try:
++            transport = self._setup_stage(
++                NpuWeightTransport, self.device, self.dwdp_rank
++            )
++            self._transport = transport
++            identities = self._group.all_gather_object(transport.identity)
++            peer_pids = [
++                pid for r, (_, _, pid) in enumerate(identities) if r != self.dwdp_rank
++            ]
++            self._setup_stage(self._publish_weights, layers, specs, peer_pids)
++            metadata = self._group.all_gather_object(transport.exports)
++            self._imports_started = True
++            self._setup_stage(transport.import_peers, metadata, identities, layers)
++            self._allgather_small_params(layers)
++            self._setup_stage(self._init_streams_and_events)
++            self._setup_complete = True
++            logger.info(
++                "NPU DWDP ready: %d ranks, %d MoE layers, native ACL prefetch, "
++                "two remote-only VMM slots, NZ weights: %d/%d",
++                self.dwdp_size,
++                len(layers),
++                sum(fmt != 2 for _, _, _, fmt in transport.handles.values()),
++                len(transport.handles),
++            )
++        except Exception:
++            self.cleanup()
++            raise
++
++    def _init_streams_and_events(self) -> None:
++        self._copy_streams = [
++            torch.npu.Stream(device=self.device) for _ in range(self.dwdp_size - 1)
++        ]
++        # Each slot has one reader and one independent writer per remote rank.
++        self._ready = [
++            [torch.npu.Event() for _ in self._copy_streams] for _ in range(2)
++        ]
++        logger.info("DWDP peer streams: %d", len(self._copy_streams))
++        self._consumed = [torch.npu.Event() for _ in range(2)]
++        for event in self._consumed:
++            event.record(torch.npu.current_stream(self.device))
++        torch.npu.synchronize(self.device)
++
++    def _publish_weights(self, layers, specs, peer_pids) -> None:
++        from sglang.srt.hardware_backend.npu.dwdp.buffer import bind_expert_weights
++
++        for li, experts in layers.items():
++            for name in _WEIGHTS:
++                data = getattr(experts, name).data
++                if data.dtype == torch.float8_e4m3fn:
++                    data = data.transpose(1, 2)
++                data = data.contiguous()
++                torch.npu.current_stream(self.device).synchronize()
++                local = self._transport.publish((li, name), data, peer_pids)
++                # Drop loader storage one weight at a time. This temporary
++                # view aliases the resident shard until full views are bound.
++                experts.replace_expert_tensor(name, local)
++            # ACL allocations cannot reuse cached PyTorch blocks. Release each
++            # layer's loader storage before publishing the next one.
++            del data
++            torch.npu.empty_cache()
++
++        bind_expert_weights(layers, specs, self._transport, self._buffer_slots)
++
++    def _allgather_small_params(self, layers) -> None:
++        for experts in layers.values():
++            for name, data in experts.named_per_expert_tensors(self._local_experts):
++                # MX GMM requires matching transpose flags on weights and scales.
++                mx_scale = (
++                    name in ("w13_weight_scale", "w2_weight_scale")
++                    and getattr(experts, name.removesuffix("_scale")).dtype
++                    == torch.float8_e4m3fn
++                )
++                if mx_scale:
++                    data = data.transpose(1, 2)
++                data = torch.ops.npu.npu_format_cast(data, 2).contiguous()
++                shards = [torch.empty_like(data) for _ in range(self.dwdp_size)]
++                dist.all_gather(shards, data, group=self._group.device_group)
++                full = torch.cat(shards, dim=0)
++                if mx_scale:
++                    full = full.transpose(1, 2)
++                experts.replace_expert_tensor(name, full)
++
++    def _prefetch_layer(self, position: int) -> None:
++        layer = self._layer_indices[position]
++        slot = self._buffer_slots[layer]
++        for i, stream in enumerate(self._copy_streams):
++            stream.wait_event(self._consumed[slot])
++            self._transport.prefetch(layer, stream.npu_stream, i)
++            self._ready[slot][i].record(stream)
++
++    def prefetch_first_layers(self) -> None:
++        if not self._setup_complete:
++            raise RuntimeError("NPU DWDP is not initialized")
++        for position in range(min(2, len(self._layer_indices))):
++            self._prefetch_layer(position)
++
++    def wait_prefetch(self, layer_idx: int) -> None:
++        slot = self._buffer_slots[layer_idx]
++        current = torch.npu.current_stream(self.device)
++        for event in self._ready[slot]:
++            current.wait_event(event)
++
++    def record_compute_and_prefetch_next(self, layer_idx: int) -> None:
++        slot = self._buffer_slots[layer_idx]
++        self._consumed[slot].record(torch.npu.current_stream(self.device))
++        following = self._positions[layer_idx] + 2
++        if following < len(self._layer_indices):
++            self._prefetch_layer(following)
++
++    def cleanup(self) -> None:
++        if self._transport is None:
++            return
++        torch.npu.synchronize(self.device)
++        self._transport.close_imports()
++        # Every consumer must drop imported mappings before any owner releases
++        # immutable source weights. This is teardown, never a forward barrier.
++        if self._imports_started:
++            self._group.barrier()
++            self._imports_started = False
++        self._transport.close()
++        self._transport = None
++        self._setup_complete = False
+diff --git a/python/sglang/srt/hardware_backend/npu/dwdp/transport.py b/python/sglang/srt/hardware_backend/npu/dwdp/transport.py
+new file mode 100644
+index 0000000000000..1126c52f03bd7
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/dwdp/transport.py
+@@ -0,0 +1,139 @@
++"""Ascend DWDP physical memory, FABRIC exchange and stream-ordered peer reads."""
++
++import socket
++
++from sglang.srt.runtime_context import get_parallel
++from sglang.srt.utils import round_up
++
++from .buffer import shard_layout, tensor_from_pointer
++
++_DEVICE_TO_DEVICE = 3
++
++
++def _call(fn, *args):
++    """Check both pyACL (value, status) and status-only ACL calls."""
++    result = fn(*args)
++    value, status = result if isinstance(result, tuple) else (None, result)
++    if status:
++        raise RuntimeError(f"NPU DWDP: {fn.__name__} failed with ACL error {status}")
++    return value
++
++
++class _Mappings:
++    """Track each successful VMM operation until its inverse succeeds."""
++
++    def __init__(self, rt):
++        self.rt = rt
++        self._cleanup = []
++
++    def reserve(self, size):
++        ptr = _call(self.rt.reserve_mem_address, size, 0, 0, 1)
++        self._cleanup.append((self.rt.release_mem_address, ptr))
++        return ptr
++
++    def map(self, ptr, size, handle):
++        _call(self.rt.map_mem, ptr, size, 0, handle, 0)
++        self._cleanup.append((self.rt.unmap_mem, ptr))
++
++    def own(self, handle):
++        self._cleanup.append((self.rt.free_physical, handle))
++        return handle
++
++    def map_shard(self, handle, size):
++        ptr = self.reserve(size)
++        self.map(ptr, size, handle)
++        return ptr
++
++    def release(self):
++        while self._cleanup:
++            _call(*self._cleanup[-1])
++            self._cleanup.pop()
++
++
++class NpuWeightTransport:
++    def __init__(self, device, rank):
++        import acl
++
++        from sglang.srt.hardware_backend.npu.kda_vmm import _FabricHandleAPI
++
++        self.rt = acl.rt
++        self.device = device
++        self.rank = rank
++        self._fabric = _FabricHandleAPI()
++        self._local = _Mappings(self.rt)
++        self._imports = _Mappings(self.rt)
++        self.views = _Mappings(self.rt)
++        self.handles = {}
++        self.exports = {}
++        self._copies = {}
++        self._prop = {
++            "handleType": 0,
++            "allocationType": 0,
++            "memAttr": 4,  # ACL_HBM_MEM_HUGE
++            "location": {"type": 1, "id": device.index},
++            "reserve": 0,
++        }
++        self.granularity = _call(self.rt.mem_get_allocation_granularity, self._prop, 0)
++        self.identity = (
++            (get_parallel().node_rank, socket.gethostname()),
++            device.index,
++            _call(self.rt.device_get_bare_tgid),
++        )
++
++    def allocate(self, size):
++        return self._local.own(_call(self.rt.malloc_physical, size, self._prop, 0))
++
++    def publish(self, key, tensor, peer_pids):
++        """Publish the complete physical shard, preserving its storage layout."""
++        nbytes, fmt = shard_layout(tensor)
++        offset = self.rank * nbytes % self.granularity
++        size = round_up(offset + nbytes, self.granularity)
++        handle = self.allocate(size)
++        ptr = self._local.map_shard(handle, size) + offset
++        src = tensor.data_ptr()
++        _call(self.rt.memcpy, ptr, size - offset, src, nbytes, _DEVICE_TO_DEVICE)
++        share = self._fabric.export_handle(handle, peer_pids)
++        signature = (nbytes, fmt, tuple(tensor.shape), tensor.dtype)
++        self.exports[key] = (share, size, offset, signature)
++        self.handles[key] = (handle, size, nbytes, fmt)
++        return tensor_from_pointer(
++            ptr, nbytes, tensor.shape, tensor.dtype, self.device, fmt
++        )
++
++    def import_peers(self, metadata, identities, layers):
++        host, device, _ = identities[self.rank]
++        peers = [r for r in range(len(metadata)) if r != self.rank]
++        for peer in peers:
++            peer_host, peer_device, _ = identities[peer]
++            if peer_host == host:
++                if not _call(self.rt.device_can_access_peer, device, peer_device):
++                    raise RuntimeError(
++                        f"NPU DWDP: no peer access to device {peer_device}"
++                    )
++                _call(self.rt.device_enable_peer_access, peer_device, 0)
++
++        # Virtual addresses are stable across forwards, including slot reuse.
++        self._copies = {layer: [[] for _ in peers] for layer in layers}
++        for (layer, name), (_, _, _, signature) in self.exports.items():
++            nbytes = signature[0]
++            dst = getattr(layers[layer], name).data_ptr()
++            for i, peer in enumerate(peers):
++                share, size, offset, peer_signature = metadata[peer][layer, name]
++                if peer_signature != signature or not 0 <= offset <= size - nbytes:
++                    raise ValueError(f"NPU DWDP: invalid {name} shard from rank {peer}")
++                handle = self._imports.own(self._fabric.import_handle(share))
++                src = self._imports.map_shard(handle, size) + offset
++                self._copies[layer][i].append((dst + peer * nbytes, src, nbytes))
++
++    def prefetch(self, layer, stream, peer_idx):
++        copy = self.rt.memcpy_async
++        for dst, src, size in self._copies[layer][peer_idx]:
++            _call(copy, dst, size, src, size, _DEVICE_TO_DEVICE, stream)
++
++    def close_imports(self):
++        self._copies.clear()
++        self.views.release()
++        self._imports.release()
++
++    def close(self):
++        self._local.release()
+diff --git a/python/sglang/srt/layers/moe/dwdp/__init__.py b/python/sglang/srt/layers/moe/dwdp/__init__.py
+index 0242aa57963cf..887879f7a056f 100644
+--- a/python/sglang/srt/layers/moe/dwdp/__init__.py
++++ b/python/sglang/srt/layers/moe/dwdp/__init__.py
+@@ -1,6 +1,5 @@
+-"""DWDP (Distributed Weight Data Parallelism): MoE prefill with tokens kept on-rank and peer expert weights prefetched via NVLink into a composite VMM address space."""
++"""DWDP (Distributed Weight Data Parallelism): MoE prefill with tokens kept on-rank and peer expert weights prefetched into a composite VMM address space."""
+ 
+-from sglang.srt.layers.moe.dwdp.dwdp_manager import DwdpManager
+ from sglang.srt.runtime_context import (
+     get_global_dwdp_manager,
+     set_global_dwdp_manager,
+@@ -11,3 +10,11 @@
+     "get_global_dwdp_manager",
+     "set_global_dwdp_manager",
+ ]
++
++
++def __getattr__(name: str):
++    if name == "DwdpManager":
++        from sglang.srt.platforms import current_platform
++
++        return current_platform.get_dwdp_manager_cls()
++    raise AttributeError(name)
+diff --git a/python/sglang/srt/layers/moe/dwdp/dwdp_manager.py b/python/sglang/srt/layers/moe/dwdp/dwdp_manager.py
+index f55d137d3ffb7..fa8650338b469 100644
+--- a/python/sglang/srt/layers/moe/dwdp/dwdp_manager.py
++++ b/python/sglang/srt/layers/moe/dwdp/dwdp_manager.py
+@@ -12,6 +12,7 @@
+ from sglang.srt.layers.moe.dwdp.layout import (
+     DwdpExpertLayout,
+     build_layer_weight_specs,
++    collect_moe_layers,
+     lookup_owner,
+ )
+ from sglang.srt.layers.moe.dwdp.transport import DWDPTransport
+@@ -45,7 +46,7 @@ def setup(self, model: nn.Module) -> None:
+         if self._weight_manager is not None:
+             return
+ 
+-        moe_layers = self._collect_moe_layers(model)
++        moe_layers = collect_moe_layers(model)
+         if not moe_layers:
+             raise RuntimeError(
+                 f"DWDP is enabled but no FusedMoE layers were found in "
+@@ -143,18 +144,6 @@ def cleanup(self) -> None:
+             self._weight_manager.release()
+             self._weight_manager = None
+ 
+-    @staticmethod
+-    def _collect_moe_layers(model: nn.Module) -> List[Tuple[int, FusedMoE]]:
+-        decoder = model.model if hasattr(model, "model") else model
+-        moe_layers = []
+-        for layer_idx, layer in enumerate(decoder.layers):
+-            experts = next(
+-                (m for m in layer.modules() if isinstance(m, FusedMoE)), None
+-            )
+-            if experts is not None:
+-                moe_layers.append((layer_idx, experts))
+-        return moe_layers
+-
+     def _fill_edge_bytes(
+         self,
+         weight_buffer: WeightBuffer,
+diff --git a/python/sglang/srt/layers/moe/dwdp/layout.py b/python/sglang/srt/layers/moe/dwdp/layout.py
+index 9fbf5da2d5ba2..4bbc223317754 100644
+--- a/python/sglang/srt/layers/moe/dwdp/layout.py
++++ b/python/sglang/srt/layers/moe/dwdp/layout.py
+@@ -4,12 +4,15 @@
+ from __future__ import annotations
+ 
+ import math
+-from typing import Dict, List, Optional, Tuple
++from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+ 
+ import torch
+ 
+ from sglang.srt.utils.cuda_vmm_utils import align_down, align_up
+ 
++if TYPE_CHECKING:
++    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
++
+ # one (start, end_capped) expert range per peer DWDP rank
+ PeerRanges = List[Tuple[int, int]]
+ 
+@@ -267,6 +270,18 @@ def lookup_owner(expert_id: int, peer_ranges: PeerRanges) -> int:
+     )
+ 
+ 
++def collect_moe_layers(model: torch.nn.Module) -> List[Tuple[int, FusedMoE]]:
++    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
++
++    decoder = model.model if hasattr(model, "model") else model
++    moe_layers = []
++    for layer_idx, layer in enumerate(decoder.layers):
++        experts = next((m for m in layer.modules() if isinstance(m, FusedMoE)), None)
++        if experts is not None:
++            moe_layers.append((layer_idx, experts))
++    return moe_layers
++
++
+ def build_layer_weight_specs(
+     local_params: Dict[Tuple[int, str], torch.Tensor],
+     num_routed_experts: int,
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 91315859bec7e..1530b3e1ae69a 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -1881,9 +1881,9 @@ def maybe_init_dwdp(self):
+             return
+         if get_parallel().dwdp_size <= 1:
+             return
+-        from sglang.srt.layers.moe.dwdp import DwdpManager
+ 
+-        manager = DwdpManager(self.server_args)
++        manager_cls = current_platform.get_dwdp_manager_cls()
++        manager = manager_cls(self.server_args)
+         set_global_dwdp_manager(manager)
+         manager.setup(self.model)
+ 
+diff --git a/python/sglang/srt/platforms/interface.py b/python/sglang/srt/platforms/interface.py
+index a37d8d7d674db..f9f0a05a8fc0d 100644
+--- a/python/sglang/srt/platforms/interface.py
++++ b/python/sglang/srt/platforms/interface.py
+@@ -156,6 +156,12 @@ def get_dsv4_model_ops(self):
+         """Optional DeepSeek V4 model operations; None keeps the native model path."""
+         return None
+ 
++    def get_dwdp_manager_cls(self) -> type:
++        """Return the manager class used when DWDP is enabled."""
++        from sglang.srt.layers.moe.dwdp.dwdp_manager import DwdpManager
++
++        return DwdpManager
++
+     def get_graph_runner_cls(self) -> Optional[type]:
+         """Return the graph runner class, or None for the in-tree default.
+ 
+diff --git a/python/sglang/srt/platforms/npu.py b/python/sglang/srt/platforms/npu.py
+index bbea43831bb64..8907cff39d172 100644
+--- a/python/sglang/srt/platforms/npu.py
++++ b/python/sglang/srt/platforms/npu.py
+@@ -96,6 +96,11 @@ def get_dsv4_model_ops(self):
+ 
+         return model_ops
+ 
++    def get_dwdp_manager_cls(self) -> type:
++        from sglang.srt.hardware_backend.npu.dwdp.manager import NpuDwdpManager
++
++        return NpuDwdpManager
++
+     def get_dispatch_key_name(self) -> str:
+         return "npu"
+ 
+diff --git a/test/registered/npu/basic_function/parallel_strategy/expert_parallelism/test_npu_dwdp.py b/test/registered/npu/basic_function/parallel_strategy/expert_parallelism/test_npu_dwdp.py
+new file mode 100644
+index 0000000000000..93f25983f93dc
+--- /dev/null
++++ b/test/registered/npu/basic_function/parallel_strategy/expert_parallelism/test_npu_dwdp.py
+@@ -0,0 +1,152 @@
++"""Reusing the first DWDP slot must preserve the second layer's weights."""
++
++import unittest
++from types import SimpleNamespace
++
++import torch
++
++from sglang.test.ci.ci_register import register_npu_ci
++from sglang.test.test_utils import CustomTestCase, run_distributed_test
++
++register_npu_ci(est_time=125, suite="extra-b-test-2-npu-a3")
++
++
++def _make_layer(rank, layer_id):
++    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
++    from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
++
++    prefix = f"model.layers.{layer_id}.mlp.experts"
++    config = ModelSlimConfig(
++        {
++            f"{prefix}.0.{proj}.weight": "W4A8_DYNAMIC"
++            for proj in ("gate_proj", "up_proj", "down_proj")
++        }
++    )
++    with torch.device(f"npu:{rank}"):
++        layer = FusedMoE(
++            num_experts=4,
++            hidden_size=2048,
++            intermediate_size=2304,
++            top_k=2,
++            layer_id=layer_id,
++            prefix=prefix,
++            params_dtype=torch.bfloat16,
++            quant_config=config,
++        )
++    for param in layer.parameters():
++        param.zero_()
++
++    reference = {}
++    for index, name in enumerate(("w13_weight", "w2_weight")):
++        # Give every packed word a unique position and tag its layer and projection.
++        weight = getattr(layer, name)
++        experts, n, k = weight.shape
++        tag = 2 * layer_id + index
++        full = torch.arange(2 * weight.numel() // 4, dtype=torch.int32)
++        full = full.add_(tag << 24).reshape(2 * experts, k, n // 4)
++        reference[name] = full
++        weight.copy_(full.chunk(2)[rank].view(torch.int8).transpose(1, 2).contiguous())
++
++        scale = getattr(layer, name + "_scale")
++        values = torch.arange(2 * scale.numel(), dtype=torch.float32)
++        values = values.add_(1 + (tag << 16)).reshape(2 * experts, 1, -1)
++        reference[name + "_scale"] = values.view(torch.int32).long()
++        scale.copy_(values.chunk(2)[rank].transpose(1, 2))
++
++    layer.quant_method.process_weights_after_loading(layer)
++    return layer, reference
++
++
++def _read(tensor):
++    if tensor.dtype == torch.int32:
++        # Restore the storage dtype before converting packed NZ to ND.
++        tensor = torch.ops.npu.npu_format_cast(tensor.view(torch.int8), 2).view(
++            torch.int32
++        )
++    return tensor.cpu()
++
++
++def _run(rank):
++    from sglang.srt.distributed.parallel_state import init_world_group
++    from sglang.srt.hardware_backend.npu.utils import init_npu_backend
++    from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
++    from sglang.srt.platforms import current_platform
++    from sglang.srt.runtime_context import SpawnRanks, reset_context
++    from sglang.srt.server_args import ServerArgs
++    from sglang.test.parallel_groups import parallel_scope, publish
++
++    torch.npu.set_device(rank)
++    init_npu_backend()
++    args = ServerArgs(
++        model_path="dummy",
++        device="npu",
++        tp_size=2,
++        ep_size=2,
++        attn_dp_size=2,
++        dwdp_size=2,
++        moe_dense_tp_size=1,
++        enable_dp_lm_head=True,
++        moe_runner_backend="ascend",
++        disable_cuda_graph=True,
++        cuda_graph_config=CudaGraphConfig(decode=PhaseConfig(), prefill=PhaseConfig()),
++    )
++    publish(args, role="test", ranks=SpawnRanks(world_rank=rank))
++    group = init_world_group([0, 1], local_rank=rank, backend="hccl")
++    try:
++        with parallel_scope(tp_group=group, moe_ep_group=group), torch.no_grad():
++            layers, references = zip(*(_make_layer(rank, i) for i in range(3)))
++            manager_cls = current_platform.get_dwdp_manager_cls()
++            manager = manager_cls(args)
++            manager.setup(SimpleNamespace(layers=layers))
++
++            def check(i):
++                manager.wait_prefetch(i)
++                for name, expected in references[i].items():
++                    torch.testing.assert_close(
++                        _read(getattr(layers[i], name)),
++                        expected,
++                        rtol=0,
++                        atol=0,
++                        msg=lambda reason: f"Layer {i} {name}: {reason}",
++                    )
++
++            try:
++                manager.prefetch_first_layers()
++                check(0)
++                check(1)
++                manager.record_compute_and_prefetch_next(0)
++                check(2)
++                check(1)  # Reusing slot 0 must leave slot 1 intact.
++                # The far end of the remote shard lies outside the resident pages.
++                # Check physical reuse so three independent buffers cannot pass.
++                edge = -1 if rank == 0 else 0
++                torch.testing.assert_close(
++                    _read(layers[0].w13_weight).flatten()[edge],
++                    references[2]["w13_weight"].flatten()[edge],
++                    rtol=0,
++                    atol=0,
++                )
++            finally:
++                manager.cleanup()
++    finally:
++        group.destroy()
++        reset_context()
++
++
++class TestNpuDwdp(CustomTestCase):
++    def test_reconstruction_and_slot_reuse(self):
++        import acl
++
++        # CANN rejects FABRIC exports on standalone servers with ID 1023.
++        for device in range(2):
++            server_id, status = acl.rt.get_device_info(
++                device, 404
++            )  # ACL_DEV_ATTR_SUPER_POD_SERVER_ID
++            self.assertEqual(status, 0)
++            if server_id == 1023:
++                self.skipTest("DWDP requires FABRIC-capable NPUs")
++        run_distributed_test(_run, world_size=2, backend="gloo")
++
++
++if __name__ == "__main__":
++    unittest.main()

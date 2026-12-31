@@ -1,0 +1,1319 @@
+diff --git a/docs/docs/advanced_features/hicache_design.mdx b/docs/docs/advanced_features/hicache_design.mdx
+index a56f4e2402b91..28c383ee7afea 100644
+--- a/docs/docs/advanced_features/hicache_design.mdx
++++ b/docs/docs/advanced_features/hicache_design.mdx
+@@ -208,8 +208,9 @@ The startup handshake and `GET /get_hicache_l3_cache_layout` use the same layout
+   - `write_through_selective`: Uses hit-count tracking to back up only frequently accessed data
+   - `write_back`: Writes data back to slower tiers only when eviction is needed (reduces I/O load)
+ 
+-- **`--hicache-io-backend {direct,kernel}`**: Choose the I/O backend for KV cache transfer between CPU and GPU. See [Data Transfer Optimization](#data-transfer-optimization) for details.
++- **`--hicache-io-backend {direct,direct_kernel,kernel}`**: Choose the I/O backend for KV cache transfer between CPU and GPU. See [Data Transfer Optimization](#data-transfer-optimization) for details.
+   - `direct`: Standard CUDA memory copy operations
++  - `direct_kernel`: GPU-assisted page copies over the `page_first_direct` layout, driven by GPU-side indices, which skips the CPU-side index sync and copy descriptors of `direct`. CUDA only; supports the MLA KV and DSA indexer host pools (DeepSeek-V3.2 / GLM-5.x style models). It also requires a GPU that can access registered host memory at its CPU virtual address (`cudaDevAttrCanUseHostPointerForRegisteredMem`); it does not translate to a separate device alias, so startup refuses it on GPUs without that capability. On pre-Blackwell PCIe hosts SM copies to host memory are expected to be slower than the copy engine, so `direct` is the better choice there
+   - `kernel`: GPU-assisted I/O kernels (recommended for better performance)
+ 
+ - **`--hicache-mem-layout {layer_first,page_first,page_first_direct}`**: Memory layout for the host memory pool. See [Data Transfer Optimization](#data-transfer-optimization) for details.
+diff --git a/docs/docs/advanced_features/server_arguments.mdx b/docs/docs/advanced_features/server_arguments.mdx
+index 229b82bcb682b..d89132031bda1 100644
+--- a/docs/docs/advanced_features/server_arguments.mdx
++++ b/docs/docs/advanced_features/server_arguments.mdx
+@@ -2499,9 +2499,9 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
+     </tr>
+         <tr>
+       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-io-backend`</td>
+-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The IO backend for KV cache transfer between CPU and GPU</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The IO backend for KV cache transfer between CPU and GPU. 'direct' moves page_first_direct pages with copy engines; 'direct_kernel' moves the same layout with SM copy kernels driven by GPU-side indices (CUDA; MLA KV and DSA indexer pools only; pre-Blackwell PCIe hosts should keep 'direct').</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`kernel`</td>
+-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>direct</code>, <code>kernel</code>, <code>kernel_ascend</code></td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>direct</code>, <code>direct_kernel</code>, <code>kernel</code>, <code>kernel_ascend</code></td>
+     </tr>
+         <tr>
+       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-mem-layout`</td>
+diff --git a/python/sglang/kernels/ops/kvcache/hicache_direct.py b/python/sglang/kernels/ops/kvcache/hicache_direct.py
+new file mode 100644
+index 0000000000000..bd35c900d8bc7
+--- /dev/null
++++ b/python/sglang/kernels/ops/kvcache/hicache_direct.py
+@@ -0,0 +1,137 @@
++"""Page-granular HiCache transfers for the ``page_first_direct`` host layout.
++
++These back ``--hicache-io-backend direct_kernel``: page-row copies
++(``kvcacheio/page_row.cuh``) that read page ids on the GPU and access the pinned
++host pool in place. The ``direct`` backend instead syncs the indices to the CPU
++and builds copy-engine descriptors there, submitted as one cudaMemcpyBatchAsync
++when the runtime has it and as per-page copies otherwise.
++"""
++
++from __future__ import annotations
++
++from typing import Optional, Sequence
++
++import torch
++
++from sglang.kernels.jit.utils import is_hip_runtime
++from sglang.kernels.ops.kvcache.page_row import (
++    prepare_page_ids,
++    transfer_page_rows,
++    warmup_page_row_transfer,
++)
++from sglang.srt.utils.device import check_cuda_result
++
++# Caps of 304-1024 CTAs measured as fast as an uncapped grid on GB300 (152 SMs);
++# 1024 leaves room for GPUs with more SMs.
++_BLOCK_QUOTA = 1024
++
++
++class HiCacheDirectKernel:
++    """page_row transfers for one ``[host_page, layer, ...]`` host pool.
++
++    ``device_layers[l]`` is the device buffer stored as host layer ``l``; its pages
++    are one host row (``host_pool[0, 0]``) wide. Construction checks the pool and
++    compiles the kernels, so it fails at startup rather than on a transfer;
++    ``unsupported`` is the pool's own reason it cannot use them, if any.
++    """
++
++    def __init__(
++        self,
++        *,
++        pool_name: str,
++        unsupported: Optional[str],
++        host_pool: torch.Tensor,
++        device_layers: Sequence[torch.Tensor],
++        page_size: int,
++    ):
++        reason = unsupported or _unavailable_reason(host_pool[0, 0].nbytes)
++        if reason is not None:
++            raise ValueError(
++                f"{pool_name} cannot use HiCache IO backend 'direct_kernel': {reason}"
++            )
++        num_layers = host_pool.shape[1]
++        self.row_bytes = host_pool[0, 0].nbytes
++        # Pages may be padded apart for the storage backend (get_storage_page_align).
++        self.host_stride = host_pool.stride(0) * host_pool.element_size()
++        assert host_pool[0].is_contiguous() and self.host_stride % 128 == 0
++        assert len(device_layers) == num_layers
++        self.page_size = page_size
++        self.host_tokens = host_pool.shape[0] * page_size
++        self.device_tokens = (
++            min(layer.nbytes for layer in device_layers) // self.row_bytes * page_size
++        )
++        device = device_layers[0].device
++        self.host_ptrs = torch.tensor(
++            [host_pool.data_ptr() + i * self.row_bytes for i in range(num_layers)],
++            dtype=torch.uint64,
++            device=device,
++        )
++        self.device_ptrs = torch.tensor(
++            [layer.data_ptr() for layer in device_layers],
++            dtype=torch.uint64,
++            device=device,
++        )
++        # Built once: slicing per call is a measurable share of a small transfer.
++        self.layer_ptrs = [
++            (self.host_ptrs[i : i + 1], self.device_ptrs[i : i + 1])
++            for i in range(num_layers)
++        ]
++        one_page = torch.arange(page_size, device=device)
++        self.page_ids(one_page, one_page)
++
++    def page_ids(self, host_indices, device_indices):
++        """Validated page ids of paired whole-page CUDA token slots."""
++        return prepare_page_ids(
++            host_indices,
++            device_indices,
++            self.host_tokens,
++            self.device_tokens,
++            page_size=self.page_size,
++        )
++
++    def copy(self, host_pages, device_pages, *, load, host_layer=None):
++        """Copy ``page_ids`` pages of every layer, or of ``host_layer``, on the
++        current stream."""
++        host_ptrs, device_ptrs = (
++            (self.host_ptrs, self.device_ptrs)
++            if host_layer is None
++            else self.layer_ptrs[host_layer]
++        )
++        transfer_page_rows(
++            host_ptrs,
++            device_ptrs,
++            host_pages,
++            device_pages,
++            host_stride=self.host_stride,
++            device_stride=self.row_bytes,
++            row_bytes=self.row_bytes,
++            load=load,
++            block_quota=_BLOCK_QUOTA,
++        )
++
++
++def _unavailable_reason(page_bytes: int) -> Optional[str]:
++    if is_hip_runtime() or not torch.cuda.is_available():
++        return "it is CUDA-only"
++    if page_bytes <= 0 or page_bytes % 128 != 0:
++        return f"{page_bytes} B pages are not a positive multiple of 128 B"
++    try:
++        warmup_page_row_transfer(block_quota=_BLOCK_QUOTA)
++    except Exception as e:
++        return f"its kernels failed to load: {e}"
++    import cuda.bindings.runtime as cuda_rt
++
++    device_id = torch.cuda.current_device()
++    (host_pointer_usable,) = check_cuda_result(
++        cuda_rt.cudaDeviceGetAttribute(
++            cuda_rt.cudaDeviceAttr.cudaDevAttrCanUseHostPointerForRegisteredMem,
++            device_id,
++        )
++    )
++    if not host_pointer_usable:
++        # The tables hold CPU virtual addresses, not cudaHostGetDevicePointer aliases.
++        return (
++            f"GPU {device_id} cannot access registered host memory at its CPU "
++            "virtual address (cudaDevAttrCanUseHostPointerForRegisteredMem is 0)"
++        )
++    return None
+diff --git a/python/sglang/kernels/ops/kvcache/nvfp4_hicache.py b/python/sglang/kernels/ops/kvcache/page_row.py
+similarity index 62%
+rename from python/sglang/kernels/ops/kvcache/nvfp4_hicache.py
+rename to python/sglang/kernels/ops/kvcache/page_row.py
+index 678377ee929cc..a7cca45fb16d5 100644
+--- a/python/sglang/kernels/ops/kvcache/nvfp4_hicache.py
++++ b/python/sglang/kernels/ops/kvcache/page_row.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
+-"""Opaque page-row transfers for paged MiniMax NVFP4 caches."""
++"""Opaque page-row transfers between pinned host memory and paged device pools."""
+ 
+ from __future__ import annotations
+ 
+@@ -27,9 +27,11 @@
+ 
+ 
+ @cache_once
+-def _jit_page_row_module(*, load: bool) -> Module:
+-    # MI350X needs 16 or more CTAs (measured on gfx950).
+-    block_quota = 32 if is_hip_runtime() else hicache_host_link_block_quota()
++def _jit_page_row_module(load: bool, block_quota: int | None) -> Module:
++    # None takes the host default; resolved here, once per module, not per launch.
++    if block_quota is None:
++        # MI350X needs 16 or more CTAs (measured on gfx950).
++        block_quota = 32 if is_hip_runtime() else hicache_host_link_block_quota()
+     args = make_cpp_args(load, _VECS_PER_LANE, _BLOCK_SIZE, block_quota)
+     return load_jit(
+         "page_row",
+@@ -39,11 +41,11 @@ def _jit_page_row_module(*, load: bool) -> Module:
+     )
+ 
+ 
+-def warmup_page_row_transfer() -> None:
++def warmup_page_row_transfer(block_quota: int | None = None) -> None:
+     """Compile both directions before requests can submit transfers, so compile
+     errors surface at pool construction rather than mid-serving."""
+-    _jit_page_row_module(load=True)
+-    _jit_page_row_module(load=False)
++    _jit_page_row_module(True, block_quota)
++    _jit_page_row_module(False, block_quota)
+ 
+ 
+ def transfer_page_rows(
+@@ -56,6 +58,7 @@ def transfer_page_rows(
+     device_stride: int,
+     row_bytes: int,
+     load: bool,
++    block_quota: int | None = None,
+ ) -> None:
+     """Copy ``row_bytes`` per (layer, page) on the current stream.
+ 
+@@ -67,7 +70,8 @@ def transfer_page_rows(
+     """
+     if host_pages.numel() == 0 or host_ptrs.numel() == 0:
+         return
+-    _jit_page_row_module(load=load).run(
++    # Positional: kwargs make this per-launch cache lookup measurably slower.
++    _jit_page_row_module(load, block_quota).run(
+         host_ptrs,
+         device_ptrs,
+         host_pages,
+@@ -80,54 +84,53 @@ def transfer_page_rows(
+ 
+ @triton.jit
+ def _validate_pages(
+-    HI, DI, HP, DP, VALID, N, HC, DC, HS: tl.constexpr, DS: tl.constexpr
++    HI, DI, HP, DP, OK, N, HC, DC, HS: tl.constexpr, DS: tl.constexpr, PS: tl.constexpr
+ ):
+     offset = tl.program_id(0) * 1024 + tl.arange(0, 1024)
+     mask = offset < N
+-    start = offset // 128 * 128
++    start = offset // PS * PS
+     h = tl.load(HI + offset * HS, mask, 0).to(tl.int64)
+     d = tl.load(DI + offset * DS, mask, 0).to(tl.int64)
+     hs = tl.load(HI + start * HS, mask, 0).to(tl.int64)
+     ds = tl.load(DI + start * DS, mask, 0).to(tl.int64)
+     valid = (
+-        (hs % 128 == 0)
+-        & (ds % 128 == 0)
+-        & (h == hs + offset % 128)
+-        & (d == ds + offset % 128)
++        (hs % PS == 0)
++        & (ds % PS == 0)
++        & (h == hs + offset % PS)
++        & (d == ds + offset % PS)
+         & (h >= 0)
+         & (h < HC)
+         & (d >= 0)
+         & (d < DC)
+     )
+-    tl.store(VALID + tl.program_id(0), tl.sum((valid | ~mask).to(tl.int32), 0) == 1024)
+-    first = mask & (offset % 128 == 0)
+-    tl.store(HP + offset // 128, hs // 128, first)
+-    tl.store(DP + offset // 128, ds // 128, first)
++    tl.store(OK + tl.program_id(0), tl.sum((valid | ~mask).to(tl.int32), 0) == 1024)
++    first = mask & (offset % PS == 0)
++    tl.store(HP + offset // PS, hs // PS, first)
++    tl.store(DP + offset // PS, ds // PS, first)
+ 
+ 
+-def prepare_nvfp4_pages(host_indices, device_indices, host_capacity, device_capacity):
+-    """Validate full 128-token pages on one CUDA device, then return their IDs."""
++def prepare_page_ids(
++    host_indices, device_indices, host_capacity, device_capacity, *, page_size
++):
++    """Validate full pages of token slots on one CUDA device, then return their IDs."""
+     if (
+         host_indices.ndim != 1
+         or device_indices.ndim != 1
+         or host_indices.numel() != device_indices.numel()
+-        or host_indices.numel() % 128
++        or host_indices.numel() % page_size
+     ):
+-        raise ValueError(
+-            "MiniMax NVFP4 HiCache transfers require equal, full-page index lists."
+-        )
++        raise ValueError("Page-row transfers require equal, full-page index lists.")
+     if any(
+         x.dtype not in (torch.int32, torch.int64)
+         for x in (host_indices, device_indices)
+     ):
+-        raise ValueError("MiniMax NVFP4 HiCache requires integer indices.")
++        raise ValueError("Page-row transfers require integer indices.")
+     if not host_indices.is_cuda or host_indices.device != device_indices.device:
+-        raise ValueError("NVFP4 page preparation requires same-device CUDA indices.")
++        raise ValueError("Page-id preparation requires same-device CUDA indices.")
+     count = host_indices.numel()
+-    h = torch.empty(count // 128, device=host_indices.device, dtype=host_indices.dtype)
+-    d = torch.empty(
+-        count // 128, device=device_indices.device, dtype=device_indices.dtype
+-    )
++    pages = count // page_size
++    h = torch.empty(pages, device=host_indices.device, dtype=host_indices.dtype)
++    d = torch.empty(pages, device=device_indices.device, dtype=device_indices.dtype)
+     if count:
+         flags = torch.empty(
+             triton.cdiv(count, 1024), device=host_indices.device, dtype=torch.bool
+@@ -143,10 +146,11 @@ def prepare_nvfp4_pages(host_indices, device_indices, host_capacity, device_capa
+             device_capacity,
+             host_indices.stride(0),
+             device_indices.stride(0),
++            page_size,
+             num_warps=4,
+         )
+         torch._assert_async(
+             flags.all(),
+-            "MiniMax NVFP4 HiCache requires aligned, ordered, in-range full pages.",
++            "Page-row transfers require aligned, ordered, in-range full pages.",
+         )
+     return h, d
+diff --git a/python/sglang/srt/arg_groups/fields/memory.py b/python/sglang/srt/arg_groups/fields/memory.py
+index cdf1ef39bc7a7..f0047282bbca6 100644
+--- a/python/sglang/srt/arg_groups/fields/memory.py
++++ b/python/sglang/srt/arg_groups/fields/memory.py
+@@ -144,8 +144,8 @@ class Memory(msgspec.Struct):
+     hicache_io_backend: A[
+         str,
+         Arg(
+-            help="The IO backend for KV cache transfer between CPU and GPU",
+-            choices=["direct", "kernel", "kernel_ascend"],
++            help="The IO backend for KV cache transfer between CPU and GPU. 'direct' moves page_first_direct pages with copy engines; 'direct_kernel' moves the same layout with SM copy kernels driven by GPU-side indices (CUDA; MLA KV and DSA indexer pools only; pre-Blackwell PCIe hosts should keep 'direct').",
++            choices=["direct", "direct_kernel", "kernel", "kernel_ascend"],
+         ),
+     ] = "kernel"
+     hicache_mem_layout: A[
+diff --git a/python/sglang/srt/arg_groups/hicache_hook.py b/python/sglang/srt/arg_groups/hicache_hook.py
+index 172fc477e512d..98740033f0d68 100644
+--- a/python/sglang/srt/arg_groups/hicache_hook.py
++++ b/python/sglang/srt/arg_groups/hicache_hook.py
+@@ -133,6 +133,20 @@ def handle_hicache(server_args: Any):
+     # Step 2: Storage-layout normalization without changing io backend.
+     resolve_storage_layout_compatibility(server_args)
+     resolve_unified_memory_layout_io(server_args)
++    if (
++        cfg.hicache_io_backend == "direct_kernel"
++        and cfg.hicache_mem_layout != "page_first_direct"
++    ):
++        forced_by = (
++            " (forced by --disaggregation-decode-host-receive-threshold < 1)"
++            if cfg.disaggregation_decode_host_receive_threshold < 1
++            else ""
++        )
++        raise ValueError(
++            "--hicache-io-backend direct_kernel requires the page_first_direct "
++            f"host layout, got --hicache-mem-layout {cfg.hicache_mem_layout}"
++            + forced_by
++        )
+     if (
+         cfg.disaggregation_decode_host_receive_threshold < 1
+         and cfg.hicache_mem_layout != "layer_first"
+@@ -407,14 +421,18 @@ def resolve_layout_io_compatibility(server_args: Any):
+             "Kernel io backend does not support page first direct layout, switching to direct io backend"
+         )
+ 
+-    if cfg.hicache_mem_layout == "page_first" and cfg.hicache_io_backend == "direct":
++    if cfg.hicache_mem_layout == "page_first" and cfg.hicache_io_backend in (
++        "direct",
++        "direct_kernel",
++    ):
+         declare_resolution(
+             server_args,
+             "_resolve_layout_io_compatibility",
+             hicache_mem_layout="page_first_direct",
+         )
+         logger.warning(
+-            "Page first layout is not supported with direct IO backend, switching to page first direct layout"
++            f"Page first layout is not supported with {cfg.hicache_io_backend} IO backend, "
++            "switching to page first direct layout"
+         )
+ 
+ 
+@@ -430,7 +448,7 @@ def resolve_storage_layout_compatibility(server_args: Any):
+     ):
+         return
+ 
+-    if cfg.hicache_io_backend == "direct":
++    if cfg.hicache_io_backend in ("direct", "direct_kernel"):
+         new_layout = "page_first_direct"
+     elif cfg.hicache_io_backend == "kernel":
+         new_layout = "page_first"
+@@ -455,6 +473,7 @@ def resolve_unified_memory_layout_io(server_args: Any):
+     cfg = resolving_view(server_args)
+     if not cfg.enable_unified_memory or cfg.hicache_mem_layout != "page_first_direct":
+         return
++    configured_io_backend = cfg.hicache_io_backend
+     declare_resolution(
+         server_args,
+         "_resolve_unified_memory_layout_io",
+@@ -462,9 +481,9 @@ def resolve_unified_memory_layout_io(server_args: Any):
+         hicache_io_backend="kernel",
+     )
+     logger.warning(
+-        "--enable-unified-memory: the direct io backend cannot copy the unified "
+-        "pool's strided KV rows, switching to the page_first layout with the "
+-        "kernel io backend"
++        f"--enable-unified-memory: the {configured_io_backend} io backend cannot "
++        "copy the unified pool's strided KV rows, switching to the page_first "
++        "layout with the kernel io backend"
+     )
+ 
+ 
+diff --git a/python/sglang/srt/managers/cache_controller.py b/python/sglang/srt/managers/cache_controller.py
+index 3a89191941a81..d8f6eb6b3c7ff 100644
+--- a/python/sglang/srt/managers/cache_controller.py
++++ b/python/sglang/srt/managers/cache_controller.py
+@@ -476,6 +476,8 @@ def __init__(
+         self.ack_write_queue: List[HiCacheAck] = []
+ 
+         self.l2_transfer_engine = L2TransferEngine(io_backend)
++        if io_backend == "direct_kernel":
++            mem_pool_host.prepare_io_backend(io_backend)
+ 
+         # If a storage backend is provided at startup, treat it as an implicit attach,
+         # so init/runtime share the same lifecycle semantics and code paths.
+@@ -1256,7 +1258,7 @@ def move_indices(
+         self, host_indices: torch.Tensor, device_indices: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         # move indices to GPU if using kernels, to host if using direct indexing
+-        if self.io_backend == "kernel":
++        if self.io_backend in ("kernel", "direct_kernel"):
+             if not host_indices.is_cuda:
+                 host_indices = async_h2d_tensor(host_indices, device=self.device)
+             return host_indices, device_indices
+diff --git a/python/sglang/srt/mem_cache/hybrid_cache/hybrid_cache_controller.py b/python/sglang/srt/mem_cache/hybrid_cache/hybrid_cache_controller.py
+index 6b21acd71274f..997a19785e8dd 100644
+--- a/python/sglang/srt/mem_cache/hybrid_cache/hybrid_cache_controller.py
++++ b/python/sglang/srt/mem_cache/hybrid_cache/hybrid_cache_controller.py
+@@ -610,6 +610,10 @@ def register_host_pool_entry(self, entry: PoolEntry) -> None:
+             # Sidecars added after attach (e.g. the DFLASH draft) miss the
+             # attach-time DCP check.
+             check_dcp_l3_extra_pool(entry, self.storage_host_pool)
++        # Startup prepared only the pools present then; reject or build this one
++        # before it joins the group.
++        if self.io_backend == "direct_kernel":
++            entry.host_pool.prepare_io_backend(self.io_backend)
+         self.mem_pool_host.add_entry(entry)
+         if not entry.is_primary_index_anchor:
+             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())
+diff --git a/python/sglang/srt/mem_cache/memory_pool_host.py b/python/sglang/srt/mem_cache/memory_pool_host.py
+index eae3cd5f52a9d..fb421e56afadf 100644
+--- a/python/sglang/srt/mem_cache/memory_pool_host.py
++++ b/python/sglang/srt/mem_cache/memory_pool_host.py
+@@ -80,6 +80,7 @@
+     _WRITE_BACK_STAGING_PAGE_CHUNK,
+     HostToDeviceLayerLoader,
+     host_memory_preflight,
++    reject_unsupported_io_backend,
+     synchronized,
+ )
+ from sglang.srt.mem_cache.pool_host.common import (
+@@ -136,6 +137,9 @@ def clear(self):
+         self.release_slots = []
+         self.num_release_slots = 0
+ 
++    def prepare_io_backend(self, io_backend: str) -> None:
++        reject_unsupported_io_backend(type(self).__name__, io_backend)
++
+     def destroy(self) -> None:
+         """Logical anchors own no backing buffers or registrations to release."""
+         return None
+diff --git a/python/sglang/srt/mem_cache/pool_host/base.py b/python/sglang/srt/mem_cache/pool_host/base.py
+index 7dc63739b011c..228a9f70fa582 100644
+--- a/python/sglang/srt/mem_cache/pool_host/base.py
++++ b/python/sglang/srt/mem_cache/pool_host/base.py
+@@ -446,6 +446,15 @@ def __call__(
+     ) -> None: ...
+ 
+ 
++def reject_unsupported_io_backend(pool_name: str, io_backend: str) -> None:
++    """Fail at startup for a pool without support for an opt-in IO backend."""
++    if io_backend == "direct_kernel":
++        raise ValueError(
++            f"{pool_name} does not support HiCache IO backend 'direct_kernel'; "
++            "use 'direct'."
++        )
++
++
+ class HostKVCache(abc.ABC):
+     dcp_size = 1
+     dcp_rank = 0
+@@ -793,6 +802,14 @@ def get_page_buffer_element_size(self, split_factor: int = 1) -> Optional[int]:
+         sizes = meta[1] if meta else None
+         return int(sizes[0]) if sizes else None
+ 
++    def prepare_io_backend(self, io_backend: str) -> None:
++        """Validate this pool for `io_backend` and build its transfer kernels.
++
++        Runs once at controller startup, so an unsupported pool fails there
++        rather than on its first transfer.
++        """
++        reject_unsupported_io_backend(type(self).__name__, io_backend)
++
+     def prepare_transfer_indices(
+         self, host_indices, device_indices, io_backend
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+@@ -801,7 +818,8 @@ def prepare_transfer_indices(
+         Normal host pools expose physical indices directly and controllers have
+         already moved them to the backend-required device. Shared compacting
+         pools override this hook and resolve their logical ids while the transfer
+-        engine holds a layout lease.
++        engine holds a layout lease. Page-row backends return page ids, which
++        their transfer methods then take in place of token slots.
+         """
+         return host_indices, device_indices
+ 
+diff --git a/python/sglang/srt/mem_cache/pool_host/dsa.py b/python/sglang/srt/mem_cache/pool_host/dsa.py
+index ae6e6ebe6afb3..c422adba79400 100644
+--- a/python/sglang/srt/mem_cache/pool_host/dsa.py
++++ b/python/sglang/srt/mem_cache/pool_host/dsa.py
+@@ -15,6 +15,7 @@
+ from sglang.kernels.ops.kvcache.hicache import (
+     transfer_hicache_one_layer_mla as jit_transfer_hicache_one_layer_mla,
+ )
++from sglang.kernels.ops.kvcache.hicache_direct import HiCacheDirectKernel
+ from sglang.srt.mem_cache.device_pool_info import IndexKeyBufferInfo
+ from sglang.srt.mem_cache.pool_host._kvcacheio import (
+     MLA_PAGE_UNIFIED_KVCACHEIO_OPS,
+@@ -161,6 +162,8 @@ def _initialize_host_buffers(self):
+         self.indexer_page_num = (self.size + self.page_size + 1) // self.page_size
+         self.size_per_token = self.indexer_layout_dim // self.page_size
+         self.can_use_write_back_jit = False
++        # Built by prepare_io_backend("direct_kernel").
++        self._direct_kernel: HiCacheDirectKernel | None = None
+         if self._is_dummy:
+             self.index_k_with_scale_buffer = None
+             self.index_k_device_ptrs = None
+@@ -345,6 +348,32 @@ def _init_write_back_staging_buffers(self):
+             device=self._buffer_device,
+         )
+ 
++    def prepare_io_backend(self, io_backend: str) -> None:
++        if io_backend != "direct_kernel" or self._is_dummy:
++            return
++        unsupported = None
++        if self.layout != "page_first_direct":
++            unsupported = f"it needs the page_first_direct layout, got {self.layout}"
++        elif self.dcp_size != 1:
++            unsupported = "decode context parallelism is not supported"
++        elif self._is_device_layer_sharded():
++            unsupported = "layer-sharded device pools are not supported"
++        # The packed device buffers follow host layer order, drafts included.
++        self._direct_kernel = HiCacheDirectKernel(
++            pool_name=type(self).__name__,
++            unsupported=unsupported,
++            host_pool=self.index_k_with_scale_buffer,
++            device_layers=self.packed_device_index_buffers,
++            page_size=self.page_size,
++        )
++
++    def prepare_transfer_indices(self, host_indices, device_indices, io_backend):
++        if io_backend == "direct_kernel":
++            return self._direct_kernel.page_ids(host_indices, device_indices)
++        return super().prepare_transfer_indices(
++            host_indices, device_indices, io_backend
++        )
++
+     def get_hybrid_pool_buffer(self):
+         return [self.index_k_with_scale_buffer]
+ 
+@@ -387,6 +416,13 @@ def load_to_device_per_layer(
+             else self._host_layer_index(layer_id)
+         )
+ 
++        if io_backend == "direct_kernel":
++            # Indices are the page ids from prepare_transfer_indices.
++            self._direct_kernel.copy(
++                host_indices, device_indices, load=True, host_layer=host_layer_id
++            )
++            return
++
+         host_page_indices, device_page_indices = self._get_indexer_page_indices(
+             host_indices, device_indices
+         )
+@@ -523,6 +559,10 @@ def backup_from_device_all_layer(
+                 )
+             return
+ 
++        if io_backend == "direct_kernel":
++            self._direct_kernel.copy(host_indices, device_indices, load=False)
++            return
++
+         host_page_indices, device_page_indices = self._get_indexer_page_indices(
+             host_indices, device_indices
+         )
+diff --git a/python/sglang/srt/mem_cache/pool_host/group.py b/python/sglang/srt/mem_cache/pool_host/group.py
+index 196c68c397def..eb5b7ccb11e5e 100644
+--- a/python/sglang/srt/mem_cache/pool_host/group.py
++++ b/python/sglang/srt/mem_cache/pool_host/group.py
+@@ -79,6 +79,10 @@ def add_entry(self, entry: PoolEntry) -> None:
+         self.entry_map[entry.name] = entry
+         self._refresh_transfer_capabilities()
+ 
++    def prepare_io_backend(self, io_backend: str) -> None:
++        for entry in self.entries:
++            entry.host_pool.prepare_io_backend(io_backend)
++
+     def get_entry(self, name: HostPoolName | None = None) -> PoolEntry:
+         return (
+             self.anchor_entry if name is None else self.entry_map[host_pool_name(name)]
+diff --git a/python/sglang/srt/mem_cache/pool_host/minimax_m3_nvfp4.py b/python/sglang/srt/mem_cache/pool_host/minimax_m3_nvfp4.py
+index 28c1bf4e12857..a2a8baad239f8 100644
+--- a/python/sglang/srt/mem_cache/pool_host/minimax_m3_nvfp4.py
++++ b/python/sglang/srt/mem_cache/pool_host/minimax_m3_nvfp4.py
+@@ -172,7 +172,7 @@ def _init_page_row_transfer(self) -> None:
+         device = self.device_rows[0].device
+         if not (_is_cuda or _is_hip) or device.type != "cuda" or not self.pin_memory:
+             return
+-        from sglang.kernels.ops.kvcache.nvfp4_hicache import warmup_page_row_transfer
++        from sglang.kernels.ops.kvcache.page_row import warmup_page_row_transfer
+ 
+         # The kernel IO backend has no fallback; fail at construction, not mid-serving.
+         warmup_page_row_transfer()
+@@ -195,7 +195,7 @@ def _init_page_row_transfer(self) -> None:
+         self._host_stride = self._host_layer_pages(0).stride(0)
+ 
+     def _copy_page_rows(self, tables, host_pages, device_pages, *, load):
+-        from sglang.kernels.ops.kvcache.nvfp4_hicache import transfer_page_rows
++        from sglang.kernels.ops.kvcache.page_row import transfer_page_rows
+ 
+         transfer_page_rows(
+             *tables,
+@@ -214,10 +214,14 @@ def _page_indices(self, host_indices, device_indices):
+             and host_indices.is_cuda
+             and host_indices.device == device_indices.device
+         ):
+-            from sglang.kernels.ops.kvcache.nvfp4_hicache import prepare_nvfp4_pages
+-
+-            return prepare_nvfp4_pages(
+-                host_indices, device_indices, self.size, self.device_slots
++            from sglang.kernels.ops.kvcache.page_row import prepare_page_ids
++
++            return prepare_page_ids(
++                host_indices,
++                device_indices,
++                self.size,
++                self.device_slots,
++                page_size=self.page_size,
+             )
+         if (
+             host_indices.ndim != 1
+diff --git a/python/sglang/srt/mem_cache/pool_host/mla.py b/python/sglang/srt/mem_cache/pool_host/mla.py
+index a47e10b05817c..5295157142598 100644
+--- a/python/sglang/srt/mem_cache/pool_host/mla.py
++++ b/python/sglang/srt/mem_cache/pool_host/mla.py
+@@ -25,6 +25,7 @@
+ from sglang.kernels.ops.kvcache.hicache import (
+     transfer_hicache_one_layer_mla_page_unified_lf as jit_transfer_hicache_one_layer_mla_page_unified_lf,
+ )
++from sglang.kernels.ops.kvcache.hicache_direct import HiCacheDirectKernel
+ from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
+ from sglang.srt.mem_cache.device_pool_info import MLABufferInfo, MLASplitBuffers
+ from sglang.srt.mem_cache.pool_host._kvcacheio import (
+@@ -314,6 +315,8 @@ def __init__(
+             host_token_capacity=host_token_capacity,
+             is_dummy=self._is_dummy,
+         )
++        # Built by prepare_io_backend("direct_kernel").
++        self._direct_kernel: Optional[HiCacheDirectKernel] = None
+         if self._is_dummy:
+             self.token_stride_size = self.kv_cache_dim * self.dtype.itemsize
+             self.layout_dim = self.token_stride_size * self.layer_num
+@@ -747,6 +750,33 @@ def _init_write_back_staging_buffers(self, write_back_staging=None):
+             device=self._transfer_device,
+         )
+ 
++    def prepare_io_backend(self, io_backend: str) -> None:
++        if io_backend != "direct_kernel" or self._is_dummy:
++            return
++        unsupported = None
++        if self.layout != "page_first_direct":
++            unsupported = f"it needs the page_first_direct layout, got {self.layout}"
++        elif not self.device_rows_packed:
++            unsupported = "the device KV rows are strided"
++        elif self.dcp_size != 1:
++            unsupported = "decode context parallelism is not supported"
++        elif self._layer_shard_enabled:
++            unsupported = "layer-sharded device pools are not supported"
++        self._direct_kernel = HiCacheDirectKernel(
++            pool_name=type(self).__name__,
++            unsupported=unsupported,
++            host_pool=self.kv_buffer,
++            device_layers=self.device_kv_buffers,
++            page_size=self.page_size,
++        )
++
++    def prepare_transfer_indices(self, host_indices, device_indices, io_backend):
++        if io_backend == "direct_kernel":
++            return self._direct_kernel.page_ids(host_indices, device_indices)
++        return super().prepare_transfer_indices(
++            host_indices, device_indices, io_backend
++        )
++
+     if _is_xpu:
+         # {io_backend: {layout: kvcacheio ops}} the transfer methods below call,
+         # checked at construction; keep in step with their branches.
+@@ -855,6 +885,11 @@ def load_to_device_per_layer(
+                 )
+             else:
+                 raise ValueError(f"Unsupported layout: {self.layout}")
++        elif io_backend == "direct_kernel":
++            # Indices are the page ids from prepare_transfer_indices.
++            self._direct_kernel.copy(
++                host_indices, device_indices, load=True, host_layer=host_layer_id
++            )
+         elif io_backend == "kernel_ascend":
+             if self.layout == "page_first_kv_split":
+                 transfer = transfer_kv_per_layer_kv_split_pf_lf
+@@ -1307,6 +1342,8 @@ def backup_from_device_all_layer(
+                 )
+             else:
+                 raise ValueError(f"Unsupported layout: {self.layout}")
++        elif io_backend == "direct_kernel":
++            self._direct_kernel.copy(host_indices, device_indices, load=False)
+         elif io_backend == "kernel_ascend":
+             if self.layout == "page_first_kv_split":
+                 transfer = transfer_kv_all_layer_kv_split_lf_pf
+diff --git a/test/registered/kernels/ops/kvcache/test_hicache_direct.py b/test/registered/kernels/ops/kvcache/test_hicache_direct.py
+new file mode 100644
+index 0000000000000..aabc721295cec
+--- /dev/null
++++ b/test/registered/kernels/ops/kvcache/test_hicache_direct.py
+@@ -0,0 +1,227 @@
++"""Bit-exactness of the page_first_direct HiCache transfers behind ``direct_kernel``.
++
++Device layers are separate allocations reached through a pointer table, and the
++host pool is a cudaHostRegister-ed [page, layer, page_bytes] buffer, as in
++MLATokenToKVPoolHost / DSAIndexerPoolHost. Indices are token slots, whole pages.
++Every case compares whole buffers, so it also checks that bytes outside the
++transferred pages are untouched.
++"""
++
++import sys
++
++import pytest
++import torch
++
++from sglang.kernels.ops.kvcache.hicache_direct import HiCacheDirectKernel
++from sglang.srt.mem_cache.pool_host.common import (
++    HostTensorAllocator,
++    _cuda_host_unregister,
++    alloc_padded_pages,
++    alloc_with_host_register,
++)
++from sglang.srt.utils import is_cuda
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(est_time=8, stage="base-b-kernel-unit", runner_config="1-gpu-large")
++register_cuda_ci(est_time=6, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
++
++pytestmark = pytest.mark.skipif(
++    not torch.cuda.is_available() or not is_cuda(),
++    reason="HiCache direct_kernel transfers are CUDA-only.",
++)
++
++DEVICE = "cuda"
++PAGE_SIZE = 64
++# GLM-5.2 fp8 MLA KV page (raw 576 B rows) and DSA indexer page (128 B key + 4 B scale).
++KV_PAGE_BYTES = PAGE_SIZE * 576
++INDEXER_PAGE_BYTES = PAGE_SIZE * 132
++# GLM-5.2 per-rank host pools, as (page bytes, pages moved, layers).
++SHAPES = [
++    (KV_PAGE_BYTES, 17, 79),  # DEP4 KV with the packed MTP layer
++    (INDEXER_PAGE_BYTES, 17, 21),  # DEP4 DSA indexer
++    (KV_PAGE_BYTES, 1, 19),  # one page of a PP4 stage's KV
++]
++
++
++def _registered_host(
++    num_pages: int, num_layers: int, page_bytes: int, page_stride_bytes=None
++) -> torch.Tensor:
++    alloc_kwargs = dict(device="cpu", pin_memory=True, allocator=HostTensorAllocator())
++    if page_stride_bytes is None:
++        host = alloc_with_host_register(
++            (num_pages, num_layers, page_bytes), dtype=torch.uint8, **alloc_kwargs
++        )
++    else:
++        host = alloc_padded_pages(
++            alloc_with_host_register,
++            (num_layers, page_bytes),
++            num_pages,
++            page_stride_bytes,
++            torch.uint8,
++            **alloc_kwargs,
++        )
++    # Random padding too, so a test can tell whether it was written.
++    raw = _raw_pages(host)
++    raw.copy_(torch.randint(0, 256, raw.shape, dtype=torch.uint8, device=DEVICE))
++    return host
++
++
++def _raw_pages(host: torch.Tensor) -> torch.Tensor:
++    """Whole page strides of a padded host pool, padding included."""
++    stride = host.stride(0)
++    return host.as_strided((host.shape[0], stride), (stride, 1))
++
++
++def _token_indices(pages: torch.Tensor) -> torch.Tensor:
++    offsets = torch.arange(PAGE_SIZE, dtype=torch.int64, device=pages.device)
++    return (pages[:, None] * PAGE_SIZE + offsets).reshape(-1)
++
++
++class _Pools:
++    def __init__(
++        self, *, num_layers, num_pages, page_bytes, seed, page_stride_bytes=None
++    ):
++        gen = torch.Generator().manual_seed(seed)
++        num_device_pages = 2 * num_pages + 3
++        num_host_pages = 2 * num_pages + 5
++        # Separate allocations, like the per-layer device KV and indexer buffers.
++        self.device_layers = [
++            torch.randint(
++                0, 256, (num_device_pages, page_bytes), dtype=torch.uint8, device=DEVICE
++            )
++            for _ in range(num_layers)
++        ]
++        self.host = _registered_host(
++            num_host_pages, num_layers, page_bytes, page_stride_bytes
++        )
++        self.kernel = HiCacheDirectKernel(
++            pool_name="test",
++            unsupported=None,
++            host_pool=self.host,
++            device_layers=self.device_layers,
++            page_size=PAGE_SIZE,
++        )
++        # Device page 0 is the padding page.
++        self.device_pages = (
++            torch.randperm(num_device_pages - 1, generator=gen)[:num_pages] + 1
++        )
++        self.host_pages = torch.randperm(num_host_pages, generator=gen)[:num_pages]
++        self.device_indices = _token_indices(self.device_pages).to(DEVICE)
++        self.host_indices = _token_indices(self.host_pages).to(DEVICE)
++
++    def transfer(self, *, load, host_layer=None):
++        pages = self.kernel.page_ids(self.host_indices, self.device_indices)
++        self.kernel.copy(*pages, load=load, host_layer=host_layer)
++        torch.cuda.synchronize()
++
++    def release(self):
++        _cuda_host_unregister(self.host)
++
++
++@pytest.fixture
++def make_pools():
++    created = []
++
++    def make(**kwargs):
++        pools = _Pools(**kwargs)
++        created.append(pools)
++        return pools
++
++    yield make
++    torch.cuda.synchronize()
++    for pools in created:
++        pools.release()
++
++
++@pytest.mark.parametrize("page_bytes, num_pages, num_layers", SHAPES)
++def test_write_back(make_pools, page_bytes, num_pages, num_layers):
++    pools = make_pools(
++        num_layers=num_layers,
++        num_pages=num_pages,
++        page_bytes=page_bytes,
++        seed=num_layers,
++    )
++    expected = pools.host.clone()
++    for layer, device_layer in enumerate(pools.device_layers):
++        expected[pools.host_pages, layer] = device_layer[
++            pools.device_pages.to(DEVICE)
++        ].cpu()
++    pools.transfer(load=False)
++    assert torch.equal(pools.host, expected)
++
++
++@pytest.mark.parametrize("page_bytes, num_pages, num_layers", SHAPES)
++def test_load_one_layer(make_pools, page_bytes, num_pages, num_layers):
++    pools = make_pools(
++        num_layers=num_layers,
++        num_pages=num_pages,
++        page_bytes=page_bytes,
++        seed=num_layers,
++    )
++    for layer in (0, num_layers - 1):
++        expected = [t.clone() for t in pools.device_layers]
++        expected[layer][pools.device_pages.to(DEVICE)] = pools.host[
++            pools.host_pages, layer
++        ].to(DEVICE)
++        pools.transfer(load=True, host_layer=layer)
++        for got, want in zip(pools.device_layers, expected):
++            assert torch.equal(got, want)
++
++
++# 656 B rows are the fp8 FlashMLA layout; 64 x 528 B pages are an odd number of
++# 128 B lines, so they exercise the ragged segment split.
++@pytest.mark.parametrize("page_bytes", [PAGE_SIZE * 656, PAGE_SIZE * 528])
++def test_other_page_sizes_round_trip(make_pools, page_bytes):
++    pools = make_pools(num_layers=3, num_pages=5, page_bytes=page_bytes, seed=0)
++    originals = [layer.clone() for layer in pools.device_layers]
++    pools.transfer(load=False)
++    for layer in pools.device_layers:
++        layer.zero_()
++    pools.transfer(load=True)
++    device_pages = pools.device_pages.to(DEVICE)
++    for layer, original in zip(pools.device_layers, originals):
++        assert torch.equal(layer[device_pages], original[device_pages])
++
++
++def test_padded_host_pages_round_trip(make_pools):
++    """Host pages padded to O_DIRECT blocks for a NIXL storage backend
++    (get_storage_page_align): pages move intact and the padding is never written."""
++    num_layers, page_bytes = 3, INDEXER_PAGE_BYTES
++    page_stride_bytes = -(-num_layers * page_bytes // 4096) * 4096
++    assert page_stride_bytes > num_layers * page_bytes
++    pools = make_pools(
++        num_layers=num_layers,
++        num_pages=5,
++        page_bytes=page_bytes,
++        seed=0,
++        page_stride_bytes=page_stride_bytes,
++    )
++    raw_before = _raw_pages(pools.host).clone()
++    expected = pools.host.clone()
++    for layer, device_layer in enumerate(pools.device_layers):
++        expected[pools.host_pages, layer] = device_layer[
++            pools.device_pages.to(DEVICE)
++        ].cpu()
++    pools.transfer(load=False)
++    assert torch.equal(pools.host, expected)
++    padding = slice(num_layers * page_bytes, None)
++    assert torch.equal(_raw_pages(pools.host)[:, padding], raw_before[:, padding])
++
++    originals = [layer.clone() for layer in pools.device_layers]
++    for layer in pools.device_layers:
++        layer.zero_()
++    pools.transfer(load=True)
++    device_pages = pools.device_pages.to(DEVICE)
++    for layer, original in zip(pools.device_layers, originals):
++        assert torch.equal(layer[device_pages], original[device_pages])
++
++
++def test_rejects_partial_pages(make_pools):
++    """Indices that are not whole pages must not become page ids."""
++    pools = make_pools(num_layers=3, num_pages=2, page_bytes=KV_PAGE_BYTES, seed=0)
++    with pytest.raises(ValueError, match="full-page"):
++        pools.kernel.page_ids(pools.host_indices[:-1], pools.device_indices[:-1])
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))
+diff --git a/test/registered/unit/mem_cache/test_dsa_pool_host_unit.py b/test/registered/unit/mem_cache/test_dsa_pool_host_unit.py
+index 78a6d4aab8609..93f9fead50437 100644
+--- a/test/registered/unit/mem_cache/test_dsa_pool_host_unit.py
++++ b/test/registered/unit/mem_cache/test_dsa_pool_host_unit.py
+@@ -5,7 +5,10 @@
+ 
+ import torch
+ 
++from sglang.srt.mem_cache.hicache_storage import PoolName
+ from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
++from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
++from sglang.srt.mem_cache.pool_host.common import _cuda_host_unregister
+ from sglang.srt.mem_cache.pool_host.dsa import (
+     DSAIndexerPoolHost,
+ )
+@@ -14,7 +17,7 @@
+ from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
+ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+ 
+-register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
++register_cuda_ci(est_time=41, stage="base-b", runner_config="1-gpu-small")
+ register_amd_ci(est_time=9, suite="base-b-test-1-gpu-small-amd")
+ 
+ 
+@@ -322,5 +325,207 @@ def test_direct_kernels_follow_padded_host_pages(self):
+             self.assertEqual(padding.count_nonzero().item(), 0)
+ 
+ 
++class TestDSAHiCacheDirectKernel(unittest.TestCase):
++    """`direct_kernel` must leave both host pools and device pools byte-identical to `direct`."""
++
++    PAGE_SIZE = 64
++    LAYER_NUM = 3
++
++    def setUp(self):
++        if not torch.cuda.is_available() or not is_cuda():
++            self.skipTest("direct_kernel is CUDA-only.")
++        cm = get_parallel().override(attn_dcp_size=1)
++        cm.__enter__()
++        self.addCleanup(cm.__exit__, None, None, None)
++
++    def _device_pool(self, layer_num: int) -> DSATokenToKVPool:
++        pool = DSATokenToKVPool(
++            size=self.PAGE_SIZE * 12,
++            page_size=self.PAGE_SIZE,
++            kv_lora_rank=512,
++            dtype=torch.float8_e4m3fn,
++            qk_rope_head_dim=64,
++            layer_num=layer_num,
++            device="cuda",
++            enable_memory_saver=False,
++            kv_cache_dim=576,
++            index_head_dim=128,
++        )
++        gen = torch.Generator(device="cuda").manual_seed(layer_num)
++        for buf in [*pool.kv_buffer, *pool.index_k_with_scale_buffer]:
++            buf.view(torch.uint8).copy_(
++                torch.randint(
++                    0, 256, buf.shape, dtype=torch.uint8, device="cuda", generator=gen
++                )
++            )
++        return pool
++
++    def _host_pools(self, device_pool, draft_pool, layout="page_first_direct"):
++        mla_host = MLATokenToKVPoolHost(
++            buffer_info=device_pool.get_device_pool_infos()[0].buffer_info,
++            host_to_device_ratio=2.0,
++            host_size=0,
++            page_size=self.PAGE_SIZE,
++            layout=layout,
++            pin_memory=True,
++            device="cpu",
++            allocator_type="default",
++            override_kv_cache_dim=device_pool.kv_cache_dim,
++            draft_buffer_infos=(draft_pool.get_device_pool_infos()[0].buffer_info,),
++            device_capacity_tokens=device_pool.size,
++            start_layer=device_pool.start_layer,
++            end_layer=device_pool.end_layer,
++            target_layer_num=device_pool.layer_num,
++        )
++        indexer_host = _make_indexer_host(
++            device_pool,
++            mla_host,
++            packed_draft_device_pools=(draft_pool,),
++            pin_memory=True,
++            device="cpu",
++            allocator_type="default",
++        )
++        self.addCleanup(mla_host.destroy)
++        self.addCleanup(_cuda_host_unregister, indexer_host.index_k_with_scale_buffer)
++        for host in (mla_host.kv_buffer, indexer_host.index_k_with_scale_buffer):
++            host.view(torch.uint8).copy_(
++                torch.randint(
++                    0,
++                    256,
++                    host.shape,
++                    dtype=torch.uint8,
++                    generator=torch.Generator().manual_seed(7),
++                )
++            )
++        return mla_host, indexer_host
++
++    def _indices(self, pages, device):
++        return TestDSAHiCacheTransfer._token_indices_for_pages(
++            torch.tensor(pages), self.PAGE_SIZE, device
++        )
++
++    def _device_state(self, *pools):
++        return [
++            buf.clone()
++            for p in pools
++            for buf in [*p.kv_buffer, *p.index_k_with_scale_buffer]
++        ]
++
++    def _load_all(
++        self,
++        host_pools,
++        device_pool,
++        draft_pool,
++        host_indices,
++        device_indices,
++        io_backend,
++    ):
++        for host_pool in host_pools:
++            # Like L2TransferEngine: prepare once per submission, then copy.
++            h, d = host_pool.prepare_transfer_indices(
++                host_indices, device_indices, io_backend
++            )
++            for layer_id in range(self.LAYER_NUM):
++                host_pool.load_to_device_per_layer(
++                    device_pool, h, d, layer_id, io_backend
++                )
++            host_pool.load_to_device_per_layer(
++                draft_pool, h, d, self.LAYER_NUM, io_backend, is_draft=True
++            )
++
++    def _backup_all(self, host_pools, device_pool, host_pages, device_pages, device):
++        io_backend = "direct" if device == "cpu" else "direct_kernel"
++        for host_pool in host_pools:
++            h, d = host_pool.prepare_transfer_indices(
++                self._indices(host_pages, device),
++                self._indices(device_pages, device),
++                io_backend,
++            )
++            host_pool.backup_from_device_all_layer(device_pool, h, d, io_backend)
++
++    def test_matches_direct_with_packed_draft(self):
++        # Like L2TransferEngine, transfer on a side stream: cudaMemcpyBatchAsync
++        # rejects the legacy default stream.
++        stream = torch.cuda.Stream()
++        stream.wait_stream(torch.cuda.current_stream())
++        with torch.cuda.stream(stream):
++            self._run_matches_direct_with_packed_draft()
++
++    def _run_matches_direct_with_packed_draft(self):
++        device_pool = self._device_pool(self.LAYER_NUM)
++        draft_pool = self._device_pool(1)
++        reference = self._host_pools(device_pool, draft_pool)
++        candidate = self._host_pools(device_pool, draft_pool)
++        # Prepared through the group fan-out, as HiCacheController does at startup.
++        HostPoolGroup(
++            [
++                PoolEntry(
++                    name=name,
++                    host_pool=host_pool,
++                    device_pool=device_pool,
++                    layer_mapper=lambda layer: layer,
++                    is_primary_index_anchor=name == PoolName.KV,
++                )
++                for name, host_pool in zip((PoolName.KV, PoolName.INDEXER), candidate)
++            ]
++        ).prepare_io_backend("direct_kernel")
++        self.assertEqual(candidate[0].layer_num, self.LAYER_NUM + 1)
++        self.assertEqual(candidate[1].layer_num, self.LAYER_NUM + 1)
++
++        device_pages, host_pages = [5, 1, 9], [3, 0, 7]
++        self._backup_all(reference, device_pool, host_pages, device_pages, "cpu")
++        self._backup_all(candidate, device_pool, host_pages, device_pages, "cuda")
++        torch.cuda.synchronize()
++        self.assertTrue(torch.equal(reference[0].kv_buffer, candidate[0].kv_buffer))
++        self.assertTrue(
++            torch.equal(
++                reference[1].index_k_with_scale_buffer,
++                candidate[1].index_k_with_scale_buffer,
++            )
++        )
++
++        load_device_pages, load_host_pages = [2, 11], [7, 4]
++        initial = self._device_state(device_pool, draft_pool)
++        self._load_all(
++            reference,
++            device_pool,
++            draft_pool,
++            self._indices(load_host_pages, "cpu"),
++            self._indices(load_device_pages, "cpu"),
++            "direct",
++        )
++        torch.cuda.synchronize()
++        expected = self._device_state(device_pool, draft_pool)
++        for buf, init in zip(
++            [
++                b
++                for p in (device_pool, draft_pool)
++                for b in [*p.kv_buffer, *p.index_k_with_scale_buffer]
++            ],
++            initial,
++        ):
++            buf.copy_(init)
++        self._load_all(
++            candidate,
++            device_pool,
++            draft_pool,
++            self._indices(load_host_pages, "cuda"),
++            self._indices(load_device_pages, "cuda"),
++            "direct_kernel",
++        )
++        torch.cuda.synchronize()
++        for got, want in zip(self._device_state(device_pool, draft_pool), expected):
++            self.assertTrue(torch.equal(got, want))
++
++    def test_rejects_non_direct_layout(self):
++        device_pool = self._device_pool(self.LAYER_NUM)
++        draft_pool = self._device_pool(1)
++        for host_pool in self._host_pools(
++            device_pool, draft_pool, layout="layer_first"
++        ):
++            with self.assertRaisesRegex(ValueError, "page_first_direct"):
++                host_pool.prepare_io_backend("direct_kernel")
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/registered/unit/mem_cache/test_hicache_storage_registration_hook.py b/test/registered/unit/mem_cache/test_hicache_storage_registration_hook.py
+index 29f1710aedd61..05a24270b2fa7 100644
+--- a/test/registered/unit/mem_cache/test_hicache_storage_registration_hook.py
++++ b/test/registered/unit/mem_cache/test_hicache_storage_registration_hook.py
+@@ -35,6 +35,7 @@
+ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+     HybridCacheController,
+ )
++from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
+ from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+ from sglang.srt.mem_cache.storage import StorageBackendFactory
+ from sglang.test.ci.ci_register import register_cpu_ci
+@@ -112,6 +113,7 @@ def _group() -> HostPoolGroup:
+ def _controller(cls: type, storage_host_pool: Any, mem_pool_host: Any) -> Any:
+     """Only the attributes ``attach_storage_backend`` reads."""
+     controller = object.__new__(cls)
++    controller.io_backend = "kernel"
+     controller.enable_storage = False
+     controller.storage_stop_event = threading.Event()
+     controller.prefetch_thread = controller.prefetch_io_aux_thread = None
+@@ -288,5 +290,55 @@ def test_attach_fails_before_the_backend_when_native_hash_cannot_build(self):
+         self.assertFalse(controller.enable_storage)
+ 
+ 
++class TestDirectKernelPoolPreparation(CustomTestCase):
++    """Under direct_kernel every host pool is validated before it can transfer,
++    including sidecars registered after the controller is built."""
++
++    def _direct_kernel_controller(self) -> Any:
++        group = _group()
++        controller = _controller(
++            HybridCacheController, group.anchor_entry.host_pool, group
++        )
++        controller.io_backend = "direct_kernel"
++        return controller
++
++    def test_late_sidecar_is_prepared_before_it_joins_the_group(self):
++        controller = self._direct_kernel_controller()
++        seen = []
++        pool = _fake_pool("swa")
++        pool.prepare_io_backend = lambda backend: seen.append(
++            (backend, PoolName.SWA in controller.mem_pool_host.entry_map)
++        )
++
++        controller.register_host_pool_entry(_entry(PoolName.SWA, pool))
++
++        self.assertEqual(seen, [("direct_kernel", False)])
++        self.assertIn(PoolName.SWA, controller.mem_pool_host.entry_map)
++
++    def test_rejected_late_sidecar_stays_out_of_the_group(self):
++        controller = self._direct_kernel_controller()
++        pool = _fake_pool("swa")
++
++        def reject(backend):
++            raise ValueError(f"no {backend}")
++
++        pool.prepare_io_backend = reject
++
++        with self.assertRaisesRegex(ValueError, "no direct_kernel"):
++            controller.register_host_pool_entry(_entry(PoolName.SWA, pool))
++        self.assertNotIn(PoolName.SWA, controller.mem_pool_host.entry_map)
++        self.assertNotIn(PoolName.SWA, controller.extra_host_mem_release_queues)
++
++    def test_logical_anchor_rejects_direct_kernel(self):
++        """A logical anchor (DeepSeek-V4) fails with the backend's message, not an
++        AttributeError from the group fan-out."""
++        group = HostPoolGroup(
++            [_entry(PoolName.KV, LogicalHostPool(PAGE * 4, PAGE), is_anchor=True)]
++        )
++        group.prepare_io_backend("kernel")
++        with self.assertRaisesRegex(ValueError, "does not support.*direct_kernel"):
++            group.prepare_io_backend("direct_kernel")
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/registered/unit/server_args/test_server_args.py b/test/registered/unit/server_args/test_server_args.py
+index 8494cf39e37b9..e581986e1979d 100644
+--- a/test/registered/unit/server_args/test_server_args.py
++++ b/test/registered/unit/server_args/test_server_args.py
+@@ -3827,6 +3827,26 @@ def test_hicache_io_backend_and_mem_layout_compatibility(self):
+                 "expected_io_backend": "kernel",
+                 "expected_mem_layout": "page_first",
+             },
++            {
++                "name": "direct_kernel_with_page_first",
++                "overrides": {
++                    "enable_hierarchical_cache": True,
++                    "hicache_io_backend": "direct_kernel",
++                },
++                "expected_io_backend": "direct_kernel",
++                "expected_mem_layout": "page_first_direct",
++            },
++            {
++                "name": "direct_kernel_mooncake_with_layer_first",
++                "overrides": {
++                    "enable_hierarchical_cache": True,
++                    "hicache_storage_backend": "mooncake",
++                    "hicache_io_backend": "direct_kernel",
++                    "hicache_mem_layout": "layer_first",
++                },
++                "expected_io_backend": "direct_kernel",
++                "expected_mem_layout": "page_first_direct",
++            },
+             {
+                 "name": "fa3_kernel_with_explicit_decode_backend",
+                 "overrides": {
+@@ -3879,6 +3899,15 @@ def test_kvcr_rejects_decode_offload_with_decode_radix_cache(self):
+             with self.subTest(override=override):
+                 handle_hicache(self._make_args(**{**base, **override}))
+ 
++    def test_hicache_direct_kernel_rejects_other_layouts(self):
++        args = self._make_args(
++            enable_hierarchical_cache=True,
++            hicache_io_backend="direct_kernel",
++            hicache_mem_layout="layer_first",
++        )
++        with self.assertRaisesRegex(ValueError, "page_first_direct"):
++            handle_hicache(args)
++
+     def test_hicache_kernel_keeps_implicit_fa3_decode_backend(self):
+         args = self._make_args(
+             enable_hierarchical_cache=True,

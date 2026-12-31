@@ -1,0 +1,1976 @@
+diff --git a/python/sglang/kernels/ops/embeddings/__init__.py b/python/sglang/kernels/ops/embeddings/__init__.py
+index feb5113cab016..7becc2febf00f 100644
+--- a/python/sglang/kernels/ops/embeddings/__init__.py
++++ b/python/sglang/kernels/ops/embeddings/__init__.py
+@@ -44,3 +44,15 @@
+ register_op(
+     "embeddings.weighted_position_embedding", KernelBackend.TRITON, spec.CUDA_ONLY
+ )
++register_op(
++    "embeddings.nvfp4_embedding_lookup",
++    KernelBackend.TRITON,
++    spec.CUDA_ONLY,
++    module="nvfp4_embedding",
++)
++register_op(
++    "embeddings.nvfp4_embedding_gather_pinned",
++    KernelBackend.TRITON,
++    spec.CUDA_ONLY,
++    module="nvfp4_embedding",
++)
+diff --git a/python/sglang/kernels/ops/embeddings/nvfp4_embedding.py b/python/sglang/kernels/ops/embeddings/nvfp4_embedding.py
+new file mode 100644
+index 0000000000000..90838a1aa96b5
+--- /dev/null
++++ b/python/sglang/kernels/ops/embeddings/nvfp4_embedding.py
+@@ -0,0 +1,238 @@
++"""Fused Triton NVFP4 (E2M1 + FP8 E4M3 block scale + FP32 global scale) embedding lookup."""
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.quantization.fp8_bytes import (
++    e4m3_from_byte,
++    fp8_loads_from_bytes,
++)
++
++
++@triton.jit
++def _decode_fp4_e2m1(code):
++    """Decode 4-bit E2M1 code (sign<<3 | exp<<1 | mant) to exact FP32 value."""
++    sign = (code >> 3) & 1
++    exp = (code >> 1) & 3
++    mant = (code & 1).to(tl.float32)
++    # Normal (exp in {1, 2, 3}): (1.0 + 0.5 * mant) * 2^(exp - 1)
++    # Subnormal / zero (exp == 0): 0.5 * mant -> {0.0, 0.5}
++    exp_pow2 = ((exp.to(tl.int32) + 126) << 23).to(tl.float32, bitcast=True)
++    mag = tl.where(exp == 0, 0.5 * mant, (1.0 + 0.5 * mant) * exp_pow2)
++    return tl.where(sign != 0, -mag, mag)
++
++
++@triton.jit
++def _nvfp4_embedding_lookup_kernel(
++    weight_ptr,
++    scale_ptr,
++    scale_2_ptr,
++    ids_ptr,
++    out_ptr,
++    half_dim: tl.constexpr,
++    weight_stride0,
++    scale_stride0,
++    out_stride0,
++    tp_vocab_start,
++    tp_vocab_end,
++    HALF_GROUP_SIZE: tl.constexpr,
++    BLOCK_HALF: tl.constexpr,
++    CHECK_BOUNDS: tl.constexpr,
++    RAW_PTRS: tl.constexpr,
++    FP8_FROM_BYTES: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    col_block = tl.program_id(1)
++    half_offsets = col_block * BLOCK_HALF + tl.arange(0, BLOCK_HALF)
++    half_mask = half_offsets < half_dim
++
++    token_id = tl.load(ids_ptr + row).to(tl.int64)
++    if CHECK_BOUNDS:
++        in_range = (token_id >= tp_vocab_start) & (token_id < tp_vocab_end)
++        local_idx = tl.where(in_range, token_id - tp_vocab_start, 0)
++        load_mask = half_mask & in_range
++    else:
++        local_idx = token_id
++        load_mask = half_mask
++
++    if RAW_PTRS:
++        w_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
++        if FP8_FROM_BYTES:
++            s_ptr = scale_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
++        else:
++            s_ptr = scale_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
++    else:
++        w_ptr = weight_ptr
++        s_ptr = scale_ptr
++
++    packed = tl.load(
++        w_ptr + local_idx * weight_stride0 + half_offsets,
++        mask=load_mask,
++        other=0,
++    ).to(tl.uint8)
++
++    scale_offsets = half_offsets // HALF_GROUP_SIZE
++    if FP8_FROM_BYTES:
++        block_scale = e4m3_from_byte(
++            tl.load(
++                s_ptr + local_idx * scale_stride0 + scale_offsets,
++                mask=load_mask,
++                other=0,
++            )
++        )
++    else:
++        block_scale = tl.load(
++            s_ptr + local_idx * scale_stride0 + scale_offsets,
++            mask=load_mask,
++            other=0.0,
++        ).to(tl.float32)
++
++    global_scale = tl.load(scale_2_ptr).to(tl.float32)
++    eff_scale = block_scale * global_scale
++
++    lo_val = _decode_fp4_e2m1(packed & 0x0F) * eff_scale
++    hi_val = _decode_fp4_e2m1((packed >> 4) & 0x0F) * eff_scale
++
++    out_vals = tl.interleave(lo_val, hi_val)
++    if CHECK_BOUNDS:
++        out_vals = tl.where(in_range, out_vals, 0.0)
++    out_vals = out_vals.to(out_ptr.dtype.element_ty)
++
++    out_offsets = col_block * (2 * BLOCK_HALF) + tl.arange(0, 2 * BLOCK_HALF)
++    out_mask = out_offsets < (2 * half_dim)
++    tl.store(
++        out_ptr + row * out_stride0 + out_offsets,
++        out_vals,
++        mask=out_mask,
++    )
++
++
++def _select_block_half_and_warps(half_dim: int) -> tuple[int, int]:
++    block_half = min(512, triton.next_power_of_2(half_dim))
++    if block_half <= 64:
++        num_warps = 2
++    elif block_half <= 256:
++        num_warps = 4
++    else:
++        num_warps = 8
++    return block_half, num_warps
++
++
++def nvfp4_embedding_lookup(
++    weight: torch.Tensor,
++    weight_scale: torch.Tensor,
++    weight_scale_2: torch.Tensor,
++    input_ids: torch.Tensor,
++    *,
++    group_size: int = 16,
++    output_dtype: torch.dtype = torch.bfloat16,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Fused NVFP4 embedding gather + dequantization.
++
++    Parameters
++    ----------
++    weight : [vocab, hidden // 2] uint8 (even col in low nibble, odd col in high nibble)
++    weight_scale : [vocab, hidden // group_size] float8_e4m3fn
++    weight_scale_2 : scalar/[1] float32 global scale
++    input_ids : arbitrary-shape int32/int64 token ids on CUDA
++    group_size : even group size dividing hidden (typically 16)
++    output_dtype : output floating dtype (e.g. bfloat16, float16, float32)
++    out : optional preallocated contiguous output tensor of shape (*input_ids.shape, hidden).
++    """
++    half_dim = weight.shape[1]
++    hidden_dim = half_dim * 2
++    expected_shape = (*input_ids.shape, hidden_dim)
++    if out is None:
++        out = torch.empty(expected_shape, dtype=output_dtype, device=input_ids.device)
++    elif tuple(out.shape) != expected_shape:
++        raise ValueError(
++            f"out shape {tuple(out.shape)} does not match expected {expected_shape}"
++        )
++
++    flat_ids = input_ids.reshape(-1)
++    n_rows = flat_ids.numel()
++    if n_rows == 0:
++        return out
++
++    if not flat_ids.is_contiguous():
++        flat_ids = flat_ids.contiguous()
++    flat_out = out.view(n_rows, hidden_dim)
++    if flat_out.stride(1) != 1:
++        raise ValueError("out must be contiguous along the last dimension")
++
++    from_bytes = fp8_loads_from_bytes()
++    scale_arg = weight_scale.view(torch.uint8) if from_bytes else weight_scale
++    block_half, num_warps = _select_block_half_and_warps(half_dim)
++    grid = (n_rows, triton.cdiv(half_dim, block_half))
++    _nvfp4_embedding_lookup_kernel[grid](
++        weight,
++        scale_arg,
++        weight_scale_2,
++        flat_ids,
++        flat_out,
++        half_dim=half_dim,
++        weight_stride0=weight.stride(0),
++        scale_stride0=scale_arg.stride(0),
++        out_stride0=flat_out.stride(0),
++        tp_vocab_start=0,
++        tp_vocab_end=0,
++        HALF_GROUP_SIZE=group_size // 2,
++        BLOCK_HALF=block_half,
++        CHECK_BOUNDS=False,
++        RAW_PTRS=False,
++        FP8_FROM_BYTES=from_bytes,
++        num_warps=num_warps,
++    )
++    return out
++
++
++def nvfp4_embedding_gather_pinned(
++    weight_ptr: int,
++    weight_scale_ptr: int,
++    weight_scale_2: torch.Tensor,
++    ids: torch.Tensor,
++    out: torch.Tensor,
++    *,
++    embedding_dim: int,
++    tp_vocab_start: int,
++    tp_vocab_end: int,
++    group_size: int = 16,
++) -> torch.Tensor:
++    """Gather packed NVFP4 rows from a host/UVA table into out, zeroing out-of-shard ids."""
++    flat_ids = ids.reshape(-1)
++    n_rows = flat_ids.numel()
++    if n_rows == 0:
++        return out
++    if not flat_ids.is_contiguous():
++        flat_ids = flat_ids.contiguous()
++
++    half_dim = embedding_dim // 2
++    scale_dim = embedding_dim // group_size
++    flat_out = out.view(n_rows, embedding_dim)
++    if flat_out.stride(1) != 1:
++        raise ValueError("out must be contiguous along the last dimension")
++
++    block_half, num_warps = _select_block_half_and_warps(half_dim)
++    grid = (n_rows, triton.cdiv(half_dim, block_half))
++    _nvfp4_embedding_lookup_kernel[grid](
++        weight_ptr,
++        weight_scale_ptr,
++        weight_scale_2,
++        flat_ids,
++        flat_out,
++        half_dim=half_dim,
++        weight_stride0=half_dim,
++        scale_stride0=scale_dim,
++        out_stride0=flat_out.stride(0),
++        tp_vocab_start=tp_vocab_start,
++        tp_vocab_end=tp_vocab_end,
++        HALF_GROUP_SIZE=group_size // 2,
++        BLOCK_HALF=block_half,
++        CHECK_BOUNDS=True,
++        RAW_PTRS=True,
++        FP8_FROM_BYTES=fp8_loads_from_bytes(),
++        num_warps=num_warps,
++    )
++    return out
+diff --git a/python/sglang/srt/layers/quantization/modelopt_quant.py b/python/sglang/srt/layers/quantization/modelopt_quant.py
+index 37166e1857756..4ad59bce007f9 100755
+--- a/python/sglang/srt/layers/quantization/modelopt_quant.py
++++ b/python/sglang/srt/layers/quantization/modelopt_quant.py
+@@ -13,6 +13,7 @@
+ import torch
+ from torch.nn.parameter import Parameter
+ 
++from sglang.kernels.ops.embeddings.nvfp4_embedding import nvfp4_embedding_lookup
+ from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.moe import (
+@@ -121,6 +122,7 @@ def _make_per_tensor_scale_parameter(
+ 
+ # Initialize logger for the module
+ logger = logging.getLogger(__name__)
++_is_cuda = is_cuda()
+ 
+ 
+ def _sglang_fp4_gemm_fake(
+@@ -785,6 +787,10 @@ def create_weights(
+     ):
+         self.params_dtype = params_dtype
+         group_size = self.quant_config.group_size
++        if group_size <= 0 or group_size % 2 != 0:
++            raise ValueError(
++                f"NVFP4 embedding needs a positive even group_size, got {group_size}."
++            )
+         if input_size_per_partition % group_size != 0:
+             raise ValueError(
+                 f"NVFP4 embedding needs embedding_dim divisible by {group_size}, "
+@@ -842,6 +848,17 @@ def apply(self, *args, **kwargs):
+         )
+ 
+     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
++        group_size = self.quant_config.group_size
++        if _is_cuda and input_.is_cuda:
++            return nvfp4_embedding_lookup(
++                layer.weight,
++                layer.weight_scale,
++                layer.weight_scale_2,
++                input_,
++                group_size=group_size,
++                output_dtype=self.params_dtype,
++            )
++
+         index_shape = input_.shape
+         flat = input_.reshape(-1)
+         packed = layer.weight[flat]  # [T, H/2] uint8
+@@ -856,7 +873,6 @@ def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tenso
+         mag = layer.e2m1_lut[(codes & 0x7).long()]
+         vals = torch.where(codes & 0x8 != 0, -mag, mag)
+ 
+-        group_size = self.quant_config.group_size
+         eff = scale.float() * layer.weight_scale_2.float()
+         out = vals.view(rows, hidden // group_size, group_size) * eff.unsqueeze(-1)
+         return out.view(*index_shape, hidden).to(self.params_dtype)
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 95d16fee0bb64..9778fb12b94a6 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -4,10 +4,11 @@
+ import os
+ import re
+ import time
++import weakref
+ from contextlib import contextmanager, nullcontext
+ from dataclasses import dataclass
+ from functools import partial
+-from typing import Any, Iterable, Optional, Set, Tuple, Union
++from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
+ 
+ import msgspec
+ import sympy
+@@ -21,6 +22,9 @@
+ from transformers.utils import cached_file
+ 
+ from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
++from sglang.kernels.ops.embeddings.nvfp4_embedding import (
++    nvfp4_embedding_gather_pinned,
++)
+ from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+ from sglang.srt.configs.model_config import load_joint_head_config
+ from sglang.srt.configs.qwen4_exp import (
+@@ -84,13 +88,22 @@
+     make_ple_file_prefetcher,
+     make_ple_file_rss_trimmer,
+ )
+-from sglang.srt.layers.quantization.base_config import QuantizationConfig
+-from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
++from sglang.srt.layers.quantization.base_config import (
++    QuantizationConfig,
++    QuantizeMethodBase,
++)
++from sglang.srt.layers.quantization.modelopt_quant import (
++    ModelOptFp4Config,
++    ModelOptMixedPrecisionConfig,
++    ModelOptNvFp4EmbeddingMethod,
++)
+ from sglang.srt.layers.quantization.unquant import (
+     UnquantizedEmbeddingMethod,
+     register_gfx950_unquantized_gemm_shapes,
+ )
++from sglang.srt.layers.quantization.utils import is_layer_skipped
+ from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
++from sglang.srt.layers.utils.common import set_weight_attrs
+ from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+ from sglang.srt.mem_cache.engram.embedding import HiCacheVocabParallelEmbedding
+ from sglang.srt.mem_cache.ple_state_pool import NGRAM_PART, SHORT_CONV_PART
+@@ -161,6 +174,87 @@
+ _GFX950_ROWMAJOR_WEIGHTS = ((9216, 2048), (256, 2048), (12288, 2048))
+ 
+ 
++def _is_mixed_precision_excluded(
++    quant_config: ModelOptMixedPrecisionConfig, prefix: str
++) -> bool:
++    return is_layer_skipped(
++        prefix,
++        quant_config.exclude_modules,
++        quant_config.packed_modules_mapping or {},
++    ) or quant_config.is_layer_excluded(prefix)
++
++
++def _ple_table_is_nvfp4(
++    config: Qwen4ExpTextConfig,
++    quant_config: Optional[QuantizationConfig],
++    prefix: str,
++) -> bool:
++    """Packed NVFP4 PLE shards: declared by config or a ModelOpt
++    MIXED_PRECISION entry for the ngram table."""
++    if config.ple_embedding_dtype == "nvfp4":
++        return True
++    if isinstance(quant_config, ModelOptMixedPrecisionConfig):
++        if _is_mixed_precision_excluded(quant_config, prefix):
++            return False
++        return quant_config.resolve_quant_algo(prefix) in ("NVFP4", "W4A16_NVFP4")
++    return False
++
++
++def _resolve_ple_nvfp4_group_size(
++    quant_config: Optional[QuantizationConfig], prefix: str
++) -> int:
++    if isinstance(quant_config, ModelOptMixedPrecisionConfig):
++        for candidate in quant_config._quantized_layer_prefix_candidates(prefix):
++            info = quant_config.quantized_layers.get(candidate)
++            if info is not None and "group_size" in info:
++                return int(info["group_size"])
++        algo = quant_config.resolve_quant_algo(prefix)
++        fp4_cfg = (
++            quant_config.nvfp4a16_config
++            if algo == "W4A16_NVFP4"
++            else quant_config.nvfp4_config
++        )
++        return int(fp4_cfg.group_size)
++    return 16
++
++
++class _PleNvFp4EmbeddingQuantConfig(QuantizationConfig):
++    """Minimal quant config that attaches ModelOptNvFp4EmbeddingMethod to a PLE table."""
++
++    def __init__(self, group_size: int = 16) -> None:
++        self.fp4_config = ModelOptFp4Config(
++            is_checkpoint_nvfp4_serialized=True, group_size=group_size
++        )
++
++    def get_name(self) -> str:
++        return "modelopt_fp4"
++
++    def get_supported_act_dtypes(self) -> List[torch.dtype]:
++        return [torch.bfloat16, torch.half]
++
++    @classmethod
++    def get_min_capability(cls) -> int:
++        return ModelOptFp4Config.get_min_capability()
++
++    @staticmethod
++    def get_config_filenames() -> List[str]:
++        return []
++
++    @classmethod
++    def from_config(cls, config: Dict[str, Any]) -> "_PleNvFp4EmbeddingQuantConfig":
++        return cls(group_size=int(config.get("group_size", 16)))
++
++    def get_quant_method(
++        self, layer: nn.Module, prefix: str
++    ) -> Optional[QuantizeMethodBase]:
++        if isinstance(layer, VocabParallelEmbedding):
++            return ModelOptNvFp4EmbeddingMethod(self.fp4_config)
++        return None
++
++    def get_scaled_act_names(self) -> List[str]:
++        return []
++
++
+ def _ple_table_is_fp8(
+     config: Qwen4ExpTextConfig,
+     quant_config: Optional[QuantizationConfig],
+@@ -168,6 +262,8 @@ def _ple_table_is_fp8(
+ ) -> bool:
+     """fp8 PLE shards: declared by config, an fp8 checkpoint, or a ModelOpt
+     MIXED_PRECISION entry for the ngram table (nvidia/*-Flash-Next-NVFP4)."""
++    if _ple_table_is_nvfp4(config, quant_config, prefix):
++        return False
+     if config.ple_embedding_dtype == "float8_e4m3fn":
+         return True
+     if quant_config is None:
+@@ -783,11 +879,38 @@ def __init__(
+             and not self.use_attn_tp_ngram
+         )
+         ngram_prefix = f"{prefix}.ngram_embedding" if prefix else "ngram_embedding"
++        is_nvfp4 = _ple_table_is_nvfp4(config, quant_config, ngram_prefix)
+         offload_embedding = bool(config.ple_offload_embedding)
+         if get_memory().enable_hi_engram:
++            if is_nvfp4:
++                raise NotImplementedError(
++                    "HiCache Engram does not support packed NVFP4 PLE embeddings"
++                )
+             embedding_cls = HiCacheVocabParallelEmbedding
+         else:
+             embedding_cls = VocabParallelEmbedding
++        ngram_quant_config: Optional[QuantizationConfig] = None
++        if is_nvfp4:
++            group_size = _resolve_ple_nvfp4_group_size(quant_config, ngram_prefix)
++            if (
++                isinstance(quant_config, ModelOptMixedPrecisionConfig)
++                and not _is_mixed_precision_excluded(quant_config, ngram_prefix)
++                and (algo := quant_config.resolve_quant_algo(ngram_prefix))
++                in ("NVFP4", "W4A16_NVFP4")
++                and int(
++                    (
++                        quant_config.nvfp4a16_config
++                        if algo == "W4A16_NVFP4"
++                        else quant_config.nvfp4_config
++                    ).group_size
++                )
++                == group_size
++            ):
++                ngram_quant_config = quant_config
++            else:
++                ngram_quant_config = _PleNvFp4EmbeddingQuantConfig(
++                    group_size=group_size
++                )
+         # Offload only needs this embedding's metadata: build it on meta so the
+         # shard is never allocated on the device.
+         with torch.device("meta") if offload_embedding else nullcontext():
+@@ -806,13 +929,20 @@ def __init__(
+                     else torch.bfloat16
+                 ),
+                 output_dtype=torch.bfloat16,
++                quant_config=ngram_quant_config,
++                prefix=ngram_prefix,
+                 use_attn_tp_group=self.use_attn_tp_ngram,
+                 **engram_options,
+             )
+-        # weight_scale stays a real device tensor.
+-        ngram_embedding.register_buffer(
+-            "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
++        self.is_nvfp4_ngram = isinstance(
++            ngram_embedding.quant_method, ModelOptNvFp4EmbeddingMethod
+         )
++        if not self.is_nvfp4_ngram:
++            # weight_scale stays a real device tensor for BF16/FP8 PLE tables.
++            # Packed NVFP4 tables own per-block `weight_scale` and scalar `weight_scale_2`.
++            ngram_embedding.register_buffer(
++                "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
++            )
+         if offload_embedding and not get_memory().enable_hi_engram:
+             ngram_embedding = Qwen4ExpPinnedHostEmbedding(
+                 ngram_embedding,
+@@ -872,7 +1002,8 @@ def _embed_ngram_ids(
+             ngram_ids, forward_batch, physical_tokens
+         )
+         embeddings = self.ngram_embedding(lookup_ids)
+-        embeddings = embeddings * self.ngram_embedding.weight_scale
++        if not self.is_nvfp4_ngram:
++            embeddings = embeddings * self.ngram_embedding.weight_scale
+         return self._finish_embedding_lookup(
+             embeddings, semantic_tokens, forward_batch, physical_tokens
+         )
+@@ -1068,6 +1199,13 @@ def _gather_ple_embedding_from_pinned_kernel(
+     )
+ 
+ 
++def _close_fd(fd: int) -> None:
++    try:
++        os.close(fd)
++    except OSError:
++        pass
++
++
+ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
+     """Host PLE table (pinned or mmap), gathered directly through UVA on NPU.
+ 
+@@ -1104,15 +1242,31 @@ def __init__(
+         table_dir: Optional[str] = None,
+     ) -> None:
+         nn.Module.__init__(self)
+-        if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
++        is_nvfp4 = isinstance(embedding.quant_method, ModelOptNvFp4EmbeddingMethod)
++        if not is_nvfp4 and not isinstance(
++            embedding.quant_method, UnquantizedEmbeddingMethod
++        ):
+             raise NotImplementedError(
+-                "PLE embedding offload requires an unquantized embedding table"
++                "PLE embedding offload requires an unquantized or NVFP4 embedding table"
+             )
+-        if embedding.weight.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
++        if is_nvfp4:
++            if _is_npu:
++                raise NotImplementedError(
++                    "NPU PLE embedding offload does not support packed NVFP4 tables"
++                )
++            if embedding.weight.dtype != torch.uint8:
++                raise TypeError(
++                    f"NVFP4 PLE offload requires uint8 packed weights, got {embedding.weight.dtype}"
++                )
++        elif embedding.weight.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+             raise TypeError(
+                 "PLE embedding offload requires bfloat16 or fp8 weights, got "
+                 f"{embedding.weight.dtype}"
+             )
++        self.is_nvfp4 = is_nvfp4
++        self.nvfp4_group_size = (
++            int(embedding.quant_method.quant_config.group_size) if is_nvfp4 else 0
++        )
+         if embedding.num_added_embeddings:
+             raise NotImplementedError(
+                 "PLE embedding offload does not support added vocabulary rows"
+@@ -1143,30 +1297,106 @@ def __init__(
+             and torch.cuda.is_available()
+             and device_faults_pageable_pages(torch.cuda.current_device())
+         )
+-        # The host copy advises its rows' pages through this descriptor first.
+-        self._table_fd = (
+-            os.open(table_path, os.O_RDONLY) if self._stages_on_host else None
+-        )
+-        cpu_weight = nn.Parameter(host_table, requires_grad=False)
+-        for name, value in vars(source_weight).items():
+-            setattr(cpu_weight, name, value)
+-        cpu_weight.weight_loader = self.weight_loader
+-        self.register_parameter("weight", cpu_weight)
+-        self._npu_uva_table = None
+-        if _is_npu:
+-            from sglang.srt.hardware_backend.npu.ple import create_ple_uva_table
++        self._table_fd: Optional[int] = None
++        self._table_fd_finalizer: Optional[weakref.finalize] = None
++        self._scale_table_fd: Optional[int] = None
++        self._scale_table_fd_finalizer: Optional[weakref.finalize] = None
++        self._file_prefetcher = None
++        self._file_rss_trimmer = None
++        self._scale_file_prefetcher = None
++        self._scale_file_rss_trimmer = None
++        try:
++            # The host copy advises its rows' pages through this descriptor first.
++            if self._stages_on_host:
++                table_fd = os.open(table_path, os.O_RDONLY)
++                self._table_fd = table_fd
++                self._table_fd_finalizer = weakref.finalize(self, _close_fd, table_fd)
++            cpu_weight = nn.Parameter(host_table, requires_grad=False)
++            for name, value in vars(source_weight).items():
++                setattr(cpu_weight, name, value)
++            cpu_weight.weight_loader = self.weight_loader
++            self.register_parameter("weight", cpu_weight)
++            self._npu_uva_table = None
++            if _is_npu:
++                from sglang.srt.hardware_backend.npu.ple import create_ple_uva_table
+ 
+-            self._npu_uva_table = create_ple_uva_table(self.weight, backend=backend)
+-            self._file_prefetcher = None
+-            logger.info("NPU PLE lookup route: uva (backend=%s)", backend)
+-        else:
+-            self._file_prefetcher = make_ple_file_prefetcher(host_table)
+-        self._file_rss_trimmer = make_ple_file_rss_trimmer(host_table)
+-        # The scale is tiny; keep it with the model instead of offloading it
+-        # with the table.
+-        self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
+-        del embedding.weight
+-        self._block_d = triton.next_power_of_2(self.embedding_dim)
++                self._npu_uva_table = create_ple_uva_table(self.weight, backend=backend)
++                self._file_prefetcher = None
++                logger.info("NPU PLE lookup route: uva (backend=%s)", backend)
++            else:
++                self._file_prefetcher = make_ple_file_prefetcher(host_table)
++            self._file_rss_trimmer = make_ple_file_rss_trimmer(host_table)
++            if self.is_nvfp4:
++                source_scale = embedding.weight_scale
++                host_scale = allocate_ple_host_table(
++                    shape=source_scale.shape,
++                    dtype=source_scale.dtype,
++                    backend=backend,
++                    table_dir=table_dir,
++                    tag=(
++                        f"rows{self.shard_indices.org_vocab_start_index}"
++                        f"-{self.shard_indices.org_vocab_end_index}.scale"
++                    ),
++                )
++                scale_path = getattr(host_scale, "_sglang_ple_file_path", None)
++                if self._stages_on_host and scale_path is not None:
++                    scale_fd = os.open(scale_path, os.O_RDONLY)
++                    self._scale_table_fd = scale_fd
++                    self._scale_table_fd_finalizer = weakref.finalize(
++                        self, _close_fd, scale_fd
++                    )
++                cpu_scale = nn.Parameter(host_scale, requires_grad=False)
++                for name, value in vars(source_scale).items():
++                    setattr(cpu_scale, name, value)
++                cpu_scale.weight_loader = self.weight_loader
++                self.register_parameter("weight_scale", cpu_scale)
++                self._scale_file_prefetcher = make_ple_file_prefetcher(host_scale)
++                self._scale_file_rss_trimmer = make_ple_file_rss_trimmer(host_scale)
++                # Global NVFP4 scale is a single FP32 scalar; keep it on the model device.
++                weight_scale_2 = nn.Parameter(
++                    torch.ones(1, dtype=torch.float32), requires_grad=False
++                )
++                set_weight_attrs(
++                    weight_scale_2,
++                    {
++                        "weight_loader": lambda p, w: p.data.copy_(
++                            w.reshape(p.shape).float()
++                        )
++                    },
++                )
++                self.register_parameter("weight_scale_2", weight_scale_2)
++                del embedding.weight_scale
++            else:
++                # The scale is tiny; keep it with the model instead of offloading it
++                # with the table.
++                self.register_buffer(
++                    "weight_scale", embedding.weight_scale, persistent=True
++                )
++            del embedding.weight
++            self._block_d = triton.next_power_of_2(self.embedding_dim)
++        except BaseException:
++            self.close()
++            raise
++
++    def close(self) -> None:
++        for attr in (
++            "_scale_file_rss_trimmer",
++            "_scale_file_prefetcher",
++            "_file_rss_trimmer",
++            "_file_prefetcher",
++        ):
++            resource = getattr(self, attr, None)
++            if resource is not None:
++                setattr(self, attr, None)
++                resource.close()
++        if self._scale_table_fd_finalizer is not None:
++            self._scale_table_fd_finalizer()
++            self._scale_table_fd_finalizer = None
++        self._scale_table_fd = None
++        if self._table_fd_finalizer is not None:
++            self._table_fd_finalizer()
++            self._table_fd_finalizer = None
++        self._table_fd = None
+ 
+     def allocate_output(
+         self, shape: Tuple[int, ...], device: torch.device
+@@ -1200,9 +1430,43 @@ def gather(
+ 
+         flat_ids = input_ids.reshape(-1).long()
+         if flat_ids.numel():
+-            table, ids = self.weight, flat_ids
+             vocab_start = self.shard_indices.org_vocab_start_index
+             vocab_end = self.shard_indices.org_vocab_end_index
++            if self.is_nvfp4:
++                table, scale_table, ids = self.weight, self.weight_scale, flat_ids
++                if self._gathers_on_host(flat_ids):
++                    table, scale_table, ids = self._stage_table_rows(
++                        flat_ids,
++                        vocab_start,
++                        vocab_end,
++                        (
++                            (self.weight, self._table_fd),
++                            (self.weight_scale, self._scale_table_fd),
++                        ),
++                    )
++                    vocab_start, vocab_end = 0, table.shape[0]
++                else:
++                    if self._file_prefetcher is not None:
++                        self._file_prefetcher.enqueue(
++                            flat_ids, vocab_start=vocab_start, vocab_end=vocab_end
++                        )
++                    if self._scale_file_prefetcher is not None:
++                        self._scale_file_prefetcher.enqueue(
++                            flat_ids, vocab_start=vocab_start, vocab_end=vocab_end
++                        )
++                nvfp4_embedding_gather_pinned(
++                    table.data_ptr(),
++                    scale_table.data_ptr(),
++                    self.weight_scale_2,
++                    ids,
++                    output,
++                    embedding_dim=self.embedding_dim,
++                    tp_vocab_start=vocab_start,
++                    tp_vocab_end=vocab_end,
++                    group_size=self.nvfp4_group_size,
++                )
++                return output
++            table, ids = self.weight, flat_ids
+             if self._gathers_on_host(flat_ids):
+                 table, ids = self._stage_rows(flat_ids, vocab_start, vocab_end)
+                 vocab_start, vocab_end = 0, table.shape[0]
+@@ -1241,30 +1505,48 @@ def _gathers_on_host(self, flat_ids: torch.Tensor) -> bool:
+             and not torch.cuda.is_current_stream_capturing()
+         )
+ 
+-    def _stage_rows(self, flat_ids: torch.Tensor, vocab_start: int, vocab_end: int):
+-        """This rank's distinct rows of ``flat_ids``, read from the table on the host into
+-        pinned memory and copied to the device in one transfer, and the ids remapped into
+-        them (-1 outside the shard). The kernel then converts the staged rows exactly as it
+-        converts the table's."""
++    def _stage_table_rows(
++        self,
++        flat_ids: torch.Tensor,
++        vocab_start: int,
++        vocab_end: int,
++        tables: Tuple[Tuple[torch.Tensor, Optional[int]], ...],
++    ):
++        """Stage distinct in-shard rows from one or more host tables into pinned
++        memory, copy them to the id device, and remap ``flat_ids`` into the staged
++        rows (-1 outside the shard)."""
+         ids = flat_ids.cpu()  # a prefill chunk's ids: one sync, as the page hint takes
+         in_range = (ids >= vocab_start) & (ids < vocab_end)
+         rows, inverse = torch.unique(ids[in_range] - vocab_start, return_inverse=True)
+         if rows.numel() == 0:
+             # The kernel reads row 0 for an id outside the shard before zeroing it.
+             rows = torch.zeros(1, dtype=torch.int64)
+-        # [rows, row bytes], whatever the dtype.
+-        table = self.weight.data.view(torch.uint8)
+-        # The copy below runs on one thread: queue every cold row's read first.
+-        advise_rows_willneed(self._table_fd, rows, table.shape[1])
+-        staged = torch.empty(
+-            (rows.numel(), table.shape[1]), dtype=torch.uint8, pin_memory=True
+-        )
+-        torch.index_select(table, 0, rows, out=staged)
++        # [rows, row bytes], whatever the dtype; queue every cold row's read first.
++        raw_tables = [(t.data.view(torch.uint8), t.dtype, fd) for t, fd in tables]
++        for raw, _, fd in raw_tables:
++            if fd is not None:
++                advise_rows_willneed(fd, rows, raw.shape[1])
++        staged_tables = []
++        for raw, dtype, _ in raw_tables:
++            staged = torch.empty(
++                (rows.numel(), raw.shape[1]), dtype=torch.uint8, pin_memory=True
++            )
++            torch.index_select(raw, 0, rows, out=staged)
++            staged_tables.append((staged, dtype))
+         local = torch.full(ids.shape, -1, dtype=torch.int64)
+         local[in_range] = inverse
+         device = flat_ids.device
+-        staged = staged.to(device, non_blocking=True).view(self.weight.dtype)
+-        return staged, local.pin_memory().to(device, non_blocking=True)
++        device_tables = [
++            staged.to(device, non_blocking=True).view(dtype)
++            for staged, dtype in staged_tables
++        ]
++        return (*device_tables, local.pin_memory().to(device, non_blocking=True))
++
++    def _stage_rows(self, flat_ids: torch.Tensor, vocab_start: int, vocab_end: int):
++        """This rank's distinct rows of ``flat_ids``, staged from the weight table."""
++        return self._stage_table_rows(
++            flat_ids, vocab_start, vocab_end, ((self.weight, self._table_fd),)
++        )
+ 
+     def reduce(self, output: torch.Tensor) -> torch.Tensor:
+         if self.tp_size > 1 and not get_attn_tp_context().input_scattered:
+@@ -1616,7 +1898,8 @@ def _consume_prefetched_embeddings(
+         embeddings, semantic_tokens, physical_tokens = self._prefetch_state
+         torch.get_device_module().current_stream().wait_stream(self._prefetch_stream)
+         embeddings = self.ple_embedding.ngram_embedding.reduce(embeddings)
+-        embeddings = embeddings * self.ple_embedding.ngram_embedding.weight_scale
++        if not self.ple_embedding.is_nvfp4_ngram:
++            embeddings = embeddings * self.ple_embedding.ngram_embedding.weight_scale
+         embeddings = self.ple_embedding._finish_embedding_lookup(
+             embeddings,
+             semantic_tokens,
+@@ -2935,8 +3218,14 @@ def load_fused_expert_weights(
+             return True
+ 
+         def copy_ple_rows_to_tp_embedding(
+-            emb, loaded_weight: torch.Tensor, row_start: int, row_end: int
++            emb,
++            loaded_weight: torch.Tensor,
++            row_start: int,
++            row_end: int,
++            *,
++            target_tensor: Optional[torch.Tensor] = None,
+         ) -> None:
++            dst = emb.weight.data if target_tensor is None else target_tensor
+             tp_start = getattr(
+                 emb, "storage_row_start", emb.shard_indices.org_vocab_start_index
+             )
+@@ -2949,9 +3238,9 @@ def copy_ple_rows_to_tp_embedding(
+                 local_start = ov_start - tp_start
+                 src_start = ov_start - row_start
+                 n_rows = ov_end - ov_start
+-                emb.weight.data[local_start : local_start + n_rows].copy_(
++                dst[local_start : local_start + n_rows].copy_(
+                     loaded_weight[src_start : src_start + n_rows].to(
+-                        device=emb.weight.device, dtype=emb.weight.dtype
++                        device=dst.device, dtype=dst.dtype
+                     )
+                 )
+ 
+@@ -2965,15 +3254,98 @@ def load_qwen4_exp_ple_shard(name: str, loaded_weight: torch.Tensor) -> bool:
+                 return False
+             import re
+ 
+-            match = re.search(r"\.ngram_embedding\.shard_(\d+)\.weight$", name)
++            match = re.search(
++                r"\.ngram_embedding\.shard_(\d+)\.(weight|weight_scale)$", name
++            )
+             if not match:
+                 return False
+             shard_idx = int(match.group(1))
++            tensor_kind = match.group(2)
+             mod_prefix = name[: name.index(".ngram_embedding.shard_")]
+             ple_mod = ple_modules.get(mod_prefix)
+             if ple_mod is None:
+                 return False
+             emb = ple_mod.ngram_embedding
++            if shard_idx < 0 or shard_idx >= ple_num_sync_shards:
++                raise ValueError(
++                    f"PLE shard index out of range for {name}: "
++                    f"got {shard_idx}, expected [0, {ple_num_sync_shards})"
++                )
++            if loaded_weight.ndim != 2:
++                raise ValueError(
++                    f"Expected 2-D PLE shard tensor for {name}, "
++                    f"got shape {tuple(loaded_weight.shape)}"
++                )
++            shard_size = (
++                emb.org_vocab_size + ple_num_sync_shards - 1
++            ) // ple_num_sync_shards
++            shard_start = shard_idx * shard_size
++            actual_rows = loaded_weight.shape[0]
++            expected_rows = max(0, min(shard_size, emb.org_vocab_size - shard_start))
++            if actual_rows != expected_rows:
++                raise ValueError(
++                    f"Row count mismatch for PLE shard {name}: expected {expected_rows} "
++                    f"rows (org_vocab_size={emb.org_vocab_size}, "
++                    f"split_ngram_parts={ple_num_sync_shards}), got {actual_rows}"
++                )
++            shard_end = shard_start + actual_rows
++            shard_key = (mod_prefix, tensor_kind)
++            seen_shards = loaded_ple_shards.setdefault(shard_key, set())
++            if shard_idx in seen_shards:
++                raise ValueError(f"Duplicate PLE shard {name}")
++
++            if tensor_kind == "weight_scale":
++                if not ple_mod.is_nvfp4_ngram:
++                    raise ValueError(
++                        f"Unexpected sharded PLE weight_scale {name} for non-NVFP4 "
++                        'ngram_embedding (set ple_embedding_dtype="nvfp4" or declare '
++                        "NVFP4 in hf_quant_config.json)"
++                    )
++                if loaded_weight.dtype != emb.weight_scale.dtype:
++                    raise ValueError(
++                        f"Dtype mismatch for {name}: expected {emb.weight_scale.dtype}, "
++                        f"got {loaded_weight.dtype}"
++                    )
++                if loaded_weight.shape[1] != emb.weight_scale.shape[1]:
++                    raise ValueError(
++                        f"Shape mismatch for {name}: expected width "
++                        f"{emb.weight_scale.shape[1]}, got {tuple(loaded_weight.shape)}"
++                    )
++                if actual_rows > 0:
++                    copy_ple_rows_to_tp_embedding(
++                        emb,
++                        loaded_weight,
++                        shard_start,
++                        shard_end,
++                        target_tensor=emb.weight_scale.data,
++                    )
++                seen_shards.add(shard_idx)
++                loaded_ple_rows[shard_key] = (
++                    loaded_ple_rows.get(shard_key, 0) + actual_rows
++                )
++                return True
++
++            if ple_mod.is_nvfp4_ngram:
++                if loaded_weight.dtype != torch.uint8:
++                    raise ValueError(
++                        f"Dtype mismatch for packed NVFP4 PLE weight {name}: "
++                        f"expected torch.uint8, got {loaded_weight.dtype}"
++                    )
++                if loaded_weight.shape[1] != emb.weight.shape[1]:
++                    raise ValueError(
++                        f"Shape mismatch for packed NVFP4 PLE weight {name}: "
++                        f"expected width {emb.weight.shape[1]}, got {tuple(loaded_weight.shape)}"
++                    )
++                if actual_rows > 0:
++                    copy_ple_rows_to_tp_embedding(
++                        emb, loaded_weight, shard_start, shard_end
++                    )
++                seen_shards.add(shard_idx)
++                loaded_ple_rows[shard_key] = (
++                    loaded_ple_rows.get(shard_key, 0) + actual_rows
++                )
++                return True
++
+             if (
+                 loaded_weight.dtype == torch.float8_e4m3fn
+                 and emb.weight.dtype != torch.float8_e4m3fn
+@@ -3015,14 +3387,12 @@ def load_qwen4_exp_ple_shard(name: str, loaded_weight: torch.Tensor) -> bool:
+                         "downcasting is lossy",
+                         loaded_weight.dtype,
+                     )
+-            shard_size = (
+-                emb.org_vocab_size + ple_num_sync_shards - 1
+-            ) // ple_num_sync_shards
+-            shard_start = shard_idx * shard_size
+-            actual_rows = loaded_weight.shape[0]
+-            shard_end = shard_start + actual_rows
+-            copy_ple_rows_to_tp_embedding(emb, loaded_weight, shard_start, shard_end)
+-            loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
++            if actual_rows > 0:
++                copy_ple_rows_to_tp_embedding(
++                    emb, loaded_weight, shard_start, shard_end
++                )
++            seen_shards.add(shard_idx)
++            loaded_ple_rows[shard_key] = loaded_ple_rows.get(shard_key, 0) + actual_rows
+             return True
+ 
+         params_dict = dict(self.named_parameters(remove_duplicate=False))
+@@ -3044,6 +3414,8 @@ def load_qwen4_exp_ple_shard(name: str, loaded_weight: torch.Tensor) -> bool:
+         loaded_params: Set[str] = set()
+         loaded_buffers: Set[str] = set()
+         loaded_shard_params: Set[str] = set()
++        loaded_ple_shards: Dict[Tuple[str, str], Set[int]] = {}
++        loaded_ple_rows: Dict[Tuple[str, str], int] = {}
+         skipped_visual_count = 0
+ 
+         for name, loaded_weight in weights:
+@@ -3219,6 +3591,49 @@ def load_qwen4_exp_ple_shard(name: str, loaded_weight: torch.Tensor) -> bool:
+                         continue
+             loaded_params.add(name)
+ 
++        partial_update = is_partial_weight_update()
++        for mod_prefix, ple_mod in ple_modules.items():
++            org_vocab_size = ple_mod.ngram_embedding.org_vocab_size
++            w_key = (mod_prefix, "weight")
++            s_key = (mod_prefix, "weight_scale")
++            w_param = f"{mod_prefix}.ngram_embedding.weight"
++            s_param = f"{mod_prefix}.ngram_embedding.weight_scale"
++            s2_param = f"{mod_prefix}.ngram_embedding.weight_scale_2"
++
++            if w_key in loaded_ple_rows:
++                w_rows = loaded_ple_rows[w_key]
++                if w_rows != org_vocab_size:
++                    raise ValueError(
++                        f"Incomplete PLE shards for {w_param}: "
++                        f"loaded {w_rows}/{org_vocab_size} rows"
++                    )
++                loaded_shard_params.add(w_param)
++
++            if ple_mod.is_nvfp4_ngram:
++                if s_key in loaded_ple_rows:
++                    s_rows = loaded_ple_rows[s_key]
++                    if s_rows != org_vocab_size:
++                        raise ValueError(
++                            f"Incomplete PLE shards for {s_param}: "
++                            f"loaded {s_rows}/{org_vocab_size} rows"
++                        )
++                    loaded_shard_params.add(s_param)
++                if not partial_update:
++                    w_rows = loaded_ple_rows.get(w_key, 0)
++                    s_rows = loaded_ple_rows.get(s_key, 0)
++                    if w_rows != org_vocab_size:
++                        raise ValueError(
++                            f"Incomplete or missing NVFP4 PLE weight shards for {w_param}: "
++                            f"loaded {w_rows}/{org_vocab_size} rows"
++                        )
++                    if s_rows != org_vocab_size:
++                        raise ValueError(
++                            f"Incomplete or missing NVFP4 PLE scale shards for {s_param}: "
++                            f"loaded {s_rows}/{org_vocab_size} rows"
++                        )
++                    if s2_param not in loaded_params:
++                        raise ValueError(f"Missing NVFP4 PLE global scale {s2_param}")
++
+         loaded_params.update(loaded_buffers)
+         loaded_params.update(loaded_shard_params)
+ 
+diff --git a/python/sglang/test/quant_ref_utils.py b/python/sglang/test/quant_ref_utils.py
+index f0a8ff015ff17..10d38c630a26c 100644
+--- a/python/sglang/test/quant_ref_utils.py
++++ b/python/sglang/test/quant_ref_utils.py
+@@ -437,3 +437,27 @@ def mxfp4_moe_reference_rows(
+         rows = (flat == e).nonzero().flatten()
+         y[rows] = act[rows] @ dequant_mxfp4_f64(w2[e], s2[e]).T
+     return y
++
++
++_REFERENCE_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
++
++
++def reference_dequant_nvfp4_embedding(
++    packed: torch.Tensor,
++    block_scale: torch.Tensor,
++    global_scale: float,
++    group_size: int = 16,
++) -> torch.Tensor:
++    """Per-element oracle for ModelOpt NVFP4 embeddings (linear block scale * global_scale)."""
++    rows, half = packed.shape
++    hidden = half * 2
++    out = torch.zeros(rows, hidden, dtype=torch.float32)
++    for r in range(rows):
++        for c in range(hidden):
++            byte = int(packed[r, c // 2])
++            code = (byte & 0x0F) if c % 2 == 0 else (byte >> 4)
++            magnitude = _REFERENCE_E2M1[code & 0x7]
++            value = -magnitude if code & 0x8 else magnitude
++            scale = float(block_scale[r, c // group_size]) * global_scale
++            out[r, c] = value * scale
++    return out
+diff --git a/test/registered/kernels/ops/embeddings/test_qwen4_ple_offload.py b/test/registered/kernels/ops/embeddings/test_qwen4_ple_offload.py
+index 3d57ae0da5861..d3bbe002935f7 100644
+--- a/test/registered/kernels/ops/embeddings/test_qwen4_ple_offload.py
++++ b/test/registered/kernels/ops/embeddings/test_qwen4_ple_offload.py
+@@ -464,6 +464,291 @@ def test_qwen4_ple_file_backend_keeps_gathers_in_kernel_with_host_page_tables(
+         assert staged == []
+ 
+ 
++def _build_nvfp4_embedding_layer(
++    vocab_size: int, hidden_size: int, group_size: int = 16
++):
++    from sglang.srt.layers.quantization.modelopt_quant import (
++        ModelOptFp4Config,
++        ModelOptNvFp4EmbeddingMethod,
++    )
++
++    method = ModelOptNvFp4EmbeddingMethod(
++        ModelOptFp4Config(is_checkpoint_nvfp4_serialized=True, group_size=group_size)
++    )
++    layer = nn.Module()
++    method.create_weights(
++        layer,
++        input_size_per_partition=hidden_size,
++        output_partition_sizes=[vocab_size],
++        input_size=hidden_size,
++        output_size=vocab_size,
++        params_dtype=torch.bfloat16,
++    )
++    generator = torch.Generator().manual_seed(0)
++    layer.weight.data.copy_(
++        torch.randint(
++            0,
++            256,
++            (vocab_size, hidden_size // 2),
++            dtype=torch.uint8,
++            generator=generator,
++        )
++    )
++    # Valid finite e4m3 bytes covering positive, negative, subnormal, and zero scales.
++    valid_e4m3 = torch.tensor(
++        [b for b in range(256) if (b & 0x7F) != 0x7F], dtype=torch.uint8
++    )
++    scale_idx = torch.randint(
++        0,
++        valid_e4m3.numel(),
++        (vocab_size, hidden_size // group_size),
++        generator=generator,
++    )
++    layer.weight_scale.data.copy_(valid_e4m3[scale_idx].view(torch.float8_e4m3fn))
++    layer.weight_scale_2.data.fill_(0.125)
++    return method, layer
++
++
++@pytest.mark.skipif(
++    torch.version.cuda is None, reason="NVFP4 Triton kernel is CUDA-only"
++)
++def test_nvfp4_embedding_cuda_triton_matches_reference():
++    from sglang.kernels.ops.embeddings.nvfp4_embedding import nvfp4_embedding_lookup
++    from sglang.test.quant_ref_utils import reference_dequant_nvfp4_embedding
++
++    for hidden_size in (64, 128, 160, 2048):
++        vocab_size = 32
++        method, layer = _build_nvfp4_embedding_layer(vocab_size, hidden_size)
++        layer = layer.cuda()
++        ids = torch.tensor([[0, 7, 7, 31], [15, 2, 0, 19]], device="cuda")
++        got = method.embedding(layer, ids)
++        expected = reference_dequant_nvfp4_embedding(
++            layer.weight.cpu()[ids.cpu().reshape(-1)],
++            layer.weight_scale.cpu()[ids.cpu().reshape(-1)].float(),
++            float(layer.weight_scale_2.cpu()),
++        ).to(torch.bfloat16)
++        assert tuple(got.shape) == (2, 4, hidden_size)
++        assert got.dtype == torch.bfloat16
++        torch.testing.assert_close(
++            got.cpu().reshape(-1, hidden_size).float(),
++            expected.float(),
++            rtol=0,
++            atol=0,
++        )
++
++    # Non-contiguous out must fail loudly via out.view(...) instead of writing to a copy.
++    _, layer = _build_nvfp4_embedding_layer(16, 64)
++    layer = layer.cuda()
++    ids = torch.tensor([[0, 1], [2, 3]], device="cuda")
++    for bad_out in (
++        torch.empty((4, 2, 64), dtype=torch.bfloat16, device="cuda")[::2, :, :],
++        torch.empty((2, 2, 128), dtype=torch.bfloat16, device="cuda")[:, :, ::2],
++    ):
++        with pytest.raises((RuntimeError, ValueError)):
++            nvfp4_embedding_lookup(
++                layer.weight,
++                layer.weight_scale,
++                layer.weight_scale_2,
++                ids,
++                out=bad_out,
++            )
++
++
++@pytest.mark.skipif(
++    torch.version.cuda is None, reason="NVFP4 Triton kernel is CUDA-only"
++)
++def test_nvfp4_embedding_fp8_loads_from_bytes_parity(monkeypatch):
++    """Force fp8_loads_from_bytes=True/False on both device and pinned-ptr paths."""
++    from sglang.kernels.ops.embeddings import nvfp4_embedding as nvfp4_mod
++    from sglang.test.quant_ref_utils import reference_dequant_nvfp4_embedding
++
++    has_native_fp8 = torch.cuda.get_device_capability() >= (8, 9)
++    modes = (True, False) if has_native_fp8 else (True,)
++    vocab_size, hidden_size = 32, 160
++    _, layer = _build_nvfp4_embedding_layer(vocab_size, hidden_size)
++    layer_cuda = layer.cuda()
++    ids = torch.tensor([[0, 7, 15, 31], [3, 19, 1, 24]], device="cuda")
++
++    expected = reference_dequant_nvfp4_embedding(
++        layer.weight.cpu()[ids.cpu().reshape(-1)],
++        layer.weight_scale.cpu()[ids.cpu().reshape(-1)].float(),
++        float(layer.weight_scale_2.cpu()),
++    ).to(torch.bfloat16)
++
++    # 1. RAW_PTRS=False (device tensor lookup)
++    lookup_outputs = {}
++    for from_bytes in modes:
++        monkeypatch.setattr(nvfp4_mod, "fp8_loads_from_bytes", lambda _v=from_bytes: _v)
++        got = nvfp4_mod.nvfp4_embedding_lookup(
++            layer_cuda.weight,
++            layer_cuda.weight_scale,
++            layer_cuda.weight_scale_2,
++            ids,
++        )
++        torch.testing.assert_close(
++            got.cpu().reshape(-1, hidden_size).float(), expected.float(), rtol=0, atol=0
++        )
++        lookup_outputs[from_bytes] = got.view(torch.int16)
++    if has_native_fp8:
++        assert torch.equal(lookup_outputs[True], lookup_outputs[False])
++
++    # 2. RAW_PTRS=True (pinned host/UVA gather with shard bounds & out-of-range zeroing)
++    pinned_w = layer.weight.cpu().pin_memory()
++    pinned_s = layer.weight_scale.cpu().pin_memory()
++    vocab_start, vocab_end = 4, 20
++    pinned_ids = torch.tensor([-1, 4, 10, 19, 20, 31], dtype=torch.int64, device="cuda")
++    want_pinned = torch.zeros((pinned_ids.numel(), hidden_size), dtype=torch.bfloat16)
++    for i, tid in enumerate(pinned_ids.cpu().tolist()):
++        if vocab_start <= tid < vocab_end:
++            local = tid - vocab_start
++            want_pinned[i] = reference_dequant_nvfp4_embedding(
++                pinned_w[local : local + 1],
++                pinned_s[local : local + 1].float(),
++                float(layer.weight_scale_2.cpu()),
++            ).to(torch.bfloat16)[0]
++
++    pinned_outputs = {}
++    for from_bytes in modes:
++        monkeypatch.setattr(nvfp4_mod, "fp8_loads_from_bytes", lambda _v=from_bytes: _v)
++        out = torch.empty(
++            (pinned_ids.numel(), hidden_size), dtype=torch.bfloat16, device="cuda"
++        )
++        nvfp4_mod.nvfp4_embedding_gather_pinned(
++            pinned_w.data_ptr(),
++            pinned_s.data_ptr(),
++            layer_cuda.weight_scale_2,
++            pinned_ids,
++            out,
++            embedding_dim=hidden_size,
++            tp_vocab_start=vocab_start,
++            tp_vocab_end=vocab_end,
++            group_size=16,
++        )
++        torch.testing.assert_close(
++            out.cpu().float(), want_pinned.float(), rtol=0, atol=0
++        )
++        pinned_outputs[from_bytes] = out.view(torch.int16)
++    if has_native_fp8:
++        assert torch.equal(pinned_outputs[True], pinned_outputs[False])
++
++
++@pytest.mark.skipif(
++    torch.version.cuda is None, reason="NVFP4 Triton kernel is CUDA-only"
++)
++def test_nvfp4_embedding_cuda_graph_capture_and_replay():
++    vocab_size, hidden_size = 64, 128
++    method, layer = _build_nvfp4_embedding_layer(vocab_size, hidden_size)
++    layer = layer.cuda()
++    static_ids = torch.tensor([1, 5, 19, 63], dtype=torch.int64, device="cuda")
++    ref0 = method.embedding(layer, static_ids)
++    torch.cuda.synchronize()
++
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        static_out = method.embedding(layer, static_ids)
++
++    graph.replay()
++    torch.testing.assert_close(static_out, ref0, rtol=0, atol=0)
++
++    new_ids = torch.tensor([0, 12, 33, 47], dtype=torch.int64, device="cuda")
++    static_ids.copy_(new_ids)
++    graph.replay()
++    ref1 = method.embedding(layer, new_ids)
++    torch.testing.assert_close(static_out, ref1, rtol=0, atol=0)
++
++
++@pytest.mark.skipif(
++    torch.version.cuda is None, reason="NVFP4 Triton kernel is CUDA-only"
++)
++def test_qwen4_ple_pinned_and_file_offload_nvfp4(single_rank_runtime_context):
++    from sglang.srt.models.qwen4_exp import Qwen4ExpNGramEmbedding
++    from sglang.test.quant_ref_utils import reference_dequant_nvfp4_embedding
++
++    def run_offload(backend: str, table_dir: str | None = None):
++        cfg = Qwen4ExpTextConfig(
++            vocab_size=256,
++            eos_token_id=0,
++            hidden_size=64,
++            num_hidden_layers=2,
++            ple_embed_dim=256,
++            ngram_size=2,
++            heads_per_ngram=2,
++            ngram_vocab_size_base=64,
++            make_ngram_vocab_size_divisible_by=64,
++            ple_embedding_dtype="nvfp4",
++            ple_offload_embedding=True,
++            ple_offload_backend=backend,
++            ple_offload_dir=table_dir,
++            split_ngram_parts=4,
++        )
++        ple_mod = Qwen4ExpNGramEmbedding(
++            cfg,
++            embedding_dim=cfg.ple_embed_dim,
++            ple_layer_index=0,
++            quant_config=None,
++            prefix="model.layers.1.ple.ple_embedding",
++        )
++        emb = ple_mod.ngram_embedding
++        try:
++            assert isinstance(emb, Qwen4ExpPinnedHostEmbedding)
++            assert emb.is_nvfp4
++            assert emb.weight.is_pinned() == (backend == "pinned")
++            assert emb.weight_scale.is_pinned() == (backend == "pinned")
++
++            num_rows = emb.org_vocab_size
++            head_dim = ple_mod.head_dim_per_ngram
++            gen = torch.Generator().manual_seed(42)
++            full_w = torch.randint(
++                0, 256, (num_rows, head_dim // 2), dtype=torch.uint8, generator=gen
++            )
++            full_s = torch.randint(
++                1, 8, (num_rows, head_dim // 16), dtype=torch.int32, generator=gen
++            ).to(torch.float8_e4m3fn)
++            emb.weight.data.copy_(full_w)
++            emb.weight_scale.data.copy_(full_s)
++            emb.weight_scale_2.data = torch.tensor(
++                [0.25], dtype=torch.float32, device="cuda"
++            )
++
++            ids = torch.tensor(
++                [[0, 11], [num_rows - 1, 77]], dtype=torch.long, device="cuda"
++            )
++            got = emb(ids)
++            expected = reference_dequant_nvfp4_embedding(
++                full_w[ids.cpu().reshape(-1)],
++                full_s[ids.cpu().reshape(-1)].float(),
++                0.25,
++            ).to(torch.bfloat16)
++            torch.testing.assert_close(
++                got.cpu().reshape(-1, head_dim).float(),
++                expected.float(),
++                rtol=0,
++                atol=0,
++            )
++
++            if backend == "file":
++                # Prefill-sized gather exercises the shared _stage_table_rows host path.
++                big = torch.randint(
++                    0, num_rows, (4096,), dtype=torch.long, device="cuda"
++                )
++                got_big = emb(big)
++                expected_big = reference_dequant_nvfp4_embedding(
++                    full_w[big.cpu()[:8]],
++                    full_s[big.cpu()[:8]].float(),
++                    0.25,
++                ).to(torch.bfloat16)
++                torch.testing.assert_close(
++                    got_big[:8].cpu().float(), expected_big.float(), rtol=0, atol=0
++                )
++        finally:
++            emb.close()
++
++    run_offload("pinned")
++    if _file_backend_supported():
++        with tempfile.TemporaryDirectory() as table_dir:
++            run_offload("file", table_dir=table_dir)
++
++
+ if __name__ == "__main__":
+     import sys
+ 
+diff --git a/test/registered/unit/layers/quantization/test_nvfp4_embedding.py b/test/registered/unit/layers/quantization/test_nvfp4_embedding.py
+index 16656ea700a97..e252dcf911462 100755
+--- a/test/registered/unit/layers/quantization/test_nvfp4_embedding.py
++++ b/test/registered/unit/layers/quantization/test_nvfp4_embedding.py
+@@ -9,35 +9,15 @@
+     ModelOptNvFp4EmbeddingMethod,
+ )
+ from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.quant_ref_utils import (
++    reference_dequant_nvfp4_embedding as reference_dequant,
++)
+ from sglang.test.test_utils import CustomTestCase
+ 
+ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+ 
+ GROUP_SIZE = 16
+ 
+-# Written out independently of the implementation: the E2M1 code points in
+-# magnitude order, so index == the 3-bit magnitude code.
+-_REFERENCE_E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+-
+-
+-def reference_dequant(
+-    packed: torch.Tensor, block_scale: torch.Tensor, global_scale: float
+-) -> torch.Tensor:
+-    """Comparison oracle. Kept as a plain per-element loop on purpose: a
+-    vectorized rewrite would mirror the code under test."""
+-    rows, half = packed.shape
+-    hidden = half * 2
+-    out = torch.zeros(rows, hidden, dtype=torch.float32)
+-    for r in range(rows):
+-        for c in range(hidden):
+-            byte = int(packed[r, c // 2])
+-            code = (byte & 0x0F) if c % 2 == 0 else (byte >> 4)
+-            magnitude = _REFERENCE_E2M1[code & 0x7]
+-            value = -magnitude if code & 0x8 else magnitude
+-            scale = float(block_scale[r, c // GROUP_SIZE]) * global_scale
+-            out[r, c] = value * scale
+-    return out
+-
+ 
+ def build_layer(method, vocab_size: int, hidden_size: int) -> torch.nn.Module:
+     """Materialize through create_weights, then fill as a checkpoint would."""
+@@ -108,6 +88,23 @@ def test_matches_reference_dequant(self):
+             atol=0,
+         )
+ 
++    def test_create_weights_rejects_invalid_group_size(self):
++        for bad_group_size in (0, -2, 15):
++            method = ModelOptNvFp4EmbeddingMethod(
++                ModelOptFp4Config(
++                    is_checkpoint_nvfp4_serialized=True, group_size=bad_group_size
++                )
++            )
++            with self.assertRaises(ValueError):
++                method.create_weights(
++                    torch.nn.Module(),
++                    input_size_per_partition=64,
++                    output_partition_sizes=[8],
++                    input_size=64,
++                    output_size=8,
++                    params_dtype=torch.bfloat16,
++                )
++
+ 
+ if __name__ == "__main__":
+     unittest.main(verbosity=2)
+diff --git a/test/registered/unit/models/test_qwen4_exp_nvfp4_ple.py b/test/registered/unit/models/test_qwen4_exp_nvfp4_ple.py
+new file mode 100644
+index 0000000000000..a9229ffeb5a8b
+--- /dev/null
++++ b/test/registered/unit/models/test_qwen4_exp_nvfp4_ple.py
+@@ -0,0 +1,526 @@
++"""CPU unit tests for packed NVFP4 PLE ngram_embedding in Qwen4-Exp (#62712)."""
++
++import errno
++import gc
++import os
++import tempfile
++import unittest
++from types import SimpleNamespace
++from unittest import mock
++
++import torch
++from torch import nn
++
++from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
++from sglang.srt.layers.quantization.modelopt_quant import (
++    ModelOptFp4Config,
++    ModelOptFp8Config,
++    ModelOptMixedPrecisionConfig,
++    ModelOptNvFp4EmbeddingMethod,
++)
++from sglang.srt.models import qwen4_exp as qwen4_exp_module
++from sglang.srt.models.qwen4_exp import (
++    Qwen4ExpForConditionalGeneration,
++    Qwen4ExpNGramEmbedding,
++    Qwen4ExpPinnedHostEmbedding,
++    _ple_table_is_fp8,
++    _ple_table_is_nvfp4,
++)
++from sglang.srt.runtime_context import get_parallel, reset_context
++from sglang.srt.server_args import ServerArgs
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.parallel_groups import publish
++from sglang.test.quant_ref_utils import (
++    reference_dequant_nvfp4_embedding as reference_dequant,
++)
++from sglang.test.test_utils import CustomTestCase
++
++register_cpu_ci(est_time=5, suite="base-a-test-cpu")
++
++_NGRAM_PREFIX = "model.layers.1.ple.ple_embedding.ngram_embedding"
++_CKPT_NGRAM_PREFIX = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
++
++
++def _make_mixed_precision_config(
++    quant_algo: str = "NVFP4",
++    *,
++    group_size: int | None = None,
++    exclude_modules: list[str] | None = None,
++    nvfp4_group_size: int = 16,
++    nvfp4a16_group_size: int = 16,
++) -> ModelOptMixedPrecisionConfig:
++    entry = {"quant_algo": quant_algo}
++    if group_size is not None:
++        entry["group_size"] = group_size
++    fp4 = ModelOptFp4Config(
++        is_checkpoint_nvfp4_serialized=True, group_size=nvfp4_group_size
++    )
++    fp4a16 = ModelOptFp4Config(
++        is_checkpoint_nvfp4_serialized=True, group_size=nvfp4a16_group_size
++    )
++    fp8 = ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
++    return ModelOptMixedPrecisionConfig(
++        kv_cache_quant_algo=None,
++        exclude_modules=list(exclude_modules or ()),
++        packed_modules_mapping={},
++        quantized_layers={_CKPT_NGRAM_PREFIX: entry},
++        fp8_config=fp8,
++        nvfp4_config=fp4,
++        nvfp4a16_config=fp4a16,
++        mxfp8_config=fp8,
++        fp8_block_config=fp8,
++    )
++
++
++def _make_ple_text_config(
++    *,
++    ple_embedding_dtype=None,
++    ple_offload_embedding: bool = False,
++    split_ngram_parts: int = 4,
++) -> Qwen4ExpTextConfig:
++    return Qwen4ExpTextConfig(
++        vocab_size=256,
++        eos_token_id=0,
++        hidden_size=64,
++        num_hidden_layers=2,
++        ple_embed_dim=256,  # 2 heads * 128 head_dim_per_ngram
++        ngram_size=2,
++        heads_per_ngram=2,
++        ngram_vocab_size_base=64,
++        make_ngram_vocab_size_divisible_by=64,
++        ple_embedding_dtype=ple_embedding_dtype,
++        ple_offload_embedding=ple_offload_embedding,
++        split_ngram_parts=split_ngram_parts,
++    )
++
++
++class _DummyQwen4Model(nn.Module):
++    """Minimal harness exposing Qwen4ExpForConditionalGeneration.load_weights."""
++
++    _load_qwen4_exp_ple_buffer = (
++        Qwen4ExpForConditionalGeneration._load_qwen4_exp_ple_buffer
++    )
++    load_weights = Qwen4ExpForConditionalGeneration.load_weights
++    is_unused_checkpoint_weight = staticmethod(lambda _name: False)
++
++    def __init__(self, text_config, ple_embedding: Qwen4ExpNGramEmbedding):
++        super().__init__()
++        self.config = SimpleNamespace(
++            text_config=text_config,
++            tie_word_embeddings=False,
++            num_experts=None,
++            split_ngram_parts=text_config.split_ngram_parts,
++        )
++        self.num_fused_shared_experts = 0
++        self.visual = None
++        self.pooler = None
++        self._is_joint_head_arch = False
++        self.start_layer = 0
++        self.end_layer = 2
++        self.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
++        layer = nn.Module()
++        ple = nn.Module()
++        ple.ple_embedding = ple_embedding
++        layer.ple = ple
++        model = nn.Module()
++        model.layers = nn.ModuleList([nn.Module(), layer])
++        self.model = model
++
++
++class TestQwen4ExpNvFp4Ple(CustomTestCase):
++    def setUp(self):
++        super().setUp()
++        reset_context()
++        self.addCleanup(reset_context)
++        publish(ServerArgs(model_path="dummy", device="cpu", tp_size=1), role="test")
++        get_parallel().override_permanently(
++            tp_rank=0,
++            tp_size=1,
++            attn_tp_rank=0,
++            attn_tp_size=1,
++            pp_group=SimpleNamespace(
++                is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1
++            ),
++        )
++
++    def _make_ple_module(self, cfg, quant_config=None) -> Qwen4ExpNGramEmbedding:
++        return Qwen4ExpNGramEmbedding(
++            cfg,
++            embedding_dim=cfg.ple_embed_dim,
++            ple_layer_index=0,
++            quant_config=quant_config,
++            prefix="model.layers.1.ple.ple_embedding",
++        )
++
++    def _make_sharded_weights(
++        self,
++        num_rows: int,
++        head_dim: int,
++        num_shards: int,
++        *,
++        group_size: int = 16,
++        include_empty_tail: bool = False,
++    ):
++        gen = torch.Generator().manual_seed(123)
++        full_w = torch.randint(
++            0, 256, (num_rows, head_dim // 2), dtype=torch.uint8, generator=gen
++        )
++        full_s = torch.randint(
++            1, 8, (num_rows, head_dim // group_size), dtype=torch.int32, generator=gen
++        ).to(torch.float8_e4m3fn)
++        scale_2 = torch.tensor([0.25], dtype=torch.float32)
++
++        shard_size = (num_rows + num_shards - 1) // num_shards
++        weights = [(f"{_CKPT_NGRAM_PREFIX}.weight_scale_2", scale_2)]
++        for i in range(num_shards):
++            start = i * shard_size
++            end = min(start + shard_size, num_rows)
++            if start >= num_rows and not include_empty_tail:
++                break
++            w_slice = (
++                full_w[start:end]
++                if start < num_rows
++                else torch.empty((0, head_dim // 2), dtype=torch.uint8)
++            )
++            s_slice = (
++                full_s[start:end]
++                if start < num_rows
++                else torch.empty((0, head_dim // group_size), dtype=torch.float8_e4m3fn)
++            )
++            weights.append((f"{_CKPT_NGRAM_PREFIX}.shard_{i}.weight", w_slice))
++            weights.append((f"{_CKPT_NGRAM_PREFIX}.shard_{i}.weight_scale", s_slice))
++        return full_w, full_s, scale_2, weights
++
++    def test_ple_table_is_nvfp4_detection_exclusion_and_w4a16(self):
++        cfg = _make_ple_text_config()
++
++        qcfg_nvfp4 = _make_mixed_precision_config("NVFP4", group_size=16)
++        self.assertTrue(_ple_table_is_nvfp4(cfg, qcfg_nvfp4, _NGRAM_PREFIX))
++        self.assertFalse(_ple_table_is_fp8(cfg, qcfg_nvfp4, _NGRAM_PREFIX))
++
++        qcfg_fp8 = _make_mixed_precision_config("FP8")
++        self.assertFalse(_ple_table_is_nvfp4(cfg, qcfg_fp8, _NGRAM_PREFIX))
++        self.assertTrue(_ple_table_is_fp8(cfg, qcfg_fp8, _NGRAM_PREFIX))
++
++        cfg_explicit = _make_ple_text_config(ple_embedding_dtype="nvfp4")
++        self.assertTrue(_ple_table_is_nvfp4(cfg_explicit, None, _NGRAM_PREFIX))
++        self.assertFalse(_ple_table_is_fp8(cfg_explicit, None, _NGRAM_PREFIX))
++
++        # Excluded prefix must stay unquantized and keep is_nvfp4_ngram in sync.
++        qcfg_excluded = _make_mixed_precision_config(
++            "NVFP4", exclude_modules=["*ngram_embedding*"]
++        )
++        self.assertFalse(_ple_table_is_nvfp4(cfg, qcfg_excluded, _NGRAM_PREFIX))
++        ple_excluded = self._make_ple_module(cfg, quant_config=qcfg_excluded)
++        self.assertFalse(ple_excluded.is_nvfp4_ngram)
++        self.assertNotIsInstance(
++            ple_excluded.ngram_embedding.quant_method, ModelOptNvFp4EmbeddingMethod
++        )
++        self.assertEqual(ple_excluded.ngram_embedding.weight.dtype, torch.bfloat16)
++
++        # W4A16_NVFP4 uses nvfp4a16_config.group_size, not nvfp4_config.group_size.
++        qcfg_w4a16 = _make_mixed_precision_config(
++            "W4A16_NVFP4", nvfp4_group_size=16, nvfp4a16_group_size=32
++        )
++        ple_w4a16 = self._make_ple_module(cfg, quant_config=qcfg_w4a16)
++        self.assertTrue(ple_w4a16.is_nvfp4_ngram)
++        self.assertIsInstance(
++            ple_w4a16.ngram_embedding.quant_method, ModelOptNvFp4EmbeddingMethod
++        )
++        self.assertEqual(
++            ple_w4a16.ngram_embedding.quant_method.quant_config.group_size, 32
++        )
++        self.assertEqual(
++            ple_w4a16.ngram_embedding.weight_scale.shape[1],
++            ple_w4a16.head_dim_per_ngram // 32,
++        )
++
++    def test_load_weights_and_lookup_tp1(self):
++        cfg = _make_ple_text_config(split_ngram_parts=4)
++        qcfg = _make_mixed_precision_config("NVFP4", group_size=16)
++        ple_mod = self._make_ple_module(cfg, quant_config=qcfg)
++        self.assertTrue(ple_mod.is_nvfp4_ngram)
++        self.assertIsInstance(
++            ple_mod.ngram_embedding.quant_method, ModelOptNvFp4EmbeddingMethod
++        )
++        num_rows = ple_mod.ngram_embedding.org_vocab_size
++        head_dim = ple_mod.head_dim_per_ngram
++        self.assertEqual(
++            tuple(ple_mod.ngram_embedding.weight.shape), (num_rows, head_dim // 2)
++        )
++        self.assertEqual(
++            tuple(ple_mod.ngram_embedding.weight_scale.shape),
++            (num_rows, head_dim // 16),
++        )
++
++        full_w, full_s, scale_2, ckpt_weights = self._make_sharded_weights(
++            num_rows, head_dim, num_shards=4
++        )
++        loaded = _DummyQwen4Model(cfg, ple_mod).load_weights(ckpt_weights)
++        for suffix in ("weight", "weight_scale", "weight_scale_2"):
++            self.assertIn(f"{_NGRAM_PREFIX}.{suffix}", loaded)
++
++        ids = torch.tensor([[0, 17], [num_rows - 1, 63]], dtype=torch.long)
++        got = ple_mod.ngram_embedding(ids)
++        expected = reference_dequant(
++            full_w[ids.reshape(-1)],
++            full_s[ids.reshape(-1)].float(),
++            float(scale_2),
++        ).to(torch.bfloat16)
++        torch.testing.assert_close(
++            got.reshape(-1, head_dim).float(), expected.float(), rtol=0, atol=0
++        )
++
++    def test_load_weights_tp2_shard_slicing(self):
++        cfg = _make_ple_text_config(split_ngram_parts=5)
++        qcfg = _make_mixed_precision_config("NVFP4", group_size=16)
++        rank_outputs = []
++        ids = torch.tensor([[0, 15], [100, 180]], dtype=torch.long)
++        full_w = full_s = scale_2 = None
++        for rank in (0, 1):
++            reset_context()
++            publish(
++                ServerArgs(model_path="dummy", device="cpu", tp_size=2), role="test"
++            )
++            get_parallel().override_permanently(
++                tp_rank=rank,
++                tp_size=2,
++                attn_tp_rank=rank,
++                attn_tp_size=2,
++                pp_group=SimpleNamespace(
++                    is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1
++                ),
++            )
++            ple_mod = self._make_ple_module(cfg, quant_config=qcfg)
++            num_rows = ple_mod.ngram_embedding.org_vocab_size
++            head_dim = ple_mod.head_dim_per_ngram
++            full_w, full_s, scale_2, ckpt_weights = self._make_sharded_weights(
++                num_rows, head_dim, num_shards=5
++            )
++            _DummyQwen4Model(cfg, ple_mod).load_weights(ckpt_weights)
++            rank_outputs.append(ple_mod.ngram_embedding._embed_local_shard(ids))
++
++        combined = rank_outputs[0] + rank_outputs[1]
++        expected = reference_dequant(
++            full_w[ids.reshape(-1)],
++            full_s[ids.reshape(-1)].float(),
++            float(scale_2),
++        ).to(torch.bfloat16)
++        torch.testing.assert_close(
++            combined.reshape(-1, head_dim).float(), expected.float(), rtol=0, atol=0
++        )
++
++    def test_load_weights_shard_validation_and_completeness(self):
++        # 1. Rejects sharded weight_scale for non-NVFP4 PLE.
++        cfg_bf16 = _make_ple_text_config(split_ngram_parts=2)
++        ple_bf16 = self._make_ple_module(cfg_bf16, quant_config=None)
++        num_rows = ple_bf16.ngram_embedding.org_vocab_size
++        with self.assertRaises(ValueError):
++            _DummyQwen4Model(cfg_bf16, ple_bf16).load_weights(
++                [
++                    (
++                        f"{_CKPT_NGRAM_PREFIX}.shard_0.weight_scale",
++                        torch.ones((num_rows // 2, 8), dtype=torch.float8_e4m3fn),
++                    )
++                ]
++            )
++
++        cfg = _make_ple_text_config(ple_embedding_dtype="nvfp4", split_ngram_parts=4)
++        ple_mod = self._make_ple_module(cfg)
++        head_dim = ple_mod.head_dim_per_ngram
++        _, _, _, valid_weights = self._make_sharded_weights(
++            num_rows, head_dim, num_shards=4
++        )
++
++        # 2. Missing weight shard -> ValueError.
++        missing_w = [
++            item for item in valid_weights if not item[0].endswith("shard_3.weight")
++        ]
++        with self.assertRaisesRegex(ValueError, "Incomplete"):
++            _DummyQwen4Model(cfg, self._make_ple_module(cfg)).load_weights(missing_w)
++
++        # 3. Missing weight_scale shard -> ValueError.
++        missing_s = [
++            item
++            for item in valid_weights
++            if not item[0].endswith("shard_2.weight_scale")
++        ]
++        with self.assertRaisesRegex(ValueError, "Incomplete"):
++            _DummyQwen4Model(cfg, self._make_ple_module(cfg)).load_weights(missing_s)
++
++        # 4. Missing weight_scale_2 -> ValueError.
++        missing_s2 = [
++            item for item in valid_weights if not item[0].endswith("weight_scale_2")
++        ]
++        with self.assertRaisesRegex(ValueError, "weight_scale_2"):
++            _DummyQwen4Model(cfg, self._make_ple_module(cfg)).load_weights(missing_s2)
++
++        # 5. Out-of-range shard index -> ValueError.
++        bad_idx = list(valid_weights) + [
++            (
++                f"{_CKPT_NGRAM_PREFIX}.shard_4.weight",
++                torch.zeros((1, head_dim // 2), dtype=torch.uint8),
++            )
++        ]
++        with self.assertRaisesRegex(ValueError, "out of range"):
++            _DummyQwen4Model(cfg, self._make_ple_module(cfg)).load_weights(bad_idx)
++
++        # 6. Duplicate shard -> ValueError.
++        dup_shard = list(valid_weights) + [valid_weights[1]]
++        with self.assertRaisesRegex(ValueError, "Duplicate"):
++            _DummyQwen4Model(cfg, self._make_ple_module(cfg)).load_weights(dup_shard)
++
++        # 7. Non-divisible split_ngram_parts with an empty tail shard works
++        # whether the 0-row tail shard is omitted or explicitly present.
++        # org_vocab_size=192, split_ngram_parts=11 -> shard_size=18, 10*18+12=192 -> shard_10 has 12;
++        # split_ngram_parts=13 -> shard_size=15, 12*15+12=192;
++        # split_ngram_parts=15 -> shard_size=13, 14*13+10=192;
++        # split_ngram_parts=16 -> exact; split_ngram_parts=25 -> shard_size=8, 24*8=192, shard_24 has 0 rows!
++        cfg_tail = _make_ple_text_config(
++            ple_embedding_dtype="nvfp4", split_ngram_parts=25
++        )
++        for include_empty_tail in (False, True):
++            ple_tail = self._make_ple_module(cfg_tail)
++            _, _, _, tail_weights = self._make_sharded_weights(
++                ple_tail.ngram_embedding.org_vocab_size,
++                ple_tail.head_dim_per_ngram,
++                num_shards=25,
++                include_empty_tail=include_empty_tail,
++            )
++            loaded = _DummyQwen4Model(cfg_tail, ple_tail).load_weights(tail_weights)
++            self.assertIn(f"{_NGRAM_PREFIX}.weight", loaded)
++            self.assertIn(f"{_NGRAM_PREFIX}.weight_scale", loaded)
++
++    def _make_base_nvfp4_embedding(self):
++        cfg = _make_ple_text_config(
++            ple_embedding_dtype="nvfp4",
++            ple_offload_embedding=False,
++            split_ngram_parts=2,
++        )
++        return self._make_ple_module(cfg).ngram_embedding
++
++    def _assert_fd_closed(self, fd: int) -> None:
++        with self.assertRaises(OSError) as ctx:
++            os.fstat(fd)
++        self.assertEqual(ctx.exception.errno, errno.EBADF)
++
++    def test_pinned_nvfp4_closes_resources_on_release_and_explicit_close(self):
++        fake_trimmer = mock.Mock()
++        fake_scale_trimmer = mock.Mock()
++
++        def make_file_emb(tmpdir, trimmers):
++            with (
++                mock.patch(
++                    "sglang.srt.models.qwen4_exp.device_faults_pageable_pages",
++                    return_value=True,
++                ),
++                mock.patch(
++                    "sglang.srt.models.qwen4_exp.make_ple_file_rss_trimmer",
++                    side_effect=trimmers,
++                ),
++                mock.patch.object(torch.cuda, "is_available", return_value=True),
++                mock.patch.object(torch.cuda, "current_device", return_value=0),
++            ):
++                return Qwen4ExpPinnedHostEmbedding(
++                    self._make_base_nvfp4_embedding(), backend="file", table_dir=tmpdir
++                )
++
++        # Dropping the module closes both separate file descriptors via finalizers.
++        with tempfile.TemporaryDirectory() as tmpdir:
++            emb = make_file_emb(tmpdir, [None, None])
++            table_fd, scale_fd = emb._table_fd, emb._scale_table_fd
++            self.assertIsNotNone(table_fd)
++            self.assertIsNotNone(scale_fd)
++            os.fstat(table_fd)
++            os.fstat(scale_fd)
++            # Close prefetchers before dropping so we don't leak their thread pools in test.
++            emb._file_prefetcher.close()
++            emb._scale_file_prefetcher.close()
++            del emb
++            gc.collect()
++            self._assert_fd_closed(table_fd)
++            self._assert_fd_closed(scale_fd)
++
++        # Explicit close() is idempotent and closes fds, prefetchers, and rss trimmers.
++        with tempfile.TemporaryDirectory() as tmpdir:
++            emb = make_file_emb(tmpdir, [fake_trimmer, fake_scale_trimmer])
++            fds = (
++                emb._table_fd,
++                emb._scale_table_fd,
++                emb._file_prefetcher._fd,
++                emb._scale_file_prefetcher._fd,
++            )
++            emb.close()
++            emb.close()
++            self.assertIsNone(emb._table_fd)
++            self.assertIsNone(emb._scale_table_fd)
++            self.assertIsNone(emb._file_prefetcher)
++            self.assertIsNone(emb._scale_file_prefetcher)
++            self.assertIsNone(emb._file_rss_trimmer)
++            self.assertIsNone(emb._scale_file_rss_trimmer)
++            fake_trimmer.close.assert_called_once()
++            fake_scale_trimmer.close.assert_called_once()
++            for fd in fds:
++                self._assert_fd_closed(fd)
++
++    def test_pinned_nvfp4_closes_resources_on_partial_init_failure(self):
++        opened_fds = []
++        real_open = os.open
++
++        def tracking_open(path, flags, *args, **kwargs):
++            fd = real_open(path, flags, *args, **kwargs)
++            if flags == os.O_RDONLY:
++                opened_fds.append((str(path), fd))
++            return fd
++
++        real_make_prefetcher = qwen4_exp_module.make_ple_file_prefetcher
++        created_prefetchers = []
++
++        def fail_on_scale_prefetcher(table):
++            if created_prefetchers:
++                raise RuntimeError("injected scale prefetcher failure")
++            prefetcher = real_make_prefetcher(table)
++            created_prefetchers.append(prefetcher)
++            return prefetcher
++
++        fake_trimmer = mock.Mock()
++        with tempfile.TemporaryDirectory() as tmpdir:
++            with (
++                mock.patch(
++                    "sglang.srt.models.qwen4_exp.os.open", side_effect=tracking_open
++                ),
++                mock.patch(
++                    "sglang.srt.models.qwen4_exp.make_ple_file_prefetcher",
++                    side_effect=fail_on_scale_prefetcher,
++                ),
++                mock.patch(
++                    "sglang.srt.models.qwen4_exp.make_ple_file_rss_trimmer",
++                    return_value=fake_trimmer,
++                ),
++                mock.patch(
++                    "sglang.srt.models.qwen4_exp.device_faults_pageable_pages",
++                    return_value=True,
++                ),
++                mock.patch.object(torch.cuda, "is_available", return_value=True),
++                mock.patch.object(torch.cuda, "current_device", return_value=0),
++            ):
++                with self.assertRaisesRegex(
++                    RuntimeError, "injected scale prefetcher failure"
++                ):
++                    Qwen4ExpPinnedHostEmbedding(
++                        self._make_base_nvfp4_embedding(),
++                        backend="file",
++                        table_dir=tmpdir,
++                    )
++
++            # Both table fds, the weight prefetcher's fd, and the rss trimmer
++            # must be closed synchronously before __init__ returns.
++            self.assertEqual(len(created_prefetchers), 1)
++            fake_trimmer.close.assert_called_once()
++            self.assertTrue(any(".scale" in p for p, _ in opened_fds))
++            for _, fd in opened_fds:
++                self._assert_fd_closed(fd)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
