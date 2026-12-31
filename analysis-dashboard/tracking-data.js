@@ -47,6 +47,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "sgl-project/sglang#40970": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#44321": {
     "actualRecord": {
       "markdown": "**DSA token 分片与 DCP KV 聚合的组合仍在评估。**\n\n[SFA 分派](https://github.com/vllm-project/vllm-ascend/blob/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb/vllm_ascend/attention/context_parallel/sfa_cp.py#L607-L632)已支持 KV gather 和 query gather。[KV 聚合路径](https://github.com/vllm-project/vllm-ascend/blob/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb/vllm_ascend/attention/context_parallel/sfa_cp.py#L970-L1003)与 [V4.1 DSA](https://github.com/vllm-project/vllm-ascend/blob/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb/vllm_ascend/attention/context_parallel/dsa_v41_dcp.py) 的缓存布局及分片所有权不同。现有覆盖不足以确认两项能力可安全组合。\n\n- [x] CPU 单测通过 SFA DCP 124 项、V4.1 DSA 9 项，覆盖已有分支。未触发组合路径的实机通信。\n- [ ] 以 DCP=1 为参考，在 DCP=2 下对照 KV 和 query 两种聚合。覆盖短前缀、跨越 top-k 阈值、单请求和多请求，核对因果裁剪、分片行序、输出与草稿模型回退。\n\n跟进 [TP ShardQ #22503](https://github.com/vllm-project/vllm-ascend/pull/22503)、[DSA-CP #16974](https://github.com/vllm-project/vllm-ascend/pull/16974)、[量化 KV 布局 #19198](https://github.com/vllm-project/vllm-ascend/pull/19198) 和 [DCP 索引缓存 #22215](https://github.com/vllm-project/vllm-ascend/pull/22215)。待布局稳定后决定是否需要独立补丁。\n\n[上游 SGLang #44321](https://github.com/sgl-project/sglang/pull/44321) · [vLLM-Ascend `fd1141f1`](https://github.com/vllm-project/vllm-ascend/commit/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb) · [配套 vLLM `99330f37`](https://github.com/vllm-project/vllm/commit/99330f377dc502ffdfeec5a9912aa884f61cf871)\n\n<!-- batch-20261222-assessment -->\n**结论：暂缓追踪。** 暂缓原因：上游组合了 token 分片与 DCP KV gather，并按前缀和草稿角色限制因果裁剪。Ascend 的 SFA 和 V4.1 DSA 分别管理 query、KV 和压缩索引，尚无将整套组合安全打开的依据。\n\n**已验证与缺口：** 双卡 HCCL 同一组 6 项通过；验证了 query gather 的 rank 与 head 布局，未覆盖 token-shard、短前缀的因果边界或 draft 回退。\n\n**继续追踪条件：** 待 DSA/DCP 关联实现布局稳定，用 DCP=1/2 对拍短长前缀、主模型与草稿 logits。\n\n[上游变更](https://github.com/sgl-project/sglang/pull/44321) · [vllm_ascend/attention/context_parallel/sfa_cp.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/attention/context_parallel/sfa_cp.py) · [vllm_ascend/attention/context_parallel/dsa_v41_dcp.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/attention/context_parallel/dsa_v41_dcp.py) · [关联社区 PR](https://github.com/vllm-project/vllm-ascend/pull/19198)\n<!-- /batch-20261222-assessment -->",
@@ -319,6 +323,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "sgl-project/sglang#54158": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#54294": {
     "actualRecord": {
       "markdown": "**结论：当前不适用，无独立改动。**\n\n上游 [SGLang #54294](https://github.com/sgl-project/sglang/pull/54294) 只改 SGLang Mooncake `CommonKVManager`/`MooncakeKVManager` 与 `prefill.py` 的 optimistic prefill/bootstrap 协议：用 `SendRecord.held`/`TransferKVChunk` 暂存已 parked 请求的最后 KV send，在 decode transfer info 到达时提前入队，并加 `kv_sent_on_transfer_info`、去重与 PP/DCP 排除。目标 [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7) 的 `kv_transfer/` 使用 vLLM `KVConnectorBase_V1` 的 `MooncakeConnector`/自有 Mooncake connector 协议，无上述 SGLang 符号、队列或 `pending_bootstrap` 状态；不是同一调用链。无需修改代码或 NPU 验证。\n\n- [x] 静态核对上游 7 个文件与目标 `kv_transfer`/Mooncake 文件及符号。\n- 复查条件：若目标引入 SGLang 式 optimistic bootstrap/held last send 协议，再验证去重/只发送一次、abort/超时、PP/DCP 排除和 TTFT/尾延迟。\n\n[上游 SGLang #54294](https://github.com/sgl-project/sglang/pull/54294) · [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7)",
@@ -535,6 +543,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "sgl-project/sglang#57313": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#57369": {
     "actualRecord": {
       "markdown": "**结论：不适配。改动复用 SGLang DFlashAuxGraphRunner 的 CUDA graph capture stream 以保留 NVIDIA PDL overlap，Ascend 使用 ACLGraph，没有该 CUDA stream/PDL 路径。**\n\n上游在 `python/sglang/srt/speculative/dflash_aux_graph_runner.py` 的 `capture()` 中改用 `get_or_create_global_graph_capture_stream()`；收益来自 CUDA PDL 在 Muse Spark 等 GPU 上恢复重叠。目标插件有 [`DFlashAclGraphManager`](https://github.com/vllm-project/vllm-ascend/blob/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1/vllm_ascend/worker/v2/spec_decode/dflash/aclgraph.py#L28) 和 [`AscendDFlashSpeculator`](https://github.com/vllm-project/vllm-ascend/blob/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1/vllm_ascend/worker/v2/spec_decode/dflash/speculator.py#L112)，使用 ACL 图捕获/回放，不创建或复用 CUDA stream；仓库中没有 `DFlashAuxGraphRunner` 或 `get_or_create_global_graph_capture_stream`。\n\n- [x] 静态核对上游 2 个文件、目标 DFlash ACLGraph/speculator；未发现相同捕获流路径。\n- [ ] 未在 NPU 上复测 PDL 指标；该机制在 Ascend 上不存在。\n- 复查条件：若 Ascend 引入 CUDA Graph/PDL 等价机制或独立捕获流管理，再评估流复用、依赖关系和精度。\n\n[上游 SGLang #57369](https://github.com/sgl-project/sglang/pull/57369) · [vLLM-Ascend `bfb72e0`](https://github.com/vllm-project/vllm-ascend/commit/bfb72e00ac98fc665cffaf53376b9aca4f40d3c1) · [配套 vLLM `f990bbe`](https://github.com/vllm-project/vllm/commit/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1)",
@@ -615,6 +627,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "已闭环"
   },
+  "sgl-project/sglang#58264": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#58559": {
     "actualRecord": {
       "markdown": "**结论：已覆盖（DeepSeek-V4.1 重复图像复用预处理缓存的核心行为），无 Ascend 独立改动；上游附带的 uint8 packed/`reuse` admission/指纹键/单飞/`malloc_trim`/CUDA IPC 清理等增强未覆盖（共享 vLLM 前端机会；DPV4.1 uint8 设备归一化见开放 PR vllm-ascend#26758/#29340）。**\n\n上游 [SGLang #58559](https://github.com/sgl-project/sglang/pull/58559) 让 DeepSeek-V4.1 接入 SGLang `MultimodalPreprocessCache`：原始字节 sha256 + processor fingerprint + 请求选项 key、`reuse` admission（seen-key LRU）、uint8 packed patches（2x）+ GPU 256-entry LUT 逐 bit 解包、单飞 claim、`malloc_trim`、预派发 CUDA IPC 清理、Qwen-VL `cuda_ipc` 保留等。\n\n固定基线中 Ascend `AscendDeepseekV41ForCausalLM` 直接注册上游 `DeepseekV4VLMultiModalProcessor`（`vllm_ascend/models/deepseek_v41/vl_model.py:21-30,50-54`），因此走 vLLM 通用 `mm_processor_cache`：`BaseMultiModalProcessor._cached_apply_hf_processor`（`vllm/multimodal/processing/processor.py:1894-1964`）只对 miss 调 HF 处理器，命中由 `_merge_mm_kwargs`（`:1784-1857`）/`LruKeyReplicatedReceiverCache`（`cache/lru.py:157-177`）返回缓存 `MultiModalKwargsItem`；缓存默认 `mm_processor_cache_gb=4`、`mm_processor_cache_type=\"lru\"`（`config/multimodal.py:390-404`），由 `renderers/base.py:229,1205-1249` 创建并传入。DPV4.1 processor 是标准 `BaseMultiModalProcessor`（`vllm/models/deepseek_v41/common/mm_preprocess.py:416-449`），hash 由 `MultiModalHasher.hash_kwargs(model_id, modality item, media_io_kwargs, mm_processor_kwargs)` 计算（`processing/inputs.py:55-130`、`hasher.py:85-247`）。\n\n未覆盖：vLLM 无 `MultimodalPreprocessCache`/`DeepseekV41ImageArtifact`/`PACKED_PATCHES_KEY`/`unpack_patches`/`lookup_or_claim_many`/`malloc_trim`；DPV4.1 缓存值是 `_NORMALIZE_LUT` 查表后的 bf16 patches（`mm_preprocess.py:53-59,135-181,254-284`），Ascend 未声明 `supports_mm_device_do_normalize`（`vl_model.py:55-62` 基类无此 ClassVar → 默认 False，`interfaces.py:245`/`models/registry.py:1117-1118`；`vision.py:15,25-28` 用 `IdentityInputNorm`；而上游 `nvidia/amd` 的 `DeepseekV41ForCausalLM` 声明 True，`nvidia/vl_model.py:139`/`amd/vl_model.py:138`），故无 uint8 缓存/LUT 解包；缓存键无完整 processor fingerprint，准入为普通 LRU（首次见即保留，无 `reuse`），无单飞/generation/`malloc_trim`，无 SGLang CUDA IPC 概念。DPV4.1 的 uint8/设备侧归一化在 Ascend 有开放 PR vllm-ascend#26758（open）与 #29340（open，修 #29126），未合入固定基线，不纳入已覆盖声明，也不重复开发。未修改代码，未申请 NPU，未创建 PR。\n\n- [x] 静态核对上游 29 个文件、vLLM `mm_processor_cache`/`MultiModalHasher`/DPV4.1 processor、Ascend DPV4.1 注册/vision 路径；SGLang 符号 0 命中。\n- [x] 查重 8 组；相关上游：vllm-ascend#26758/#29340/#29126（open，DPV4.1 uint8 设备归一化）、#24326（open，encoder-only prefill）；vllm#74236/#69849/#74567/#75260/#75573（open，DPV4.1 预处理/包装层）；vllm#50411/#57985（merged，device norm 上游基础）。\n- 复查条件：vllm-ascend#26758/#29340 合入并进入新基线、vLLM 上游为多模态缓存增加 uint8 值/`reuse` admission/指纹键/单飞、或 DPV4.1 processor 变更；届时在空闲 NPU 做默认缓存 vs `--mm-processor-cache-gb 0` 的多轮重复截图命中/TTFT/输出验证。责任人 yinxiaoyun-tech。\n\n[上游 SGLang #58559](https://github.com/sgl-project/sglang/pull/58559) · [vLLM-Ascend b760ecbb](https://github.com/vllm-project/vllm-ascend/commit/b760ecbb4eaed98aca33099b9b2b188fa85f1a8f) · [配套 vLLM a330e213](https://github.com/vllm-project/vllm/commit/a330e213f5c153cb09d2ce94f5e4b6bfccee1762)",
@@ -622,6 +638,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-31T17:44:10+08:00"
     },
     "closure": "适配中"
+  },
+  "sgl-project/sglang#58695": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#58809": {
     "actualRecord": {
@@ -719,6 +739,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "已闭环"
   },
+  "sgl-project/sglang#60351": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#60527": {
     "actualRecord": {
       "markdown": "**结论：当前不适用，无独立改动。**\n\n上游 [SGLang #60527](https://github.com/sgl-project/sglang/pull/60527) 只优化 SGLang `multimodal_processor_mixin.py` 与 `token_space_mm_process/{processor,process_strategy}.py` 的事件循环等待、输出索引张量复用和占位符扫描。目标基线 [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7) 与配套 vLLM 检索 `TokenSpaceProcessStrategy`、`token_space_mm_process`、`locate_media`、`_to_contiguous_spans`、`_wait_for_media_loads` 均零命中，目标采用 vLLM 自己的多模态输入/处理链路。无对应路径，无需代码或 NPU 验证。\n\n- [x] 静态核对上游 3 个文件与两仓库符号。\n- 复查条件：若 vLLM 前端引入 token-space 多模态处理器，再按处理时延、输出一致性复查。\n\n[上游 SGLang #60527](https://github.com/sgl-project/sglang/pull/60527) · [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7)",
@@ -806,6 +830,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-31T17:44:10+08:00"
     },
     "closure": "适配中"
+  },
+  "sgl-project/sglang#62815": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#57294": {
     "actualRecord": {
@@ -902,6 +930,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-31T17:44:10+08:00"
     },
     "closure": "适配中"
+  },
+  "vllm-project/vllm#69541": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#69678": {
     "actualRecord": {
@@ -1071,6 +1103,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "vllm-project/vllm#74223": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "vllm-project/vllm#74254": {
     "actualRecord": {
       "markdown": "**结论：当前不适用（Ascend 平台策略白名单未暴露上游 lpt_2d，无独立改动，暂不开发）。**\n\n上游 [vLLM #74254](https://github.com/vllm-project/vllm/pull/74254) 合入 `b922cd8e...`，已在配套 vLLM [a330e213](https://github.com/vllm-project/vllm/commit/a330e213f5c153cb09d2ce94f5e4b6bfccee1762) 中（compare ahead 876 / behind 0；`eplb_state.py`、`async_worker.py`、`policy/abstract.py`、`policy/__init__.py`、`tests/distributed/test_eplb_utils.py` 5 个文件 blob 与合入一致；`policy/lpt_2d.py` 已演进到 328 行并含后续 `_relocate_for` 修复）。PR 新增 decode/prefill 二目标 + 增量迁移（每层 ≤8 副本、改善不足 1% 保留旧放置）的 `lpt_2d` 策略，并给 `EplbState`/runner 增加 `PhasedEplbStats` 与 `has_prefill → set_step_kind` 接线。\n\nAscend 已通过 main2main [#26598](https://github.com/vllm-project/vllm-ascend/pull/26598)（2026-12-17 合入）适配该接口：`GPUModelRunner` 传 `input_batch.has_prefill`（`vllm/v1/worker/gpu/model_runner.py:2290-2295`）→ `AscendEPLBController.prepare_forward`（`vllm_ascend/worker/v2/eplb.py:240-251`）→ `state.set_step_kind`；`AscendEplbState` 继承上游 `EplbState`（`vllm_ascend/distributed/eplb/eplb_state.py:281,295`）的 prefill 窗口与 `PhasedEplbStats` 数据面。\n\n但 **Ascend 无法选择 lpt_2d**：`NPUPlatform.check_and_update_eplb_config`（`vllm_ascend/platform.py:152-159`）把 policy 默认设为 `stair`，并对 `(\"default\", \"stair\")` 之外取值抛 `Unknown Ascend EPLB policy`（由配套 vLLM `config/parallel.py:1595-1596` 调用）；`create_eplb_policy`（`vllm_ascend/distributed/eplb/policy/factory.py:10-16`）只构造 `DefaultEplbPolicy`/`StairEplbPolicy`，`vllm_ascend/` 中 `lpt_2d` 0 命中；文档 policy 取值也只写 `stair`/`default`（`expert_parallelism_load_balancer.md:234,260-262`）。\n\nAscend 的 decode/prefill 分相走另一条路线：`load_collection_phase`（all/prefill/decode，仅 STAIR 生效；`ascend_config.py:411,454-455`、文档 :318-322）做单相负载过滤，配合 STAIR 的 `mean+z*std` 风险目标与 `rank_transfer_limit` 增量交换（文档 :492-527），不是两目标同时优化；在途 RFC [#26367](https://github.com/vllm-project/vllm-ascend/issues/26367)「Decode-Aware EPLB」按活跃专家数（权重流量）平衡，不引用 lpt_2d。上游收益证据仅 ROCm MI355X / DeepSeek-V4.1-Flash DEP8 / AITER / MegaMoE（相对静态 S49 吞吐 −0.8% sync / −0.3% async），无 Ascend 收益证据。\n\n缺口仅是「未暴露上游策略」，非 Ascend 自研算法缺口：放开 `platform.py:158` 白名单 + `factory.py:10-16` 映射即可让通用路径生效；但 PR 属性能提升类，需 Ascend 端到端 A/B 硬指标，且 lpt_2d 不感知 `num_groups`/`num_nodes`（无跨节点迁移限制，上游 #78184 报 PD decode 回退），Ascend 默认 STAIR + `load_collection_phase` 已覆盖该场景，故暂不开发。CPU 合成探针显示 128 专家/EP16/144 槽/16 GPU 下放置合法、增量移动 [8,7,8,8]。\n\n**验证**：仅静态核对 + CPU 合成探针（退出 0，`PROBE_OK`）；未在 NPU 实机运行，未做 A/B，未改源码、未提交 PR。\n**复查条件**：① Ascend 放开 `policy=lpt_2d` 或新增 `needs_prefill_load` 策略/上游策略接入机制；② `NPUPlatform.check_and_update_eplb_config`、`policy/factory.py`、`AscendEplbState.rearrange` 或 `AscendEPLBController.prepare_forward` 变更；③ 出现需要 decode/prefill 二目标策略的 NPU 实测证据（应做 STAIR 对照 A/B）；④ 配套 vLLM pin 更新或回退。责任人 yinxiaoyun-tech。",
@@ -1166,6 +1202,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-31T17:44:10+08:00"
     },
     "closure": "适配中"
+  },
+  "vllm-project/vllm#77158": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#77720": {
     "actualRecord": {
