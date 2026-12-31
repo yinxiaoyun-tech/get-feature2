@@ -39,6 +39,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "sgl-project/sglang#40363": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#44321": {
     "actualRecord": {
       "markdown": "**DSA token 分片与 DCP KV 聚合的组合仍在评估。**\n\n[SFA 分派](https://github.com/vllm-project/vllm-ascend/blob/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb/vllm_ascend/attention/context_parallel/sfa_cp.py#L607-L632)已支持 KV gather 和 query gather。[KV 聚合路径](https://github.com/vllm-project/vllm-ascend/blob/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb/vllm_ascend/attention/context_parallel/sfa_cp.py#L970-L1003)与 [V4.1 DSA](https://github.com/vllm-project/vllm-ascend/blob/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb/vllm_ascend/attention/context_parallel/dsa_v41_dcp.py) 的缓存布局及分片所有权不同。现有覆盖不足以确认两项能力可安全组合。\n\n- [x] CPU 单测通过 SFA DCP 124 项、V4.1 DSA 9 项，覆盖已有分支。未触发组合路径的实机通信。\n- [ ] 以 DCP=1 为参考，在 DCP=2 下对照 KV 和 query 两种聚合。覆盖短前缀、跨越 top-k 阈值、单请求和多请求，核对因果裁剪、分片行序、输出与草稿模型回退。\n\n跟进 [TP ShardQ #22503](https://github.com/vllm-project/vllm-ascend/pull/22503)、[DSA-CP #16974](https://github.com/vllm-project/vllm-ascend/pull/16974)、[量化 KV 布局 #19198](https://github.com/vllm-project/vllm-ascend/pull/19198) 和 [DCP 索引缓存 #22215](https://github.com/vllm-project/vllm-ascend/pull/22215)。待布局稳定后决定是否需要独立补丁。\n\n[上游 SGLang #44321](https://github.com/sgl-project/sglang/pull/44321) · [vLLM-Ascend `fd1141f1`](https://github.com/vllm-project/vllm-ascend/commit/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb) · [配套 vLLM `99330f37`](https://github.com/vllm-project/vllm/commit/99330f377dc502ffdfeec5a9912aa884f61cf871)\n\n<!-- batch-20261222-assessment -->\n**结论：暂缓追踪。** 暂缓原因：上游组合了 token 分片与 DCP KV gather，并按前缀和草稿角色限制因果裁剪。Ascend 的 SFA 和 V4.1 DSA 分别管理 query、KV 和压缩索引，尚无将整套组合安全打开的依据。\n\n**已验证与缺口：** 双卡 HCCL 同一组 6 项通过；验证了 query gather 的 rank 与 head 布局，未覆盖 token-shard、短前缀的因果边界或 draft 回退。\n\n**继续追踪条件：** 待 DSA/DCP 关联实现布局稳定，用 DCP=1/2 对拍短长前缀、主模型与草稿 logits。\n\n[上游变更](https://github.com/sgl-project/sglang/pull/44321) · [vllm_ascend/attention/context_parallel/sfa_cp.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/attention/context_parallel/sfa_cp.py) · [vllm_ascend/attention/context_parallel/dsa_v41_dcp.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/attention/context_parallel/dsa_v41_dcp.py) · [关联社区 PR](https://github.com/vllm-project/vllm-ascend/pull/19198)\n<!-- /batch-20261222-assessment -->",
@@ -78,6 +82,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "closure": "已闭环"
+  },
+  "sgl-project/sglang#49469": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#50024": {
     "actualRecord": {
@@ -331,6 +339,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "已闭环"
   },
+  "sgl-project/sglang#54718": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#54949": {
     "actualRecord": {
       "markdown": "",
@@ -514,6 +526,14 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "closure": "已闭环"
+  },
+  "sgl-project/sglang#57565": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
+  "sgl-project/sglang#57570": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#57594": {
     "actualRecord": {
@@ -711,6 +731,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "sgl-project/sglang#61922": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "vllm-project/vllm#57294": {
     "actualRecord": {
       "markdown": "**结论**　不适配 Qwen3.8-Flash-Next 的 x86 CPU 后端补丁。配套 vLLM 已包含该提交，Ascend 无需新增 CPU 内核或切换模型入口。\n\n**不适配原因**　上游新增 AMX、AVX-512 的 QSA、GDN、MoE 等内核及 CPU 贪心采样。[模型分派](https://github.com/vllm-project/vllm/blob/99330f377dc502ffdfeec5a9912aa884f61cf871/vllm/models/qwen4_exp/__init__.py#L22-L57) 只在 `current_platform.is_cpu()` 成立时选择 CPU 实现。Ascend 使用 NPU 路径，不满足该条件，也不执行这些指令。该判断仅涉及 CPU 补丁，不能据此推断 NPU 整模验证结果。\n\n**核验依据与范围**\n\n- [x] 已核对合入关系及 CPU、NPU 模型分派。未执行 AMX 或 NPU 整模测试。\n\n**复查条件**　若同一模型在 NPU 上出现异常，先确定实际模型类及 QSA、GDN、PLE 或采样分支，再根据 NPU 复现结果单独评估。\n\n[上游 vLLM #57294](https://github.com/vllm-project/vllm/pull/57294) · [vLLM-Ascend `fd1141f1`](https://github.com/vllm-project/vllm-ascend/commit/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb) · [配套 vLLM `99330f37`](https://github.com/vllm-project/vllm/commit/99330f377dc502ffdfeec5a9912aa884f61cf871)",
@@ -811,6 +835,10 @@ globalThis.analysisDashboardTracking = {
     "closure": "适配中",
     "trackingStatus": "评估中"
   },
+  "vllm-project/vllm#70775": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "vllm-project/vllm#71228": {
     "actualRecord": {
       "markdown": "<!-- batch-20261222-assessment -->\n**结论：不适配。** 原因：配套 vLLM 已包含 producer CPU 编码复用。Ascend ECCPUConnector 显式拒绝 P2P/NIXL 配置，因而不能通过该连接器启用依赖 publication 的 P2P 场景。无需在 vLLM-Ascend 单独提交改动。\n\n**依据与验证：** 在带 NPU 的容器执行共享调度器的 22 个 producer 用例，均通过。使用 LLaVA 配置与 tokenizer，未加载权重或进行端到端传输。\n\n**复查条件：** Ascend ECCPUConnector 开放相应远端发布能力后，验证 pin、撤销、重试和布局一致性。\n\n[上游变更](https://github.com/vllm-project/vllm/pull/71228) · [vllm_ascend/distributed/ec_transfer/ec_connector/cpu/connector.py](https://github.com/vllm-project/vllm-ascend/blob/2474d96fa6ce0d86dcddfda85d7a12f3b2999de2/vllm_ascend/distributed/ec_transfer/ec_connector/cpu/connector.py) · [vllm/v1/core/sched/scheduler.py](https://github.com/vllm-project/vllm/blob/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1/vllm/v1/core/sched/scheduler.py)\n<!-- /batch-20261222-assessment -->",
@@ -883,6 +911,14 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "已闭环"
   },
+  "vllm-project/vllm#72723": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
+  "vllm-project/vllm#72798": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "vllm-project/vllm#72925": {
     "actualRecord": {
       "markdown": "**结论：当前不适用，无独立改动。**\n\n上游 [vLLM #72925](https://github.com/vllm-project/vllm/pull/72925) 只允许 DP=1 时 `enable_prefill_hold` 与 `prefill_schedule_interval>1` 组合；其 PR base 为 `k31-amd-tracking` 分支，不在配套 vLLM main [15ed2a49](https://github.com/vllm-project/vllm/commit/15ed2a49b51113cbb94e5f10b1c2ad35ef31a034) 中（compare `diverged ahead 4409 behind 250`）。当前 [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7) 配套 main 的 `SchedulerConfig` 仍拒绝该组合，`VllmConfig._verify_prefill_hold` 还要求 DP>1 且 MoE；`PrefillHold` 依赖 DP state sync，注释明确无 DP engine core 时永不 hold。Ascend DyntraLB 只消费 `self.prefill_hold`，DP=1 无可 hold 的目标路径。无需修改代码或 NPU 验证。\n\n- [x] 静态核对 PR base/compare、配套 main validator、`PrefillHold` 与 Ascend 自定义 scheduler 消费点。\n- 复查条件：若 vLLM main 合入 DP=1 hold 或 Ascend 独立实现，再验证 DP1 两开关组合、DP2 拒绝及延迟/吞吐/公平性。\n\n[上游 vLLM #72925](https://github.com/vllm-project/vllm/pull/72925) · [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7)",
@@ -906,6 +942,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "closure": "已闭环"
+  },
+  "vllm-project/vllm#73217": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#73265": {
     "actualRecord": {
