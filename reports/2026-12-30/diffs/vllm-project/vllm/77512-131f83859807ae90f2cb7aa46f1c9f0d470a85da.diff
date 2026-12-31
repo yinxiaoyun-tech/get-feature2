@@ -1,0 +1,1697 @@
+diff --git a/tests/models/nemotron_shortcut/moe/test_overlap.py b/tests/models/nemotron_shortcut/moe/test_overlap.py
+index d9dba743a029..7aa707fbd337 100644
+--- a/tests/models/nemotron_shortcut/moe/test_overlap.py
++++ b/tests/models/nemotron_shortcut/moe/test_overlap.py
+@@ -21,6 +21,7 @@
+     NemotronShortcutMoE,
+     NemotronShortcutMoERunner,
+ )
++from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import SdsaPagesMetadata
+ from vllm.platforms import current_platform
+ from vllm.utils.torch_utils import set_default_torch_dtype
+ 
+@@ -82,9 +83,11 @@ def _moe(dtype: torch.dtype) -> NemotronShortcutMoE:
+     return moe
+ 
+ 
+-def _forward(moe, routed, shared):
++def _forward(moe, routed, shared, group=None):
+     """A shortcut block's stages, with a stand-in for the mixer."""
+     dispatch = moe.begin_staged(routed)
++    if group is not None:
++        assert len(group.streams) == (2 if moe.runner.early_experts else 1)
+     projection = shared * 0.5
+     dispatch = moe.receive_staged(dispatch, (projection,))
+     combine = moe.run_staged_experts(dispatch, projection)
+@@ -143,15 +146,21 @@ def test_overlap_matches_the_synchronous_transport(group, dtype, compiled):
+ 
+ 
+ @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+-def test_full_graph_replays_the_overlap(group, dtype):
++@pytest.mark.parametrize("early", [False, True])
++def test_full_graph_replays_the_overlap(group, dtype, early):
+     """One capture of all stages: the experts and the finish join the side
+     stream inside it."""
+     moe = _moe(dtype)
+     routed, shared = _inputs(moe)
+     _warm_up(moe, routed, shared)
++    moe.runner.early_experts = early
++    group.streams.clear()
+     graph = torch.cuda.CUDAGraph()
+     with torch.cuda.graph(graph):
+-        output = _forward(moe, routed, shared)
++        compute = torch.cuda.current_stream().cuda_stream
++        output = _forward(moe, routed, shared, group)
++    gather, combine = group.streams
++    assert gather == combine != compute
+     routed.neg_()
+     shared.mul_(-0.5)
+ 
+@@ -162,6 +171,46 @@ def test_full_graph_replays_the_overlap(group, dtype):
+     )
+ 
+ 
++def test_mtp_routing_follows_rejections_on_replay(group):
++    moe = _moe(torch.bfloat16)
++    logits = torch.randn(304, moe.n_routed_experts, device="cuda", dtype=torch.float32)
++    rows = torch.zeros(300, device="cuda", dtype=torch.long)
++    moe.draft_prefill = ("draft", rows)
++    table = torch.zeros((300, 1), device="cuda", dtype=torch.int32)
++    slots = torch.arange(304, device="cuda")
++    prefill = SdsaPagesMetadata(12, 3, table, slots)
++    decode = SdsaPagesMetadata(300, 1, table, slots)
++
++    def route(x):
++        return moe.route_logit_space(x, x, moe.top_k, True)
++
++    weights, ids = route(logits)
++    graph = torch.cuda.CUDAGraph()
++    with set_forward_context({"draft": prefill}, get_current_vllm_config()):
++        route(logits)
++        with torch.cuda.graph(graph):
++            masked_weights, masked_ids = route(logits)
++
++    # Decode pads 300 requests to 304 rows. No prefill mask may survive.
++    decode_graph = torch.cuda.CUDAGraph()
++    with (
++        set_forward_context({"draft": decode}, get_current_vllm_config()),
++        torch.cuda.graph(decode_graph),
++    ):
++        replay_weights, replay_ids = route(logits)
++
++    # Reject 0, 1, 2 and 0 tokens from four three-token queries.
++    rows[:4].copy_(torch.tensor([2, 4, 6, 11], device="cuda"))
++    graph.replay()
++    unread = torch.ones(304, device="cuda", dtype=torch.bool)
++    unread[rows] = False
++    assert torch.equal(masked_weights, weights.masked_fill(unread[:, None], 0))
++    assert torch.equal(masked_ids, ids.masked_fill(unread[:, None], -1))
++    decode_graph.replay()
++    assert torch.equal(replay_weights, weights)
++    assert torch.equal(replay_ids, ids)
++
++
+ @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+ def test_graph_pieces_join_the_dispatch_before_they_end(group, dtype):
+     """Piecewise capture splits the stages at the mixer's attention op, here
+diff --git a/tests/models/nemotron_shortcut/sdsa/test_sdsa_backend.py b/tests/models/nemotron_shortcut/sdsa/test_sdsa_backend.py
+index 168735717e61..21c4ef3e3d18 100644
+--- a/tests/models/nemotron_shortcut/sdsa/test_sdsa_backend.py
++++ b/tests/models/nemotron_shortcut/sdsa/test_sdsa_backend.py
+@@ -6,6 +6,7 @@
+ 
+ import math
+ from dataclasses import replace
++from functools import partial
+ from itertools import accumulate
+ from types import SimpleNamespace
+ from typing import Any, cast
+@@ -26,8 +27,13 @@
+ from vllm.forward_context import BatchDescriptor, set_forward_context
+ from vllm.models.nemotron_shortcut.nvidia import sdsa
+ from vllm.models.nemotron_shortcut.nvidia.sdsa import attention, backend, prefill
++from vllm.models.nemotron_shortcut.nvidia.sdsa.nvfp4_native import (
++    _decode_fp8,
++    decode_config,
++)
+ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import PAGE, SdsaConfig
+ from vllm.platforms import current_platform
++from vllm.triton_utils import tl, triton
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.platform_utils import num_compute_units
+ from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim, nvfp4_split_data_scale
+@@ -1156,10 +1162,60 @@ def update():
+     assert bool((storage[:, -1] == -2).all())
+ 
+ 
+-@pytest.mark.parametrize("rows", [3, 300], ids=["split_rows", "whole_rows"])
++@triton.jit
++def _expand_nvfp4(data, scales, out):
++    tokens = tl.program_id(0) * 64 + tl.arange(0, 64)
++    pages = tl.full((64,), 0, tl.int32)
++    values = _decode_fp8(data, scales, 0, 0, pages, tokens, tokens >= 0, 64, False)
++    offset = tokens[:, None] * 256 + tl.arange(0, 256)[None, :]
++    tl.store(out + offset, values.to(tl.uint8, bitcast=True))
++
++
++def test_nvfp4_native_all_scale_and_value_bytes() -> None:
++    """Cross all E4M3 scale bytes with all pairs of E2M1 values."""
++    codes = torch.arange(256, dtype=torch.uint8, device="cuda")
++    scales = codes.view(E4M3)
++    data = codes.repeat(256)
++    out = torch.empty((256, 256, 2), dtype=torch.uint8, device="cuda")
++    _expand_nvfp4[(8,)](data, scales.repeat_interleave(32), out)
++
++    fp4 = torch.tensor(E2M1, dtype=torch.float32, device="cuda")
++    fp4[8] = -0.0
++    pairs = torch.stack((fp4[codes.int() & 15], fp4[codes.int() >> 4]), dim=-1)
++    ref = (scales.float()[:, None, None] * pairs / 6).to(E4M3).view(torch.uint8)
++    ref[scales.float().isnan()] = 0x7F
++    assert torch.equal(out, ref)
++
++
++@pytest.mark.parametrize(
++    "heads, first, last, splits",
++    [
++        (8, 38, 114, 8),
++        (8, 115, 152, 4),
++        (8, 153, 171, 8),
++        (8, 172, 228, 4),
++        (8, 229, 304, 1),
++        (8, 305, 380, 4),
++        (32, 305, 380, 1),
++    ],
++)
++def test_nvfp4_native_splits(heads: int, first: int, last: int, splits: int) -> None:
++    for rows in range(first, last + 1):
++        assert decode_config(rows, 152, heads, 2048, (10, 3))[0] == splits
++        assert decode_config(rows, 152, heads, 2048, (10, 0))[0] == splits
++    assert decode_config(176, 148, heads, 2048, (10, 3)) == (1, False, heads == 32)
++    assert decode_config(176, 152, heads, 1024, (10, 3)) == (1, False, False)
++    assert decode_config(176, 152, heads, 2048, (9, 0)) == (1, False, False)
++
++
++@pytest.mark.parametrize(
++    "heads, rows",
++    [(32, rows) for rows in (3, 300, 320)]
++    + [(8, rows) for rows in (40, 72, 128, 152, 160, 192, 320)],
++)
+ @pytest.mark.parametrize("with_lengths", [False, True], ids=["minus_one", "lengths"])
+ @torch.inference_mode()
+-def test_nvfp4_native_decode_matches_fp8_path(rows, with_lengths) -> None:
++def test_nvfp4_native_decode_matches_fp8_path(heads, rows, with_lengths) -> None:
+     """Decode straight from the NVFP4 cache (nvfp4_native.decode) reads each
+     selected key as FlashInfer's conversion writes it. Its outputs are about as
+     close to an FP32 reference over the converted keys as trtllm-gen's over
+@@ -1174,7 +1230,7 @@ def test_nvfp4_native_decode_matches_fp8_path(rows, with_lengths) -> None:
+     from vllm.models.nemotron_shortcut.nvidia.sdsa import nvfp4_native
+ 
+     torch.manual_seed(rows)
+-    heads, top_k, pages = 32, 2048, 128
++    top_k, pages = 2048, 128
+     cache = torch.zeros(
+         pages, 2, PAGE, nvfp4_kv_cache_full_dim(HEAD), dtype=torch.uint8, device="cuda"
+     )
+@@ -1211,11 +1267,14 @@ def test_nvfp4_native_decode_matches_fp8_path(rows, with_lengths) -> None:
+         torch.empty(rows * top_k, dtype=torch.int32, device="cuda"),
+         torch.empty(64 << 20, dtype=torch.uint8, device="cuda"),
+     )
+-    nvfp4_native.decode(
++
++    slots = positions if with_lengths else lists
++    decode = partial(
++        nvfp4_native.decode,
+         query,
+         (keys, values),
+         (key_scales, value_scales),
+-        positions if with_lengths else lists,
++        slots,
+         requests,
+         block_table,
+         bmm1,
+@@ -1223,8 +1282,21 @@ def test_nvfp4_native_decode_matches_fp8_path(rows, with_lengths) -> None:
+         out,
+         scratch,
+         lengths=counts if with_lengths else None,
+-        lse=lse,
+     )
++    decode(lse=lse)
++    if (heads, rows) in ((8, 160), (32, 300)):
++        # Compare replay with the LSE path, which always converts V late.
++        expected_out = out.clone()
++        original = slots.clone()
++        slots.fill_(-1)
++        decode()
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            decode()
++        slots.copy_(original)
++        graph.replay()
++        assert torch.equal(out, expected_out)
++
+     # The FP8 path: the same keys converted, then trtllm-gen with its LSEs.
+     fp8 = torch.empty(rows * top_k, 1, 1, 2 * HEAD, dtype=E4M3, device="cuda")
+     tables = torch.empty(rows, 2, top_k, dtype=torch.int32, device="cuda")
+diff --git a/tests/models/nemotron_shortcut/test_fc1_relu2q.py b/tests/models/nemotron_shortcut/test_fc1_relu2q.py
+index f12d6327e9f7..a48757eb1f41 100644
+--- a/tests/models/nemotron_shortcut/test_fc1_relu2q.py
++++ b/tests/models/nemotron_shortcut/test_fc1_relu2q.py
+@@ -65,6 +65,43 @@ def _assert_same(got, ref):
+         assert bad == 0, f"{bad} differing bytes"
+ 
+ 
++def test_sm103_relu2_all_bf16_inputs():
++    """Check both lanes including subnormals, signed zeros, infinities and NaNs."""
++    if not current_platform.is_device_capability(103):
++        pytest.skip("SM103 clamped ReLU squared")
++
++    import cutlass
++    import cutlass.cute as cute
++    from cutlass.cute.runtime import from_dlpack
++
++    from vllm.models.nemotron_shortcut.nvidia.kernels import (
++        nemotron_shortcut_fc1_relu2q_sm100 as fc,
++    )
++
++    @cute.kernel
++    def check(x, ref, out):
++        block, _, _ = cute.arch.block_idx()
++        tid, _, _ = cute.arch.thread_idx()
++        i = block * 256 + tid
++        a, b = x[i], x[65535 - i]
++        alpha = cutlass.Float32(1.0)
++        _, _, u, v = fc._nemotron_shortcut_relu2_pair(alpha, a, b)
++        _, _, y, z = fc._nemotron_shortcut_relu2_pair(alpha, a, b, "sm103")
++        ref[i], ref[i + 65536] = u, v
++        out[i], out[i + 65536] = y, z
++
++    @cute.jit
++    def launch(x, ref, out):
++        check(x, ref, out).launch(grid=(256, 1, 1), block=(256, 1, 1))
++
++    bits = torch.arange(65536, device="cuda", dtype=torch.int32).short()
++    x = bits.view(torch.bfloat16).float()
++    ref = x.new_empty(2 * x.numel())
++    out = torch.empty_like(ref)
++    launch(from_dlpack(x), from_dlpack(ref), from_dlpack(out))
++    assert torch.equal(ref.view(torch.int32), out.view(torch.int32))
++
++
+ def test_fused_equals_two_kernels():
+     """The guard for FlashInfer upgrades: the kernel is adapted from FlashInfer
+     v0.7.6.post1's dense GEMM, so a release that changes that GEMM shows up
+diff --git a/tests/models/nemotron_shortcut/test_gdp_kernels.py b/tests/models/nemotron_shortcut/test_gdp_kernels.py
+index 5f86ca044d18..6aa10698e598 100644
+--- a/tests/models/nemotron_shortcut/test_gdp_kernels.py
++++ b/tests/models/nemotron_shortcut/test_gdp_kernels.py
+@@ -57,6 +57,28 @@ def _mixer(heads: int, num_householder: int = 2) -> NemotronShortcutGDPMixer:
+     return build(lambda: NemotronShortcutGDPMixer(config, prefix="gdp"))
+ 
+ 
++def test_decay_input_limit_tracks_weight_reloads():
++    mixer = _mixer(4)
++    mixer.g_clamp_value = 5.0
++    a = torch.tensor([[-1.0], [12.0]], device="cuda")
++    expected = mixer.clamp_decay_input(a)
++    mixer.process_weights_after_loading()
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        actual = mixer.clamp_decay_input(a)
++    graph.replay()
++    assert torch.equal(actual, expected)
++
++    # The same graph must enforce the decay bound with the new weights.
++    mixer.A_log.add_(0.5)
++    mixer.dt_bias.sub_(0.5)
++    mixer.process_weights_after_loading()
++    graph.replay()
++    decay = mixer.A_log.exp() * F.softplus(actual + mixer.dt_bias)
++    assert (actual[0] == -1).all()
++    torch.testing.assert_close(decay[1], torch.full_like(decay[1], 5.0))
++
++
+ def _normalize(x: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+     x = x.to(dtype)
+     return x * torch.rsqrt(x.square().sum(-1, keepdim=True) + 1e-6)
+@@ -430,9 +452,12 @@ def test_prefill_replay_records_a_built_plan_only():
+             gdp_prefill_fast._map(rec)
+ 
+ 
+-@pytest.mark.parametrize("heads", [4, 10])
+-@pytest.mark.parametrize("width", [1, 2, 6])
+-@pytest.mark.parametrize("batch", [1, 40])
++@pytest.mark.parametrize(
++    "width,batch,heads",
++    [(w, 1, h) for w in range(1, 8) for h in (4, 10)]
++    + [(w, 40, h) for w in (1, 2, 3, 6) for h in (4, 10)]
++    + [(3, 68, 4), (3, 68, 10), (5, 3, 10), (4, 36, 10), (3, 24, 20), (3, 96, 40)],
++)
+ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
+     """The MTP verify's CUDA recurrence against the recurrence in float64, as
+     close as FlashInfer's kernel, with its slot handling; every tile and a
+@@ -456,6 +481,9 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
+     slots = torch.arange(
+         batch + 1, batch * (width + 1) + 1, device=device, dtype=torch.int32
+     ).reshape(batch, width)
++    if width == 3:
++        # The striped SM100 tile must load each state before overwriting it.
++        slots[::2, 0] = read[::2]
+     slots[-1, -1] = -1  # an unallocated snapshot, as in a ragged window
+     state = original[read.long()].double()
+     expected_pool = original.double()
+@@ -515,16 +543,31 @@ def run(kernel, read=read, slots=slots, **kwargs):
+     full = slots[:, -1] >= 0
+     assert torch.equal(final_pool[read[full].long()], pool[slots[full, -1].long()])
+ 
+-    # A negative read slot skips the row: no output, no state written.
+-    skipped = read.clone()
+-    skipped[0] = -1
+-    skip_out, skip_pool = run(gdp_recur.gdp_recur_mtp_cuda, read=skipped)
+-    assert torch.equal(skip_out[1:], out[1:]) and not skip_out[0].any()
+-    row0 = slots[0][slots[0] >= 0].long()
+-    assert torch.equal(skip_pool[row0], original[row0])
++    # Both out-of-range slots must skip the state and output writes.
++    for invalid in (-1, len(original)):
++        skipped = read.clone()
++        skipped[0] = invalid
++        skip_out, skip_pool = run(gdp_recur.gdp_recur_mtp_cuda, read=skipped)
++        assert torch.equal(skip_out[1:], out[1:]) and not skip_out[0].any()
++        row0 = slots[0][slots[0] >= 0].long()
++        assert torch.equal(skip_pool[row0], original[row0])
+ 
+     graph_pool = original.clone()
+     graph_out = torch.zeros_like(out)
++    # Exercise the recurrence -> gated norm handoff in the same graph.
++    blackwell = torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
++    if blackwell:
++        from vllm.models.nemotron_shortcut.nvidia.resid_quant import gated_norm_quant
++
++        gate = torch.randn_like(graph_out.view(batch * width, -1))
++        weight = torch.randn_like(gate[0])
++        scale = torch.tensor(224.0, device=device)
++
++        def pack():
++            return gated_norm_quant(graph_out.view_as(gate), gate, weight, scale, 1e-5)
++
++        pack()
++
+     graph = torch.cuda.CUDAGraph()
+     with torch.cuda.graph(graph):
+         gdp_recur.gdp_recur_mtp_cuda(
+@@ -540,17 +583,33 @@ def run(kernel, read=read, slots=slots, **kwargs):
+             output=graph_out,
+             ssm_state_indices=slots,
+         )
++        if blackwell:
++            packed = pack()
+     graph_pool.copy_(original)
+     graph_out.zero_()
+     graph.replay()
+     torch.accelerator.synchronize()
+     assert torch.equal(graph_out, out) and torch.equal(graph_pool, pool)
++    if blackwell:
++        if batch > 1:
++            read[-1] = -1
++        for _ in range(4):
++            q.normal_()
++            gate.normal_()
++            graph_pool.copy_(original)
++            graph_out.zero_()
++            graph.replay()
++            torch.accelerator.synchronize()
++            for actual, reference in zip(packed, pack()):
++                assert torch.equal(actual, reference)
+ 
+ 
+ @pytest.mark.parametrize(
+     "lengths,offsets,phase_ordered",
+     [
+         ((300,), (100,), False),
++        ((200, 300, 150), (100, 127, 70), False),
++        ((200, 300, 150), (100, 127, 70), True),
+         ((200, 300, 150), (100, 0, 70), False),
+         ((90, 260), (0, 130), False),
+         ((200, 300, 150), (100, 0, 70), True),
+diff --git a/tests/models/nemotron_shortcut/test_gdp_prefill_paths.py b/tests/models/nemotron_shortcut/test_gdp_prefill_paths.py
+index 1d0bbae9ce06..0e95dac7a950 100644
+--- a/tests/models/nemotron_shortcut/test_gdp_prefill_paths.py
++++ b/tests/models/nemotron_shortcut/test_gdp_prefill_paths.py
+@@ -48,6 +48,8 @@ def _rows(num_tokens: int, width: int, device, scale: float = 1.0) -> torch.Tens
+         ((64, 1, 130), False, False, None),
+         ((200, 3), False, False, None),
+         ((1, 2, 63, 64, 65, 193), False, False, None),
++        # Exercise the last lane of the parallel chunk lookup and tile tails.
++        ((1, 2, 64, 65) * 16, False, False, None),
+         ((200, 3), True, False, None),
+         ((64, 1, 130), False, True, (10, 0, 65)),
+     ],
+@@ -178,13 +180,16 @@ def pdl_supported():
+ 
+ 
+ @pytest.mark.parametrize("num_rows", [1, 37])
+-def test_pdl_row_copies_match_indexing(pdl_supported, num_rows):
++@pytest.mark.parametrize("stride", [1, 3])
++def test_pdl_row_copies_match_indexing(pdl_supported, num_rows, stride):
+     """The state gather (with the zero fill) and scatter as one PDL launch
+     each equal PyTorch's indexing."""
+     device = torch.device(current_platform.device_type)
+     torch.manual_seed(num_rows)
+     pool = torch.randn(64, HEADS, 64, 128, device=device)
+-    index = torch.randperm(63, device=device)[:num_rows].add_(1).to(torch.int32)
++    index = torch.randperm(63, device=device, dtype=torch.int32)[:num_rows]
++    index[0] = -1
++    index = index.repeat_interleave(stride)[stride - 1 :: stride]
+     keep = torch.rand(num_rows, device=device) < 0.6
+     gathered = gdp_pdl.gather_rows(pool, index, keep)
+     expected = pool[index.long()].masked_fill(~keep[:, None, None, None], 0)
+diff --git a/tests/models/nemotron_shortcut/test_resid_quant.py b/tests/models/nemotron_shortcut/test_resid_quant.py
+index 76f405d03fae..420c918e8ad4 100644
+--- a/tests/models/nemotron_shortcut/test_resid_quant.py
++++ b/tests/models/nemotron_shortcut/test_resid_quant.py
+@@ -449,7 +449,11 @@ def test_resid_bitwise():
+ 
+ @cuda
+ def test_glue_bitwise():
+-    d = {**check_relu2((1, 6, 129, 1024)), **check_gnorm((1, 6, 129, 1024))}
++    # Include partial tiles, scale padding and both sides of each cutoff.
++    d = check_relu2((1, 6, 129, 1024))
++    d.update(check_relu2((12, 127, 128, 129), hs=(896, 1792, 7168)))
++    d.update(check_relu2((512, 513), hs=(2048,)))
++    d.update(check_gnorm((1, 6, 129, 144, 1024, 3276, 3277)))
+     assert _all_ok(d), {k: v for k, v in d.items() if v != "ok"}
+ 
+ 
+diff --git a/vllm/models/nemotron_shortcut/nvidia/fc1_relu2q.py b/vllm/models/nemotron_shortcut/nvidia/fc1_relu2q.py
+index 1db24adc6c1c..1c6b25f6f7e0 100644
+--- a/vllm/models/nemotron_shortcut/nvidia/fc1_relu2q.py
++++ b/vllm/models/nemotron_shortcut/nvidia/fc1_relu2q.py
+@@ -7,8 +7,8 @@
+ (`mm_fp4(backend="cute-dsl")`, BF16 out), then `resid_quant.relu2_quant` re-reads that BF16 output.
+ Here one kernel does both: FlashInfer's kernel with the same mainloop, tile scheduler and tactic
+ (nvidia/kernels/nemotron_shortcut_fc1_relu2q_sm100.py, a generated port), whose epilogue computes the
+-GEMM's `bf16(alpha * acc)` and then relu2_quant's FP32 chain (x 0.0625, libdevice tanh as Triton
+-compiles it, x 16, NaN-propagating max with 0, square, BF16) and its NVFP4 recipe op for op, and stores
++GEMM's `bf16(alpha * acc)` and then relu2_quant's BF16 clamped ReLU squared (including a shorter
++equivalent sequence on SM103) and its NVFP4 recipe, and stores
+ the FP4 bytes and the 128x4-swizzled scale factors (zero on the padding rows). Same output bytes.
+ 
+ Per call it uses the tactic the plain call uses (FlashInfer's untuned SM100 choice for the shape). Calls
+@@ -145,6 +145,7 @@ def _compile(tactic, l2: str | None, dev: int):
+     K = importlib.import_module(_KERNEL_MODULE)
+     mma_tiler_mn, cluster_shape_mn, _, use_prefetch, _, slot = tactic
+     t0 = time.perf_counter()
++    sm103 = torch.cuda.get_device_capability(dev) == (10, 3)
+     gemm = K.NemotronShortcutFc1Relu2QGemmKernel(
+         16,
+         mma_tiler_mn,
+@@ -157,6 +158,7 @@ def _compile(tactic, l2: str | None, dev: int):
+         b_l2_evict_first=l2 == "b_ef",
+         a_l2_evict_last=l2 == "ab_el",
+         b_l2_evict_last=l2 == "ab_el",
++        relu2_tanh="sm103" if sm103 else "ptx",
+     )
+     mac = get_max_active_clusters(cluster_shape_mn[0] * cluster_shape_mn[1])
+     sym_m, sym_k, sym_n, sym_nh, sym_s = (cute.sym_int() for _ in range(5))
+diff --git a/vllm/models/nemotron_shortcut/nvidia/gdp.py b/vllm/models/nemotron_shortcut/nvidia/gdp.py
+index 9cafb65a72ce..4f25b2a64ad1 100644
+--- a/vllm/models/nemotron_shortcut/nvidia/gdp.py
++++ b/vllm/models/nemotron_shortcut/nvidia/gdp.py
+@@ -714,6 +714,7 @@ def __init__(
+         self.g_clamp_value = getattr(config, "gdp_g_clamp_value", None)
+         # -exp(A_log) for the prefill gates, set after every load.
+         self.neg_exp_a: torch.Tensor | None = None
++        self.decay_limit: torch.Tensor | None = None
+         self.norm = RMSNormGated(
+             self.value_dim,
+             eps=config.gdp_norm_eps,
+@@ -915,15 +916,21 @@ def clamp_decay_input(self, a: torch.Tensor) -> torch.Tensor:
+         the dtype of `a`. Example: c = 5, A_log = 0, dt_bias = 0 gives
+         `a <= 4.993` and `g = -softplus(4.993) = -5`.
+         """
++        limit = self._decay_limit() if self.decay_limit is None else self.decay_limit
++        return torch.minimum(a.float(), limit).to(a.dtype)
++
++    def _decay_limit(self) -> torch.Tensor:
+         assert self.g_clamp_value is not None
+         softplus_bound = torch.expm1(self.g_clamp_value * torch.exp(-self.A_log))
+         upper = torch.log(softplus_bound.clamp_min(torch.finfo(torch.float32).tiny))
+-        return torch.minimum(a.float(), upper - self.dt_bias).to(a.dtype)
++        return upper - self.dt_bias
+ 
+     def process_weights_after_loading(self) -> None:
+         # Every load path ends here, kernel-format reloads included. The refill
+         # keeps the tensor's address, so CUDA graphs read the new values.
+         refill_derived(self, "neg_exp_a", -self.A_log.float().exp())
++        if self.g_clamp_value is not None:
++            refill_derived(self, "decay_limit", self._decay_limit())
+ 
+     def _neg_exp_a(self) -> torch.Tensor:
+         """-exp(A_log), computed once per load instead of once per step; a mixer
+@@ -1794,9 +1801,11 @@ def run(
+             )
+             out.index_copy_(0, split.tokens_1, core_1)
+         last_1 = last_1.contiguous()
+-        # Final states of the rows without a checkpoint; the checkpointed rows'
+-        # running slots are overwritten by phase 2.
+-        if not (pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_1)):
++        # If all rows continue in order, phase 2 can consume phase 1 directly.
++        all_rows = split.rows_2.numel() == state_indices.numel()
++        if not all_rows and not (
++            pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_1)
++        ):
+             ssm_state[state_indices] = last_1.to(ssm_state.dtype)
+         # Publish each checkpoint: phase 1's state there and the conv window
+         # before it. Skips rows without one and null slots.
+@@ -1810,11 +1819,11 @@ def run(
+         )
+         # Pass B would read the checkpoint back from the cache, i.e. in the
+         # cache dtype.
+-        init_2 = (
+-            gdp_pdl.gather_rows(last_1, split.rows_2)
+-            if pdl and last_1.dtype == ssm_state.dtype
+-            else None
+-        )
++        init_2 = None
++        if all_rows:
++            init_2 = last_1.to(ssm_state.dtype)
++        elif pdl and last_1.dtype == ssm_state.dtype:
++            init_2 = gdp_pdl.gather_rows(last_1, split.rows_2)
+         if init_2 is None:
+             init_2 = last_1.index_select(0, split.rows_2).to(ssm_state.dtype)
+         if fused is not None:
+@@ -1854,7 +1863,9 @@ def run(
+                 None,
+             )
+             out.index_copy_(0, split.tokens_2, core_2)
+-        if attn_metadata is not None:
++        if all_rows:
++            rows_2_slots = state_indices
++        elif attn_metadata is not None:
+             # The checkpointed rows' slots: a step constant of the layer group.
+             rows_2_slots = metadata_cached(
+                 attn_metadata,
+diff --git a/vllm/models/nemotron_shortcut/nvidia/gdp_front.py b/vllm/models/nemotron_shortcut/nvidia/gdp_front.py
+index 6b0c7c01f320..c0f2d835953b 100644
+--- a/vllm/models/nemotron_shortcut/nvidia/gdp_front.py
++++ b/vllm/models/nemotron_shortcut/nvidia/gdp_front.py
+@@ -148,6 +148,10 @@ def _front_weights(w_ptr, c0, cols):
+         w3 = gl.expand_dims(gl.load(wp + 3), 0)
+         return w0, w1, w2, w3
+ 
++    @gluon.jit
++    def _add_chunks(x, y):
++        return x + y
++
+     # Slicing off speculative rows changes gate and metadata alignment.
+     # Preserve the alignment hints for the wide convolution and state loads.
+     @gluon.jit(
+@@ -207,6 +211,7 @@ def _front_kernel(
+         ASYNC_COPY: gl.constexpr,
+         PDL: gl.constexpr,
+         ROWMAP: gl.constexpr,
++        MAX_SEQS: gl.constexpr,
+     ):
+         if PDL:
+             _gdc()
+@@ -215,7 +220,8 @@ def _front_kernel(
+         if cid == 0:
+             # gates of rows [pid * BT, pid * BT + BT) of the flat token range
+             if GATES:
+-                for gs in gl.static_range(BT // GS):
++                # Keep one copy of the libdevice-heavy gate code.
++                for gs in range(BT // GS):
+                     _front_gates(
+                         a_ptr,
+                         s_a,
+@@ -237,20 +243,17 @@ def _front_kernel(
+                         ROWMAP,
+                     )
+         else:
+-            # (sequence, chunk) of this program: scan of query_start_loc
+-            zero = pid * 0
+-            seq = zero - 1
+-            chunk = zero
+-            base = zero
+-            lo = gl.load(qsl_ptr)
+-            for s in range(nseq):
+-                hi = gl.load(qsl_ptr + s + 1)
+-                n = (hi - lo + (BT - 1)) // BT
+-                hit = (pid >= base) & (pid < base + n)
+-                seq = gl.where(hit, s, seq)
+-                chunk = gl.where(hit, pid - base, chunk)
+-                base = base + n
+-                lo = hi
++            # A warp scans two sequences per lane. Empty intervals never match.
++            layout: gl.constexpr = gl.BlockedLayout([2], [32], [gl.num_warps()], [0])
++            rows = gl.arange(0, MAX_SEQS, layout=layout)
++            lo = gl.load(qsl_ptr + rows, mask=rows < nseq, other=0)
++            hi = gl.load(qsl_ptr + rows + 1, mask=rows < nseq, other=0)
++            counts = gl.cdiv(hi - lo, BT)
++            end = gl.associative_scan(counts, 0, _add_chunks)
++            start = end - counts
++            hit = (start <= pid) & (pid < end)
++            seq = gl.sum(gl.where(hit, rows + 1, 0), 0) - 1
++            chunk = pid - gl.sum(gl.where(hit, start, 0), 0)
+             if seq >= 0:
+                 coord = gl.load(cidx_ptr + seq * s_cidx).to(gl.int64)
+                 if coord != NULL_ID:
+@@ -447,14 +450,14 @@ def _front_kernel(
+ def layouts(warps: int, bt: int):
+     """(L, LH, LG, SUB): L = split-norm's row layout (8 bf16 per thread, 16 lanes
+     along the 128-wide row, warps along the rows); LH the [4, 128] halo tile; LG
+-    the gates tile; SUB rows per compute step (one row per thread)."""
++    the gates tile; SUB rows per compute step (two rows per thread)."""
+     L = gl.BlockedLayout([1, 8], [2, 16], [warps, 1], [1, 0])
+     if warps == 4:
+         LH = gl.BlockedLayout([1, 4], [1, 32], [4, 1], [1, 0])
+     else:
+         LH = gl.BlockedLayout([1, 2], [1, 32], [4, 2], [1, 0])
+     LG = gl.BlockedLayout([1, 4], [1, 32], [warps, 1], [1, 0])
+-    return L, LH, LG, 2 * warps
++    return L, LH, LG, 4 * warps
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -487,7 +490,8 @@ def _tiles(nums8: torch.Tensor, bt: int) -> int:
+ @functools.cache
+ def config():
+     """Tile geometry, layouts and main tile load policy."""
+-    return BT, WARPS, *layouts(WARPS, BT), current_platform.is_device_capability(100)
++    use_async_copy = current_platform.get_device_capability() in ((10, 0), (10, 3))
++    return BT, WARPS, *layouts(WARPS, BT), use_async_copy
+ 
+ 
+ def front(
+@@ -645,6 +649,7 @@ def launch():
+             ASYNC_COPY=use_async_copy and s_x % 16 == 0,
+             PDL=pdl,
+             ROWMAP=phase_rows is not None,
++            MAX_SEQS=MAX_SEQS,
+             num_warps=warps,
+             enable_fp_fusion=True,
+             enable_reflect_ftz=False,
+diff --git a/vllm/models/nemotron_shortcut/nvidia/gdp_pdl.py b/vllm/models/nemotron_shortcut/nvidia/gdp_pdl.py
+index 20f09d8b73ef..536bc01c909b 100644
+--- a/vllm/models/nemotron_shortcut/nvidia/gdp_pdl.py
++++ b/vllm/models/nemotron_shortcut/nvidia/gdp_pdl.py
+@@ -50,6 +50,7 @@
+     def _rows_gather_kernel(
+         src,
+         idx,
++        s_idx,
+         keep,
+         dst,
+         s_src,
+@@ -64,7 +65,7 @@ def _rows_gather_kernel(
+         i = tl.program_id(1).to(tl.int64)
+         offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+         m = offs < ROW
+-        j = tl.load(idx + i).to(tl.int64)
++        j = tl.load(idx + i * s_idx).to(tl.int64)
+         j = tl.where(j < 0, j + n_src, j)
+         if MASKED:  # noqa: SIM108 (a constexpr branch)
+             m_src = m & tl.load(keep + i).to(tl.int1)
+@@ -77,6 +78,7 @@ def _rows_gather_kernel(
+     def _rows_scatter_kernel(
+         dst,
+         idx,
++        s_idx,
+         src,
+         s_dst,
+         s_src,
+@@ -90,7 +92,7 @@ def _rows_scatter_kernel(
+         i = tl.program_id(1).to(tl.int64)
+         offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+         m = offs < ROW
+-        j = tl.load(idx + i).to(tl.int64)
++        j = tl.load(idx + i * s_idx).to(tl.int64)
+         j = tl.where(j < 0, j + n_dst, j)
+         v = tl.load(src + i * s_src + offs, mask=m)
+         tl.store(dst + j * s_dst + offs, v, mask=m)
+@@ -123,12 +125,7 @@ def _dense_rows(t: torch.Tensor) -> bool:
+ 
+ 
+ def _index_ok(idx: torch.Tensor, n: int) -> bool:
+-    return (
+-        idx.dim() == 1
+-        and idx.numel() == n
+-        and idx.dtype in (torch.int32, torch.int64)
+-        and idx.is_contiguous()
+-    )
++    return idx.shape == (n,) and idx.dtype in (torch.int32, torch.int64)
+ 
+ 
+ @functools.lru_cache(maxsize=64)
+@@ -170,6 +167,7 @@ def gather_rows(
+     _rows_gather_kernel[(nblk, n)](
+         _words(src),
+         idx,
++        idx.stride(0),
+         idx if keep is None else keep,
+         _words(out),
+         src.stride(0),
+@@ -202,6 +200,7 @@ def scatter_rows(dst: torch.Tensor, idx: torch.Tensor, src: torch.Tensor) -> boo
+     _rows_scatter_kernel[(nblk, n)](
+         _words(dst),
+         idx,
++        idx.stride(0),
+         _words(src),
+         dst.stride(0),
+         src.stride(0),
+diff --git a/vllm/models/nemotron_shortcut/nvidia/gdp_recur.py b/vllm/models/nemotron_shortcut/nvidia/gdp_recur.py
+index 94ca964ae313..6225fc255779 100644
+--- a/vllm/models/nemotron_shortcut/nvidia/gdp_recur.py
++++ b/vllm/models/nemotron_shortcut/nvidia/gdp_recur.py
+@@ -16,8 +16,8 @@
+ 
+ One NVRTC-compiled kernel per (T, tile). State rows are independent, so a
+ head's 64 rows are split over `64 / rows` CTAs (more CTAs for small batches,
+-where CAKE runs one CTA per head); every global load of the prologue (state
+-rows, all k / q / v / a / b of the window) is issued before the first use; the
++where CAKE runs one CTA per head). On Blackwell, short windows overlap
++projection loads with the state index lookup. The
+ snapshots are written with coalesced 16-byte stores; and any T compiles to a
+ static program (CAKE has static programs for T = 1, 4 and 8 only, so a window
+ of six tokens runs its generic runtime-T program). Per row the arithmetic is
+@@ -88,11 +88,20 @@
+ #endif
+ }
+ 
++// The four-CTA bound spills state with NVRTC 13.2 and 13.5.
++#define LARGE_VERIFY (T_STEPS == 3 && ROWS_PER_CTA == 64 && RPL == 2 && LANES == 4)
++#if (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030) && LARGE_VERIFY && \
++    __CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ == 0
++#define GDP_LAUNCH_BOUNDS __launch_bounds__(THREADS, 4)
++#else
++#define GDP_LAUNCH_BOUNDS __launch_bounds__(THREADS)
++#endif
++
+ // One CTA = ROWS_PER_CTA state rows of one (batch row, head); LANES lanes per
+ // row, lane u owns columns u*4 + 4*LANES*c + {0..3} (c < NCH) of RPL rows. Per
+ // row the op sequence is CAKE's lane-owns-rows body with the same lane width:
+ // one f32x2 FMA chain over the lane's columns, then xor-shuffle sums 1, 2(, 4).
+-extern "C" __global__ void __launch_bounds__(THREADS) nemotron_shortcut_gdp_recur(
++extern "C" __global__ void GDP_LAUNCH_BOUNDS nemotron_shortcut_gdp_recur(
+     const u16* __restrict__ q, const u16* __restrict__ k, const u16* __restrict__ v,
+     const u16* __restrict__ a, const u16* __restrict__ b,
+     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+@@ -119,24 +128,34 @@
+   const int h = blockIdx.x - n * heads;
+   const int row_base = blockIdx.y * ROWS_PER_CTA;
+   const long long r = read_idx[n];
+-  if (r < 0 || r >= pool_size) return;
++  constexpr bool small_tile = ROWS_PER_CTA == 16 && RPL == 1 && LANES == 4;
++  constexpr int max_steps = small_tile ? (__CUDA_ARCH__ == 1000 ? 7 : 6) : 5;
++  constexpr bool overlap = (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030) &&
++                           T_STEPS >= 3 && T_STEPS <= max_steps;
++  const bool valid = r >= 0 && r < pool_size;
++  if (!overlap && !valid) return;
+   const int g = tid / LANES, u = tid % LANES;
+-  const long long head_off = (long long)h * ss_h + (long long)(row_base + g * RPL) * ss_v + u * 4;
++  // Stripe the two rows per lane so each warp stores adjacent rows.
++  constexpr bool striped = __CUDA_ARCH__ == 1000 && LARGE_VERIFY;
++  constexpr int row_step = striped ? 32 / LANES : 1;
++  const int row = (g / row_step) * RPL * row_step + g % row_step;
++  const long long head_off = (long long)h * ss_h + (long long)(row_base + row) * ss_v + u * 4;
+ 
+   float2 S[RPL][NPR];
+-  {
++  auto load_state = [&]() {
+     const float* sp = state + r * ss_p + head_off;
+ #pragma unroll
+     for (int i = 0; i < RPL; ++i)
+ #pragma unroll
+       for (int c = 0; c < NCH; ++c) {
+-        const float4 x = *reinterpret_cast<const float4*>(sp + i * ss_v + c * 4 * LANES);
++        const float4 x = *reinterpret_cast<const float4*>(sp + i * row_step * ss_v + c * 4 * LANES);
+         S[i][2 * c] = make_float2(x.x, x.y);
+         S[i][2 * c + 1] = make_float2(x.z, x.w);
+       }
+-  }
++  };
++  if (!overlap) load_state();
+ 
+-  // Every global load of the prologue is issued before any of them is used.
++  // Issue independent projection loads before evaluating the gates.
+   const int warp = tid >> 5, lane = tid & 31;
+   constexpr int NWARPS = THREADS / 32;
+   constexpr int NV_ALL = NVEC + T_STEPS;
+@@ -166,8 +185,10 @@
+   u16 braw = 0, araw = 0;
+   int sraw = -1;
+   float dtb = 0.0f, a_log = 0.0f;
+-  if (tid < NVEC) {
+-    const int t = tid / NHH, j = tid - t * NHH;
++  // Let another warp evaluate beta alongside warp zero's decay gate.
++  const unsigned bi = overlap && NWARPS > 1 ? tid - (striped ? 64 : 32) : tid;
++  if (bi < NVEC) {
++    const int t = bi / NHH, j = bi - t * NHH;
+     braw = b[n * sb_n + t * sb_t + j * sb_j + h * sb_h];
+   }
+   if (tid < T_STEPS) {
+@@ -176,6 +197,19 @@
+     a_log = A_log[h];
+     if (use_scatter) sraw = scatter[n * sc_n + tid * sc_t];
+   }
++  if (overlap && !valid) return;
++  auto eval_gates = [&]() {
++    if (bi < NVEC) sBeta[bi] = 1.0f / (1.0f + expf(-bf_lo(braw)));
++    if (tid < T_STEPS) {
++      const float x = bf_lo(araw) + dtb;
++      const float sp = x <= 20.0f ? log1pf(expf(x)) : x;
++      sAlpha[tid] = expf((-expf(a_log)) * sp);
++      sSlot[tid] = (long long)sraw;
++    }
++  };
++  // Delay loading 64 state floats per thread on the striped tile.
++  if constexpr (striped) eval_gates();
++  else if (overlap) load_state();
+ #pragma unroll
+   for (int p = 0; p < PER_WARP; ++p) {
+     const int vec = warp + p * NWARPS;
+@@ -205,20 +239,15 @@
+       sV[vec][rr] = __uint_as_float((u32)vraw[p] << 16);
+     }
+   }
+-  // IEEE-accurate gates (libdevice expf / log1pf, IEEE division; built
+-  // without --use_fast_math).
+-  if (tid < NVEC) sBeta[tid] = 1.0f / (1.0f + expf(-__uint_as_float((u32)braw << 16)));
+-  if (tid < T_STEPS) {
+-    const float x = __uint_as_float((u32)araw << 16) + dtb;
+-    float sp = x;
+-    if (x <= 20.0f) sp = log1pf(expf(x));
+-    sAlpha[tid] = expf((-expf(a_log)) * sp);
+-    sSlot[tid] = (long long)sraw;
+-  }
++  if constexpr (striped) load_state();
++  else eval_gates();
+   __syncthreads();
+ 
+ #pragma unroll
+   for (int t = 0; t < T_STEPS; ++t) {
++    // Let the gated norm set up its indices during the final token.
++    if (overlap && t == T_STEPS - 1 && tid == 0)
++      asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+     const float2 al = make_float2(sAlpha[t], sAlpha[t]);
+ #pragma unroll
+     for (int i = 0; i < RPL; ++i)
+@@ -249,7 +278,7 @@
+         for (int i = 0; i < RPL; ++i) dot[i] += __shfl_xor_sync(0xffffffffu, dot[i], off);
+ #pragma unroll
+       for (int i = 0; i < RPL; ++i) {
+-        const float cf = (sV[vec][g * RPL + i] - dot[i]) * beta;
++        const float cf = (sV[vec][row + i * row_step] - dot[i]) * beta;
+         const float2 cf2 = make_float2(cf, cf);
+ #pragma unroll
+         for (int c = 0; c < NPR; ++c) S[i][c] = ffma2(kk[c], cf2, S[i][c]);
+@@ -258,12 +287,14 @@
+     const long long slot = sSlot[t];
+     if (slot >= 0 && slot < pool_size) {
+       float* dp = state + slot * ss_p + head_off;
++      // Write the same columns of both stripes together on SM100.
+ #pragma unroll
+-      for (int i = 0; i < RPL; ++i)
+-#pragma unroll
+-        for (int c = 0; c < NCH; ++c)
+-          *reinterpret_cast<float4*>(dp + i * ss_v + c * 4 * LANES) =
+-              make_float4(S[i][2 * c].x, S[i][2 * c].y, S[i][2 * c + 1].x, S[i][2 * c + 1].y);
++      for (int p = 0; p < RPL * NCH; ++p) {
++        const int i = striped ? p % RPL : p / NCH;
++        const int c = striped ? p / RPL : p % NCH;
++        *reinterpret_cast<float4*>(dp + i * row_step * ss_v + c * 4 * LANES) =
++            make_float4(S[i][2 * c].x, S[i][2 * c].y, S[i][2 * c + 1].x, S[i][2 * c + 1].y);
++      }
+     }
+     float2 qq[NPR];
+ #pragma unroll
+@@ -288,7 +319,7 @@
+       float ov = o[0];
+ #pragma unroll
+       for (int i = 1; i < RPL; ++i) ov = (u == i) ? o[i] : ov;
+-      out[n * so_n + t * so_t + h * so_h + row_base + g * RPL + u] = f2bf(ov);
++      out[n * so_n + t * so_t + h * so_h + row_base + row + u * row_step] = f2bf(ov);
+     }
+   }
+   if (!use_scatter) {
+@@ -299,7 +330,7 @@
+       for (int i = 0; i < RPL; ++i)
+ #pragma unroll
+         for (int c = 0; c < NCH; ++c)
+-          *reinterpret_cast<float4*>(dp + i * ss_v + c * 4 * LANES) =
++          *reinterpret_cast<float4*>(dp + i * row_step * ss_v + c * 4 * LANES) =
+               make_float4(S[i][2 * c].x, S[i][2 * c].y, S[i][2 * c + 1].x, S[i][2 * c + 1].y);
+     }
+   }
+diff --git a/vllm/models/nemotron_shortcut/nvidia/kernels/nemotron_shortcut_fc1_relu2q_sm100.py b/vllm/models/nemotron_shortcut/nvidia/kernels/nemotron_shortcut_fc1_relu2q_sm100.py
+index efc55ddd4db0..9b0677f98be4 100644
+--- a/vllm/models/nemotron_shortcut/nvidia/kernels/nemotron_shortcut_fc1_relu2q_sm100.py
++++ b/vllm/models/nemotron_shortcut/nvidia/kernels/nemotron_shortcut_fc1_relu2q_sm100.py
+@@ -326,12 +326,24 @@ def _nemotron_shortcut_st_sf(addr, byte, pred, *, loc=None, ip=None):
+ )
+ 
+ 
++# Only for BF16( ReLU(16 * tanh(BF16(v) / 16)) ** 2 ) on SM103.
++# Across all BF16 inputs the hardware tanh changes the rounded square only
++# for v = 0.27734375. There the square falls just below the BF16 midpoint
++# 0.076904296875. Use the correctly rounded FP32 tanh(v / 16) at that input.
++_RELU2_TANH_SM103 = (
++    "{ .reg .pred edge; .reg .f32 y;"
++    " setp.eq.f32 edge, $1, 0f3C8E0000;"
++    " tanh.approx.f32 y, $1;"
++    " selp.f32 $0, 0f3C8DFC5C, y, edge; }"
++)
++
++
+ @dsl_user_op
+-def _nemotron_shortcut_tanh_ptx(a, *, loc=None, ip=None):
++def _nemotron_shortcut_tanh_ptx(a, *, mode="ptx", loc=None, ip=None):
+     return cutlass.Float32(
+         _nemotron_shortcut_asm(
+             T.f32(),
+-            NEMOTRON_SHORTCUT_TANH_PTX,
++            _RELU2_TANH_SM103 if mode == "sm103" else NEMOTRON_SHORTCUT_TANH_PTX,
+             "=f,f",
+             cutlass.Float32(a),
+             loc=loc,
+@@ -341,12 +353,10 @@ def _nemotron_shortcut_tanh_ptx(a, *, loc=None, ip=None):
+ 
+ 
+ def _nemotron_shortcut_tanh(x, mode="ptx"):
+-    """Triton's libdevice.tanh. "ptx" (default): the transcription above. "dsl": cute.math.tanh(fastmath=False),
+-    which is exact only if the DSL links the same __nv_tanhf with the same FTZ setting (only "ptx" is used by
+-    the fused GEMM)."""
++    """The SM103 shortcut is equivalent only after squaring and BF16 rounding."""
+     if mode == "dsl":
+         return cute.math.tanh(cutlass.Float32(x), fastmath=False)
+-    return _nemotron_shortcut_tanh_ptx(x)
++    return _nemotron_shortcut_tanh_ptx(x, mode=mode)
+ 
+ 
+ def _nemotron_shortcut_relu2_pair(alpha, a0, a1, tanh="ptx"):
+@@ -507,6 +517,7 @@ def __init__(
+         b_l2_evict_last: bool = False,
+         b_l2_evict_first: bool = False,
+         a_l2_evict_last: bool = False,
++        relu2_tanh: str = "ptx",
+     ):
+         """Initializes the configuration for a Blackwell dense GEMM kernel.
+ 
+@@ -537,6 +548,7 @@ def __init__(
+                 swap_ab when M fits one tile). Exclusive with b_l2_evict_last.
+         """
+ 
++        self.relu2_tanh = relu2_tanh
+         self.per_token_alpha = per_token_alpha
+         if mma_inst_tile_k not in (4, 8):
+             raise ValueError(f"mma_inst_tile_k must be 4 or 8, got {mma_inst_tile_k}")
+@@ -2038,6 +2050,7 @@ def kernel(
+                         nemotron_shortcut_sfo,
+                         nemotron_shortcut_gs_value,
+                         nemotron_shortcut_nfrag,
++                        self.relu2_tanh,
+                     )
+ 
+                 #
+diff --git a/vllm/models/nemotron_shortcut/nvidia/model.py b/vllm/models/nemotron_shortcut/nvidia/model.py
+index aabed4592e28..aa29b2e44a94 100644
+--- a/vllm/models/nemotron_shortcut/nvidia/model.py
++++ b/vllm/models/nemotron_shortcut/nvidia/model.py
+@@ -60,6 +60,7 @@
+     make_layers,
+     maybe_prefix,
+ )
++from vllm.platforms import current_platform
+ from vllm.sequence import IntermediateTensors
+ 
+ from . import resid_fast as _resid_fast
+@@ -523,6 +524,26 @@ def forward(self, streams: torch.Tensor) -> torch.Tensor:
+         return self.moe_residual_connection.write(streams, moe_output)
+ 
+ 
++def _supports_expert_overlap(
++    parallel: ParallelConfig | None, *, draft_mask: bool = False
++) -> bool:
++    if parallel is None or not parallel.enable_expert_parallel:
++        return False
++    dp = parallel.data_parallel_size
++    # The larger GB200 runs tested overlap with draft masking disabled.
++    sm100_dp = (2,) if draft_mask else (2, 4, 8)
++    return (
++        parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
++        and parallel.prefill_context_parallel_size == 1
++        and parallel.decode_context_parallel_size == 1
++        and not (parallel.use_ubatching or parallel.enable_eplb)
++        and (
++            (dp in sm100_dp and current_platform.is_device_capability(100))
++            or (dp == 4 and current_platform.is_device_capability(103))
++        )
++    )
++
++
+ class ShortcutMoEAttentionLayer(ShortcutMoELayer):
+     def __init__(
+         self,
+@@ -549,6 +570,12 @@ def __init__(
+         self.self_attn = NemotronShortcutAttentionLayer.attention(
+             config, cache_config, quant_config, f"{prefix}.self_attn", sdsa_buffers
+         )
++        # Converted SDSA can fault in KV compaction when experts run beside it.
++        self.moe.runner.early_experts = (
++            _supports_expert_overlap(parallel_config)
++            and isinstance(self.self_attn, NemotronShortcutSparseAttention)
++            and getattr(self.self_attn.attn.core.impl, "nvfp4_native", False)
++        )
+ 
+     def mixer_projections(
+         self, hidden_states: torch.Tensor
+@@ -621,6 +648,7 @@ def __init__(
+         self.mixer = NemotronShortcutGDPMixer(
+             config, model_config, cache_config, quant_config, prefix=f"{prefix}.mixer"
+         )
++        self.moe.runner.early_experts = _supports_expert_overlap(parallel_config)
+ 
+     def mixer_projections(
+         self, hidden_states: torch.Tensor
+diff --git a/vllm/models/nemotron_shortcut/nvidia/moe/layer.py b/vllm/models/nemotron_shortcut/nvidia/moe/layer.py
+index 5fee5fdb612f..fccadd22dcb8 100644
+--- a/vllm/models/nemotron_shortcut/nvidia/moe/layer.py
++++ b/vllm/models/nemotron_shortcut/nvidia/moe/layer.py
+@@ -17,6 +17,7 @@
+ import vllm.envs as envs
+ from vllm import ir
+ from vllm.config.parallel import ParallelConfig
++from vllm.forward_context import get_forward_context
+ from vllm.logger import init_logger
+ from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
+ from vllm.model_executor.layers.fused_moe.router.base_router import (
+@@ -40,6 +41,7 @@
+     NemotronShortcutMoERunner,
+     StagedDispatch,
+ )
++from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import SdsaPagesMetadata
+ 
+ if TYPE_CHECKING:
+     from transformers import PreTrainedConfig
+@@ -112,6 +114,7 @@ def __init__(
+     ) -> None:
+         super().__init__()
+         self.routed_scaling_factor = config.routed_scaling_factor
++        self.draft_prefill: tuple[str, torch.Tensor] | None = None
+         self.top_k = config.num_experts_per_tok
+         # route_logit_space as one kernel (bitwise equal); the batch-invariant
+         # mode's sorted ids keep the torch ops.
+@@ -206,7 +209,26 @@ def route_logit_space(
+         """Select `topk(logits + bias)`; weight by the unbiased sigmoid scores.
+         CUDA graph and DP padding rows get expert id -1 and weight 0, as the
+         other routers give them (`VLLM_MOE_SKIP_PADDING`)."""
+-        pad = get_moe_padding_mask(gating_output.shape[0])
++        num_tokens = gating_output.shape[0]
++        pad = get_moe_padding_mask(num_tokens)
++        if (
++            self.draft_prefill is not None
++            and envs.VLLM_MOE_SKIP_PADDING
++            and self.runner.overlaps_transport
++            and not self.runner.do_naive_dispatch_combine
++        ):
++            name, rows = self.draft_prefill
++            metadata = get_forward_context().attn_metadata
++            layer = metadata.get(name) if isinstance(metadata, dict) else None
++            # Draft decode has one query token per request, even with graph padding.
++            if (
++                isinstance(layer, SdsaPagesMetadata)
++                and layer.max_query_len > 1
++                and num_tokens > rows.numel()
++            ):
++                unread = rows.new_ones((num_tokens,), dtype=torch.bool)
++                unread.index_fill_(0, rows, False)
++                pad = unread if pad is None else pad | unread
+         if pad is not None:
+             logger.info_once(
+                 "Nemotron Shortcut MoE: CUDA graph and DP padding rows are routed "
+diff --git a/vllm/models/nemotron_shortcut/nvidia/moe/runner.py b/vllm/models/nemotron_shortcut/nvidia/moe/runner.py
+index 05f6e35e2005..934a251c1b3b 100644
+--- a/vllm/models/nemotron_shortcut/nvidia/moe/runner.py
++++ b/vllm/models/nemotron_shortcut/nvidia/moe/runner.py
+@@ -90,6 +90,7 @@ class _Combined:
+     # Set while the side stream reduce-scatters it into `output`: it must live
+     # until the compute stream waits for that.
+     fused_output: torch.Tensor | None = None
++    dispatch_inputs: tuple | None = None
+ 
+ 
+ class StagedDispatch(NamedTuple):
+@@ -123,6 +124,10 @@ def _launch_on_side_stream(
+     side = _side_streams.get(device)
+     if side is None:
+         side = _side_streams[device] = torch.cuda.Stream(device)
++    if side == current_stream():
++        result = launch()
++        done.record(side)
++        return result
+     done.record(current_stream())
+     side.wait_event(done)
+     with torch.cuda.stream(side):
+@@ -164,6 +169,7 @@ def __init__(self, *args, **kwargs) -> None:
+             raise ValueError("pass the shared experts output to finish_staged")
+         if self.moe_config.is_sequence_parallel:
+             raise NotImplementedError("staged MoE does not support sequence parallel")
++        self.early_experts = False
+         slots = 2 if self.enable_dbo else 1
+         self._routed: list[_Routed | None] = [None] * slots
+         self._combined: list[_Combined | None] = [None] * slots
+@@ -302,6 +308,11 @@ def _begin_impl(
+             )
+             kernel = self._quant_method.moe_kernel
+             assert kernel is not None
++            early = (
++                self.early_experts
++                and torch.cuda.is_current_stream_capturing()
++                and not in_piecewise_cudagraph()
++            )
+             if _dispatch_quantizes(kernel.fused_experts):
+                 # With the entire NVFP4 dispatch on the side stream, CUDA
+                 # graph capture hit an illegal memory access. Keep routing
+@@ -325,13 +336,27 @@ def gather() -> DispatchedTokens:
+                 )
+                 routed.quantized = quantized
+             else:
+-                # The mixer reads neither the routing nor the dispatch.
++                if early:
++                    # Inductor can reuse both inputs before the combine joins.
++                    hidden_states = hidden_states.clone()
++                    router_logits = router_logits.clone()
+                 routed = _launch_on_side_stream(
+                     hidden_states.device,
+                     self._dispatch_done,
+                     lambda: self._route(hidden_states, router_logits, dispatch=True),
+                 )
+-            routed.dispatch_pending = True
++            if early:
++                assert routed.tokens is not None
++                side = _side_streams[hidden_states.device]
++                with torch.cuda.stream(side), self._sequence_parallel_context():
++                    # Keep the PDL expert kernel from starting before NCCL finishes.
++                    routed.tokens.topk_ids.new_full((1,), 1)
++                    combined = self._run_dispatched_experts(routed, routed.tokens)
++                routed.tokens = None
++                combined.dispatch_inputs = (routed, hidden_states, router_logits)
++                self._combined[slot] = combined
++            else:
++                routed.dispatch_pending = True
+         else:
+             routed = self._route(
+                 hidden_states,
+@@ -421,6 +446,8 @@ def _experts_impl(self, dependency: torch.Tensor) -> torch.Tensor:
+         if routed is None:
+             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
+         self._routed[slot] = None
++        if self._combined[slot] is not None:
++            return torch.empty_like(dependency)
+         with self._sequence_parallel_context():
+             if routed.tokens is None:
+                 combined = self._run_experts(routed)
+diff --git a/vllm/models/nemotron_shortcut/nvidia/mtp.py b/vllm/models/nemotron_shortcut/nvidia/mtp.py
+index afe8581d9b39..ee9a59e47d3f 100644
+--- a/vllm/models/nemotron_shortcut/nvidia/mtp.py
++++ b/vllm/models/nemotron_shortcut/nvidia/mtp.py
+@@ -58,6 +58,7 @@
+ from .model import (
+     NemotronShortcutMoEAttentionLayer,
+     ShortcutMoEAttentionLayer,
++    _supports_expert_overlap,
+     load_nemotron_shortcut_weights,
+ )
+ from .sdsa import SdsaAttention, SdsaBuffers, SdsaConfig, allocate_sdsa_buffers
+@@ -183,6 +184,9 @@ def __init__(
+                 for i in range(num_blocks)
+             }
+         )
++        self._mask_unread = num_blocks == 1 and _supports_expert_overlap(
++            vllm_config.parallel_config, draft_mask=True
++        )
+         self._sparse_attentions = [
+             module
+             for module in self.layers.modules()
+@@ -194,6 +198,11 @@ def __init__(
+             for attention in self._sparse_attentions:
+                 attention.enable_mtp_index_sharing()
+ 
++    def set_prefill_rows(self, rows: torch.Tensor) -> None:
++        if self._mask_unread and self._sparse_attentions:
++            name = self._sparse_attentions[0].core.layer_name
++            self.layers["0"].block.moe.draft_prefill = (name, rows)
++
+     def set_skip_topk(self, skip: bool) -> None:
+         for attention in self._sparse_attentions:
+             attention.skip_topk = skip
+diff --git a/vllm/models/nemotron_shortcut/nvidia/resid_quant.py b/vllm/models/nemotron_shortcut/nvidia/resid_quant.py
+index 2aa74fa98578..46bf3ff22b36 100644
+--- a/vllm/models/nemotron_shortcut/nvidia/resid_quant.py
++++ b/vllm/models/nemotron_shortcut/nvidia/resid_quant.py
+@@ -35,7 +35,7 @@
+ The kernels compute each output byte as the replaced kernels do (same
+ statements per element, same reduction trees); only the work per thread, the
+ NVFP4 packing and the store width differ: the gated norm loads and multiplies
+-each element once and handles two (row, head) slots per thread, both quant
++each element once and handles up to two (row, head) slots per thread, both quant
+ kernels convert E2M1 pairs in one instruction and store 32-bit words, and the
+ boundary kernel is capped at 128 registers where it holds two residual writes
+ (the MoE end), which fits two CTAs per SM.
+@@ -908,6 +908,8 @@ def _relu2_q2_kernel(
+ 
+ RELU2_Q2_BLOCK_G = 256
+ RELU2_Q2_WARPS = 4
++RELU2_SHORT_MAX_ELEMENTS = 2**20
++RELU2_SHORT_BLOCK_G = {(10, 0): 32, (10, 3): 64}
+ 
+ 
+ def relu2_quant(x: torch.Tensor, gs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+@@ -918,9 +920,14 @@ def relu2_quant(x: torch.Tensor, gs: torch.Tensor) -> tuple[torch.Tensor, torch.
+     if T == 0:
+         return q, sf
+     kt = H // 64
+-    n_main = triton.cdiv(T * (H // 16), RELU2_Q2_BLOCK_G)
++    # Smaller tiles keep more SMs busy on short projections.
++    block_g = RELU2_Q2_BLOCK_G
++    if x.numel() <= RELU2_SHORT_MAX_ELEMENTS:
++        capability = torch.cuda.get_device_capability(x.device)
++        block_g = RELU2_SHORT_BLOCK_G.get(capability, block_g)
++    n_main = triton.cdiv(T * (H // 16), block_g)
+     _relu2_q2_kernel[(n_main + _round128(T) - T,)](
+-        x, gs, q, sf, T, x.stride(0), H=H, BLOCK_G=RELU2_Q2_BLOCK_G, KT=kt,
++        x, gs, q, sf, T, x.stride(0), H=H, BLOCK_G=block_g, KT=kt,
+         NKP2=triton.next_power_of_2(kt * 4), num_warps=RELU2_Q2_WARPS,
+     )  # fmt: skip
+     return q, sf
+@@ -970,6 +977,7 @@ def _gnorm_q2_kernel(
+     XBLOCK: tl.constexpr,
+     KT: tl.constexpr,
+     NKP2: tl.constexpr,
++    PDL: tl.constexpr,
+ ):
+     """RMSNormGated(norm_before_gate=False, group 64) of x * silu(z) as the
+     Inductor kernel triton_per_fused__to_copy_add_mean_mul_pow_rsqrt_
+@@ -981,13 +989,16 @@ def _gnorm_q2_kernel(
+     second time ((index) % (W_N * T), the same elements) and recomputes the
+     product for the output (tmp15 .. tmp23), the same value as tmp9. The
+     reduction keeps its [XBLOCK, 64] tile with 8 lanes x 8 values per (row,
+-    head) slot (the layout fixes the tree), here with 2 slots per thread. The
+-    NVFP4 bytes come from _q4_groups_pk and leave as 32-bit words."""
++    head) slot (the layout fixes the tree), here with one or two slots per
++    thread. The NVFP4 bytes come from _q4_groups_pk and leave as 32-bit words."""
+     R0_BLOCK: tl.constexpr = 64
+     W_N: tl.constexpr = NG * 64
+     pid = tl.program_id(0)
+     xnumel = T * NG
+     n_main = (xnumel + XBLOCK - 1) // XBLOCK
++    # The recurrence can signal before it writes the final token.
++    if PDL:
++        tl.extra.cuda.gdc_wait()
+     if pid < n_main:
+         xoffset = pid * XBLOCK
+         xindex = xoffset + tl.arange(0, XBLOCK)[:, None]
+@@ -1049,6 +1060,7 @@ def _gnorm_q2_kernel(
+ 
+ GNORM_Q2_XBLOCK = 32  # 2 (row, head) slots per thread at 4 warps
+ GNORM_Q2_WARPS = 4
++GNORM_SHORT_MAX_ELEMENTS = 2**21
+ 
+ 
+ def gated_norm_quant(
+@@ -1065,12 +1077,20 @@ def gated_norm_quant(
+     if T == 0:
+         return q, sf
+     ng = H // 64
+-    kt = H // 64
+-    n_main = triton.cdiv(T * ng, GNORM_Q2_XBLOCK)
++    # One slot per thread keeps the eight-lane reduction and gives short
++    # Blackwell launches twice as many programs for non-padding rows.
++    xblock = GNORM_Q2_XBLOCK
++    pdl = False
++    if x.numel() <= GNORM_SHORT_MAX_ELEMENTS and torch.cuda.get_device_capability(
++        x.device
++    ) in ((10, 0), (10, 3)):
++        xblock = 16
++        pdl = ng in (10, 40)
++    n_main = triton.cdiv(T * ng, xblock)
+     _gnorm_q2_kernel[(n_main + _round128(T) - T,)](
+-        x, z, weight, gs, q, sf, T, NG=ng, EPS=float(eps), XBLOCK=GNORM_Q2_XBLOCK,
+-        KT=kt, NKP2=triton.next_power_of_2(kt * 4), num_warps=GNORM_Q2_WARPS,
+-        num_stages=1,
++        x, z, weight, gs, q, sf, T, NG=ng, EPS=float(eps), XBLOCK=xblock,
++        KT=ng, NKP2=triton.next_power_of_2(ng * 4), num_warps=GNORM_Q2_WARPS,
++        num_stages=1, PDL=pdl, launch_pdl=pdl,
+     )  # fmt: skip
+     return q, sf
+ 
+diff --git a/vllm/models/nemotron_shortcut/nvidia/sdsa/backend.py b/vllm/models/nemotron_shortcut/nvidia/sdsa/backend.py
+index b526140c9fc6..4ce13158d8c7 100644
+--- a/vllm/models/nemotron_shortcut/nvidia/sdsa/backend.py
++++ b/vllm/models/nemotron_shortcut/nvidia/sdsa/backend.py
+@@ -174,6 +174,7 @@ class SdsaPagesMetadata(AttentionMetadata):
+     its slots with its own pages."""
+ 
+     num_actual_tokens: int
++    max_query_len: int
+     block_table: torch.Tensor
+     slot_mapping: torch.Tensor
+ 
+@@ -279,6 +280,7 @@ def build(
+     ) -> SdsaPagesMetadata:
+         return SdsaPagesMetadata(
+             num_actual_tokens=common_attn_metadata.num_actual_tokens,
++            max_query_len=common_attn_metadata.max_query_len,
+             block_table=common_attn_metadata.block_table_tensor,
+             slot_mapping=self.kernel_page_slots(common_attn_metadata),
+         )
+@@ -486,6 +488,7 @@ def build(
+             )
+         return SdsaIndexerMetadata(
+             num_actual_tokens=common.num_actual_tokens,
++            max_query_len=common.max_query_len,
+             block_table=common.block_table_tensor[table_rows],
+             slot_mapping=self.kernel_page_slots(common),
+             num_decodes=num_decodes,
+@@ -627,6 +630,7 @@ def _build_dcp(self, common: CommonAttentionMetadata) -> SdsaIndexerMetadata:
+                 )
+         return SdsaIndexerMetadata(
+             num_actual_tokens=common.num_actual_tokens,
++            max_query_len=common.max_query_len,
+             block_table=common.block_table_tensor[:num_reqs],
+             slot_mapping=self.kernel_page_slots(common),
+             table_rows=slice(None, num_reqs),
+diff --git a/vllm/models/nemotron_shortcut/nvidia/sdsa/nvfp4_native.py b/vllm/models/nemotron_shortcut/nvidia/sdsa/nvfp4_native.py
+index 98ee1adcabda..d8713690f774 100644
+--- a/vllm/models/nemotron_shortcut/nvidia/sdsa/nvfp4_native.py
++++ b/vllm/models/nemotron_shortcut/nvidia/sdsa/nvfp4_native.py
+@@ -7,8 +7,8 @@
+ paged cache through the block table, with no FP8 copy of them. It decodes each
+ token to the FP8 E4M3 bytes FlashInfer's conversion (compact_nvfp4_kv_cache)
+ writes: E2M1 value times E4M3 block scale over 6, rounded to nearest and
+-saturated (the 6 stays in the BMM scales). Per block of 16 values, the bytes of
+-the 8 E2M1 magnitudes are computed once; each packed byte then selects its two
++saturated (the 6 stays in the BMM scales). For each group of eight values the
++bytes of all E2M1 magnitudes are computed; each packed byte then selects its two
+ values' bytes (prmt), and the sign is XORed in.
+ 
+ Q.K and P.V are E4M3 dots with FP32 accumulation, with keys and head dims on
+@@ -27,83 +27,70 @@
+ from vllm.utils.platform_utils import num_compute_units
+ 
+ _LOG2E = 1.4426950408889634
+-# E2M1's largest magnitude: the decoded values are divided by it to fit E4M3.
+-_E2M1_MAX = tl.constexpr(6.0)
+ # P is scaled by E4M3's largest normal before it is rounded to E4M3.
+ _P_SCALE = 448.0
+ # Keys per tile, warps, pipeline stages and the register cap per thread of
+ # the attention kernel; rows split their keys over 2 to _MAX_SPLITS programs
+-# while they number fewer than the GPU's SMs.
++# to fill the GPU (see decode_config).
+ _BLOCK_N = 64
+ _NUM_WARPS = 8
+ _NUM_STAGES = 3
+ _MAXNREG = 128
+ _MAX_SPLITS = 16
++_TUNED_SMS = 152
++_TUNED_TOP_K = 2048
++_EIGHT_SPLIT_MAX_ROWS = 171
++_SHORT_PIPELINE_MAX_ROWS = 228
+ 
+ 
+ @triton.jit
+-def _magnitude_bytes(sf):
+-    """FP32 block scales `sf` -> (lo, hi, sign) int32: the E4M3 bytes the
+-    conversion gives E2M1 magnitudes 0, 0.5, 1, 1.5 (lo, byte c for code c)
+-    and 2, 3, 4, 6 (hi) under each scale, and the sign mask (0x80808080; 0 for
+-    a NaN scale). The conversion's (m x sf) / 6 compiles to a product with
+-    c = fl(1/6) = (1 + 2^-25) / 6, so for m = 1.5, 3, 6 it is sf / 4, sf / 2
+-    and sf exactly (sf has 4 significant bits, and the 2^-25 relative excess
+-    is below half an FP32 ulp); for m = 0, 0.5, 1, 2, 4 it is m times its
+-    y1 = sf / 6, an exact scaling."""
+-    y1 = sf / _E2M1_MAX
+-    return tl.inline_asm_elementwise(
+-        asm="""{
+-        .reg .b16 a, b, c, d;
+-        .reg .f32 z, h1, h3, t2, t4, y3;
+-        .reg .pred isn;
+-        mul.rn.f32 z, $3, 0f00000000;
+-        mul.rn.f32 h1, $3, 0f3F000000;
+-        mul.rn.f32 t2, $3, 0f40000000;
+-        mul.rn.f32 t4, $3, 0f40800000;
+-        mul.rn.f32 h3, $4, 0f3E800000;
+-        mul.rn.f32 y3, $4, 0f3F000000;
+-        cvt.rn.satfinite.e4m3x2.f32 a, h1, z;
+-        cvt.rn.satfinite.e4m3x2.f32 b, h3, $3;
+-        cvt.rn.satfinite.e4m3x2.f32 c, y3, t2;
+-        cvt.rn.satfinite.e4m3x2.f32 d, $4, t4;
+-        mov.b32 $0, {a, b};
+-        mov.b32 $1, {c, d};
+-        testp.notanumber.f32 isn, $4;
+-        selp.b32 $2, 0, 0x80808080, isn;
+-        }""",
+-        constraints="=r,=r,=r,f,f",
+-        args=[y1, sf],
+-        dtype=(tl.int32, tl.int32, tl.int32),
+-        is_pure=True,
+-        pack=1,
+-    )
+-
+-
+-@triton.jit
+-def _select_bytes(packed, lo, hi, sign):
++def _select_bytes(packed, sf):
+     """Packed uint8 E2M1 codes (4 consecutive bytes: 8 consecutive dims, low
+     nibble first) -> (first, second) uint8: the E4M3 bytes of dims 0-3 and 4-7
+     of each 4 packed bytes. prmt selects each code's magnitude byte (code & 7)
+     from its block's `lo` / `hi`; each nibble's bit 3, replicated by prmt and
+     masked by `sign`, is XORed in as the sign."""
++    # Each lane shares a scale across eight dimensions. The half2 constants
++    # are successive pairs of E2M1 magnitudes divided by six. The exhaustive
++    # byte test checks rounding against FP32, including NaNs and signed zero.
+     return tl.inline_asm_elementwise(
+         asm="""{
+-        .reg .b32 m, h, a, g;
++        .reg .b16 a, b, c, d, scale;
++        .reg .b32 pair, coef, z, y, p, t, lo, hi, sign, m, h, x, g;
++        .reg .pred isn;
++        mov.b32 {scale, _}, $3;
++        cvt.rn.f16x2.e4m3x2 pair, scale;
++        mov.b32 {scale, _}, pair;
++        mov.b32 coef, 0x2d550000;
++        mul.rn.f16x2 z, pair, coef;
++        mov.b32 coef, 0x34003155;
++        mul.rn.f16x2 y, pair, coef;
++        mov.b32 coef, 0x38003555;
++        mul.rn.f16x2 p, pair, coef;
++        mov.b32 coef, 0x3c003955;
++        mul.rn.f16x2 t, pair, coef;
++        cvt.rn.satfinite.e4m3x2.f16x2 a, z;
++        cvt.rn.satfinite.e4m3x2.f16x2 b, y;
++        cvt.rn.satfinite.e4m3x2.f16x2 c, p;
++        cvt.rn.satfinite.e4m3x2.f16x2 d, t;
++        mov.b32 lo, {a, b};
++        mov.b32 hi, {c, d};
++        setp.nan.f16 isn, scale, scale;
++        selp.b32 sign, 0, 0x80808080, isn;
+         and.b32 m, $2, 0x77777777;
+-        prmt.b32 $0, $3, $7, m;
++        prmt.b32 $0, lo, hi, m;
+         shr.u32 h, m, 16;
+-        prmt.b32 $1, $3, $7, h;
+-        shl.b32 a, $2, 4;
+-        prmt.b32 g, a, $2, 0xD9C8;
+-        and.b32 g, g, $11;
++        prmt.b32 $1, lo, hi, h;
++        shl.b32 x, $2, 4;
++        prmt.b32 g, x, $2, 0xD9C8;
++        and.b32 g, g, sign;
+         xor.b32 $0, $0, g;
+-        prmt.b32 g, a, $2, 0xFBEA;
+-        and.b32 g, g, $11;
++        prmt.b32 g, x, $2, 0xFBEA;
++        and.b32 g, g, sign;
+         xor.b32 $1, $1, g;
+         }""",
+-        constraints="=r,=r,r,r,r,r,r,r,r,r,r,r,r,r,r",
+-        args=[packed, lo, hi, sign],
++        constraints="=r,=r,r,r",
++        args=[packed, sf.to(tl.uint8, bitcast=True)],
+         dtype=(tl.uint8, tl.uint8),
+         is_pure=True,
+         pack=4,
+@@ -158,12 +145,11 @@ def _decode_fp8(
+             mask=live[:, None],
+             other=0.0,
+         )
+-    # Each packed byte's block scale: one layout conversion, the table shared.
+-    # Triton compiles only the HAS_SCALES branch it takes, and callers that
+-    # set HAS_SCALES pass `scales`, so `sf` is never None here.
+-    sf = tl.reshape(tl.broadcast_to(sf[:, :, None], (BLOCK_N, 16, 8)), (BLOCK_N, 128))  # ty: ignore[not-subscriptable]
+-    lo, hi, sign = _magnitude_bytes(sf.to(tl.float32))
+-    first, second = _select_bytes(packed, lo, hi, sign)
++    # Each block scale covers eight packed bytes.
++    blocks = sf[:, :, None]  # ty: ignore[not-subscriptable]
++    sf = tl.broadcast_to(blocks, (BLOCK_N, 16, 8))
++    sf = tl.reshape(sf, (BLOCK_N, 128))
++    first, second = _select_bytes(packed, sf)
+     dims = tl.join(
+         tl.reshape(first, (BLOCK_N, 32, 4)), tl.reshape(second, (BLOCK_N, 32, 4))
+     )
+@@ -184,10 +170,14 @@ def _slots_kernel(
+     PAGE: tl.constexpr,
+     CHUNK: tl.constexpr,
+     HAS_LENGTHS: tl.constexpr,
++    PDL: tl.constexpr,
+ ):
+     """Slots[row, j] = block_table[request, key // PAGE] * PAGE + key % PAGE for
+     the row's live keys, else -1; with lengths, the chunks wholly past a row's
+     length are skipped (the attention reads its slots below it only)."""
++    # Start attention setup even when this chunk has no keys.
++    if PDL:
++        tl.extra.cuda.gdc_launch_dependents()
+     row = tl.program_id(0).to(tl.int64)
+     first = tl.program_id(1) * CHUNK
+     count = tl.load(Lengths + row) if HAS_LENGTHS else TOP_K
+@@ -230,6 +220,8 @@ def _decode_kernel(
+     HAS_LSE: tl.constexpr,
+     P_SCALE: tl.constexpr,
+     SPLITS: tl.constexpr,
++    PDL: tl.constexpr,
++    EARLY_V: tl.constexpr,
+ ):
+     """One row's heads [HB block], over split program_id(2) of its keys: the
+     output and LSE, or with SPLITS > 1 the FP32 partial output and its
+@@ -254,38 +246,46 @@ def _decode_kernel(
+     # Row sums per key slot, reduced once at the end.
+     l_acc = tl.zeros([BLOCK_N, HB], tl.float32)
+     cols = lo + tl.arange(0, BLOCK_N)
++    if PDL:
++        # The slot kernel only writes Slots. Load Q and Lengths while
++        # it runs, then wait before consuming any slot.
++        tl.extra.cuda.gdc_wait()
+     slot = tl.load(Slots + row * TOP_K + cols, mask=cols < hi, other=-1)
+     group = tl.arange(0, 16)
+     # The V scales of a tile are loaded a tile ahead: they are byte gathers
+     # that the loop does not pipeline.
+     live = slot >= 0
+-    sl = tl.maximum(slot, 0).to(tl.int64)
++    # A 64-key page needs only 32-bit offsets within the page. Widen
++    # the page index before multiplying by either full cache stride.
++    slot_type: tl.constexpr = tl.int32 if EARLY_V else tl.int64
++    sl = tl.maximum(slot, 0).to(slot_type)
+     sf_v = tl.load(
+         VS
+-        + (sl // PAGE)[:, None] * SF_PAGE_STRIDE
++        + (sl // PAGE).to(tl.int64)[:, None] * SF_PAGE_STRIDE
+         + _scale_offsets(sl % PAGE, group, 1),
+         mask=live[:, None],
+         other=0.0,
+     )
+     for start in tl.range(lo, hi, BLOCK_N):
+         live = slot >= 0
+-        sl = tl.maximum(slot, 0).to(tl.int64)
+-        page = sl // PAGE
++        sl = tl.maximum(slot, 0).to(slot_type)
++        page = (sl // PAGE).to(tl.int64)
+         token = sl % PAGE
+         cols = start + BLOCK_N + tl.arange(0, BLOCK_N)
+         slot = tl.load(Slots + row * TOP_K + cols, mask=cols < hi, other=-1)
+         next_live = slot >= 0
+-        next_sl = tl.maximum(slot, 0).to(tl.int64)
++        next_sl = tl.maximum(slot, 0).to(slot_type)
+         next_sf_v = tl.load(
+             VS
+-            + (next_sl // PAGE)[:, None] * SF_PAGE_STRIDE
++            + (next_sl // PAGE).to(tl.int64)[:, None] * SF_PAGE_STRIDE
+             + _scale_offsets(next_sl % PAGE, group, 1),
+             mask=next_live[:, None],
+             other=0.0,
+         )
+-        k = _decode_fp8(
+-            K, KS, PAGE_STRIDE, SF_PAGE_STRIDE, page, token, live, BLOCK_N, 0
+-        )
++        tile = (PAGE_STRIDE, SF_PAGE_STRIDE, page, token, live)
++        k = _decode_fp8(K, KS, *tile, BLOCK_N, 0)
++        if EARLY_V:
++            v = _decode_fp8(V, VS, *tile, BLOCK_N, 1, sf_v, True)
+         sT = tl.dot(k, qT)  # [BLOCK_N, HB]
+         sT = tl.where(live[:, None], sT * qk_scale_log2, float("-inf"))
+         m_new = tl.maximum(m_i, tl.max(sT, 0))
+@@ -294,19 +294,8 @@ def _decode_kernel(
+         p = tl.exp2(sT - m_use[None, :])
+         l_acc = l_acc * alpha[None, :] + p
+         p8 = (p * P_SCALE).to(tl.float8e4nv)  # [BLOCK_N, HB]
+-        v = _decode_fp8(
+-            V,
+-            VS,
+-            PAGE_STRIDE,
+-            SF_PAGE_STRIDE,
+-            page,
+-            token,
+-            live,
+-            BLOCK_N,
+-            1,
+-            sf_v,
+-            True,
+-        )
++        if not EARLY_V:
++            v = _decode_fp8(V, VS, *tile, BLOCK_N, 1, sf_v, True)
+         accT = tl.dot(tl.trans(v), p8, accT * alpha[None, :])  # [256, HB]
+         m_i = m_new
+         sf_v = next_sf_v
+@@ -425,7 +414,9 @@ def decode(
+     top_k = positions.shape[1]
+     k, v = kv
+     k_scales, v_scales = kv_scales
+-    splits = num_splits(rows, num_compute_units(query.device.index))
++    sms = num_compute_units(query.device.index)
++    capability = torch.cuda.get_device_capability(query.device)
++    splits, short_pipeline, pdl = decode_config(rows, sms, heads, top_k, capability)
+     slots, part = scratch_views(*scratch, rows, top_k, heads, splits)
+     chunk = min(1024 if lengths is None else 512, top_k)
+     _slots_kernel[(rows, top_k // chunk)](
+@@ -440,6 +431,7 @@ def decode(
+         PAGE=k.shape[2],
+         CHUNK=chunk,
+         HAS_LENGTHS=lengths is not None,
++        PDL=pdl,
+         num_warps=4,
+     )
+     heads_per_program = max(16, triton.next_power_of_2(heads))
+@@ -470,8 +462,21 @@ def decode(
+         HAS_LSE=lse is not None and splits == 1,
+         P_SCALE=_P_SCALE,
+         SPLITS=splits,
+-        num_warps=_NUM_WARPS,
+-        num_stages=_NUM_STAGES,
++        PDL=pdl,
++        launch_pdl=pdl,
++        # Start V early only for unsplit SM100 launches without lengths or LSE.
++        EARLY_V=(
++            capability == (10, 0)
++            and sms == _TUNED_SMS
++            and top_k == _TUNED_TOP_K
++            and heads == 32
++            and k.shape[2] == 64
++            and _SHORT_PIPELINE_MAX_ROWS < rows <= 2 * sms
++            and lengths is None
++            and lse is None
++        ),
++        num_warps=4 if short_pipeline else _NUM_WARPS,
++        num_stages=1 if short_pipeline else _NUM_STAGES,
+         maxnreg=_MAXNREG,
+     )
+     if splits > 1:
+@@ -488,13 +493,28 @@ def decode(
+         )
+ 
+ 
+-def num_splits(rows: int, sms: int) -> int:
+-    """Programs per row: one while the rows fill the GPU's `sms` SMs, else 2 to
+-    _MAX_SPLITS, each over a share of the row's keys."""
++def decode_config(
++    rows: int, sms: int, heads: int, top_k: int, capability: tuple[int, int]
++) -> tuple[int, bool, bool]:
++    """Return key splits, short pipeline and programmatic launch dependency."""
++    tuned = heads == 8 and sms == _TUNED_SMS and capability in ((10, 0), (10, 3))
++    # On GB300 the handoff slows down past the last eight-split band.
++    pdl = (
++        top_k == _TUNED_TOP_K
++        and (tuned or capability == (10, 3))
++        and (heads == 32 or (heads == 8 and rows <= _EIGHT_SPLIT_MAX_ROWS))
++    )
++    if tuned and top_k == _TUNED_TOP_K:
++        # Four resident CTAs per SM cover 152 rows in one wave at four splits.
++        short_pipeline = 38 < rows <= _SHORT_PIPELINE_MAX_ROWS
++        if 38 <= rows <= 114 or sms < rows <= _EIGHT_SPLIT_MAX_ROWS:
++            return 8, short_pipeline, pdl
++        if 115 <= rows <= _SHORT_PIPELINE_MAX_ROWS or 2 * sms < rows <= 380:
++            return 4, short_pipeline, pdl
+     splits = 1
+     while splits < _MAX_SPLITS and rows * splits < sms:
+         splits *= 2
+-    return splits
++    return splits, False, pdl
+ 
+ 
+ def scratch_views(

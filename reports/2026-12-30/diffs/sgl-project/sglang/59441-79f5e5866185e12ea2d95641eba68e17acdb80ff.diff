@@ -1,0 +1,487 @@
+diff --git a/python/sglang/kernels/ops/diffusion/__init__.py b/python/sglang/kernels/ops/diffusion/__init__.py
+index 157bc6ce9abc8..96d34c4082ae8 100644
+--- a/python/sglang/kernels/ops/diffusion/__init__.py
++++ b/python/sglang/kernels/ops/diffusion/__init__.py
+@@ -258,6 +258,7 @@
+     "fused_silu_temporal_pad": "sglang.kernels.kda_kernels.silu_temporal_pad",
+     "can_use_fused_situ_softcap_mul": "activation.situ_softcap_mul_bitexact",
+     "fused_situ_softcap_mul_bitexact": "activation.situ_softcap_mul_bitexact",
++    "fused_snake_bitexact": "activation.snake_bitexact",
+     "magi2_swiglu7_contiguous": "activation.magi2_swiglu7_triton",
+     "magi2_swiglu7_contiguous_fp8": "activation.magi2_swiglu7_triton",
+     # Diffusion attention kernels
+@@ -631,6 +632,7 @@ def _register(
+ _register(
+     "fused_situ_softcap_mul_bitexact", KernelBackend.TRITON, op="situ_softcap_mul"
+ )
++_register("fused_snake_bitexact", KernelBackend.TRITON, op="snake")
+ _register("fused_bias_silu", KernelBackend.TRITON, op="bias_silu")
+ _register("fused_bias_glu", KernelBackend.TRITON, op="bias_glu")
+ _register("fused_linear_gelu_tanh", KernelBackend.AOT, op="linear_gelu_tanh")
+diff --git a/python/sglang/kernels/ops/diffusion/activation/snake_bitexact.py b/python/sglang/kernels/ops/diffusion/activation/snake_bitexact.py
+new file mode 100644
+index 0000000000000..02ef5f45d466f
+--- /dev/null
++++ b/python/sglang/kernels/ops/diffusion/activation/snake_bitexact.py
+@@ -0,0 +1,174 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Bit-exact fused Snake / SnakeBeta activation for audio VAEs.
++
++Fuses the eager PyTorch chain::
++
++    alpha = torch.exp(alpha) if logscale else alpha
++    beta = torch.exp(beta) if logscale else beta
++    x = x + (beta + eps).reciprocal() * torch.sin(alpha * x).pow(2)
++
++from 7-9 separate elementwise CUDA kernels (and 5-7 full-tensor intermediate
++HBM round-trips) into a single Triton kernel while reproducing every ATen
++per-op fp32-opmath rounding boundary for FP32, BF16, and FP16.
++
++Per-channel ``alpha`` / ``beta`` scalars (including optional ``exp``,
++``+ eps``, and ``reciprocal``) are computed once per CTA instead of per element.
++"""
++
++from __future__ import annotations
++
++import torch
++import triton  # type: ignore
++import triton.language as tl  # type: ignore
++from triton.language.extra.cuda import libdevice  # type: ignore
++
++from sglang.kernels.jit.utils import device_guard
++from sglang.kernels.numerics import div_rn_f32, mul_rn_f32
++from sglang.kernels.ops.diffusion.common.platform import is_cuda
++
++_SUPPORTED_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
++_DTYPE_TO_CODE = {
++    torch.float32: 0,
++    torch.bfloat16: 1,
++    torch.float16: 2,
++}
++
++
++@triton.jit
++def _round_op(value, DTYPE_CODE: tl.constexpr):
++    if DTYPE_CODE == 1:
++        return value.to(tl.bfloat16).to(tl.float32)
++    if DTYPE_CODE == 2:
++        return value.to(tl.float16).to(tl.float32)
++    return value
++
++
++@triton.jit
++def _snake_bitexact_kernel(
++    out_ptr,
++    x_ptr,
++    alpha_ptr,
++    beta_ptr,
++    C,
++    T,
++    FLAT_TILES: tl.constexpr,
++    DENSE: tl.constexpr,
++    stride_b,
++    stride_c,
++    stride_t,
++    eps,
++    LOGSCALE: tl.constexpr,
++    DTYPE_CODE: tl.constexpr,
++    BLOCK_T: tl.constexpr,
++):
++    # grid.y cannot exceed 65535 even when the flattened spatial axis is larger.
++    if FLAT_TILES:
++        pid = tl.program_id(0)
++        bc = (pid // FLAT_TILES).to(tl.int64)
++        t_blk = (pid % FLAT_TILES).to(tl.int64)
++    else:
++        bc = tl.program_id(0).to(tl.int64)
++        t_blk = tl.program_id(1).to(tl.int64)
++    c = bc % C
++
++    a = tl.load(alpha_ptr + c).to(tl.float32)
++    b = tl.load(beta_ptr + c).to(tl.float32)
++    if LOGSCALE:
++        a = _round_op(libdevice.exp(a), DTYPE_CODE)
++        b = _round_op(libdevice.exp(b), DTYPE_CODE)
++    b_eps = _round_op(b + eps, DTYPE_CODE)
++    inv = _round_op(div_rn_f32(1.0, b_eps), DTYPE_CODE)
++
++    t_offs = t_blk * BLOCK_T + tl.arange(0, BLOCK_T)
++    mask = t_offs < T
++    row_base = bc * T
++    if DENSE:
++        offsets = row_base + t_offs
++    else:
++        # Read directly from cropped or strided audio, writing a dense output.
++        offsets = (bc // C) * stride_b + c * stride_c + t_offs * stride_t
++    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
++
++    ax = _round_op(mul_rn_f32(a, x), DTYPE_CODE)
++    s = _round_op(libdevice.sin(ax), DTYPE_CODE)
++    s2 = _round_op(mul_rn_f32(s, s), DTYPE_CODE)
++    term = _round_op(mul_rn_f32(inv, s2), DTYPE_CODE)
++    y = x + term
++    tl.store(out_ptr + row_base + t_offs, y.to(out_ptr.dtype.element_ty), mask=mask)
++
++
++def _can_fuse_snake(x, alpha, beta):
++    return (
++        not torch.is_grad_enabled()
++        and not torch.compiler.is_compiling()
++        and x.is_cuda
++        and is_cuda()
++        and x.numel() > 0
++        and x.dtype in _SUPPORTED_DTYPES
++        and alpha.dtype == x.dtype
++        and (beta is None or beta.dtype == x.dtype)
++    )
++
++
++def fused_snake_bitexact(
++    x: torch.Tensor,
++    alpha: torch.Tensor,
++    beta: torch.Tensor | None = None,
++    *,
++    logscale: bool = False,
++    eps: float = 1e-9,
++) -> torch.Tensor:
++    """Snake / SnakeBeta over [B, C, *spatial], with eager fallback outside CUDA inference."""
++    if x.ndim < 3:
++        raise ValueError(
++            "Snake expects a batch, channels and at least one spatial dimension"
++        )
++    batch, channels = x.shape[:2]
++    for param in (alpha, beta):
++        if param is not None and (
++            param.device != x.device or param.numel() != channels
++        ):
++            raise ValueError(
++                "Snake parameters must have one value per channel on the input device"
++            )
++
++    orig_shape = x.shape
++    x_flat = x.flatten(2)
++    if not _can_fuse_snake(x, alpha, beta):
++        a = alpha.reshape(1, channels, 1)
++        b = a if beta is None else beta.reshape(1, channels, 1)
++        if logscale:
++            a = torch.exp(a)
++            b = a if beta is None else torch.exp(b)
++        y = x_flat + (b + eps).reciprocal() * torch.sin(a * x_flat).pow(2)
++        return y.reshape(orig_shape)
++
++    t_len = x_flat.shape[2]
++    alpha_1d = alpha.reshape(channels).contiguous()
++    beta_1d = alpha_1d if beta is None else beta.reshape(channels).contiguous()
++    out = torch.empty_like(x_flat, memory_format=torch.contiguous_format)
++
++    block_t = 1024 if t_len >= 1024 else triton.next_power_of_2(max(t_len, 64))
++    tiles_per_row = triton.cdiv(t_len, block_t)
++    rows = batch * channels
++    flat_tiles = tiles_per_row if tiles_per_row > 65535 else 0
++    grid = (rows * tiles_per_row,) if flat_tiles else (rows, tiles_per_row)
++    # DAC worker threads can start on a different device from the input.
++    with device_guard(x):
++        _snake_bitexact_kernel[grid](
++            out,
++            x_flat,
++            alpha_1d,
++            beta_1d,
++            channels,
++            t_len,
++            flat_tiles,
++            x_flat.is_contiguous(),
++            *x_flat.stride(),
++            float(eps),
++            LOGSCALE=logscale,
++            DTYPE_CODE=_DTYPE_TO_CODE[x.dtype],
++            BLOCK_T=block_t,
++            enable_fp_fusion=False,
++        )
++    return out.reshape(orig_shape)
+diff --git a/python/sglang/multimodal_gen/runtime/models/vaes/cosmos3_avae.py b/python/sglang/multimodal_gen/runtime/models/vaes/cosmos3_avae.py
+index 8ee153d4897a3..bb58beb9df1a3 100644
+--- a/python/sglang/multimodal_gen/runtime/models/vaes/cosmos3_avae.py
++++ b/python/sglang/multimodal_gen/runtime/models/vaes/cosmos3_avae.py
+@@ -10,6 +10,7 @@
+ from torch import nn
+ from torch.nn.utils import remove_weight_norm, weight_norm
+ 
++from sglang.kernels.ops.diffusion import fused_snake_bitexact
+ from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+     LayerwiseOffloadableModuleMixin,
+@@ -25,12 +26,7 @@ def __init__(self, hidden_dim: int, logscale: bool = True) -> None:
+         self.logscale = logscale
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        shape = x.shape
+-        alpha = torch.exp(self.alpha) if self.logscale else self.alpha
+-        beta = torch.exp(self.beta) if self.logscale else self.beta
+-        x = x.reshape(shape[0], shape[1], -1)
+-        x = x + (beta + 1e-9).reciprocal() * torch.sin(alpha * x).pow(2)
+-        return x.reshape(shape)
++        return fused_snake_bitexact(x, self.alpha, self.beta, logscale=self.logscale)
+ 
+ 
+ class OobleckResidualUnit(nn.Module):
+diff --git a/python/sglang/multimodal_gen/runtime/models/vaes/minimax_h3_audio_vae/audio_vae.py b/python/sglang/multimodal_gen/runtime/models/vaes/minimax_h3_audio_vae/audio_vae.py
+index 77084a69fd15a..6506e0f3b3f3d 100644
+--- a/python/sglang/multimodal_gen/runtime/models/vaes/minimax_h3_audio_vae/audio_vae.py
++++ b/python/sglang/multimodal_gen/runtime/models/vaes/minimax_h3_audio_vae/audio_vae.py
+@@ -9,6 +9,7 @@
+ from torch import nn
+ from torch.nn.utils.parametrizations import weight_norm
+ 
++from sglang.kernels.ops.diffusion import fused_snake_bitexact
+ from sglang.multimodal_gen.runtime.layers.attention import USPAttention
+ from sglang.multimodal_gen.runtime.platforms import (
+     AttentionBackendEnum,
+@@ -140,22 +141,13 @@ def WNConv1d(*args, **kwargs):
+     return weight_norm(nn.Conv1d(*args, **kwargs))
+ 
+ 
+-def snake(x, alpha):
+-    # profiling JIT changes rounding after the first call when it fuses this graph
+-    shape = x.shape
+-    x = x.reshape(shape[0], shape[1], -1)
+-    x = x + (alpha + 1e-9).reciprocal() * torch.sin(alpha * x).pow(2)
+-    x = x.reshape(shape)
+-    return x
+-
+-
+ class Snake1d(nn.Module):
+     def __init__(self, channels):
+         super().__init__()
+         self.alpha = nn.Parameter(torch.ones(1, channels, 1))
+ 
+     def forward(self, x):
+-        return snake(x, self.alpha)
++        return fused_snake_bitexact(x, self.alpha)
+ 
+ 
+ class ResidualUnit(nn.Module):
+diff --git a/python/sglang/multimodal_gen/runtime/models/vaes/vidu_s3_audio.py b/python/sglang/multimodal_gen/runtime/models/vaes/vidu_s3_audio.py
+index e388f6fac55d0..69460e3740482 100644
+--- a/python/sglang/multimodal_gen/runtime/models/vaes/vidu_s3_audio.py
++++ b/python/sglang/multimodal_gen/runtime/models/vaes/vidu_s3_audio.py
+@@ -35,6 +35,7 @@
+ from safetensors import safe_open
+ from torch import nn
+ 
++from sglang.kernels.ops.diffusion import fused_snake_bitexact
+ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+     LayerwiseOffloadableModuleMixin,
+ )
+@@ -42,20 +43,13 @@
+ _DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+ 
+ 
+-def _snake(x: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
+-    shape = x.shape
+-    x = x.reshape(shape[0], shape[1], -1)
+-    x = x + (alpha + 1e-9).reciprocal() * torch.sin(alpha * x).pow(2)
+-    return x.reshape(shape)
+-
+-
+ class Snake1d(nn.Module):
+     def __init__(self, channels: int):
+         super().__init__()
+         self.alpha = nn.Parameter(torch.ones(1, channels, 1))
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        return _snake(x, self.alpha)
++        return fused_snake_bitexact(x, self.alpha)
+ 
+ 
+ def _conv(*args, **kwargs) -> nn.Conv1d:
+diff --git a/test/registered/kernels/ops/diffusion/test_activation.py b/test/registered/kernels/ops/diffusion/test_activation.py
+index b4a9e1af21951..44dd6b3a9761f 100644
+--- a/test/registered/kernels/ops/diffusion/test_activation.py
++++ b/test/registered/kernels/ops/diffusion/test_activation.py
+@@ -10,6 +10,7 @@
+ """
+ 
+ import sys
++from concurrent.futures import ThreadPoolExecutor
+ 
+ import pytest
+ import torch
+@@ -23,6 +24,7 @@
+     fused_silu_mul_bitexact,
+     fused_silu_temporal_pad,
+     fused_situ_softcap_mul_bitexact,
++    fused_snake_bitexact,
+ )
+ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+ 
+@@ -221,5 +223,170 @@ def test_situ_tables_are_ready_for_other_streams(monkeypatch):
+     assert torch.equal(actual, _situ_reference(hidden, gate))
+ 
+ 
++# ---------------------------------------------------------------------------
++# Bit-exact fused Snake / SnakeBeta for audio VAEs
++# ---------------------------------------------------------------------------
++
++
++def _eager_snake(
++    x: torch.Tensor,
++    alpha: torch.Tensor,
++    beta: torch.Tensor | None = None,
++    *,
++    logscale: bool = False,
++    eps: float = 1e-9,
++) -> torch.Tensor:
++    shape = x.shape
++    a = torch.exp(alpha) if logscale else alpha
++    b = (torch.exp(beta) if logscale else beta) if beta is not None else a
++    x3 = x.reshape(shape[0], shape[1], -1)
++    out = x3 + (b + eps).reciprocal() * torch.sin(a * x3).pow(2)
++    return out.reshape(shape)
++
++
++@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA libdevice arithmetic")
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++@pytest.mark.parametrize("logscale", [False, True])
++@pytest.mark.parametrize("use_beta", [False, True])
++def test_fused_snake_bitexact_exhaustive_16bit(dtype, logscale, use_beta):
++    """Every finite 16-bit encoding must match eager Snake / SnakeBeta bit-for-bit."""
++    bits = (
++        torch.arange(65536, device="cuda", dtype=torch.int32)
++        .to(torch.int16)
++        .view(dtype)
++    )
++    finite = bits[torch.isfinite(bits)]
++    x = finite.unsqueeze(0).unsqueeze(0).expand(1, 8, -1).contiguous()
++    alpha = torch.tensor(
++        [-2.5, -0.5, 0.0, 0.25, 0.7, 1.0, 1.5, 3.0], device="cuda", dtype=dtype
++    ).view(1, 8, 1)
++    beta = (
++        torch.tensor(
++            [-1.5, -0.2, 0.0, 0.5, 1.0, 1.3, 2.0, 2.5], device="cuda", dtype=dtype
++        ).view(1, 8, 1)
++        if use_beta
++        else None
++    )
++    with torch.inference_mode():
++        actual = fused_snake_bitexact(x, alpha, beta, logscale=logscale)
++        expected = _eager_snake(x, alpha, beta, logscale=logscale)
++    assert torch.equal(torch.isnan(actual), torch.isnan(expected))
++    assert torch.equal(actual.nan_to_num(0.0), expected.nan_to_num(0.0))
++
++
++@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA libdevice arithmetic")
++@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
++@pytest.mark.parametrize("shape", [(1, 64, 513), (2, 32, 16, 17)])
++@pytest.mark.parametrize("logscale", [False, True])
++def test_fused_snake_bitexact_shapes_and_dtypes(dtype, shape, logscale):
++    torch.manual_seed(42)
++    x = torch.randn(shape, device="cuda", dtype=dtype) * 4.0
++    alpha = torch.randn(1, shape[1], 1, device="cuda", dtype=dtype) * 0.5 + 1.0
++    beta = torch.randn(1, shape[1], 1, device="cuda", dtype=dtype) * 0.5 + 1.0
++    with torch.inference_mode():
++        assert torch.equal(
++            fused_snake_bitexact(x, alpha, logscale=logscale),
++            _eager_snake(x, alpha, logscale=logscale),
++        )
++        assert torch.equal(
++            fused_snake_bitexact(x, alpha, beta, logscale=logscale),
++            _eager_snake(x, alpha, beta, logscale=logscale),
++        )
++
++
++@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA libdevice arithmetic")
++def test_fused_snake_bitexact_guards_and_cuda_graph():
++    x = torch.randn(1, 16, 128, device="cuda", dtype=torch.bfloat16)
++    alpha = torch.randn(1, 16, 1, device="cuda", dtype=torch.bfloat16)
++    beta = torch.randn(1, 16, 1, device="cuda", dtype=torch.bfloat16)
++    with torch.enable_grad():
++        inputs = [t.detach().requires_grad_() for t in (x, alpha, beta)]
++        actual = fused_snake_bitexact(*inputs, logscale=True)
++        expected = _eager_snake(*inputs, logscale=True)
++        assert torch.equal(actual, expected)
++        for grad, ref in zip(
++            torch.autograd.grad(actual.sum(), inputs),
++            torch.autograd.grad(expected.sum(), inputs),
++        ):
++            assert torch.equal(grad, ref)
++
++    with torch.inference_mode():
++        for args in [
++            (x.cpu(), alpha.cpu()),
++            (x, alpha.float()),
++            (x, alpha, beta.float()),
++        ]:
++            assert torch.equal(fused_snake_bitexact(*args), _eager_snake(*args))
++        for args in [
++            (x, alpha[:, :8, :]),
++            (x.squeeze(0), alpha),
++            (x, alpha, beta.cpu()),
++        ]:
++            with pytest.raises(ValueError):
++                fused_snake_bitexact(*args)
++
++        # Non-contiguous sliced input + CUDA Graph capture/replay parity
++        sliced = torch.randn(1, 16, 256, device="cuda", dtype=torch.bfloat16)[..., ::2]
++        assert torch.equal(
++            fused_snake_bitexact(sliced, alpha, beta, logscale=True),
++            _eager_snake(sliced, alpha, beta, logscale=True),
++        )
++
++        # Warmup before CUDA graph capture
++        _ = fused_snake_bitexact(x, alpha, beta, logscale=True)
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            captured = fused_snake_bitexact(x, alpha, beta, logscale=True)
++        x.copy_(torch.randn_like(x) * 3.0)
++        graph.replay()
++        assert torch.equal(captured, _eager_snake(x, alpha, beta, logscale=True))
++
++
++@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA libdevice arithmetic")
++@pytest.mark.parametrize("step", [1, 2])
++def test_fused_snake_strided_batches(step):
++    # Offset view with padding between both channels and batches.
++    x = torch.randn(4, 9, 2100, device="cuda", dtype=torch.bfloat16)[
++        ::2, 1:8, 3:2080:step
++    ]
++    alpha = torch.randn(1, 7, 1, device="cuda", dtype=x.dtype)
++    beta = torch.randn_like(alpha)
++    with torch.inference_mode():
++        out = fused_snake_bitexact(x, alpha, beta, logscale=True)
++        assert out.is_contiguous()
++        assert torch.equal(out, _eager_snake(x, alpha, beta, logscale=True))
++
++
++@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA libdevice arithmetic")
++def test_fused_snake_exceeds_grid_y():
++    # 65536 tiles, with a partial last tile. Expand to avoid a large input allocation.
++    sample = torch.tensor([[[0.5]]], device="cuda", dtype=torch.bfloat16)
++    alpha = torch.ones_like(sample)
++    x = sample.expand(1, 1, 65535 * 1024 + 1)
++    with torch.inference_mode():
++        out = fused_snake_bitexact(x, alpha)
++        assert torch.equal(out, _eager_snake(sample, alpha).expand_as(x))
++
++
++@pytest.mark.skipif(torch.version.hip is not None, reason="CUDA libdevice arithmetic")
++def test_fused_snake_threaded_device_guard():
++    if torch.cuda.device_count() < 2:
++        pytest.skip("requires two CUDA devices")
++    x = torch.randn(2, 16, 1025, device="cuda:1", dtype=torch.bfloat16)
++    alpha = torch.ones(1, 16, 1, device=x.device, dtype=x.dtype)
++
++    @torch.inference_mode()
++    def run():
++        with torch.cuda.device(0):
++            out = fused_snake_bitexact(x, alpha)
++            assert torch.cuda.current_device() == 0
++            return out
++
++    with ThreadPoolExecutor(max_workers=1) as pool:
++        actual = pool.submit(run).result()
++    assert actual.device == x.device
++    assert torch.equal(actual, _eager_snake(x, alpha))
++
++
+ if __name__ == "__main__":
+     sys.exit(pytest.main([__file__, "-v"]))

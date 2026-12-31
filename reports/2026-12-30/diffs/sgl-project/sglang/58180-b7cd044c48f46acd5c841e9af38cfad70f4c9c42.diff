@@ -1,0 +1,673 @@
+diff --git a/python/sglang/srt/layers/attention/sdsa_backend.py b/python/sglang/srt/layers/attention/sdsa_backend.py
+index 70197b9ebdac1..30733061193f6 100644
+--- a/python/sglang/srt/layers/attention/sdsa_backend.py
++++ b/python/sglang/srt/layers/attention/sdsa_backend.py
+@@ -30,6 +30,7 @@
+ 
+ from __future__ import annotations
+ 
++import logging
+ from typing import TYPE_CHECKING, Optional
+ 
+ import msgspec
+@@ -49,6 +50,9 @@
+ _SCORE_CHUNK_BYTES = 1 << 30
+ 
+ 
++logger = logging.getLogger(__name__)
++
++
+ class SdsaRows(msgspec.Struct, frozen=True):
+     """One query row per token: its request (row of the batch's page tables)
+     and its number of causal keys."""
+@@ -79,6 +83,10 @@ def create_sdsa_backend(runner: ModelRunner, full_attn_backend):
+ class SdsaAttnBackend(TRTLLMHAAttnBackend):
+     """TRT-LLM MHA backend whose layers attend to their SDSA top-k keys."""
+ 
++    decode_select = None
++    # (key, tables) of the current forward, see SdsaDecodeSelect.get_prep.
++    decode_select_prep: Optional[tuple] = None
++
+     def __init__(self, model_runner: ModelRunner):
+         super().__init__(model_runner)
+         model_config = model_runner.model_config
+@@ -111,11 +119,36 @@ def __init__(self, model_runner: ModelRunner):
+         )
+         self.extend_rows: Optional[SdsaRows] = None
+         self.extend_is_sparse = False
++        if not self.is_draft_runner:
++            from sglang.srt.layers.attention.sdsa_decode_select import (
++                MAX_ROWS_PER_REQUEST,
++            )
++
++            if (self.speculative_num_draft_tokens or 1) > MAX_ROWS_PER_REQUEST:
++                logger.warning(
++                    "SDSA decode select handles at most %d rows per request but "
++                    "speculative_num_draft_tokens=%d: verify steps use the generic "
++                    "(CUDA-graph capturable) Top-K path; decode steps still use the "
++                    "fused select.",
++                    MAX_ROWS_PER_REQUEST,
++                    self.speculative_num_draft_tokens,
++                )
+ 
+     # ------------------------------------------------------------------
+     # Metadata
+     # ------------------------------------------------------------------
++    def init_forward_metadata_out_graph(
++        self, forward_batch: ForwardBatch, in_capture: bool = False
++    ):
++        self.decode_select_prep = None
++        super().init_forward_metadata_out_graph(forward_batch, in_capture)
++
++    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
++        self.decode_select_prep = None
++        super().init_forward_metadata_in_graph(forward_batch)
++
+     def init_forward_metadata(self, forward_batch: ForwardBatch):
++        self.decode_select_prep = None
+         super().init_forward_metadata(forward_batch)
+         mode = forward_batch.forward_mode
+         self.extend_rows = None
+@@ -242,6 +275,52 @@ def _store(self, layer, forward_batch, k, v, index_k) -> None:
+             layer.layer_id, forward_batch.out_cache_loc, index_k
+         )
+ 
++    def _decode_select_attention(
++        self, q, kv_cache, layer, forward_batch, index_q, index_keys, rows, out_dtype
++    ):
++        """Decode / verify rows: grouped scorer + cluster Top-K with the tables built once
++        per forward. Returns None to use the generic path."""
++        from flashinfer.decode import trtllm_batch_decode_with_kv_cache
++
++        sel = self.decode_select
++        if sel is None:
++            from sglang.srt.layers.attention.sdsa_decode_select import SdsaDecodeSelect
++
++            sel = self.decode_select = SdsaDecodeSelect(
++                self.req_to_token,
++                self.score_width,
++                self.index_topk,
++                q.device,
++                _SCORE_CHUNK_BYTES,
++            )
++        num_rows = q.shape[0]
++        batch = forward_batch.req_pool_indices.shape[0]
++        if not sel.applicable(index_q, index_keys, num_rows, batch):
++            return None
++        r = num_rows // batch
++        self.decode_select_prep = sel.get_prep(
++            forward_batch, rows, r, self.decode_select_prep
++        )
++        slots = sel.select(index_q, index_keys, self.decode_select_prep[1], r)
++        topk = self.index_topk
++        bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, 1.0)
++        o = trtllm_batch_decode_with_kv_cache(
++            query=q,
++            kv_cache=kv_cache,
++            workspace_buffer=self.workspace_buffer,
++            block_tables=torch.stack([slots, slots], dim=1),
++            seq_lens=rows.context_lens.clamp(max=topk),
++            max_seq_len=topk,
++            bmm1_scale=bmm1_scale,
++            bmm2_scale=bmm2_scale,
++            out_dtype=out_dtype,
++            kv_layout="HND",
++            backend="trtllm-gen",
++            uses_shared_paged_kv_idx=False,
++            sparse_top_k=topk,
++        )
++        return o.reshape(num_rows, -1)
++
+     def _sparse_attention(
+         self,
+         q: torch.Tensor,
+@@ -270,6 +349,12 @@ def _sparse_attention(
+         index_keys = self.index_pool.get_index_k_buffer(layer.layer_id).view(
+             -1, SDSA_INDEX_PAGE, index_q.shape[-1]
+         )
++        if rows is not self.extend_rows:
++            fast = self._decode_select_attention(
++                q, kv_cache, layer, forward_batch, index_q, index_keys, rows, out_dtype
++            )
++            if fast is not None:
++                return fast
+         # Only the page column is gathered per layer; top-k maps positions through
+         # the pool's req_to_token rows in place.
+         page_table = (
+diff --git a/python/sglang/srt/layers/attention/sdsa_decode_select.py b/python/sglang/srt/layers/attention/sdsa_decode_select.py
+new file mode 100644
+index 0000000000000..93912861a2779
+--- /dev/null
++++ b/python/sglang/srt/layers/attention/sdsa_decode_select.py
+@@ -0,0 +1,204 @@
++# Copyright 2026 SGLang Team
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Fused-glue Top-K selection for SDSA decode and target-verify rows.
++
++The generic path per layer launches one scorer group per row (each verify row re-reads its
++request's keys) and runs a generic Top-K whose cost scales with the full score width.
++This path:
++
++1. builds the per-forward tables once (page table = strided columns of ``req_to_token``,
++   group lengths, flat-table offsets) and shares them across layers;
++2. scores with ONE group per request (R = 1..8 rows share one key stream): the group
++   length is the longest row, per-row lengths mask the extra causal keys in step 3;
++3. takes the exact Top-K with FlashInfer's length-aware cluster radix kernel in ragged
++   mode (zero offsets: positions are request-relative);
++4. maps position -> KV slot (-1 padded) with ``topk_page_table_transform_``.
++
++Everything is device-side and graph-capture safe (fixed shapes, no host sync). Scoring
++and Top-K run over chunks of whole requests, each chunk's FP32 scores bounded by the
++generic path's score-chunk byte budget (one reusable score buffer per call), plus a
++persistent Top-K overflow buffer of ``TOPK_CHUNK_ROWS`` rows. The selected set is exact up
++to the order of ties at the cutoff. ``applicable`` returns False when its conditions are
++not met and the caller falls back to the generic path.
++"""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++import torch
++
++from sglang.kernels.ops.attention.topk_page_table import topk_page_table_transform_
++
++if TYPE_CHECKING:
++    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
++
++# Rows per cluster Top-K launch; bounds the overflow buffer (96 rows = 1.5 GB at a 1M
++# score width). The kernel is bound by cluster-sync latency, so one launch of up to 96
++# rows with 4 clusters beats several smaller launches.
++TOPK_CHUNK_ROWS = 96
++NUM_CLUSTERS = 4
++# The grouped scorer and the key layout are specialised for 1..8 rows per request.
++MAX_ROWS_PER_REQUEST = 8
++# Measured on GB300 (select-only, CUDA-graph timed); re-tune when the kernels change.
++# The generic path wins below 8 rows, and from 128 rows with a table <= 8192 wide.
++FUSED_MIN_ROWS = 8
++SHORT_WIDTH_MAX = 8192
++SHORT_WIDTH_MIN_ROWS = 128
++
++
++class SdsaDecodeSelect:
++    def __init__(
++        self,
++        req_to_token: torch.Tensor,
++        score_width: int,
++        top_k: int,
++        device,
++        score_chunk_bytes: int,
++    ):
++        self.req_to_token = req_to_token
++        self.row_width = req_to_token.shape[1]
++        self.score_width = score_width
++        self.top_k = top_k
++        self.device = device
++        self.score_chunk_bytes = score_chunk_bytes
++        self.num_cached = None
++        self.ok = top_k <= 2048
++        self._overflow = None
++
++    def _overflow_buf(self):
++        if self._overflow is None:
++            self._overflow = torch.empty(
++                TOPK_CHUNK_ROWS,
++                4 * self.score_width,
++                dtype=torch.int32,
++                device=self.device,
++            )
++        return self._overflow
++
++    def requests_per_chunk(self, r: int) -> int:
++        """Whole requests (r rows each) scored and selected per chunk."""
++        return max(1, self.score_chunk_bytes // (4 * self.score_width * r))
++
++    def applicable(
++        self,
++        index_q: torch.Tensor,
++        index_keys: torch.Tensor,
++        num_rows: int,
++        batch: int,
++    ) -> bool:
++        """Pure function of static facts (rows per request, rows, dtypes, index dim,
++        page-table width, pool config): eager warmup, graph capture and every replay take
++        the same path. Runtime values (sequence lengths) are deliberately not consulted:
++        the fused path is valid for any length because ``prep`` clamps device-side and
++        the Top-K pads with -1."""
++        if not self.ok or batch <= 0 or num_rows % batch:
++            return False
++        if not index_q.is_contiguous() or index_q.shape[0] != num_rows:
++            return False
++        r = num_rows // batch
++        if not (
++            1 <= r <= MAX_ROWS_PER_REQUEST
++            and index_q.dtype == torch.bfloat16
++            and index_keys.dtype == torch.bfloat16
++            and index_q.shape[-1] == 128
++        ):
++            return False
++        if num_rows < FUSED_MIN_ROWS:
++            return False
++        return not (
++            self.row_width <= SHORT_WIDTH_MAX and num_rows >= SHORT_WIDTH_MIN_ROWS
++        )
++
++    def prep(self, req_pool_indices: torch.Tensor, context_lens: torch.Tensor, r: int):
++        """Per-forward tables shared by all layers."""
++        batch = req_pool_indices.shape[0]
++        slots = req_pool_indices.to(torch.int64)
++        page_table = (self.req_to_token[:, ::64][slots] // 64).contiguous()
++        # Padded / dummy graph rows can carry arbitrary lengths: keep every length in range.
++        context_lens = context_lens.clamp(0, self.row_width)
++        group_lens = context_lens.view(batch, r).amax(dim=1)
++        group_req = torch.arange(batch, dtype=torch.int32, device=self.device)
++        offsets = torch.zeros(batch * r, dtype=torch.int32, device=self.device)
++        row_batch = req_pool_indices.to(torch.int32).repeat_interleave(r)
++        return page_table, group_lens, group_req, offsets, context_lens, row_batch
++
++    def get_prep(self, forward_batch: ForwardBatch, rows, r: int, cache):
++        """``prep`` once per forward, shared by the layers: returns the ``(key, prep)``
++        cache entry to store (``cache`` is the previous entry or None). The key holds the
++        capture flag so the eager warmup never leaks tables into the graph capture of the
++        same ForwardBatch (the captured graph would read stale tables that are never
++        recomputed on replay), and tensor versions so in-place updates invalidate it."""
++        rpi = forward_batch.req_pool_indices
++        key = (
++            rows.context_lens.shape[0],
++            torch.cuda.is_current_stream_capturing(),
++            tuple(
++                # inference tensors (SGLANG_ENABLE_TORCH_INFERENCE_MODE) have no version
++                (t.data_ptr(), None if t.is_inference() else t._version)
++                for t in (rpi, forward_batch.seq_lens, forward_batch.positions)
++                if t is not None
++            ),
++        )
++        if cache is None or cache[0] != key:
++            cache = (key, self.prep(rpi, rows.context_lens, r))
++        return cache
++
++    def select(self, index_q, index_keys, prep, r: int) -> torch.Tensor:
++        """Exact Top-K KV slots of every row: int32 ``[rows, top_k]``, -1 padded."""
++        from flashinfer.sdsa import indexer_scores
++        from flashinfer.topk import get_num_cached_for_topk, get_topk_module
++
++        if self.num_cached is None:
++            self.num_cached = get_num_cached_for_topk(self.device, self.top_k)
++        page_table, group_lens, group_req, offsets, context_lens, row_batch = prep
++        rows = index_q.shape[0]
++        k = self.top_k
++        batch = rows // r
++        step = self.requests_per_chunk(r)
++        scores = torch.empty(
++            min(batch, step) * r,
++            self.score_width,
++            dtype=torch.float32,
++            device=index_q.device,
++        )
++        flat = torch.empty(rows, k, dtype=torch.int32, device=index_q.device)
++        ov = self._overflow_buf()
++        mod = get_topk_module()
++        for b0 in range(0, batch, step):
++            b1 = min(batch, b0 + step)
++            s0, s1 = b0 * r, b1 * r
++            sc = scores[: s1 - s0]
++            indexer_scores(
++                index_q[s0:s1],
++                index_keys,
++                page_table[b0:b1],
++                group_lens[b0:b1],
++                requests=group_req[: b1 - b0],
++                scores=sc,
++            )
++            for s in range(s0, s1, TOPK_CHUNK_ROWS):
++                e = min(s1, s + TOPK_CHUNK_ROWS)
++                mod.fast_topk_clusters_exact_ragged_transform(
++                    sc[s - s0 : e - s0],
++                    flat[s:e],
++                    context_lens[s:e],
++                    offsets[s:e],
++                    None,
++                    ov[: e - s],
++                    k,
++                    self.num_cached,
++                    NUM_CLUSTERS,
++                    False,
++                )
++        return topk_page_table_transform_(flat, self.req_to_token, row_batch, 1)
+diff --git a/test/registered/unit/models/test_nemotron_shortcut_backends.py b/test/registered/unit/models/test_nemotron_shortcut_backends.py
+index 91f183ff254e9..a40242ec49e81 100644
+--- a/test/registered/unit/models/test_nemotron_shortcut_backends.py
++++ b/test/registered/unit/models/test_nemotron_shortcut_backends.py
+@@ -1,6 +1,9 @@
+-"""Nemotron Shortcut logit-space routing and SDSA index-key sidecar invariants."""
++"""Nemotron Shortcut logit-space routing, SDSA index-key sidecar invariants and the
++SDSA decode-select per-forward tables on CPU."""
+ 
+ import unittest
++from types import SimpleNamespace
++from unittest.mock import patch
+ 
+ import torch
+ 
+@@ -59,5 +62,149 @@ def test_index_keys_are_an_indexer_sidecar_of_the_kv_pool(self):
+             self.assertEqual(buffer.data_ptr(), source.data_ptr())
+ 
+ 
++from sglang.srt.layers.attention import sdsa_decode_select as sds  # noqa: E402
++
++TOPK, INDEX_DIM, PAGE = 2048, 128, 64
++
++
++def _pool(num_pool_rows, width, lens, device):
++    """req_to_token rows made of whole shuffled pages; returns (req_to_token, num_slots)."""
++    num_pages = sum(-(-n // PAGE) for n in lens) + 1
++    pages = (torch.randperm(num_pages - 1) + 1).tolist()
++    r2t = torch.zeros(num_pool_rows, width, dtype=torch.int32)
++    for row, n in enumerate(lens):
++        own = torch.tensor([pages.pop() for _ in range(-(-n // PAGE))])
++        toks = (own[:, None] * PAGE + torch.arange(PAGE)).reshape(-1)[:n]
++        r2t[row, :n] = toks.to(torch.int32)
++    return r2t.to(device), num_pages * PAGE
++
++
++class TestDecodeSelectPrep(CustomTestCase):
++    """The per-forward tables, on CPU."""
++
++    def test_prep(self):
++        lens = [3000, 5000, 70]
++        r2t, _ = _pool(4, 5120, lens, "cpu")
++        sel = sds.SdsaDecodeSelect(r2t, 5120, TOPK, "cpu", 1 << 30)
++        self.assertTrue(sel.ok)
++        rpi = torch.tensor([2, 0, 1])
++        # two rows per request; the second sees one more key. One value is out of range.
++        ctx = torch.tensor([3000, 3001, 5000, 9999, 70, 71], dtype=torch.int32)
++        page_table, group_lens, group_req, offsets, clamped, row_batch = sel.prep(
++            rpi, ctx, 2
++        )
++        self.assertEqual(page_table.shape, (3, 5120 // PAGE))
++        self.assertEqual(page_table[0, 0].item(), r2t[2, 0].item() // PAGE)
++        self.assertEqual(page_table[1, 3].item(), r2t[0, 3 * PAGE].item() // PAGE)
++        self.assertEqual(group_lens.tolist(), [3001, 5120, 71])
++        self.assertEqual(group_req.tolist(), [0, 1, 2])
++        self.assertEqual(offsets.tolist(), [0] * 6)
++        self.assertEqual(row_batch.tolist(), [2, 2, 0, 0, 1, 1])
++        self.assertEqual(clamped.tolist(), [3000, 3001, 5000, 5120, 70, 71])
++
++    def test_get_prep_is_cached_per_forward(self):
++        r2t, _ = _pool(2, 4096, [3000, 4000], "cpu")
++        sel = sds.SdsaDecodeSelect(r2t, 4096, TOPK, "cpu", 1 << 30)
++        fb = SimpleNamespace(
++            req_pool_indices=torch.tensor([1, 0]),
++            seq_lens=torch.tensor([4000, 3000]),
++            positions=None,
++        )
++        rows = SimpleNamespace(
++            context_lens=torch.tensor([4000, 3000], dtype=torch.int32)
++        )
++        with patch.object(
++            torch.cuda, "is_current_stream_capturing", return_value=False
++        ):  # CPU-only torch builds cannot query the CUDA stream
++            a = sel.get_prep(fb, rows, 1, None)
++            self.assertIs(sel.get_prep(fb, rows, 1, a), a)
++            fb.req_pool_indices.add_(0)  # in-place update bumps the tensor version
++            self.assertIsNot(sel.get_prep(fb, rows, 1, a), a)
++        with patch.object(
++            torch.cuda, "is_current_stream_capturing", return_value=True
++        ):  # a cache built eagerly is never reused by the graph capture
++            self.assertIsNot(sel.get_prep(fb, rows, 1, a), a)
++
++    def test_get_prep_with_inference_tensors(self):
++        # SGLANG_ENABLE_TORCH_INFERENCE_MODE: the scheduler's tensors keep no version
++        r2t, _ = _pool(2, 4096, [3000, 4000], "cpu")
++        sel = sds.SdsaDecodeSelect(r2t, 4096, TOPK, "cpu", 1 << 30)
++        with torch.inference_mode():
++            fb = SimpleNamespace(
++                req_pool_indices=torch.tensor([1, 0]),
++                seq_lens=torch.tensor([4000, 3000]),
++                positions=torch.tensor([3999, 2999]),
++            )
++            rows = SimpleNamespace(
++                context_lens=torch.tensor([4000, 3000], dtype=torch.int32)
++            )
++            self.assertTrue(fb.req_pool_indices.is_inference())
++            with patch.object(
++                torch.cuda, "is_current_stream_capturing", return_value=False
++            ):
++                a = sel.get_prep(fb, rows, 1, None)
++                self.assertIs(sel.get_prep(fb, rows, 1, a), a)
++
++    def test_requests_per_chunk(self):
++        r2t = torch.zeros(2, 1024, dtype=torch.int32)
++        # 1 GiB of FP32 scores at a 1M-wide score row = 256 rows.
++        sel = sds.SdsaDecodeSelect(r2t, 1 << 20, TOPK, "cpu", 1 << 30)
++        self.assertEqual(sel.requests_per_chunk(1), 256)
++        self.assertEqual(sel.requests_per_chunk(4), 64)
++        self.assertEqual(sel.requests_per_chunk(8), 32)
++        tiny = sds.SdsaDecodeSelect(r2t, 1 << 20, TOPK, "cpu", 1)
++        self.assertEqual(tiny.requests_per_chunk(8), 1)  # never below one request
++
++    def _applicable(self, rows_per_req, capturing, batch=8):
++        r2t = torch.zeros(batch, 4096, dtype=torch.int32)
++        sel = sds.SdsaDecodeSelect(r2t, 4096, TOPK, "cpu", 1 << 30)
++        n = batch * rows_per_req
++        q = torch.zeros(n, INDEX_DIM, dtype=torch.bfloat16)
++        keys = torch.zeros(4, PAGE, INDEX_DIM, dtype=torch.bfloat16)
++        with patch.object(
++            torch.cuda, "is_current_stream_capturing", return_value=capturing
++        ):
++            return sel.applicable(q, keys, n, batch)
++
++    def test_applicable_is_the_same_in_capture_and_eager(self):
++        for r, want in ((0, False), (1, True), (8, True), (9, False)):
++            for capturing in (True, False):
++                self.assertEqual(self._applicable(r, capturing), want, (r, capturing))
++
++    def test_applicable_routing(self):
++        # Static routing: dtype / rows per request / index dim, and the short-page-table
++        # many-rows region where the generic path is faster.
++        def applicable(width, batch, r, dtype=torch.bfloat16, dim=INDEX_DIM):
++            sel = sds.SdsaDecodeSelect(
++                torch.zeros(2, width, dtype=torch.int32, device="cpu"),
++                width,
++                TOPK,
++                torch.device("cpu"),
++                1 << 30,
++            )
++            q = torch.zeros(batch * r, dim, dtype=dtype, device="cpu")
++            return sel.applicable(q, q, batch * r, batch)
++
++        wide = 262144
++        self.assertTrue(applicable(wide, 256, 1))
++        self.assertTrue(applicable(wide, 8, 1))  # 8 rows: fused
++        self.assertFalse(applicable(wide, 7, 1))  # 7 rows: default
++        self.assertFalse(applicable(wide, 1, 4))  # 4 rows: default
++        self.assertTrue(applicable(wide, 2, 4))  # 8 rows
++        self.assertTrue(applicable(wide, 64, 8))
++        self.assertFalse(applicable(wide, 64, 9))  # more than 8 rows per request
++        self.assertFalse(applicable(wide, 64, 1, dtype=torch.float16))
++        self.assertFalse(applicable(wide, 64, 1, dim=64))
++        # Short table: fused below 128 rows, default from 128.
++        self.assertTrue(applicable(8192, 127, 1))
++        self.assertFalse(applicable(8192, 128, 1))
++        self.assertTrue(applicable(8193, 128, 1))
++        self.assertTrue(applicable(8193, 256, 1))
++        self.assertTrue(applicable(4096, 16, 4))  # 64 rows
++        self.assertFalse(applicable(4096, 32, 4))  # 128 rows
++        self.assertTrue(applicable(1024, 8, 1))
++        self.assertFalse(applicable(1024, 7, 1))
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/registered/unit/models/test_nemotron_shortcut_sdsa_decode_select.py b/test/registered/unit/models/test_nemotron_shortcut_sdsa_decode_select.py
+new file mode 100644
+index 0000000000000..e8afc24bb6daa
+--- /dev/null
++++ b/test/registered/unit/models/test_nemotron_shortcut_sdsa_decode_select.py
+@@ -0,0 +1,94 @@
++"""SDSA fused decode select vs an exact torch Top-K (SM100). Its CPU tests live in test_nemotron_shortcut_backends.py."""
++
++import unittest
++
++import torch
++
++from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cuda_ci(est_time=30, stage="extra-b", runner_config="4-gpu-b200")
++
++from sglang.srt.layers.attention import sdsa_decode_select as sds  # noqa: E402
++
++
++def _has_sdsa() -> bool:
++    if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10):
++        return False
++    try:
++        import flashinfer.sdsa  # noqa: F401
++        from flashinfer.topk import get_num_cached_for_topk  # noqa: F401
++    except ImportError:
++        return False
++    return True
++
++
++TOPK, INDEX_DIM, PAGE = 2048, 128, 64
++
++
++def _pool(num_pool_rows, width, lens, device):
++    """req_to_token rows made of whole shuffled pages; returns (req_to_token, num_slots)."""
++    num_pages = sum(-(-n // PAGE) for n in lens) + 1
++    pages = (torch.randperm(num_pages - 1) + 1).tolist()
++    r2t = torch.zeros(num_pool_rows, width, dtype=torch.int32)
++    for row, n in enumerate(lens):
++        own = torch.tensor([pages.pop() for _ in range(-(-n // PAGE))])
++        toks = (own[:, None] * PAGE + torch.arange(PAGE)).reshape(-1)[:n]
++        r2t[row, :n] = toks.to(torch.int32)
++    return r2t.to(device), num_pages * PAGE
++
++
++@unittest.skipUnless(
++    _has_sdsa(), "needs SM100 and a FlashInfer with SDSA + cluster Top-K"
++)
++class TestDecodeSelectGpu(CustomTestCase):
++    def _check(self, r, score_chunk_bytes=1 << 30, lens=(3000, 9000, 2100, 20000)):
++        torch.manual_seed(0)
++        lens = list(lens)
++        width = 20480
++        r2t, slots = _pool(6, width, lens, "cuda")
++        keys = torch.randn(slots, INDEX_DIM, device="cuda", dtype=torch.bfloat16)
++        keys = keys.view(-1, PAGE, INDEX_DIM)
++        sel = sds.SdsaDecodeSelect(
++            r2t, width, TOPK, torch.device("cuda"), score_chunk_bytes
++        )
++        rpi = torch.tensor([0, 1, 2, 3], device="cuda")
++        batch = len(lens)
++        ctx = (
++            torch.tensor(lens, device="cuda", dtype=torch.int32)[:, None]
++            + torch.arange(r, device="cuda", dtype=torch.int32)[None, :]
++            - (r - 1)
++        ).reshape(-1)
++        q = torch.randn(batch * r, INDEX_DIM, device="cuda", dtype=torch.bfloat16)
++        prep = sel.prep(rpi, ctx, r)
++        out = sel.select(q, keys, prep, r)
++        flat_keys = keys.view(-1, INDEX_DIM).float()
++        for i in range(batch * r):
++            n = int(ctx[i])
++            slot_ids = r2t[i // r, :n].long()
++            scores = flat_keys[slot_ids] @ q[i].float()
++            kth = min(TOPK, n)
++            want = set(slot_ids[scores.topk(kth).indices].tolist())
++            got = [s for s in out[i].tolist() if s >= 0]
++            self.assertEqual(len(got), kth)
++            # same set, except for ties at the cutoff / bf16 reduction order
++            self.assertGreaterEqual(len(want & set(got)), kth - 4)
++
++    def test_one_row_per_request(self):
++        self._check(1)
++
++    def test_verify_rows(self):
++        self._check(3)
++
++    def test_short_requests(self):
++        # no minimum context: lengths below Top-K and below one page are exact too
++        self._check(1, lens=(100, 1500, 2100, 50))
++
++    def test_chunked_requests(self):
++        # 20480-wide FP32 scores: 2 requests of 3 rows per chunk, 4 requests -> 2 chunks
++        self._check(3, score_chunk_bytes=4 * 20480 * 6)
++        self._check(1, score_chunk_bytes=1)  # one request per chunk
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/models/test_nemotron_shortcut_sdsa_kernels.py b/test/registered/unit/models/test_nemotron_shortcut_sdsa_kernels.py
+index 566c68591e031..e1e8a11b3897e 100644
+--- a/test/registered/unit/models/test_nemotron_shortcut_sdsa_kernels.py
++++ b/test/registered/unit/models/test_nemotron_shortcut_sdsa_kernels.py
+@@ -59,6 +59,9 @@ def setUp(self):
+         backend.index_topk = TOPK
+         backend.req_to_token = self.req_to_token
+         backend.score_width = width
++        backend.decode_select = None
++        backend.decode_select_prep = None
++        backend.extend_rows = None
+         backend.workspace_buffer = torch.zeros(
+             256 << 20, dtype=torch.uint8, device="cuda"
+         )
+@@ -103,8 +106,11 @@ def _check(self, requests, context_lens, tol=2e-2):
+             requests=torch.tensor(requests, dtype=torch.int32, device="cuda"),
+             context_lens=torch.tensor(context_lens, dtype=torch.int32, device="cuda"),
+         )
++        pool_rows = torch.tensor(self.pool_rows, device="cuda")
+         batch = types.SimpleNamespace(
+-            req_pool_indices=torch.tensor(self.pool_rows, device="cuda")
++            req_pool_indices=pool_rows,
++            seq_lens=torch.tensor(self.lens, device="cuda"),
++            positions=torch.tensor(self.lens, device="cuda") - 1,
+         )
+         out = self.backend._sparse_attention(q, self.layer, batch, index_q, sdsa_rows)
+         self.assertEqual(out.dtype, torch.bfloat16)
+@@ -116,6 +122,34 @@ def _check(self, requests, context_lens, tol=2e-2):
+     def test_decode_rows(self):
+         self._check(list(range(len(self.lens))), self.lens)
+ 
++    def _decode_select_rows(self, r):
++        # r consecutive rows per request; row j sees j keys more than row 0
++        requests = [i for i in range(len(self.lens)) for _ in range(r)]
++        lens = [max(1, n - (r - 1) + j) for n in self.lens for j in range(r)]
++        return requests, lens
++
++    def _check_decode_select(self, r, tol=2e-2):
++        self.backend.decode_select_prep = None  # tables are per forward
++        requests, lens = self._decode_select_rows(r)
++        self._check(requests, lens, tol=tol)
++        self.assertIsNotNone(self.backend.decode_select_prep)  # the fused path ran
++
++    def test_decode_select_decode_rows(self):
++        # Fewer than 8 rows (5 requests x 1 row) take the default path.
++        self.backend.decode_select_prep = None
++        requests, lens = self._decode_select_rows(1)
++        self._check(requests, lens)
++        self.assertIsNone(self.backend.decode_select_prep)
++        self._check_decode_select(2)  # 10 rows
++
++    def test_decode_select_verify_rows(self):
++        self._check_decode_select(3)
++
++    def test_decode_select_fp8_kv_cache(self):
++        self._use_fp8_cache()
++        self._check_decode_select(2, tol=5e-2)
++        self._check_decode_select(3, tol=5e-2)
++
+     def test_extend_rows_in_score_chunks(self):
+         # Several causal rows per request; a tiny score budget forces one row
+         # per chunk, so every chunk boundary is crossed.

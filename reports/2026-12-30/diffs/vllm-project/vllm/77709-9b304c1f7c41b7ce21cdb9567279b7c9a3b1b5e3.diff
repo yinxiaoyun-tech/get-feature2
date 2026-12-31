@@ -1,0 +1,290 @@
+diff --git a/.buildkite/test_areas/models_basic.yaml b/.buildkite/test_areas/models_basic.yaml
+index 0a648b454c7c..977f436de288 100644
+--- a/.buildkite/test_areas/models_basic.yaml
++++ b/.buildkite/test_areas/models_basic.yaml
+@@ -836,6 +836,7 @@ steps:
+   - tests/model_executor/layers/test_activation.py
+   - tests/models/test_language_model_cache_is_weak.py
+   - tests/models/deepseek_v32/test_sequence_parallel.py
++  - tests/models/deepseek_v32/test_amd_moe_tp_reduce.py
+   - tests/models/deepseek_v32/test_pp_topk.py
+   - tests/models/deepseek_v32/test_indexer_skip.py
+   - tests/models/test_deepseek_v4_fi_moe_ep.py
+@@ -861,6 +862,7 @@ steps:
+       tests/model_executor/layers/test_activation.py
+       tests/models/test_language_model_cache_is_weak.py
+       tests/models/deepseek_v32/test_sequence_parallel.py
++      tests/models/deepseek_v32/test_amd_moe_tp_reduce.py
+       tests/models/deepseek_v32/test_pp_topk.py
+       tests/models/deepseek_v32/test_indexer_skip.py
+       tests/models/test_deepseek_v4_fi_moe_ep.py
+diff --git a/tests/models/deepseek_v32/test_amd_moe_tp_reduce.py b/tests/models/deepseek_v32/test_amd_moe_tp_reduce.py
+new file mode 100644
+index 000000000000..49708790206f
+--- /dev/null
++++ b/tests/models/deepseek_v32/test_amd_moe_tp_reduce.py
+@@ -0,0 +1,182 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The ROCm DeepSeek-V3.2 decoder leaves its MoE output to the TP all-reduce of
++the next fused norm, so the outputs of the TP ranks must add up to the MoE output
++exactly once, with and without sequence-parallel MoE. With sequence
++parallelism each TP rank keeps only its own rows, with no all-gather, for any
++token count. The aux hidden states for EAGLE3-style drafts hold that full state
++on every TP rank."""
++
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++import torch
++import torch.distributed as dist
++import torch.multiprocessing as mp
++from torch import nn
++
++from vllm.distributed import parallel_state
++from vllm.distributed.device_communicators.base_device_communicator import (
++    DeviceCommunicatorBase,
++)
++from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
++from vllm.model_executor.models import deepseek_v2
++from vllm.model_executor.models.utils import sequence_parallel_chunk_impl
++from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
++from vllm.models.deepseek_v32.amd import model as amd_model
++from vllm.utils.network_utils import get_open_port
++
++pytestmark = pytest.mark.cpu_test
++
++HIDDEN = 8
++TP = 2
++
++
++class _Attention(nn.Module):
++    """Row-parallel output: the TP ranks' parts add up to `2 * hidden_states`."""
++
++    def __init__(self, **kwargs) -> None:
++        super().__init__()
++
++    def forward(self, positions, hidden_states):
++        return hidden_states * 2 / TP
++
++
++class _Norm(nn.Module):
++    def __init__(self, *args, **kwargs) -> None:
++        super().__init__()
++
++    def forward(self, hidden_states, residual=None):
++        if residual is None:
++            return hidden_states
++        return hidden_states + residual, hidden_states + residual
++
++
++class _Experts(nn.Module):
++    """Computes `3 * hidden_states` the way the all-gather/reduce-scatter path
++    does: every rank of the MoE group adds its experts' share for all gathered
++    rows, and with sequence parallelism the sum of its own rows comes back."""
++
++    def __init__(self, moe_parallel_config: FusedMoEParallelConfig) -> None:
++        super().__init__()
++        self.moe_config = SimpleNamespace(
++            moe_parallel_config=moe_parallel_config, skip_final_all_reduce=False
++        )
++
++    def forward(self, hidden_states, router_logits):
++        world_size = dist.get_world_size()
++        if not self.moe_config.moe_parallel_config.is_sequence_parallel:
++            # TP-sharded experts: un-reduced, as the decoder asked for.
++            assert self.moe_config.skip_final_all_reduce
++            return hidden_states * 3 / world_size
++        rows = [torch.empty_like(hidden_states) for _ in range(world_size)]
++        dist.all_gather(rows, hidden_states)
++        output = torch.cat(rows) * 3 / world_size
++        dist.all_reduce(output)
++        return output.chunk(world_size)[dist.get_rank()]
++
++
++def _no_all_gather(*args, **kwargs):
++    raise AssertionError("the decoder keeps its own rows without an all-gather")
++
++
++def _run_decoder(rank: int, dp_size: int, num_tokens: int, port: int) -> None:
++    world_size = TP * dp_size
++    dist.init_process_group(
++        "gloo",
++        init_method=f"tcp://127.0.0.1:{port}",
++        rank=rank,
++        world_size=world_size,
++    )
++    tp_group = parallel_state._TP = parallel_state.GroupCoordinator(
++        [list(range(i, i + TP)) for i in range(0, world_size, TP)],
++        local_rank=rank,
++        torch_distributed_backend="gloo",
++        use_device_communicator=False,
++        group_name="tp",
++    )
++    # Keep the group's collectives on gloo; the custom ops may be GPU-only.
++    tp_group.device_communicator = DeviceCommunicatorBase(
++        tp_group.cpu_group, torch.device("cpu"), tp_group.device_group
++    )
++    tp_group.use_custom_op_call = False
++
++    sequence_parallel = dp_size > 1
++    moe_parallel_config = FusedMoEParallelConfig(
++        tp_size=1 if sequence_parallel else TP,
++        tp_rank=0 if sequence_parallel else rank,
++        pcp_size=1,
++        pcp_rank=0,
++        dp_size=dp_size,
++        dp_rank=rank // TP,
++        ep_size=world_size if sequence_parallel else 1,
++        ep_rank=rank if sequence_parallel else 0,
++        sp_size=TP if sequence_parallel else 1,
++        use_ep=sequence_parallel,
++        all2all_backend="allgather_reducescatter",
++        enable_eplb=False,
++    )
++
++    def make_moe(**kwargs) -> deepseek_v2.DeepseekV2MoE:
++        moe = deepseek_v2.DeepseekV2MoE.__new__(deepseek_v2.DeepseekV2MoE)
++        nn.Module.__init__(moe)
++        moe.is_sequence_parallel = sequence_parallel
++        moe.experts = _Experts(moe_parallel_config)
++        return moe
++
++    config = SimpleNamespace(
++        hidden_size=HIDDEN,
++        n_routed_experts=8,
++        first_k_dense_replace=0,
++        rms_norm_eps=1e-5,
++    )
++    with (
++        patch.object(amd_model, "DeepseekV32MLAAttention", _Attention),
++        patch.object(amd_model, "DeepseekV2MoE", make_moe),
++        patch.object(amd_model, "RMSNorm", _Norm),
++        patch.object(
++            deepseek_v2, "sequence_parallel_chunk", sequence_parallel_chunk_impl
++        ),
++        patch.object(
++            amd_model, "sequence_parallel_chunk", sequence_parallel_chunk_impl
++        ),
++        patch.object(deepseek_v2, "tensor_model_parallel_all_gather", _no_all_gather),
++    ):
++        layer = amd_model.DeepseekV32DecoderLayer(
++            SimpleNamespace(quant_config=None, parallel_config=None),
++            prefix="model.layers.0",
++            config=config,
++        )
++
++        # Each DP rank runs its own batch; its TP ranks hold the same rows.
++        torch.manual_seed(rank // TP)
++        x = torch.randn(num_tokens, HIDDEN)
++        hidden_states, residual = layer(torch.arange(num_tokens), x, None)
++
++        model = amd_model.DeepseekV32Model.__new__(amd_model.DeepseekV32Model)
++        nn.Module.__init__(model)
++        model.start_layer, model.end_layer = 0, 2
++        model.layers = nn.ModuleList([layer, layer])
++        model.norm = _Norm()
++        model.aux_hidden_state_layers = (1,)
++        pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
++        with patch.object(amd_model, "get_pp_group", lambda: pp_group):
++            _, (aux,) = model(None, torch.arange(num_tokens), inputs_embeds=x)
++    _, residual = fused_allreduce_rms_norm(hidden_states, residual, _Norm())
++
++    after_attention = x + 2 * x
++    torch.testing.assert_close(residual, after_attention + 3 * after_attention)
++    torch.testing.assert_close(aux, after_attention + 3 * after_attention)
++    dist.destroy_process_group()
++
++
++# 1 token: the last rank's rows are padding only; 5: not a multiple of TP.
++@pytest.mark.parametrize("num_tokens", [1, 5, 6])
++@pytest.mark.parametrize("dp_size", [1, 2], ids=["tp2", "tp2-dp2-ep4"])
++def test_moe_output_is_counted_once(dp_size: int, num_tokens: int) -> None:
++    mp.spawn(
++        _run_decoder,
++        args=(dp_size, num_tokens, get_open_port()),
++        nprocs=TP * dp_size,
++    )
+diff --git a/vllm/models/deepseek_v32/amd/model.py b/vllm/models/deepseek_v32/amd/model.py
+index 93e1abf162d0..017ad2f61c0f 100644
+--- a/vllm/models/deepseek_v32/amd/model.py
++++ b/vllm/models/deepseek_v32/amd/model.py
+@@ -12,6 +12,7 @@
+ from vllm.distributed import (
+     get_pp_group,
+     get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
+     tensor_model_parallel_all_reduce,
+ )
+ from vllm.model_executor.layers.fused_moe import (
+@@ -40,6 +41,7 @@
+     make_empty_intermediate_tensors_factory,
+     make_layers,
+     pp_topk_buffers,
++    sequence_parallel_chunk,
+ )
+ from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
+ from vllm.sequence import IntermediateTensors
+@@ -82,6 +84,7 @@ def __init__(
+         )
+ 
+         self.zero_mlp_output = False
++        self.mlp_on_own_rows = False
+         if (
+             config.n_routed_experts is not None
+             and layer_idx >= config.first_k_dense_replace
+@@ -95,10 +98,16 @@ def __init__(
+             )
+             moe_cfg = self.mlp.experts.moe_config
+             pc = moe_cfg.moe_parallel_config
+-            # Validated on MoRI only. DeepEP, pplx and the other combines
+-            # keep the previous always-skip behavior.
+-            if pc.use_mori_epv1_kernels or pc.use_mori_epv2_kernels:
+-                # Combine is already all-reduced; the next fused norm sums TP.
++            # Validated on MoRI and allgather_reducescatter. Without sequence
++            # parallelism, DeepEP, pplx and the other combines keep the previous
++            # always-skip behavior.
++            if pc.is_sequence_parallel:
++                # Each TP rank keeps the output of its own rows and zeros the
++                # others; the next fused norm sums TP, so no all-gather is needed.
++                self.mlp_on_own_rows = True
++            elif pc.use_mori_epv1_kernels or pc.use_mori_epv2_kernels:
++                # Every TP rank already holds the full output from an all-reduced
++                # combine; the next fused norm sums TP.
+                 self.zero_mlp_output = get_tensor_model_parallel_rank() > 0
+             else:
+                 moe_cfg.skip_final_all_reduce = True
+@@ -134,6 +143,19 @@ def forward(
+         hidden_states, residual = fused_allreduce_rms_norm(
+             hidden_states, residual, self.post_attention_layernorm
+         )
++        if self.mlp_on_own_rows:
++            num_tokens = hidden_states.shape[0]
++            rows = self.mlp(
++                sequence_parallel_chunk(hidden_states), already_sequence_parallel=True
++            )
++            # The last ranks' rows may be padding only; the cut drops them.
++            chunk = rows.shape[0]
++            start = get_tensor_model_parallel_rank() * chunk
++            hidden_states = rows.new_zeros(
++                chunk * get_tensor_model_parallel_world_size(), rows.shape[1]
++            )
++            hidden_states[start : start + chunk] = rows
++            return hidden_states[:num_tokens], residual
+         hidden_states = self.mlp(hidden_states)
+         if self.zero_mlp_output:
+             hidden_states = torch.zeros_like(hidden_states)
+@@ -237,8 +259,11 @@ def forward(
+             start=self.start_layer,
+         ):
+             if idx in self.aux_hidden_state_layers:
++                # Layer outputs are partial sums over TP; drafts read the full state.
+                 aux_hidden_states.append(
+-                    hidden_states if residual is None else hidden_states + residual
++                    hidden_states
++                    if residual is None
++                    else residual + tensor_model_parallel_all_reduce(hidden_states)
+                 )
+             hidden_states, residual = layer(positions, hidden_states, residual)
+ 

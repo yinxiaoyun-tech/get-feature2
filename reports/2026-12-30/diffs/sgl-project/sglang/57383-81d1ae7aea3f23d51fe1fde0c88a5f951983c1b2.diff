@@ -1,0 +1,1300 @@
+diff --git a/docs/docs/advanced_features/activation_monitors.mdx b/docs/docs/advanced_features/activation_monitors.mdx
+index f321771fbafed..80c395d2148a7 100644
+--- a/docs/docs/advanced_features/activation_monitors.mdx
++++ b/docs/docs/advanced_features/activation_monitors.mdx
+@@ -159,8 +159,8 @@ retain normal engine error handling.
+ 
+ ## Sidecar feature export
+ 
+-Use a stateless `linear` / `mlp` or stateful `mingru` / `local_attention_mingru`
+-checkpoint at `/models/probe`:
++Use a stateless `linear` / `mlp` or stateful `mingru` / `local_attention_mingru` /
++`covariance` checkpoint at `/models/probe`:
+ 
+ ```bash
+ python -m sglang.launch_server \
+@@ -177,6 +177,36 @@ only requests native scores; it does not retrieve results from the consumer.
+ Each engine exporter has a **512 MiB** queue limit
+ (`--activation-monitor-sidecar-queue-bytes`) and reports gaps and overflow to the consumer.
+ 
++A `covariance` probe exports `[u, v]` features, `2 * rank` per token; the consumer
++scores each token from the centered cross-covariance of `u` and `v` over the
++sequence up to that token. Its checkpoint format:
++
++```json
++{
++  "format_version": 1,
++  "architecture": "covariance",
++  "base_model": { "id": "MODEL_ID", "revision": "MODEL_COMMIT" },
++  "weights": "model.safetensors",
++  "tap_ids": ["layer.30.input"],
++  "outputs": [{ "name": "risk", "score_type": "logit" }],
++  "hidden_size": 4096,
++  "rank": 16,
++  "compute_dtype": "bfloat16",
++  "normalization": {
++    "type": "rms_norm", "epsilon": 1e-6,
++    "input_dtype": "bfloat16", "output_dtype": "bfloat16"
++  }
++}
++```
++
++Its FP32 tensors are `input_norm.weight`, `weight` and `bias` (`2 * rank` rows,
++`u` first), `aggregation.readout` (one `rank` x `rank` matrix per output, rows
++indexing `u` and columns `v`), and `aggregation.bias`. `compute_dtype` is
++`float32` or `bfloat16`, the dtypes the export carries. Omit `normalization` and
++`input_norm.weight` for a checkpoint trained without normalization. The consumer
++keeps `rank * (rank + 2)` FP64 running sums per cached token; size its
++[history store](#size-the-history-store) for them.
++
+ Cached tokens carry a 16-byte computation ID shared by all exported probes.
+ The ID follows full-token KV through moves, CPU backup, PD and HiCache; recomputing
+ the same tokens produces new IDs. This identifies the history used by each
+diff --git a/python/sglang_activation_monitor_core/checkpoint.py b/python/sglang_activation_monitor_core/checkpoint.py
+index 3f400d0ac2ec6..d4b56aaa1a119 100644
+--- a/python/sglang_activation_monitor_core/checkpoint.py
++++ b/python/sglang_activation_monitor_core/checkpoint.py
+@@ -67,3 +67,15 @@ def mlp_tensor_shapes(config):
+     if config.normalization is not None:
+         shapes["input_norm.weight"] = (config.hidden_size,)
+     return shapes
++
++
++def covariance_tensor_shapes(config):
++    shapes = {
++        "weight": (2 * config.rank, config.hidden_size),
++        "bias": (2 * config.rank,),
++        "aggregation.readout": (len(config.outputs), config.rank, config.rank),
++        "aggregation.bias": (len(config.outputs),),
++    }
++    if config.normalization is not None:
++        shapes["input_norm.weight"] = (config.hidden_size,)
++    return shapes
+diff --git a/python/sglang_activation_monitor_core/covariance.py b/python/sglang_activation_monitor_core/covariance.py
+new file mode 100644
+index 0000000000000..64a21b0fded21
+--- /dev/null
++++ b/python/sglang_activation_monitor_core/covariance.py
+@@ -0,0 +1,45 @@
++"""Cumulative centered cross-covariance over projected [u, v] pairs."""
++
++import torch
++
++# Bound FP64 (rows, rank, rank) scratch independently of the scoring call size.
++_BLOCK_ROWS = 1024
++
++
++def covariance_scores(
++    features: torch.Tensor,
++    *,
++    readout_weight: torch.Tensor,
++    readout_bias: torch.Tensor,
++    position: int,
++    memory: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Return scores and one packed FP64 [sum_u | sum_v | sum_uv] row per token."""
++    rank = readout_weight.shape[1]
++    count, width = features.shape
++    scores = features.new_empty((count, readout_weight.shape[0]), dtype=torch.float32)
++    state = memory.new_empty((count, memory.numel()))
++    for start in range(0, count, _BLOCK_ROWS):
++        end = min(start + _BLOCK_ROWS, count)
++        sums = state[start:end]
++        sums[:, :width].copy_(features[start:end])
++        u, v = sums[:, :width].chunk(2, dim=1)
++        uv = sums[:, width:].unflatten(1, (rank, rank))
++        torch.mul(u[:, :, None], v[:, None, :], out=uv)
++        # Seed the scan before summing so rounding is independent of call boundaries.
++        sums[0].add_(memory)
++        sums.cumsum_(dim=0)
++        memory = sums[-1]
++        counts = torch.arange(
++            position + start + 1,
++            position + end + 1,
++            device=features.device,
++            dtype=torch.float64,
++        )
++        mean_u = u / counts[:, None]
++        mean_v = v / counts[:, None]
++        cov = uv / counts[:, None, None] - mean_u[:, :, None] * mean_v[:, None, :]
++        scores[start:end] = (
++            torch.einsum("tij,oij->to", cov.float(), readout_weight) + readout_bias
++        )
++    return scores, state
+diff --git a/python/sglang_activation_monitor_core/mlp.py b/python/sglang_activation_monitor_core/mlp.py
+index 99ad14bd4db8d..5c7b1f1c45f43 100644
+--- a/python/sglang_activation_monitor_core/mlp.py
++++ b/python/sglang_activation_monitor_core/mlp.py
+@@ -2,6 +2,7 @@
+ 
+ import torch
+ import torch.nn.functional as F
++from sglang_activation_monitor_core.projection import projected_chunks
+ 
+ 
+ def mlp_scores_into(
+@@ -22,20 +23,13 @@ def mlp_scores_into(
+     This function writes only the active output rows and never changes hidden.
+     """
+     with torch.autocast(hidden.device.type, enabled=False):
+-        for start in range(0, hidden.shape[0], 1024):
+-            end = min(start + 1024, hidden.shape[0])
+-            value = hidden[start:end].flatten(1)
+-            if normalization is not None:
+-                value = value.to(getattr(torch, normalization.input_dtype))
+-                value = F.rms_norm(
+-                    value.float(),
+-                    (value.shape[-1],),
+-                    norm_weight,
+-                    normalization.epsilon,
+-                ).to(value.dtype)
+-                value = value.to(getattr(torch, normalization.output_dtype))
+-            features = F.gelu(
+-                F.linear(value.to(compute_dtype), feature_weight, feature_bias)
+-            )
+-            torch.mm(features.float(), readout_weight.t(), out=out[start:end])
+-            out[start:end].add_(readout_bias)
++        for rows, features in projected_chunks(
++            hidden,
++            feature_weight,
++            feature_bias,
++            compute_dtype=compute_dtype,
++            normalization=normalization,
++            norm_weight=norm_weight,
++        ):
++            torch.mm(F.gelu(features).float(), readout_weight.t(), out=out[rows])
++            out[rows].add_(readout_bias)
+diff --git a/python/sglang_activation_monitor_core/projection.py b/python/sglang_activation_monitor_core/projection.py
+new file mode 100644
+index 0000000000000..8bacf8e34ddce
+--- /dev/null
++++ b/python/sglang_activation_monitor_core/projection.py
+@@ -0,0 +1,53 @@
++"""Chunked pointwise projections with checkpoint-declared input normalization."""
++
++from collections.abc import Iterator
++
++import torch
++import torch.nn.functional as F
++from sglang_activation_monitor_core.schemas import RMSNormalization
++
++TORCH_DTYPES = {
++    "float32": torch.float32,
++    "float16": torch.float16,
++    "bfloat16": torch.bfloat16,
++}
++
++_CHUNK_ROWS = 1024
++
++
++def rms_normalize(
++    value: torch.Tensor,
++    *,
++    normalization: RMSNormalization,
++    norm_weight: torch.Tensor | None,
++) -> torch.Tensor:
++    """Round to the input dtype, normalize in FP32, round back to the input dtype,
++    then cast to the output dtype."""
++    value = value.to(TORCH_DTYPES[normalization.input_dtype])
++    value = F.rms_norm(
++        value.float(),
++        (value.shape[-1],),
++        norm_weight,
++        normalization.epsilon,
++    ).to(value.dtype)
++    return value.to(TORCH_DTYPES[normalization.output_dtype])
++
++
++def projected_chunks(
++    hidden: torch.Tensor,
++    feature_weight: torch.Tensor,
++    feature_bias: torch.Tensor,
++    *,
++    compute_dtype: torch.dtype,
++    normalization: RMSNormalization | None,
++    norm_weight: torch.Tensor | None,
++) -> Iterator[tuple[slice, torch.Tensor]]:
++    """Bound normalization and noncontiguous flattening to one chunk."""
++    for start in range(0, hidden.shape[0], _CHUNK_ROWS):
++        rows = slice(start, min(start + _CHUNK_ROWS, hidden.shape[0]))
++        value = hidden[rows].flatten(1)
++        if normalization is not None:
++            value = rms_normalize(
++                value, normalization=normalization, norm_weight=norm_weight
++            )
++        yield rows, F.linear(value.to(compute_dtype), feature_weight, feature_bias)
+diff --git a/python/sglang_activation_monitor_core/schemas.py b/python/sglang_activation_monitor_core/schemas.py
+index 3f79634a50c43..841e96bca9360 100644
+--- a/python/sglang_activation_monitor_core/schemas.py
++++ b/python/sglang_activation_monitor_core/schemas.py
+@@ -87,3 +87,27 @@ def __post_init__(self):
+             raise ValueError(f"Unsupported linear normalization: {normalization!r}")
+         if Path(self.weights).is_absolute():
+             raise ValueError("Monitor weights must be relative to the checkpoint")
++
++
++class CovarianceCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
++    format_version: Literal[1]
++    architecture: Literal["covariance"]
++    base_model: ModelIdentity
++    weights: str
++    tap_ids: tuple[str, ...]
++    outputs: tuple[OutputSpec, ...]
++    hidden_size: int
++    rank: int
++    normalization: RMSNormalization | None = None
++    # [u, v] features cross the sidecar wire in this dtype;
++    # FeatureArray has no float16, so a float16 probe would load and never be scored.
++    compute_dtype: Literal["float32", "bfloat16"] = "float32"
++    weights_dtype: Literal["float32"] = "float32"
++    weights_sha256: str | None = None
++
++    def __post_init__(self):
++        validate_monitor_specs(self.tap_ids, self.outputs)
++        if len(self.tap_ids) != 1 or min(self.hidden_size, self.rank) <= 0:
++            raise ValueError("Covariance monitor needs one tap and positive dimensions")
++        if Path(self.weights).is_absolute():
++            raise ValueError("Monitor weights must be relative to the checkpoint")
+diff --git a/python/sglang_activation_monitor_sidecar/checkpoint.py b/python/sglang_activation_monitor_sidecar/checkpoint.py
+index ffe932b2973b7..3017ac7919372 100644
+--- a/python/sglang_activation_monitor_sidecar/checkpoint.py
++++ b/python/sglang_activation_monitor_sidecar/checkpoint.py
+@@ -10,12 +10,18 @@
+ 
+ import msgspec
+ import torch
++from sglang_activation_monitor_core.checkpoint import (
++    covariance_tensor_shapes,
++)
+ from sglang_activation_monitor_core.checkpoint import load_checkpoint as load_artifact
+ from sglang_activation_monitor_core.checkpoint import (
+     mlp_tensor_shapes,
+     validate_tensors,
+ )
+ from sglang_activation_monitor_core.linear import LinearProjection
++from sglang_activation_monitor_core.schemas import (
++    CovarianceCheckpoint as BaseCovarianceCheckpoint,
++)
+ from sglang_activation_monitor_core.schemas import (
+     LinearCheckpoint,
+ )
+@@ -32,12 +38,9 @@ class OutputSpec(BaseOutputSpec, forbid_unknown_fields=True):
+     pass
+ 
+ 
+-def _validate_specs(config):
+-    if len(config.tap_ids) != 1 or not config.tap_ids[0]:
++def _validate_tap(tap_ids):
++    if len(tap_ids) != 1 or not tap_ids[0]:
+         raise ValueError("Sidecar probes require one nonempty activation tap")
+-    validate_monitor_specs(config.tap_ids, config.outputs)
+-    if Path(config.weights).is_absolute():
+-        raise ValueError("Probe weights must be relative to the checkpoint")
+ 
+ 
+ class MLPCheckpoint(BaseMLPCheckpoint):
+@@ -46,13 +49,26 @@ class MLPCheckpoint(BaseMLPCheckpoint):
+     outputs: tuple[OutputSpec, ...]
+ 
+     def __post_init__(self):
+-        _validate_specs(self)
++        _validate_tap(self.tap_ids)
+         super().__post_init__()
+ 
+     def tensor_shapes(self):
+         return mlp_tensor_shapes(self)
+ 
+ 
++class CovarianceCheckpoint(BaseCovarianceCheckpoint):
++    """Keep the sidecar's strict output metadata and single nonempty tap."""
++
++    outputs: tuple[OutputSpec, ...]
++
++    def __post_init__(self):
++        _validate_tap(self.tap_ids)
++        super().__post_init__()
++
++    def tensor_shapes(self):
++        return covariance_tensor_shapes(self)
++
++
+ class ProbeCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
+     format_version: Literal[1]
+     architecture: Literal["mingru", "local_attention_mingru"]
+@@ -76,7 +92,10 @@ class ProbeCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
+     query_scale_exponent: float = 0.1
+ 
+     def __post_init__(self):
+-        _validate_specs(self)
++        _validate_tap(self.tap_ids)
++        validate_monitor_specs(self.tap_ids, self.outputs)
++        if Path(self.weights).is_absolute():
++            raise ValueError("Probe weights must be relative to the checkpoint")
+         if min(self.hidden_size, self.feature_size, self.memory_size) <= 0:
+             raise ValueError("Probe dimensions must be positive")
+         if not math.isfinite(self.rms_epsilon) or self.rms_epsilon <= 0:
+@@ -132,7 +151,7 @@ def tensor_shapes(self):
+ 
+ @dataclass(frozen=True)
+ class LoadedCheckpoint:
+-    config: ProbeCheckpoint | MLPCheckpoint | LinearCheckpoint
++    config: ProbeCheckpoint | MLPCheckpoint | LinearCheckpoint | CovarianceCheckpoint
+     weights: dict[str, torch.Tensor]
+     config_digest: str
+     weights_digest: str
+@@ -149,9 +168,11 @@ def load_checkpoint(path: str | Path) -> LoadedCheckpoint:
+     path = Path(path)
+     raw = (path / "config.json").read_bytes()
+     metadata = msgspec.json.decode(raw, type=dict)
+-    schema = {"linear": LinearCheckpoint, "mlp": MLPCheckpoint}.get(
+-        metadata.get("architecture"), ProbeCheckpoint
+-    )
++    schema = {
++        "linear": LinearCheckpoint,
++        "mlp": MLPCheckpoint,
++        "covariance": CovarianceCheckpoint,
++    }.get(metadata.get("architecture"), ProbeCheckpoint)
+     config, weights, config_digest, digest = load_artifact(
+         path, schema, raw=raw, description="Probe"
+     )
+diff --git a/python/sglang_activation_monitor_sidecar/features.py b/python/sglang_activation_monitor_sidecar/features.py
+index 27806333e438c..32a6cc86bc547 100644
+--- a/python/sglang_activation_monitor_sidecar/features.py
++++ b/python/sglang_activation_monitor_sidecar/features.py
+@@ -1,18 +1,28 @@
+ """Engine-side pointwise projection for exported features or stateless scores."""
+ 
+ import math
++from functools import partial
+ from pathlib import Path
+ 
+ import torch
+ import torch.nn.functional as F
+ from sglang_activation_monitor_core.linear import LinearProjection
+ from sglang_activation_monitor_core.mlp import mlp_scores_into
++from sglang_activation_monitor_core.projection import TORCH_DTYPES, projected_chunks
++from sglang_activation_monitor_core.schemas import RMSNormalization
+ from sglang_activation_monitor_sidecar.checkpoint import (
+     LoadedCheckpoint,
++    ProbeCheckpoint,
+     load_checkpoint,
+ )
+ 
+ 
++def _features_into(hidden, out, *, activation=None, **projection):
++    with torch.autocast(hidden.device.type, enabled=False):
++        for rows, features in projected_chunks(hidden, **projection):
++            out[rows].copy_(features if activation is None else activation(features))
++
++
+ class FeatureProjector:
+     def __init__(self, checkpoint: str | Path | LoadedCheckpoint, device="cpu"):
+         self.checkpoint = (
+@@ -20,34 +30,50 @@ def __init__(self, checkpoint: str | Path | LoadedCheckpoint, device="cpu"):
+             if isinstance(checkpoint, LoadedCheckpoint)
+             else load_checkpoint(checkpoint)
+         )
+-        self.config = self.checkpoint.config
++        config = self.config = self.checkpoint.config
++        weights = self.checkpoint.weights
+         self.compatibility_id = self.checkpoint.compatibility_id
+         self.device = torch.device(device)
+         self.linear = None
+-        if self.config.architecture == "linear":
+-            self.linear = LinearProjection(self.config, self.checkpoint.weights)
++        if config.architecture == "linear":
++            self.linear = LinearProjection(config, weights)
+             self.dtype = torch.float32
+-            self.output_width = len(self.config.outputs)
++            self.output_width = len(config.outputs)
+             return
+-        self.compute_dtype = getattr(torch, self.config.compute_dtype)
+-        self.is_mlp = self.config.architecture == "mlp"
+-        self.dtype = torch.float32 if self.is_mlp else self.compute_dtype
+-        self.output_width = (
+-            len(self.config.outputs) if self.is_mlp else self.config.feature_size
+-        )
+-        weights = self.checkpoint.weights
+-        self.gain = (
+-            weights["input_norm.weight"].to(self.device)
+-            if "input_norm.weight" in weights
+-            else None
+-        )
+-        self.weight = weights["feature.weight"].to(self.device, self.compute_dtype)
+-        self.bias = weights["feature.bias"].to(self.device, self.compute_dtype)
+-        if self.is_mlp:
+-            self.readout = weights["readout.weight"].to(self.device)
+-            self.readout_bias = weights["readout.bias"].to(self.device)
++        compute_dtype = TORCH_DTYPES[config.compute_dtype]
++        prefix = "" if config.architecture == "covariance" else "feature."
++        self.weight = weights[prefix + "weight"].to(self.device, compute_dtype)
++        self.device = self.weight.device
++        self.dtype = self.weight.dtype
++        self.output_width = self.weight.shape[0]
++
++        if config.architecture == "mlp":
++            self.dtype = torch.float32
++            self.output_width = len(config.outputs)
++            normalization = config.normalization
++            project = partial(
++                mlp_scores_into,
++                readout_weight=weights["readout.weight"].to(self.device),
++                readout_bias=weights["readout.bias"].to(self.device),
++            )
++        elif isinstance(config, ProbeCheckpoint):
++            normalization = RMSNormalization(
++                "rms_norm", config.rms_epsilon, config.input_dtype, config.input_dtype
++            )
++            project = partial(_features_into, activation=F.gelu)
+         else:
+-            self.input_dtype = getattr(torch, self.config.input_dtype)
++            normalization = config.normalization
++            project = _features_into
++
++        gain = weights.get("input_norm.weight")
++        self._project = partial(
++            project,
++            feature_weight=self.weight,
++            feature_bias=weights[prefix + "bias"].to(self.device, compute_dtype),
++            compute_dtype=compute_dtype,
++            normalization=normalization,
++            norm_weight=gain.to(self.device) if gain is not None else None,
++        )
+ 
+     def input_width(self, layer_id):
+         return (
+@@ -68,7 +94,7 @@ def on_tap(self, tap_id, hidden, out):
+             with torch.autocast(hidden.device.type, enabled=False):
+                 self.linear.on_tap(tap_id, hidden)
+         else:
+-            out[: hidden.shape[0]].copy_(self.project(hidden))
++            self.project(hidden, out=out)
+ 
+     @torch.no_grad()
+     def finish(self, out):
+@@ -76,7 +102,10 @@ def finish(self, out):
+             self.linear.scores_into(out)
+ 
+     @torch.no_grad()
+-    def project(self, hidden: torch.Tensor) -> torch.Tensor:
++    def project(
++        self, hidden: torch.Tensor, *, out: torch.Tensor | None = None
++    ) -> torch.Tensor:
++        """Project the active rows, reusing the export buffer when supplied."""
+         if self.linear is not None:
+             raise ValueError(
+                 "Linear scores require on_tap() for each tap, then finish()"
+@@ -88,43 +117,11 @@ def project(self, hidden: torch.Tensor) -> torch.Tensor:
+             or not hidden.is_floating_point()
+         ):
+             raise ValueError("Probe input must contain residual rows on its device")
+-        if self.is_mlp:
+-            return self._mlp_scores(hidden)
+-        features = torch.empty(
+-            (hidden.shape[0], self.output_width), device=hidden.device, dtype=self.dtype
+-        )
+-        with torch.autocast(hidden.device.type, enabled=False):
+-            # Bound FP32 normalization and any noncontiguous flattening copies.
+-            for start in range(0, hidden.shape[0], 1024):
+-                end = min(start + 1024, hidden.shape[0])
+-                value = hidden[start:end].flatten(1).to(self.input_dtype)
+-                value = F.rms_norm(
+-                    value.float(),
+-                    (value.shape[-1],),
+-                    self.gain,
+-                    self.config.rms_epsilon,
+-                ).to(self.input_dtype)
+-                features[start:end].copy_(
+-                    F.gelu(F.linear(value.to(self.dtype), self.weight, self.bias))
+-                )
+-        return features
+-
+-    def _mlp_scores(self, hidden):
+-        scores = torch.empty(
+-            hidden.shape[0],
+-            self.output_width,
+-            device=hidden.device,
+-            dtype=torch.float32,
+-        )
+-        mlp_scores_into(
+-            hidden,
+-            scores,
+-            feature_weight=self.weight,
+-            feature_bias=self.bias,
+-            readout_weight=self.readout,
+-            readout_bias=self.readout_bias,
+-            compute_dtype=self.compute_dtype,
+-            normalization=self.config.normalization,
+-            norm_weight=self.gain,
+-        )
+-        return scores
++        if out is None:
++            out = hidden.new_empty(
++                (hidden.shape[0], self.output_width), dtype=self.dtype
++            )
++        else:
++            out = out[: hidden.shape[0]]
++        self._project(hidden, out)
++        return out
+diff --git a/python/sglang_activation_monitor_sidecar/scorers.py b/python/sglang_activation_monitor_sidecar/scorers.py
+index 19d3ad7d3344e..2942d9a17b752 100644
+--- a/python/sglang_activation_monitor_sidecar/scorers.py
++++ b/python/sglang_activation_monitor_sidecar/scorers.py
+@@ -12,6 +12,7 @@
+ 
+ import torch
+ import torch.nn.functional as F
++from sglang_activation_monitor_core.covariance import covariance_scores
+ from sglang_activation_monitor_sidecar.checkpoint import (
+     LoadedCheckpoint,
+     load_checkpoint,
+@@ -35,6 +36,12 @@ class AttentionHistory:
+     memory: torch.Tensor
+ 
+ 
++@dataclass(frozen=True)
++class CovarianceHistory:
++    position: int
++    memory: torch.Tensor
++
++
+ @dataclass(frozen=True)
+ class ScoreResult:
+     scores: torch.Tensor
+@@ -47,25 +54,63 @@ def memory_after(self):
+         return self.state_rows["memory"][-1].clone()
+ 
+ 
+-class StatelessScorer:
+-    """The engine exports completed scores; no prefix state is required."""
+-
+-    history_window = 0
+-
++class _Scorer:
+     def __init__(self, checkpoint, device="cpu"):
+         self.projector = FeatureProjector(checkpoint, device)
+         self.checkpoint, self.config = self.projector.checkpoint, self.projector.config
+-        if self.config.architecture not in ("linear", "mlp"):
+-            raise ValueError("Expected a stateless checkpoint")
+         self.compatibility_id = self.projector.compatibility_id
+-        self.device = self.projector.device
+-        self.dtype = torch.float32
+-        self.state_shapes = {}
++        self.device, self.dtype = self.projector.device, self.projector.dtype
+         self.outputs = [
+             {"name": output.name, "score_type": output.score_type}
+             for output in self.config.outputs
+         ]
+ 
++    def _validate_features(self, features):
++        if (
++            features.ndim != 2
++            or features.shape[1] != self.projector.output_width
++            or features.dtype != self.dtype
++            or features.device != self.device
++        ):
++            raise ValueError("Probe features do not match the checkpoint layout")
++
++    def _validate_rows(self, position, rows):
++        count = min(position, self.history_window)
++        shapes = self.state_shapes
++        if position < 0 or rows.keys() != shapes.keys():
++            raise ValueError("Probe history has invalid position or state names")
++        for name, (shape, dtype) in shapes.items():
++            value = rows[name]
++            if (
++                value.shape != (count, *shape)
++                or value.dtype != dtype
++                or value.device != self.device
++            ):
++                raise ValueError(f"Invalid history tensor {name!r}")
++
++    def score(self, hidden, history=None):
++        return self.score_features(self.projector.project(hidden), history)
++
++    def score_batch(self, features, histories):
++        if len(features) != len(histories):
++            raise ValueError("One history is required per feature sequence")
++        return [
++            self.score_features(value, history)
++            for value, history in zip(features, histories, strict=True)
++        ]
++
++
++class StatelessScorer(_Scorer):
++    """The engine exports completed scores; no prefix state is required."""
++
++    history_window = 0
++
++    def __init__(self, checkpoint, device="cpu"):
++        super().__init__(checkpoint, device)
++        if self.config.architecture not in ("linear", "mlp"):
++            raise ValueError("Expected a stateless checkpoint")
++        self.state_shapes = {}
++
+     def empty_history(self):
+         return 0
+ 
+@@ -86,14 +131,6 @@ def score_features(self, features, history=None):
+             raise ValueError("Stateless features must contain FP32 output scores")
+         return ScoreResult(features, {})
+ 
+-    def score(self, hidden, history=None):
+-        return self.score_features(self.projector.project(hidden), history)
+-
+-    def score_batch(self, features, histories):
+-        if len(features) != len(histories):
+-            raise ValueError("One history is required per feature sequence")
+-        return [self.score_features(value) for value in features]
+-
+ 
+ class MinGRUCore:
+     def __init__(self, weights, epsilon):
+@@ -138,73 +175,21 @@ def advance(self, features, initial):
+         ).float()
+ 
+ 
+-class _Scorer:
++class _MinGRUBase(_Scorer):
+     def __init__(self, checkpoint, device="cpu"):
+-        self.checkpoint = (
+-            checkpoint
+-            if isinstance(checkpoint, LoadedCheckpoint)
+-            else load_checkpoint(checkpoint)
+-        )
+-        self.config = self.checkpoint.config
+-        self.compatibility_id = self.checkpoint.compatibility_id
+-        self.projector = FeatureProjector(self.checkpoint, device)
+-        self.device, self.dtype = self.projector.device, self.projector.dtype
++        super().__init__(checkpoint, device)
+         self.weights = {
+             k: v.to(self.device) for k, v in self.checkpoint.weights.items()
+         }
+-        self.outputs = [
+-            {"name": o.name, "score_type": o.score_type} for o in self.config.outputs
+-        ]
+         self._memory = MinGRUCore(self.weights, self.config.rms_epsilon)
+ 
+-    def _norm(self, value, name):
+-        return F.rms_norm(
+-            value.float(),
+-            (value.shape[-1],),
+-            self.weights[name + ".weight"],
+-            self.config.rms_epsilon,
+-        ).to(value.dtype)
+-
+-    def _validate_features(self, features):
+-        if (
+-            features.ndim != 2
+-            or features.shape[1] != self.config.feature_size
+-            or features.dtype != self.dtype
+-            or features.device != self.weights["feature.weight"].device
+-        ):
+-            raise ValueError("Probe features do not match the checkpoint layout")
+-
+-    def _validate_rows(self, position, rows):
+-        count = min(position, self.history_window)
+-        shapes = self.state_shapes
+-        if position < 0 or rows.keys() != shapes.keys():
+-            raise ValueError("Probe history has invalid position or state names")
+-        for name, (shape, dtype) in shapes.items():
+-            value = rows[name]
+-            if (
+-                value.shape != (count, *shape)
+-                or value.dtype != dtype
+-                or value.device != self.weights["feature.weight"].device
+-            ):
+-                raise ValueError(f"Invalid history tensor {name!r}")
+-
+-    def score(self, hidden, history=None):
+-        return self.score_features(self.projector.project(hidden), history)
+-
+     @torch.no_grad()
+     def score_batch(self, features, histories):
+-        if len(features) != len(histories):
+-            raise ValueError("One history is required per feature sequence")
+-        if not features:
+-            return []
++        if len(features) < 2 or not features[0].is_cuda:
++            return super().score_batch(features, histories)
+         for value, history in zip(features, histories, strict=True):
+             self._validate_features(value)
+             self._validate_history(value, history)
+-        if len(features) == 1 or not features[0].is_cuda:
+-            return [
+-                self.score_features(value, history)
+-                for value, history in zip(features, histories, strict=True)
+-            ]
+         lengths = [len(value) for value in features]
+         with torch.autocast("cuda", enabled=False):
+             result = self._score_cuda_batch(torch.cat(features), histories, lengths)
+@@ -236,7 +221,7 @@ def score_batch(self, features, histories):
+         return output
+ 
+ 
+-class MinGRUScorer(_Scorer):
++class MinGRUScorer(_MinGRUBase):
+     def __init__(self, checkpoint, device="cpu"):
+         super().__init__(checkpoint, device)
+         if self.config.architecture != "mingru":
+@@ -351,7 +336,7 @@ def _score_cuda_batch(self, features, histories, lengths):
+         return ScoreResult(scores, {"memory": memory, "raw_scores": raw})
+ 
+ 
+-class LocalAttentionScorer(_Scorer):
++class LocalAttentionScorer(_MinGRUBase):
+     def __init__(self, checkpoint, device="cpu"):
+         super().__init__(checkpoint, device)
+         c = self.config
+@@ -374,6 +359,14 @@ def __init__(self, checkpoint, device="cpu"):
+             )
+         }
+ 
++    def _norm(self, value, name):
++        return F.rms_norm(
++            value.float(),
++            (value.shape[-1],),
++            self.weights[name + ".weight"],
++            self.config.rms_epsilon,
++        ).to(value.dtype)
++
+     def _project(self, value, name):
+         return F.linear(value.to(self.dtype), self._projections[name])
+ 
+@@ -692,6 +685,63 @@ def _score_cuda(self, features, history, layout=None, inputs=None):
+         )
+ 
+ 
++class CovarianceScorer(_Scorer):
++    """Cumulative centered cross-covariance scorer over projected [u, v] pairs."""
++
++    history_window = 1
++
++    def __init__(self, checkpoint, device="cpu"):
++        super().__init__(checkpoint, device)
++        if self.config.architecture != "covariance":
++            raise ValueError("Expected a covariance checkpoint")
++        weights = self.checkpoint.weights
++        self.readout_weight = weights["aggregation.readout"].to(self.device)
++        self.readout_bias = weights["aggregation.bias"].to(self.device)
++        rank = self.config.rank
++        self.state_shapes = {"memory": ((rank * (rank + 2),), torch.float64)}
++
++    def empty_history(self):
++        shape, dtype = self.state_shapes["memory"]
++        return CovarianceHistory(0, torch.zeros(shape, dtype=dtype, device=self.device))
++
++    def restore_history(self, position, rows):
++        self._validate_rows(position, rows)
++        if not position:
++            return self.empty_history()
++        return CovarianceHistory(position, rows["memory"][-1])
++
++    def history_after(self, history, result):
++        if not result.scores.shape[0]:
++            return history
++        return CovarianceHistory(
++            history.position + result.scores.shape[0], result.memory_after()
++        )
++
++    @torch.no_grad()
++    def score_features(self, features, history=None):
++        self._validate_features(features)
++        history = self.empty_history() if history is None else history
++        shape, dtype = self.state_shapes["memory"]
++        if (
++            history.position < 0
++            or history.memory.shape != shape
++            or history.memory.dtype != dtype
++            or history.memory.device != self.device
++        ):
++            raise ValueError(
++                "Covariance history does not match its position and layout"
++            )
++        with torch.autocast(features.device.type, enabled=False):
++            scores, memory = covariance_scores(
++                features,
++                readout_weight=self.readout_weight,
++                readout_bias=self.readout_bias,
++                position=history.position,
++                memory=history.memory,
++            )
++        return ScoreResult(scores, {"memory": memory})
++
++
+ def build_scorer(checkpoint, device="cpu"):
+     loaded = (
+         checkpoint
+@@ -701,6 +751,7 @@ def build_scorer(checkpoint, device="cpu"):
+     cls = {
+         "linear": StatelessScorer,
+         "mlp": StatelessScorer,
++        "covariance": CovarianceScorer,
+         "mingru": MinGRUScorer,
+         "local_attention_mingru": LocalAttentionScorer,
+     }[loaded.config.architecture]
+diff --git a/test/registered/unit/activation_monitor_sidecar/test_capacity.py b/test/registered/unit/activation_monitor_sidecar/test_capacity.py
+index d99838c498e94..6d1b200682766 100644
+--- a/test/registered/unit/activation_monitor_sidecar/test_capacity.py
++++ b/test/registered/unit/activation_monitor_sidecar/test_capacity.py
+@@ -24,6 +24,7 @@ def test_capacity_matches_actual_accounting_and_multiple_probes(self):
+                 "values": ((2, 3), torch.bfloat16),
+                 "memory": ((13,), torch.float32),
+             },
++            {"memory": ((3 * (3 + 2),), torch.float64)},  # rank-3 covariance
+         ]
+         for fraction in (0.0, 0.5, 1.0):
+             for shapes in ([s] for s in layouts):
+diff --git a/test/registered/unit/activation_monitor_sidecar/test_covariance.py b/test/registered/unit/activation_monitor_sidecar/test_covariance.py
+new file mode 100644
+index 0000000000000..dcdddc98dd5fd
+--- /dev/null
++++ b/test/registered/unit/activation_monitor_sidecar/test_covariance.py
+@@ -0,0 +1,130 @@
++"""Minimal unit tests for the covariance probe checkpoint and scorer."""
++
++import json
++import tempfile
++import unittest
++from pathlib import Path
++
++import torch
++import torch.nn.functional as F
++from safetensors.torch import save_file
++from sglang_activation_monitor_sidecar.checkpoint import (
++    CovarianceCheckpoint,
++    load_checkpoint,
++)
++from sglang_activation_monitor_sidecar.scorers import build_scorer
++from test_features import make_covariance_checkpoint
++
++from sglang.test.ci.ci_register import register_cpu_ci
++
++register_cpu_ci(est_time=3, suite="base-a-test-cpu")
++
++
++def score_in_calls(scorer, features, sizes):
++    """Score consecutive calls of the given sizes, resuming from the saved last row."""
++    history, position, results = scorer.empty_history(), 0, []
++    for size in sizes:
++        result = scorer.score_features(features[position : position + size], history)
++        position = scorer.history_after(history, result).position
++        history = scorer.restore_history(
++            position, {name: rows[-1:] for name, rows in result.state_rows.items()}
++        )
++        results.append(result)
++    scores = torch.cat([result.scores for result in results])
++    state = {
++        name: torch.cat([result.state_rows[name] for result in results])
++        for name in scorer.state_shapes
++    }
++    return scores, state
++
++
++class TestCovarianceProbe(unittest.TestCase):
++    def test_checkpoint_loading_and_validation(self):
++        with tempfile.TemporaryDirectory() as directory:
++            path = Path(directory)
++            config, weights = make_covariance_checkpoint(path)
++            loaded = load_checkpoint(path)
++            self.assertIsInstance(loaded.config, CovarianceCheckpoint)
++            self.assertEqual(loaded.weights.keys(), weights.keys())
++
++            bad = dict(config, rank=0)
++            (path / "config.json").write_text(json.dumps(bad))
++            with self.assertRaisesRegex(ValueError, "positive dimensions"):
++                load_checkpoint(path)
++
++            bad = dict(config, weights="/abs/model.safetensors")
++            (path / "config.json").write_text(json.dumps(bad))
++            with self.assertRaisesRegex(ValueError, "relative"):
++                load_checkpoint(path)
++
++            # Features are exported in compute_dtype and the wire has no float16:
++            # such a probe must fail at load, not drop every exported row later.
++            bad = dict(config, compute_dtype="float16")
++            (path / "config.json").write_text(json.dumps(bad))
++            with self.assertRaisesRegex(ValueError, "float16"):
++                load_checkpoint(path)
++
++            (path / "config.json").write_text(json.dumps(config))
++            bad_weights = dict(weights, bias=torch.zeros(2 * config["rank"] + 1))
++            save_file(bad_weights, path / config["weights"])
++            with self.assertRaisesRegex(ValueError, "Invalid checkpoint tensor"):
++                load_checkpoint(path)
++
++    def test_forward_and_incremental_aggregation(self):
++        for normalized in (False, True):
++            with (
++                self.subTest(normalized=normalized),
++                tempfile.TemporaryDirectory() as directory,
++            ):
++                path = Path(directory)
++                config, weights = make_covariance_checkpoint(
++                    path, normalization=normalized
++                )
++                scorer = build_scorer(path)
++                # 2060 rows fill two 1024-row scoring blocks and start a third.
++                hidden = torch.sin(
++                    torch.arange(2060 * 7, dtype=torch.float32).reshape(2060, 7)
++                )
++
++                value = hidden
++                if normalized:
++                    # The norm runs in FP32 between two roundings to input_dtype.
++                    value = (
++                        F.rms_norm(
++                            hidden.bfloat16().float(),
++                            (7,),
++                            weights["input_norm.weight"],
++                            config["normalization"]["epsilon"],
++                        )
++                        .bfloat16()
++                        .float()
++                    )
++                projected = F.linear(value, weights["weight"], weights["bias"]).double()
++                u, v = projected.chunk(2, dim=-1)
++                expected = []
++                for t in range(1, len(hidden) + 1):
++                    u_t, v_t = u[:t], v[:t]
++                    cov = (u_t.T @ v_t) / t - torch.outer(u_t.mean(0), v_t.mean(0))
++                    score = (
++                        torch.einsum(
++                            "ij,oij->o", cov.float(), weights["aggregation.readout"]
++                        )
++                        + weights["aggregation.bias"]
++                    )
++                    expected.append(score)
++                expected = torch.stack(expected)
++
++                full = scorer.score(hidden)
++                torch.testing.assert_close(full.scores, expected)
++
++                # A prefill, one decode row, then a call that crosses a block boundary.
++                features = scorer.projector.project(hidden)
++                scores, state = score_in_calls(scorer, features, (1030, 1, 1029))
++                torch.testing.assert_close(scores, expected)
++                # Every stored row is a restart point, so the sums must match exactly.
++                for name, rows in full.state_rows.items():
++                    torch.testing.assert_close(state[name], rows, rtol=0, atol=0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/activation_monitor_sidecar/test_features.py b/test/registered/unit/activation_monitor_sidecar/test_features.py
+index 44d9d1dbcff19..f16a9d7a364d7 100644
+--- a/test/registered/unit/activation_monitor_sidecar/test_features.py
++++ b/test/registered/unit/activation_monitor_sidecar/test_features.py
+@@ -13,6 +13,7 @@
+ import torch.nn.functional as F
+ from safetensors.torch import save_file
+ from sglang_activation_monitor_sidecar.checkpoint import (
++    CovarianceCheckpoint,
+     MLPCheckpoint,
+     ProbeCheckpoint,
+     load_checkpoint,
+@@ -65,15 +66,42 @@ def make_checkpoint(
+ 
+ 
+ def make_mlp_checkpoint(path, dtype="float32", normalization=True, hidden_size=5):
++    return _make_projection_checkpoint(
++        path,
++        MLPCheckpoint,
++        dtype,
++        normalization,
++        hidden_size,
++        architecture="mlp",
++        feature_size=4,
++    )
++
++
++def make_covariance_checkpoint(
++    path, dtype="float32", normalization=True, hidden_size=7, rank=4
++):
++    return _make_projection_checkpoint(
++        path,
++        CovarianceCheckpoint,
++        dtype,
++        normalization,
++        hidden_size,
++        architecture="covariance",
++        rank=rank,
++    )
++
++
++def _make_projection_checkpoint(
++    path, schema_type, dtype, normalization, hidden_size, **fields
++):
+     config = {
+         "format_version": 1,
+-        "architecture": "mlp",
++        **fields,
+         "base_model": {"id": None, "revision": None},
+         "weights": "model.safetensors",
+         "tap_ids": ["layer.1.input"],
+         "outputs": [{"name": name, "score_type": "logit"} for name in ("a", "b")],
+         "hidden_size": hidden_size,
+-        "feature_size": 4,
+         "compute_dtype": dtype,
+         "normalization": {
+             "type": "rms_norm",
+@@ -84,7 +112,7 @@ def make_mlp_checkpoint(path, dtype="float32", normalization=True, hidden_size=5
+         if normalization
+         else None,
+     }
+-    schema = msgspec.convert(config, type=MLPCheckpoint)
++    schema = msgspec.convert(config, type=schema_type)
+     generator = torch.Generator().manual_seed(43)
+     weights = {
+         name: torch.randn(shape, generator=generator) * 0.3
+diff --git a/test/registered/unit/activation_monitor_sidecar/test_scorers_cuda.py b/test/registered/unit/activation_monitor_sidecar/test_scorers_cuda.py
+index 3f69602327893..ee5232aedab07 100644
+--- a/test/registered/unit/activation_monitor_sidecar/test_scorers_cuda.py
++++ b/test/registered/unit/activation_monitor_sidecar/test_scorers_cuda.py
+@@ -12,7 +12,12 @@
+ from sglang_activation_monitor_sidecar.scorers import ScoreResult, build_scorer
+ from sglang_activation_monitor_sidecar.service import Sidecar
+ from sglang_activation_monitor_sidecar.store import PrefixStore
+-from test_features import make_checkpoint, make_mlp_checkpoint
++from test_covariance import score_in_calls
++from test_features import (
++    make_checkpoint,
++    make_covariance_checkpoint,
++    make_mlp_checkpoint,
++)
+ 
+ from sglang.srt.activation_monitors.base import MonitorAllocation, TapSpec
+ from sglang.srt.activation_monitors.sidecar_binding import SidecarBinding
+@@ -26,7 +31,7 @@
+ class TestSidecarCuda(unittest.TestCase):
+     def test_concat_projection_cuda_graph_replay(self):
+         for checkpoint, streams, dtype in product(
+-            (make_checkpoint, make_mlp_checkpoint),
++            (make_checkpoint, make_mlp_checkpoint, make_covariance_checkpoint),
+             (1, 2, 3, 5),
+             ("float32", "bfloat16"),
+         ):
+@@ -179,6 +184,19 @@ def record(*args, **kwargs):
+                     torch.testing.assert_close(result, torch.ones_like(result))
+             self.assertEqual(len(compiled), 1)
+ 
++    def test_covariance_scores_on_unindexed_cuda_device(self):
++        """A scorer built on "cuda" holds tensors that report "cuda:0";
++        it must accept its own features and restored history."""
++        with tempfile.TemporaryDirectory() as directory:
++            path = Path(directory)
++            make_covariance_checkpoint(path, normalization=False)
++            hidden = torch.sin(torch.arange(33 * 7, dtype=torch.float32).reshape(33, 7))
++            expected = build_scorer(path).score(hidden).scores
++            gpu = build_scorer(path, "cuda")
++            features = gpu.projector.project(hidden.to(gpu.device))
++            scores, _ = score_in_calls(gpu, features, (1, 4, 28))
++            torch.testing.assert_close(scores.cpu(), expected, atol=6e-6, rtol=2e-5)
++
+     def test_packed_requests_preserve_history_boundaries(self):
+         for architecture, pool_window in (
+             ("mingru", 1),
+diff --git a/test/registered/unit/activation_monitor_sidecar/test_service.py b/test/registered/unit/activation_monitor_sidecar/test_service.py
+index 9f26e09d07001..13fd44796b7d6 100644
+--- a/test/registered/unit/activation_monitor_sidecar/test_service.py
++++ b/test/registered/unit/activation_monitor_sidecar/test_service.py
+@@ -4,6 +4,7 @@
+ import time
+ from collections import OrderedDict
+ from dataclasses import dataclass
++from functools import partial
+ from typing import ClassVar
+ 
+ import msgspec
+@@ -21,9 +22,14 @@
+     encoder,
+ )
+ from sglang_activation_monitor_sidecar.delivery import Scores
++from sglang_activation_monitor_sidecar.scorers import build_scorer
+ from sglang_activation_monitor_sidecar.service import Sidecar, create_app
+ from sglang_activation_monitor_sidecar.store import PrefixStore
+-from test_features import make_checkpoint, make_mlp_checkpoint
++from test_features import (
++    make_checkpoint,
++    make_covariance_checkpoint,
++    make_mlp_checkpoint,
++)
+ 
+ from sglang.test.ci.ci_register import register_cpu_ci
+ 
+@@ -118,6 +124,7 @@ def start(
+     role="aggregated",
+     rid=None,
+     history_source=None,
++    history_origins=(),
+     input_scores=False,
+     input_origins=(),
+     cache_page_size=None,
+@@ -129,11 +136,12 @@ def start(
+         role,
+         tuple(prefix),
+         len(prefix),
+-        ("probe-v1",),
++        service.identities,
+         "model",
+         prompt,
+         producer,
+         epoch,
++        history_origins=history_origins,
+         cache_page_size=cache_page_size,
+         input_scores=input_scores,
+         input_origins=torch.tensor(input_origins, dtype=torch.int64).numpy().tobytes(),
+@@ -234,9 +242,17 @@ def rows(
+     features=None,
+     output_length=None,
+ ):
+-    values = torch.tensor(features or tokens, dtype=torch.float32).reshape(-1, 1)
++    values = torch.as_tensor(
++        tokens if features is None else features, dtype=torch.float32
++    )
++    if values.ndim == 1:
++        values = values[:, None]
+     feature = FeatureArray(
+-        "probe", "probe-v1", "float32", tuple(values.shape), values.numpy().tobytes()
++        "probe",
++        service.identities[0],
++        "float32",
++        tuple(values.shape),
++        values.numpy().tobytes(),
+     )
+     send(
+         service,
+@@ -1267,56 +1283,38 @@ def test_lost_start_is_explicitly_unavailable_and_readmission_can_recover(servic
+     assert scores(service, "client") == [[6.0]]
+ 
+ 
+-@pytest.mark.parametrize("architecture", ["mingru", "local_attention_mingru"])
+-def test_real_scorer_store_resume_matches_dense_history(tmp_path, architecture):
+-    from sglang_activation_monitor_sidecar.scorers import build_scorer
+-
+-    make_checkpoint(tmp_path, architecture, pool_window=3)
++@pytest.mark.parametrize(
++    "checkpoint",
++    [
++        partial(make_checkpoint, pool_window=3),
++        partial(make_checkpoint, architecture="local_attention_mingru"),
++        make_covariance_checkpoint,
++    ],
++    ids=["mingru", "local_attention_mingru", "covariance"],
++)
++def test_real_scorer_store_resume_matches_dense_history(tmp_path, checkpoint):
++    checkpoint(tmp_path)
+     scorer = build_scorer(tmp_path)
+     service = Sidecar({"probe": scorer})
+-    features = torch.sin(torch.arange(44).reshape(11, 4) / 5)
+-
+-    def begin(key, tokens, prompt, history=()):
+-        send(
+-            service,
+-            RequestStart(
+-                key,
+-                key,
+-                None,
+-                "aggregated",
+-                tuple(tokens),
+-                len(tokens),
+-                (scorer.compatibility_id,),
+-                "model",
+-                prompt,
+-                "w",
+-                history_origins=history,
+-            ),
+-        )
++    width = scorer.projector.output_width
++    features = torch.sin(torch.arange(11 * width).reshape(11, width) / 5)
+ 
+     def add(key, position, tokens, value):
+-        data = FeatureArray(
+-            "probe",
+-            scorer.compatibility_id,
+-            "float32",
+-            tuple(value.shape),
+-            value.numpy().tobytes(),
+-        )
+-        send(service, Rows(key, position, tuple(tokens), (data,), time.time(), "w"))
++        rows(service, position, tokens, key=key, features=value)
+         service.tick()
+ 
+-    begin("source", [], 6)
++    start(service, "source", prompt=6)
+     add("source", 0, range(10, 15), features[:5])
+     add("source", 5, range(15, 21), features[5:])
+-    finish(service, 6, key="source", producer="w")
++    finish(service, 6, key="source")
+     expected = scorer.score_features(features, scorer.empty_history()).scores[5:]
+     torch.testing.assert_close(
+         torch.tensor(scores(service, "source")), expected, atol=1e-5, rtol=1e-5
+     )
+-    begin("branch", range(10, 18), 8)
++    start(service, "branch", range(10, 18), prompt=8)
+     new_features = -features[:2]
+     add("branch", 8, [100, 101], new_features)
+-    finish(service, 3, key="branch", producer="w")
++    finish(service, 3, key="branch")
+     expected = scorer.score_features(
+         torch.cat((features[:8], new_features)), scorer.empty_history()
+     ).scores[7:]
+@@ -1326,9 +1324,9 @@ def add(key, position, tokens, value):
+ 
+     # Canonical KV adoption can mix earlier rows while retaining the original
+     # terminal memory. Restore the explicit window, not either parent chain.
+-    begin("alternative", [], 6)
++    start(service, "alternative", prompt=6)
+     add("alternative", 0, range(10, 21), -features)
+-    finish(service, 6, key="alternative", producer="w")
++    finish(service, 6, key="alternative")
+     computations = {
+         key: scorer.score_features(value, scorer.empty_history())
+         for key, value in (("source", features), ("alternative", -features))
+@@ -1346,9 +1344,15 @@ def add(key, position, tokens, value):
+     expected = scorer.score_features(
+         new_features, scorer.restore_history(8, state)
+     ).scores
+-    begin("mixed", range(10, 18), 8, tuple(origin(key, 0, p) for key, p in selected))
++    start(
++        service,
++        "mixed",
++        range(10, 18),
++        prompt=8,
++        history_origins=tuple(origin(key, 0, p) for key, p in selected),
++    )
+     add("mixed", 8, [100, 101], new_features)
+-    finish(service, 3, key="mixed", producer="w")
++    finish(service, 3, key="mixed")
+     torch.testing.assert_close(
+         torch.tensor(scores(service, "mixed"))[1:], expected, atol=1e-5, rtol=1e-5
+     )
+@@ -1358,8 +1362,6 @@ def add(key, position, tokens, value):
+ def test_mlp_restart_requires_only_the_missing_first_score(
+     tmp_path, full_prompt_cached
+ ):
+-    from sglang_activation_monitor_sidecar.scorers import build_scorer
+-
+     make_mlp_checkpoint(tmp_path)
+     scorer = build_scorer(tmp_path)
+     service = Sidecar(
+@@ -1448,6 +1450,19 @@ def test_delta_cursor_catches_up_without_skipping_pending_rows_and_invalidates(s
+         )
+ 
+ 
++def test_request_budget_covers_active_covariance_history(tmp_path):
++    """A rank-128 history alone exceeds 128 KiB, even with prefix caching off."""
++    make_covariance_checkpoint(tmp_path, rank=128)
++    service = Sidecar(
++        {"probe": build_scorer(tmp_path)},
++        state_store_bytes=0,
++        request_state_bytes=128 << 10,
++    )
++    start(service)
++    service.tick()
++    assert service.result("r")["reason"] == "request_state_overflow"
++
++
+ def test_request_budget_covers_retained_results_and_pinned_streams(service):
+     service.request_limit = 10000
+     for key in ("a", "b"):
