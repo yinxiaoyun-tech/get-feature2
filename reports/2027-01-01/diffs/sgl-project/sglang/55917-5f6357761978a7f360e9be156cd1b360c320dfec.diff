@@ -1,0 +1,895 @@
+diff --git a/docs/docs/sglang-diffusion/parallelism.mdx b/docs/docs/sglang-diffusion/parallelism.mdx
+index 5705c823b67e3..ce4c663f3c1bd 100644
+--- a/docs/docs/sglang-diffusion/parallelism.mdx
++++ b/docs/docs/sglang-diffusion/parallelism.mdx
+@@ -180,10 +180,14 @@ with `ulysses_comm_quantization="fp8"`. Each (token, head) row of Q, K, V and
+ the attention output travels as E4M3 with one FP32 scale (its maximum / 448),
+ 52% of the BF16 bytes for head_dim 128, and attention runs on the dequantized
+ operands. This changes the output, so it is an explicit opt-in that
+-`quality="exact"` rejects; it pays off where the exchange is slow, on PCIe
+-groups and across nodes, and costs time on NVLink, where it also gives up the
+-pipelined exchange. It applies to the dense Ulysses path; a backend that takes
+-the exchange in its own format keeps that format.
++`quality="exact"` rejects; it pays off where the exchange is slow and
++unpipelined (cross-socket PCIe groups, multi-node links, or non-pipelined
++backends), and costs time where the 16-bit head-group pipeline hides the
++exchange (on NVLink, or on same-socket P2P PCIe at long sequences), because it
++gives up the pipelined exchange. It applies to the dense Ulysses path on SM89+
++CUDA GPUs across every rank; a backend that takes the exchange in its own
++format keeps that format, and high-precision steps of a `step_precision`
++request skip this lossy exchange.
+ 
+ On two RTX PRO 6000 GPUs over PCIe, one Wan2.1 14B 480p attention layer on
+ cuDNN SDPA took 40 ms instead of 52 ms; with NCCL sent over TCP loopback as a
+diff --git a/python/sglang/kernels/ops/quantization/__init__.py b/python/sglang/kernels/ops/quantization/__init__.py
+index 3ff93aea11639..1707a92228707 100644
+--- a/python/sglang/kernels/ops/quantization/__init__.py
++++ b/python/sglang/kernels/ops/quantization/__init__.py
+@@ -169,7 +169,7 @@ def fp8_linear_prepack_cpu(weight, scales, block_size, weight_only=False):
+     register_op(
+         f"quantization.ulysses_fp8_{_fn}",
+         KernelBackend.TRITON,
+-        spec.CUDA_ONLY,
++        spec.CUDA_SM89_PLUS,
+         target=f"sglang.kernels.ops.quantization.ulysses_fp8:{_fn}",
+     )
+ del _fn
+diff --git a/python/sglang/kernels/ops/quantization/ulysses_fp8.py b/python/sglang/kernels/ops/quantization/ulysses_fp8.py
+index f0514b17aee2c..a6bb367c82526 100644
+--- a/python/sglang/kernels/ops/quantization/ulysses_fp8.py
++++ b/python/sglang/kernels/ops/quantization/ulysses_fp8.py
+@@ -2,14 +2,14 @@
+ """FP8 records for a Ulysses all-to-all: E4M3 rows with one FP32 scale each.
+ 
+ Each (token, head) row of up to three [B, S, H, D] tensors is quantized with
+-scale = amax / 448 (1 for an all-zero row) into a record of N * D E4M3 bytes
++scale = max(amax / 448, 1e-12) into a record of N * D E4M3 bytes
+ followed by N FP32 scales. quantize_records() writes the records grouped by the
+ rank they go to, split by head (the input exchange, records
+ [world, B, S, H / world]) or by token (the output exchange, records
+ [world, B, S / world, H]). dequantize_records() reads records back into BF16 or
+ FP16 tensors, gathering the heads or tokens the same split scattered.
+ 
+-Coverage: CUDA (E4M3FN) via Triton; D a multiple of 4 up to 256; the feature
++Coverage: CUDA SM89+ (E4M3FN) via Triton; D a multiple of 4 up to 256; the feature
+ dimension contiguous. Ulysses exchange layouts only, not a general quantizer.
+ """
+ 
+@@ -21,6 +21,8 @@
+ SPLIT_HEADS = 1
+ SPLIT_TOKENS = 2
+ FP8_MAX = tl.constexpr(448.0)
++# Floor scale well above FP32 FLT_MIN (~1.18e-38) so FTZ cannot flush amax / 448 to 0.
++MIN_SCALE = tl.constexpr(1e-12)
+ 
+ 
+ @triton.jit
+@@ -55,7 +57,7 @@ def _quantize_one(
+     tile = tl.load(x + source[:, None] + columns[None, :], mask=mask, other=0.0)
+     tile = tile.to(tl.float32)
+     amax = tl.max(tl.abs(tile), axis=1)
+-    scale = tl.where(amax > 0.0, amax / FP8_MAX, 1.0)
++    scale = tl.maximum(amax / FP8_MAX, MIN_SCALE)
+     quantized = tl.clamp(tile / scale[:, None], -FP8_MAX, FP8_MAX)
+     record_bytes: tl.constexpr = N * (D + 4)
+     tl.store(
+@@ -81,9 +83,9 @@ def _quantize_records(
+     tokens,
+     heads,
+     world,
+-    stride_b,
+-    stride_t,
+-    stride_h,
++    stride_b: tl.int64,
++    stride_t: tl.int64,
++    stride_h: tl.int64,
+     N: tl.constexpr,
+     D: tl.constexpr,
+     BLOCK_D: tl.constexpr,
+diff --git a/python/sglang/multimodal_gen/runtime/layers/attention/layer.py b/python/sglang/multimodal_gen/runtime/layers/attention/layer.py
+index 69618ccec05f9..0308b06be1cef 100644
+--- a/python/sglang/multimodal_gen/runtime/layers/attention/layer.py
++++ b/python/sglang/multimodal_gen/runtime/layers/attention/layer.py
+@@ -160,6 +160,42 @@ def supports_pipelined_attention(
+     return True
+ 
+ 
++_Fp8ShardKey = tuple[int, torch.Size, tuple[int, ...], torch.dtype]
++_Fp8ExchangeKey = tuple[_Fp8ShardKey, _Fp8ShardKey, _Fp8ShardKey, torch.device, int]
++
++
++# Key on address and layout, not Tensor objects;
++# forward_qk_filled() callers rebuild views, and same-ptr views can differ.
++def _fp8_exchange_key(
++    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, world: int
++) -> _Fp8ExchangeKey:
++    return (
++        (q.data_ptr(), q.shape, q.stride(), q.dtype),
++        (k.data_ptr(), k.shape, k.stride(), k.dtype),
++        (v.data_ptr(), v.shape, v.stride(), v.dtype),
++        q.device,
++        world,
++    )
++
++
++def _ulysses_pipeline_groups(
++    layer: "USPAttention", q: torch.Tensor, k: torch.Tensor
++) -> int | None:
++    groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
++    if (
++        groups in (0, 1)
++        or not q.is_cuda
++        or envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
++        or not supports_pipelined_attention(layer.backend, layer.attn_impl, q.device)
++        or torch.compiler.is_compiling()
++        or _is_2d_ulysses_kv_gather()
++        or k.shape[2] % get_ulysses_parallel_world_size() != 0
++        or torch.cuda.is_current_stream_capturing()
++    ):
++        return None
++    return groups
++
++
+ _MAX_TRANSIENT_VERIFY_RETRIES = 3
+ _TRANSIENT_VERIFY_RETRIES: WeakKeyDictionary[Any, tuple[int, dict[Any, int]]] = (
+     WeakKeyDictionary()
+@@ -1124,6 +1160,8 @@ class USPAttention(nn.Module):
+     """
+ 
+     _usp_a2a_stream = None
++    # One-shot (key, supported) from forward_qk_filled() so forward() skips re-probing.
++    _fp8_exchange_decision: tuple[_Fp8ExchangeKey, bool] | None = None
+     _ring_backend_override: AttentionBackendEnum | None = None
+ 
+     def __init__(
+@@ -1353,6 +1391,10 @@ def forward(
+         communication is bypassed — use this for cross-attention where KV
+         content is replicated across ranks (distinct from replicated_k/v args).
+         """
++        # Pop at entry so early returns cannot leak a stale handoff to later calls.
++        fp8_decision = self._fp8_exchange_decision
++        if fp8_decision is not None:
++            self._fp8_exchange_decision = None
+         forward_context: ForwardContext = get_forward_context()
+         ctx_attn_metadata = forward_context.attn_metadata
+         if (
+@@ -1412,6 +1454,7 @@ def forward(
+             q_prefix=q_prefix,
+             k_prefix=k_prefix,
+             v_prefix=v_prefix,
++            fp8_decision=fp8_decision,
+         )
+         if pad_heads:
+             out = out[:, :, :-pad_heads, :].contiguous()
+@@ -1435,6 +1478,7 @@ def _forward_impl(
+         q_prefix: torch.Tensor | None,
+         k_prefix: torch.Tensor | None,
+         v_prefix: torch.Tensor | None,
++        fp8_decision: tuple[_Fp8ExchangeKey, bool] | None = None,
+     ) -> torch.Tensor:
+         if seq_lens is not None:
+             assert (
+@@ -2108,7 +2152,7 @@ def sequential():
+             and not qkv_pre_all_to_all
+             and get_ring_parallel_world_size() == 1
+         ):
+-            out = self._forward_in_qkv_format(q, k, v)
++            out = self._forward_in_qkv_format(q, k, v, fp8_decision)
+             if out is not None:
+                 return out
+ 
+@@ -2199,7 +2243,11 @@ def sequential():
+         return out
+ 
+     def _forward_in_qkv_format(
+-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
++        self,
++        q: torch.Tensor,
++        k: torch.Tensor,
++        v: torch.Tensor,
++        fp8_decision: tuple[_Fp8ExchangeKey, bool] | None,
+     ) -> torch.Tensor | None:
+         """Dense Ulysses attention exchanged in the backend's own Q/K/V format.
+ 
+@@ -2219,20 +2267,26 @@ def _forward_in_qkv_format(
+         offer = getattr(self.attn_impl, "ulysses_qkv_format", None)
+         if envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT and offer is not None:
+             qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
+-        world = get_ulysses_parallel_world_size()
+-        if (
+-            qkv_format is None
+-            and ulysses_fp8_exchange.request_wants_fp8_exchange()
+-            and ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, world)
+-        ):
++        if qkv_format is None:
++            if not ulysses_fp8_exchange.request_wants_fp8_exchange():
++                return None
++            world = get_ulysses_parallel_world_size()
++            if fp8_decision is not None and fp8_decision[0] == _fp8_exchange_key(
++                q, k, v, world
++            ):
++                fp8_supported = fp8_decision[1]
++            else:
++                fp8_supported = ulysses_fp8_exchange.Fp8ExchangeFormat.supports(
++                    q, k, v, world
++                )
++            if not fp8_supported:
++                return None
+             metadata = get_forward_context().attn_metadata
+             qkv_format = ulysses_fp8_exchange.Fp8ExchangeFormat(
+                 lambda q, k, v: self.attn_impl.forward(q, k, v, metadata),
+                 world,
+                 q.shape[-1],
+             )
+-        if qkv_format is None:
+-            return None
+         return ulysses_attention_in_format(qkv_format, q, k, v)
+ 
+     def _new_bcg_output(
+@@ -2276,6 +2330,7 @@ def _pipelined_ulysses(
+         replicated_first: bool = True,
+         attend_into=None,
+         fill_all=None,
++        checked_groups: int | None = None,
+         uses_dense_impl: bool = False,
+         seq_lens: list[int] | None = None,
+     ) -> torch.Tensor | None:
+@@ -2291,17 +2346,13 @@ def _pipelined_ulysses(
+         None, so the caller runs ``sequential()`` itself, when this call
+         cannot pipeline.
+         """
+-        groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
+-        if (
+-            envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
+-            or not q.is_cuda
+-            or groups in (0, 1)
+-            or not supports_pipelined_attention(self.backend, self.attn_impl, q.device)
+-            or torch.compiler.is_compiling()
+-            or torch.cuda.is_current_stream_capturing()
+-            or _is_2d_ulysses_kv_gather()
+-            or k.shape[2] % get_ulysses_parallel_world_size() != 0
+-        ):
++        # checked_groups must come from _ulysses_pipeline_groups(), not a raw count.
++        groups = (
++            checked_groups
++            if checked_groups is not None
++            else _ulysses_pipeline_groups(self, q, k)
++        )
++        if groups is None:
+             return None
+         route: str | None = None
+         h_local = 0
+@@ -2460,6 +2511,9 @@ def forward_qk_filled(
+         copy runs. Returns None, having written nothing, when the call would not
+         take the pipelined dense path; the caller then runs ``forward`` itself.
+         """
++        # Drop any unconsumed handoff if a prior yield never reached forward().
++        if self._fp8_exchange_decision is not None:
++            self._fp8_exchange_decision = None
+         sp_ws = get_sequence_parallel_world_size()
+         if (
+             self.skip_sequence_parallel
+@@ -2469,8 +2523,27 @@ def forward_qk_filled(
+             or get_request_skip_softmax_params() is not None
+         ):
+             return None
++        groups: int | None = None
++        fp8_world: int | None = None
++        # The filled pipeline is 16-bit only, and FP8 applies only to Ulysses;
++        # exit before probing FP8 when pipelining cannot run, and probe before
++        # yielding so unsupported GPUs or shapes keep this pipeline.
++        if (
++            self.sp_attention_mode == "ulysses"
++            and ulysses_fp8_exchange.request_wants_fp8_exchange()
++        ):
++            groups = _ulysses_pipeline_groups(self, q, k)
++            if groups is None:
++                return None
++            fp8_world = sp_ws
++            if ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, fp8_world):
++                self._fp8_exchange_decision = (
++                    _fp8_exchange_key(q, k, v, fp8_world),
++                    True,
++                )
++                return None
+         ctx_attn_metadata = get_forward_context().attn_metadata
+-        return self._pipelined_ulysses(
++        out = self._pipelined_ulysses(
+             q,
+             k,
+             v,
+@@ -2488,7 +2561,15 @@ def forward_qk_filled(
+                 )
+             ),
+             fill_all=fill_all,
++            checked_groups=groups,
+         )
++        # Record False only on fallthrough; a successful pipeline skips forward().
++        if out is None and fp8_world is not None:
++            self._fp8_exchange_decision = (
++                _fp8_exchange_key(q, k, v, fp8_world),
++                False,
++            )
++        return out
+ 
+     def _rocm_head_group_pipelined(
+         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attend
+diff --git a/python/sglang/multimodal_gen/runtime/layers/attention/parallel/ulysses_fp8_exchange.py b/python/sglang/multimodal_gen/runtime/layers/attention/parallel/ulysses_fp8_exchange.py
+index c17a89015d455..f1618f2d51522 100644
+--- a/python/sglang/multimodal_gen/runtime/layers/attention/parallel/ulysses_fp8_exchange.py
++++ b/python/sglang/multimodal_gen/runtime/layers/attention/parallel/ulysses_fp8_exchange.py
+@@ -11,12 +11,14 @@
+ import torch
+ 
+ from sglang.kernels.ops.quantization import ulysses_fp8
++from sglang.multimodal_gen.runtime.distributed.parallel_state import get_sp_group
+ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
+     UlyssesQKVFormat,
+ )
+ from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+     _a2a_staging_buffer,
+     _usp_all_to_all_single,
++    group_agrees,
+ )
+ from sglang.multimodal_gen.runtime.managers.forward_context import (
+     get_forward_context_or_none,
+@@ -26,8 +28,19 @@
+ logger = init_logger(__name__)
+ 
+ 
++# Set by the denoising stage on high-precision steps; one request runs at a time.
++_HIGH_PRECISION_COMM = False
++
++
++def set_high_precision_comm(enabled: bool) -> None:
++    global _HIGH_PRECISION_COMM
++    _HIGH_PRECISION_COMM = enabled
++
++
+ def request_wants_fp8_exchange() -> bool:
+     """Whether the request of this forward pass asked for FP8 Ulysses exchanges."""
++    if _HIGH_PRECISION_COMM:
++        return False
+     context = get_forward_context_or_none()
+     batch = None if context is None else context.forward_batch
+     sampling_params = getattr(batch, "sampling_params", None)
+@@ -51,8 +64,9 @@ def __init__(self, attend, world: int, head_dim: int) -> None:
+     @staticmethod
+     def supports(q, k, v, world: int) -> bool:
+         """Whether these [B, S_local, H, D] shards can take this exchange."""
+-        return (
+-            q.is_cuda
++        if not (
++            world > 1
++            and q.is_cuda
+             and torch.version.hip is None
+             and q.dtype in (torch.bfloat16, torch.float16)
+             and q.shape == k.shape == v.shape
+@@ -62,8 +76,24 @@ def supports(q, k, v, world: int) -> bool:
+             and q.shape[2] % world == 0
+             and q.shape[3] % 4 == 0
+             and q.shape[3] <= 256
++            and not torch.compiler.is_compiling()
+             and not torch.cuda.is_current_stream_capturing()
+-        )
++        ):
++            return False
++        # Triton tl.float8e4nv requires SM89+; shard checks above agree across ranks,
++        # while device capability may not, so vote once.
++        if not group_agrees(
++            "ulysses_fp8_exchange",
++            torch.cuda.get_device_capability(q.device) >= (8, 9),
++            get_sp_group().ulysses_group,
++            q.device,
++        ):
++            logger.warning_once(
++                "ulysses_comm_quantization='fp8' requires SM89+ CUDA GPUs on every "
++                "Ulysses rank; keeping 16-bit exchanges."
++            )
++            return False
++        return True
+ 
+     def encode(self, q, k, v, out):
+         self._dtype = q.dtype
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/denoising.py b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/denoising.py
+index ecb147c9ead0c..1f9cfcad56a12 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/denoising.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/denoising.py
+@@ -113,6 +113,9 @@
+     prepare_attention_backend_override,
+     supports_skip_softmax,
+ )
++from sglang.multimodal_gen.runtime.layers.attention.parallel.ulysses_fp8_exchange import (
++    set_high_precision_comm,
++)
+ from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
+ from sglang.multimodal_gen.runtime.layers.attention.STA_configuration import (
+     configure_sta,
+@@ -809,7 +812,7 @@ def _build_step_precision(self, batch: Req, spec) -> None:
+         self._step_precision = (spec, targets, layers)
+ 
+     def _apply_step_precision(self, step_index: int, num_steps: int) -> None:
+-        """Switch attention and FP8 linears to this step's precision."""
++        """Switch attention, FP8 linears, and Ulysses comm to this step's precision."""
+         if self._step_precision is None:
+             return
+         spec, targets, layers = self._step_precision
+@@ -822,6 +825,7 @@ def _apply_step_precision(self, step_index: int, num_steps: int) -> None:
+             apply_attention_backend_override(layer, target)
+         self.attn_backend = stage_backend or self._request_attn_backend
+         set_high_precision_linear(high and spec.high_precision_linear)
++        set_high_precision_comm(high)
+ 
+     @contextmanager
+     def _step_precision_scope(self):
+@@ -839,6 +843,7 @@ def _step_precision_scope(self):
+                 )
+             self.attn_backend = self._request_attn_backend
+             set_high_precision_linear(False)
++            set_high_precision_comm(False)
+ 
+     def _parse_attention_backend_override(
+         self, name: str | None
+diff --git a/python/sglang/multimodal_gen/test/single_test_file/test_usp_fp8_exchange_2_gpu.py b/python/sglang/multimodal_gen/test/single_test_file/test_usp_fp8_exchange_2_gpu.py
+index 81fa1146f9dea..aff7a0d708c7b 100644
+--- a/python/sglang/multimodal_gen/test/single_test_file/test_usp_fp8_exchange_2_gpu.py
++++ b/python/sglang/multimodal_gen/test/single_test_file/test_usp_fp8_exchange_2_gpu.py
+@@ -138,8 +138,13 @@ def counting(*args, **kwargs):
+ 
+ class TestUSPFp8Exchange(CustomTestCase):
+     def test_fp8_exchange_tracks_bf16(self):
+-        if not torch.cuda.is_available() or torch.cuda.device_count() < _WORLD:
+-            self.skipTest(f"needs {_WORLD} CUDA GPUs")
++        if (
++            not torch.cuda.is_available()
++            or torch.version.hip is not None
++            or torch.cuda.device_count() < _WORLD
++            or any(torch.cuda.get_device_capability(i) < (8, 9) for i in range(_WORLD))
++        ):
++            self.skipTest(f"needs {_WORLD} SM89+ CUDA GPUs")
+         procs = []
+         for rank in range(_WORLD):
+             env = os.environ.copy()
+diff --git a/python/sglang/multimodal_gen/test/unit/distributed/test_ulysses_fp8_exchange_request.py b/python/sglang/multimodal_gen/test/unit/distributed/test_ulysses_fp8_exchange_request.py
+index 54eefd208427d..46d86d4f7de8f 100644
+--- a/python/sglang/multimodal_gen/test/unit/distributed/test_ulysses_fp8_exchange_request.py
++++ b/python/sglang/multimodal_gen/test/unit/distributed/test_ulysses_fp8_exchange_request.py
+@@ -2,15 +2,144 @@
+ """ulysses_comm_quantization: validation and the per-request switch."""
+ 
+ import unittest
++from contextlib import contextmanager
+ from types import SimpleNamespace
++from unittest.mock import patch
+ 
++import torch
++
++from sglang.multimodal_gen import envs
+ from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
++from sglang.multimodal_gen.runtime.distributed.device_communicators import ipc_a2a_multi
++from sglang.multimodal_gen.runtime.layers.attention import layer as attention_layer
++from sglang.multimodal_gen.runtime.layers.attention.parallel import (
++    ulysses_fp8_exchange,
++)
+ from sglang.multimodal_gen.runtime.layers.attention.parallel.ulysses_fp8_exchange import (
++    Fp8ExchangeFormat,
+     request_wants_fp8_exchange,
++    set_high_precision_comm,
+ )
+ from sglang.multimodal_gen.runtime.managers.forward_context import (
+     set_forward_context,
+ )
++from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
++
++
++def _cuda_shard(ptr=0x1000, *, strides=(8192, 512, 128, 1)):
++    return SimpleNamespace(
++        is_cuda=True,
++        dtype=torch.bfloat16,
++        shape=(1, 16, 4, 128),
++        stride=lambda dim=None: strides if dim is None else strides[dim],
++        device=torch.device("cuda:0"),
++        data_ptr=lambda: ptr,
++    )
++
++
++# Fresh objects at fixed pointers mirror Wan rebuilding views after yielding.
++def _qkv_shards():
++    return _cuda_shard(0x1000), _cuda_shard(0x2000), _cuda_shard(0x3000)
++
++
++def _make_usp_attention(
++    *,
++    mode="ulysses",
++    backend=AttentionBackendEnum.FA,
++    offer=None,
++):
++    attn = attention_layer.USPAttention.__new__(attention_layer.USPAttention)
++    attn.skip_sequence_parallel = False
++    attn.enable_packed_qkv_input_a2a = False
++    attn.sp_attention_mode = mode
++    attn.backend = backend
++    attn.causal = False
++    attn.softmax_scale = None
++    attn._pipeline_declined = set()
++    attn.attn_impl = SimpleNamespace(
++        forward=lambda q, k, v, meta: "bf16",
++        ulysses_qkv_format=offer,
++    )
++    return attn
++
++
++@contextmanager
++def _cuda_vote_env(
++    capability=(8, 9),
++    group_ok=True,
++    *,
++    hip=None,
++    compiling=False,
++    capturing=False,
++):
++    votes = []
++
++    def vote(key, local_ok, group, device):
++        votes.append((key, local_ok, group, device))
++        return local_ok and group_ok
++
++    with (
++        patch.object(envs, "SGLANG_DIFFUSION_FLASHINFER_ULYSSES", False),
++        patch.object(torch.version, "hip", hip),
++        patch.object(torch.cuda, "get_device_capability", return_value=capability),
++        patch.object(torch.cuda, "is_current_stream_capturing", return_value=capturing),
++        patch.object(torch.compiler, "is_compiling", return_value=compiling),
++        patch.object(
++            ulysses_fp8_exchange,
++            "get_sp_group",
++            lambda: SimpleNamespace(ulysses_group="ulysses"),
++        ),
++        patch.object(ulysses_fp8_exchange, "group_agrees", side_effect=vote),
++    ):
++        yield votes
++
++
++@contextmanager
++def _wan_fp8_env(
++    *,
++    groups=-1,
++    quant="fp8",
++    cap=(8, 9),
++    group_ok=True,
++    high_comm=False,
++    pipelined="pipelined",
++    capturing=False,
++):
++    batch = SimpleNamespace(
++        sampling_params=SimpleNamespace(ulysses_comm_quantization=quant),
++        extra={},
++    )
++    set_high_precision_comm(high_comm)
++    try:
++        with (
++            patch.multiple(
++                attention_layer,
++                get_sequence_parallel_world_size=lambda: 2,
++                get_ulysses_parallel_world_size=lambda: 2,
++                get_ring_parallel_world_size=lambda: 1,
++                get_sp_group=lambda: SimpleNamespace(ulysses_group="ulysses"),
++                ulysses_attention_in_format=lambda fmt, q, k, v: (
++                    "fp8" if isinstance(fmt, Fp8ExchangeFormat) else fmt
++                ),
++                _usp_input_all_to_all_qkv=lambda q, k, v: (q, k, v),
++                _usp_output_all_to_all=lambda out, head_dim=2: out,
++            ),
++            patch.object(
++                ipc_a2a_multi,
++                "ulysses_pipelined_attention",
++                lambda *args, **kwargs: pipelined,
++            ),
++            patch.object(envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", groups),
++            patch.object(envs, "SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT", True),
++            set_forward_context(0, None, forward_batch=batch),
++            _cuda_vote_env(cap, group_ok, capturing=capturing) as votes,
++            patch.object(
++                Fp8ExchangeFormat, "supports", wraps=Fp8ExchangeFormat.supports
++            ) as supports_spy,
++        ):
++            yield supports_spy, votes
++    finally:
++        set_high_precision_comm(False)
+ 
+ 
+ class TestUlyssesCommQuantization(unittest.TestCase):
+@@ -24,6 +153,7 @@ def test_values(self):
+             SamplingParams(prompt="p", ulysses_comm_quantization="fp8", quality="exact")
+ 
+     def test_request_switch(self):
++        self.addCleanup(set_high_precision_comm, False)
+         self.assertFalse(request_wants_fp8_exchange())
+         for value, wanted in ((None, False), ("fp8", True)):
+             batch = SimpleNamespace(
+@@ -31,9 +161,147 @@ def test_request_switch(self):
+             )
+             with set_forward_context(0, None, forward_batch=batch):
+                 self.assertEqual(request_wants_fp8_exchange(), wanted)
++                set_high_precision_comm(True)
++                self.assertFalse(request_wants_fp8_exchange())
++                set_high_precision_comm(False)
++                self.assertEqual(request_wants_fp8_exchange(), wanted)
+         with set_forward_context(0, None):
+             self.assertFalse(request_wants_fp8_exchange())
+ 
++    def test_supports_preconditions(self):
++        """Rank-consistent preconditions reject before any collective vote."""
++        q = _cuda_shard()
++        for world, kwargs in (
++            (1, {}),
++            (2, {"hip": "6.0"}),
++            (2, {"compiling": True}),
++            (2, {"capturing": True}),
++        ):
++            with self.subTest(world=world, **kwargs), _cuda_vote_env(**kwargs) as votes:
++                self.assertFalse(Fp8ExchangeFormat.supports(q, q, q, world))
++                self.assertEqual(votes, [])
++
++    def test_wan_fp8_probe_matrix(self):
++        """Each Wan attention path probes FP8 at most once and selects the right format."""
++        q1, k1, v1 = _qkv_shards()
++        q2, k2, v2 = _qkv_shards()
++        cases = (
++            ("fp8_default_yields", {}, {}, (1, 0), "fp8", True),
++            ("pg0_skips_shortcut", {}, {"groups": 0}, (0, 1), "fp8", True),
++            (
++                "non_pipelined_backend",
++                {"backend": AttentionBackendEnum.TORCH_SDPA},
++                {},
++                (0, 1),
++                "fp8",
++                True,
++            ),
++            (
++                "backend_format_priority",
++                {
++                    "backend": AttentionBackendEnum.FP8_FA_SM120,
++                    "offer": lambda *_: "backend_fmt",
++                },
++                {},
++                (0, 0),
++                "backend_fmt",
++                None,
++            ),
++            (
++                "below_sm89_keeps_pipeline",
++                {},
++                {"cap": (8, 6)},
++                (1, 0),
++                "pipelined",
++                False,
++            ),
++            (
++                "mixed_group_keeps_pipeline",
++                {},
++                {"cap": (9, 0), "group_ok": False},
++                (1, 0),
++                "pipelined",
++                True,
++            ),
++            (
++                "vetoed_pipeline_declined",
++                {},
++                {"cap": (8, 6), "pipelined": None},
++                (1, 0),
++                "bf16",
++                False,
++            ),
++            ("high_precision_step", {}, {"high_comm": True}, (0, 0), "pipelined", None),
++            ("bf16_default", {}, {"quant": None}, (0, 0), "pipelined", None),
++            ("kv_gather_mode", {"mode": "kv_gather"}, {}, (0, 0), "pipelined", None),
++            ("graph_capture_falls_back", {}, {"capturing": True}, (0, 1), "bf16", None),
++        )
++        for name, attn_kw, env_kw, want_calls, want_out, want_vote in cases:
++            with self.subTest(case=name), _wan_fp8_env(**env_kw) as (spy, votes):
++                attn = _make_usp_attention(**attn_kw)
++                out = attn.forward_qk_filled(q1, k1, v1, None)
++                qk_calls = spy.call_count
++                # At most one pipeline capture check and one per FP8 probe.
++                self.assertLessEqual(
++                    torch.cuda.is_current_stream_capturing.call_count, 1 + qk_calls
++                )
++                if want_out == "pipelined":
++                    self.assertEqual(out, "pipelined")
++                    self.assertIsNone(attn._fp8_exchange_decision)
++                else:
++                    self.assertIsNone(out)
++                    self.assertEqual(attn.forward(q2, k2, v2), want_out)
++                fwd_calls = spy.call_count - qk_calls
++                self.assertEqual((qk_calls, fwd_calls), want_calls)
++                self.assertEqual(
++                    votes,
++                    []
++                    if want_vote is None
++                    else [("ulysses_fp8_exchange", want_vote, "ulysses", q1.device)],
++                )
++
++    def test_fp8_decision_is_one_shot_and_layout_checked(self):
++        """Handoff is consumed on the next forward() and never reused across layouts."""
++        q1, k1, v1 = _qkv_shards()
++        q2, k2, v2 = _qkv_shards()
++        q_bad_stride = _cuda_shard(0x1000, strides=(8192, 512, 1, 128))
++
++        with self.subTest("one_shot"), _wan_fp8_env() as (spy, _):
++            attn = _make_usp_attention()
++            self.assertIsNone(attn.forward_qk_filled(q1, k1, v1, None))
++            self.assertEqual(attn.forward(q2, k2, v2), "fp8")
++            self.assertEqual(spy.call_count, 1)
++            self.assertEqual(attn.forward(q2, k2, v2), "fp8")
++            self.assertEqual(spy.call_count, 2)
++
++        with (
++            self.subTest("same_ptr_incompatible_stride"),
++            _wan_fp8_env(pipelined=None) as (spy, _),
++        ):
++            attn = _make_usp_attention()
++            self.assertIsNone(attn.forward_qk_filled(q1, k1, v1, None))
++            self.assertEqual(attn.forward(q_bad_stride, k2, v2), "bf16")
++            self.assertEqual(spy.call_count, 2)
++
++        with self.subTest("early_exit_forward_clears"), _wan_fp8_env() as (spy, _):
++            attn = _make_usp_attention()
++            self.assertIsNone(attn.forward_qk_filled(q1, k1, v1, None))
++            self.assertEqual(
++                attn.forward(q2, k2, v2, skip_sequence_parallel_override=True), "bf16"
++            )
++            self.assertEqual(spy.call_count, 1)
++            self.assertEqual(attn.forward(q2, k2, v2), "fp8")
++            self.assertEqual(spy.call_count, 2)
++
++        with self.subTest("non_yielding_shortcut_clears"), _wan_fp8_env() as (spy, _):
++            attn = _make_usp_attention()
++            self.assertIsNone(attn.forward_qk_filled(q1, k1, v1, None))
++            with patch.object(envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", 0):
++                self.assertIsNone(attn.forward_qk_filled(q1, k1, v1, None))
++            self.assertEqual(spy.call_count, 1)
++            self.assertEqual(attn.forward(q2, k2, v2), "fp8")
++            self.assertEqual(spy.call_count, 2)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/python/sglang/multimodal_gen/test/unit/test_step_precision.py b/python/sglang/multimodal_gen/test/unit/test_step_precision.py
+index 31e965d0ed708..85e07326252bc 100644
+--- a/python/sglang/multimodal_gen/test/unit/test_step_precision.py
++++ b/python/sglang/multimodal_gen/test/unit/test_step_precision.py
+@@ -12,6 +12,9 @@
+     StepPrecision,
+     resolve_step_precision,
+ )
++from sglang.multimodal_gen.runtime.layers.attention.parallel import (
++    ulysses_fp8_exchange,
++)
+ from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
+ from sglang.multimodal_gen.runtime.layers.quantization import step_precision
+ from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
+@@ -165,6 +168,7 @@ def _stage(self, spec, targets):
+ 
+     def tearDown(self):
+         step_precision.set_high_precision_linear(False)
++        ulysses_fp8_exchange.set_high_precision_comm(False)
+ 
+     def test_steps_switch_and_restore(self):
+         spec = resolve_step_precision(
+@@ -185,15 +189,16 @@ def test_steps_switch_and_restore(self):
+                         layers[0].attn_impl,
+                         stage.attn_backend,
+                         step_precision._HIGH_PRECISION,
++                        ulysses_fp8_exchange._HIGH_PRECISION_COMM,
+                     )
+                 )
+         self.assertEqual(
+             seen,
+             [
+-                ("fa", "fa-stage", True),
+-                ("sage", "sage-stage", False),
+-                ("sage", "sage-stage", False),
+-                ("fa", "fa-stage", True),
++                ("fa", "fa-stage", True, True),
++                ("sage", "sage-stage", False, False),
++                ("sage", "sage-stage", False, False),
++                ("fa", "fa-stage", True, True),
+             ],
+         )
+ 
+@@ -204,6 +209,16 @@ def test_steps_switch_and_restore(self):
+         self.assertEqual(stage.attn_backend, "fa-stage")
+         self.assertFalse(step_precision._HIGH_PRECISION)
+ 
++        stage, _ = self._stage(
++            StepPrecision(1, 0, frozenset(), "sage_attn", None, False), targets
++        )
++        with self.assertRaises(RuntimeError), stage._step_precision_scope():
++            stage._apply_step_precision(0, 4)
++            self.assertFalse(step_precision._HIGH_PRECISION)
++            self.assertTrue(ulysses_fp8_exchange._HIGH_PRECISION_COMM)
++            raise RuntimeError("interrupted")
++        self.assertFalse(ulysses_fp8_exchange._HIGH_PRECISION_COMM)
++
+     def test_model_default_never_fails_a_request(self):
+         stage = DenoisingStage.__new__(DenoisingStage)
+         default = {"high_precision_steps": [0], "low_precision_attention": "sage_attn"}
+diff --git a/test/registered/kernels/ops/quantization/test_ulysses_fp8.py b/test/registered/kernels/ops/quantization/test_ulysses_fp8.py
+index 23976c017d427..4c1d49cfda3b0 100644
+--- a/test/registered/kernels/ops/quantization/test_ulysses_fp8.py
++++ b/test/registered/kernels/ops/quantization/test_ulysses_fp8.py
+@@ -15,16 +15,22 @@
+ 
+ register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+ 
+-if not torch.cuda.is_available() or torch.version.hip is not None:
+-    pytest.skip("CUDA E4M3 records", allow_module_level=True)
+-
+-from sglang.kernels.ops.quantization.ulysses_fp8 import (  # noqa: E402
+-    SPLIT_HEADS,
+-    SPLIT_TOKENS,
+-    dequantize_records,
+-    quantize_records,
+-    record_bytes,
++_SUPPORTED = (
++    torch.cuda.is_available()
++    and torch.version.hip is None
++    and torch.cuda.get_device_capability() >= (8, 9)
+ )
++# A marker, not pytest.skip(): the suite runs this file as a script.
++pytestmark = pytest.mark.skipif(not _SUPPORTED, reason="CUDA SM89+ E4M3 records")
++
++if _SUPPORTED:
++    from sglang.kernels.ops.quantization.ulysses_fp8 import (
++        SPLIT_HEADS,
++        SPLIT_TOKENS,
++        dequantize_records,
++        quantize_records,
++        record_bytes,
++    )
+ 
+ 
+ def _round_trip(tensors):
+@@ -143,6 +149,18 @@ def test_rounding_error_is_one_e4m3_step():
+     rms = (y.float() - x.float()).pow(2).mean().sqrt() / x.float().pow(2).mean().sqrt()
+     assert rms < 0.03, rms
+     assert torch.equal(_round_trip((torch.zeros_like(x),))[0], torch.zeros_like(x))
++    # Rows whose amax / 448 flushes to 0 under FTZ clamp to the 1e-12 scale floor.
++    tiny = torch.zeros(1, 2, 2, 128, device="cuda", dtype=torch.bfloat16)
++    tiny[0, 0, 0, 0] = 1e-37
++    tiny[0, 1, 0, 0] = -torch.finfo(torch.bfloat16).smallest_normal
++    records = torch.empty(4 * record_bytes(1, 128), dtype=torch.uint8, device="cuda")
++    quantize_records((tiny,), records)
++    scales = records.view(torch.float32).view(4, -1)[:, -1]
++    assert torch.equal(scales, torch.full_like(scales, 1e-12))
++    tiny_out = torch.empty_like(tiny)
++    dequantize_records(records, (tiny_out,))
++    assert torch.isfinite(tiny_out).all()
++    assert (tiny_out.float() - tiny.float()).abs().max() < 1e-30
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/test/registered/unit/kernels/test_kernels_namespace.py b/test/registered/unit/kernels/test_kernels_namespace.py
+index ff5cd7e7374db..400330e620f80 100644
+--- a/test/registered/unit/kernels/test_kernels_namespace.py
++++ b/test/registered/unit/kernels/test_kernels_namespace.py
+@@ -384,5 +384,18 @@ def test_deep_select_spec_matches_wrapper_architectures():
+     )
+ 
+ 
++def test_ulysses_fp8_registered_as_sm89_plus():
++    sm86 = PlatformInfo("cuda", 8, 6)
++    sm89 = PlatformInfo("cuda", 8, 9)
++    for fn in ("quantize_records", "dequantize_records"):
++        spec = K.registry.get_backend(
++            f"quantization.ulysses_fp8_{fn}", KernelBackend.TRITON
++        )
++        assert not spec.is_available(sm86)
++        assert not spec.is_available(_HIP)
++        assert spec.is_available(sm89)
++        assert spec.is_available(_SM90)
++
++
+ if __name__ == "__main__":
+     sys.exit(pytest.main([__file__]))

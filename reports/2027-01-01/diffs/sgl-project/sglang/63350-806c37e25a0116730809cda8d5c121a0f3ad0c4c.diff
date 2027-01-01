@@ -1,0 +1,1060 @@
+diff --git a/python/sglang/kernels/jit/csrc/gemm/hopper_fp8_block32_gemv.cuh b/python/sglang/kernels/jit/csrc/gemm/hopper_fp8_block32_gemv.cuh
+new file mode 100644
+index 0000000000000..94858af66809f
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/gemm/hopper_fp8_block32_gemv.cuh
+@@ -0,0 +1,395 @@
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/runtime.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <tvm/ffi/container/tensor.h>
++
++#include <atomic>
++#include <cstdint>
++#include <cuda_fp8.h>
++
++namespace sglang {
++
++using namespace device;
++
++constexpr uint32_t kFp8Block32 = 32;
++
++// Both MMA operands relabel k identically across the 32-element scale block
++// (lane t holds consecutive bytes [t*8 .. t*8+7] in its two 32-bit fragments),
++// so the dot product is exact without per-element shuffles.
++SGL_DEVICE void mma_m16n8k32_e4m3_b32(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
++  asm volatile(
++      "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
++      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
++}
++
++SGL_DEVICE uint32_t cvt_fp32x4_to_e4m3x4(float a, float b, float c, float d) {
++  const uint16_t lo = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3));
++  const uint16_t hi = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(c, d), __NV_SATFINITE, __NV_E4M3));
++  return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
++}
++
++// Compute exact UE8M0 power-of-two scale matching sglang_per_token_group_quant_fp8(scale_ue8m0=True).
++SGL_DEVICE void ue8m0_scale_from_amax(float amax, float& scale, float& inv_scale) {
++  const float raw = fmaxf(amax, 1e-10f) * (1.0f / 448.0f);
++  const uint32_t bits = __float_as_uint(raw);
++  const uint32_t exp_up = (bits + 0x7FFFFFu) & 0x7F800000u;
++  scale = __uint_as_float(exp_up);
++  inv_scale = __uint_as_float(0x7F000000u - exp_up);
++}
++
++// Unpack a coalesced 64-byte uint4 load across quarter-warp lanes t=0..3:
++// lanes t=0,1 hold 32 bytes of block kb; lanes t=2,3 hold 32 bytes of block kb+1.
++// Returns the 8-byte uint2 slice [t*8 .. t*8+7] for block kb (half=0) or kb+1 (half=1).
++SGL_DEVICE uint2 unpack_pair_u4(const uint4 v, const uint32_t lane, const uint32_t half) {
++  const uint32_t t = lane & 3u;
++  const uint32_t src = half * 2u + (t >> 1u);
++  const uint32_t lo_x = warp::broadcast<4>(v.x, src);
++  const uint32_t lo_y = warp::broadcast<4>(v.y, src);
++  const uint32_t hi_x = warp::broadcast<4>(v.z, src);
++  const uint32_t hi_y = warp::broadcast<4>(v.w, src);
++  return (t & 1u) ? make_uint2(hi_x, hi_y) : make_uint2(lo_x, lo_y);
++}
++
++template <uint32_t kMaxM, uint32_t kRowTiles, uint32_t kKSplit, uint32_t kPairUnroll, bool kFusedQuant>
++__global__ void __launch_bounds__(32 * kRowTiles * kKSplit) hopper_fp8_block32_gemv_kernel(
++    bf16_t* __restrict__ out,
++    const bf16_t* __restrict__ x_bf16,
++    const uint8_t* __restrict__ xq,
++    const float* __restrict__ xs,
++    const uint8_t* __restrict__ wq,
++    const float* __restrict__ ws,
++    const uint32_t M,
++    const uint32_t N,
++    const uint32_t K,
++    const uint32_t sx_stride) {
++  constexpr uint32_t kWarps = kRowTiles * kKSplit;
++  constexpr uint32_t kThreads = 32 * kWarps;
++  constexpr uint32_t kMGroups = kMaxM / 8;
++  constexpr uint32_t kBlockUnroll = 2 * kPairUnroll;  // 2 32-elem blocks per 64-byte coalesced uint4 pair
++  extern __shared__ __align__(16) uint8_t smem_raw[];
++
++  const uint32_t nkb = K / kFp8Block32;
++  uint8_t* sx = smem_raw;
++  float* sxs = reinterpret_cast<float*>(smem_raw + static_cast<size_t>(kMaxM) * sx_stride);
++  float* sred = sxs + static_cast<size_t>(kMaxM) * nkb;
++
++  const uint32_t tid = threadIdx.x;
++  const uint32_t warp = tid / 32;
++  const uint32_t lane = tid % 32;
++  const uint32_t tile = warp / kKSplit;
++  const uint32_t ks = warp % kKSplit;
++  const uint32_t g = lane / 4;
++  const uint32_t t = lane % 4;
++
++  const uint32_t row_base = (blockIdx.x * kRowTiles + tile) * 16;
++  const uint32_t r_lo = min(row_base + g, N - 1);
++  const uint32_t r_hi = min(row_base + g + 8, N - 1);
++  // 16-byte coalesced load: lanes t=0..3 read 64 consecutive bytes = 2 scale blocks!
++  const uint8_t* w_lo = wq + static_cast<size_t>(r_lo) * K + t * 16;
++  const uint8_t* w_hi = wq + static_cast<size_t>(r_hi) * K + t * 16;
++  const uint32_t kb_per_warp = nkb / kKSplit;
++  const uint32_t kb_begin = ks * kb_per_warp;
++  const uint32_t kb_end = kb_begin + kb_per_warp;
++
++  uint4 buf_a[kPairUnroll][2], buf_b[kPairUnroll][2];
++  auto load = [&](uint4(&buf)[kPairUnroll][2], const uint32_t kb) {
++#pragma unroll
++    for (uint32_t p = 0; p < kPairUnroll; ++p) {
++      const size_t koff = static_cast<size_t>(kb + 2 * p) * kFp8Block32;
++      buf[p][0] = __ldcs(reinterpret_cast<const uint4*>(w_lo + koff));
++      buf[p][1] = __ldcs(reinterpret_cast<const uint4*>(w_hi + koff));
++    }
++  };
++  load(buf_a, kb_begin);
++
++  if constexpr (kFusedQuant) {
++    // Uniform warp-level loop so warp::reduce_max NEVER diverges.
++    const uint32_t qw = tid / 4;
++    const uint32_t qt = tid % 4;
++    const uint32_t total_groups = kMaxM * nkb;
++    const uint32_t stride_q = kThreads / 4;
++    const uint32_t num_iters = (total_groups + stride_q - 1) / stride_q;
++    for (uint32_t it = 0; it < num_iters; ++it) {
++      const uint32_t grp = qw + it * stride_q;
++      const bool in_bounds = grp < total_groups;
++      const uint32_t m = in_bounds ? (grp / nkb) : M;
++      const uint32_t kb = in_bounds ? (grp - m * nkb) : 0u;
++      const bool live = in_bounds && (m < M);
++      float f[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++      float amax = 0.0f;
++      if (live) {
++        const uint4 xv = *reinterpret_cast<const uint4*>(
++            x_bf16 + static_cast<size_t>(m) * K + static_cast<size_t>(kb) * kFp8Block32 + qt * 8);
++        const bf16x2_t* x2 = reinterpret_cast<const bf16x2_t*>(&xv);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++          const auto [v0, v1] = cast<fp32x2_t>(x2[i]);
++          f[2 * i] = v0;
++          f[2 * i + 1] = v1;
++          amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
++        }
++      }
++      amax = warp::reduce_max<1, 4>(amax);
++      if (in_bounds) {
++        if (live) {
++          float scale, inv_scale;
++          ue8m0_scale_from_amax(amax, scale, inv_scale);
++          const uint2 qv = make_uint2(
++              cvt_fp32x4_to_e4m3x4(f[0] * inv_scale, f[1] * inv_scale, f[2] * inv_scale, f[3] * inv_scale),
++              cvt_fp32x4_to_e4m3x4(f[4] * inv_scale, f[5] * inv_scale, f[6] * inv_scale, f[7] * inv_scale));
++          *reinterpret_cast<uint2*>(sx + static_cast<size_t>(m) * sx_stride + kb * kFp8Block32 + qt * 8) = qv;
++          if (qt == 0) {
++            sxs[static_cast<size_t>(m) * nkb + kb] = scale;
++          }
++        } else {
++          *reinterpret_cast<uint2*>(sx + static_cast<size_t>(m) * sx_stride + kb * kFp8Block32 + qt * 8) =
++              make_uint2(0u, 0u);
++          if (qt == 0) {
++            sxs[static_cast<size_t>(m) * nkb + kb] = 0.0f;
++          }
++        }
++      }
++    }
++  } else {
++    for (uint32_t i = tid * 16; i < kMaxM * K; i += kThreads * 16) {
++      const uint32_t m = i / K;
++      const uint32_t kk = i - m * K;
++      uint4 v = make_uint4(0u, 0u, 0u, 0u);
++      if (m < M) {
++        v = *reinterpret_cast<const uint4*>(xq + i);
++      }
++      *reinterpret_cast<uint4*>(sx + static_cast<size_t>(m) * sx_stride + kk) = v;
++    }
++    for (uint32_t i = tid; i < kMaxM * nkb; i += kThreads) {
++      sxs[i] = (i / nkb < M) ? xs[i] : 0.0f;
++    }
++  }
++  __syncthreads();
++
++  const float* wsrow = ws + static_cast<size_t>(min(row_base, N - 1) / kFp8Block32) * nkb;
++
++  float acc[kMGroups][4];
++#pragma unroll
++  for (uint32_t mg = 0; mg < kMGroups; ++mg) {
++    acc[mg][0] = acc[mg][1] = acc[mg][2] = acc[mg][3] = 0.0f;
++  }
++
++  auto compute = [&](const uint4(&buf)[kPairUnroll][2], const uint32_t kb) {
++#pragma unroll
++    for (uint32_t p = 0; p < kPairUnroll; ++p) {
++#pragma unroll
++      for (uint32_t half = 0; half < 2; ++half) {
++        const uint32_t cur_kb = kb + 2 * p + half;
++        const uint2 lo_w = unpack_pair_u4(buf[p][0], lane, half);
++        const uint2 hi_w = unpack_pair_u4(buf[p][1], lane, half);
++        const uint32_t a[4] = {lo_w.x, hi_w.x, lo_w.y, hi_w.y};
++        const float wsc = __ldg(wsrow + cur_kb);
++        const size_t xk_off = static_cast<size_t>(cur_kb) * kFp8Block32 + t * 8;
++#pragma unroll
++        for (uint32_t mg = 0; mg < kMGroups; ++mg) {
++          const uint2 qv = *reinterpret_cast<const uint2*>(sx + static_cast<size_t>(mg * 8 + g) * sx_stride + xk_off);
++          const uint32_t b[2] = {qv.x, qv.y};
++          float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++          mma_m16n8k32_e4m3_b32(c, a, b);
++          const float s0 = wsc * sxs[static_cast<size_t>(mg * 8 + 2 * t) * nkb + cur_kb];
++          const float s1 = wsc * sxs[static_cast<size_t>(mg * 8 + 2 * t + 1) * nkb + cur_kb];
++          acc[mg][0] = fmaf(c[0], s0, acc[mg][0]);
++          acc[mg][1] = fmaf(c[1], s1, acc[mg][1]);
++          acc[mg][2] = fmaf(c[2], s0, acc[mg][2]);
++          acc[mg][3] = fmaf(c[3], s1, acc[mg][3]);
++        }
++      }
++    }
++  };
++
++  for (uint32_t kb = kb_begin; kb < kb_end; kb += 2 * kBlockUnroll) {
++    const bool has_b = kb + kBlockUnroll < kb_end;
++    if (has_b) load(buf_b, kb + kBlockUnroll);
++    compute(buf_a, kb);
++    if (has_b) {
++      if (kb + 2 * kBlockUnroll < kb_end) load(buf_a, kb + 2 * kBlockUnroll);
++      compute(buf_b, kb + kBlockUnroll);
++    }
++  }
++
++  if constexpr (kKSplit > 1) {
++    float* slot = sred + ((ks * kRowTiles + tile) * 32 + lane) * (4 * kMGroups);
++#pragma unroll
++    for (uint32_t mg = 0; mg < kMGroups; ++mg) {
++      slot[4 * mg + 0] = acc[mg][0];
++      slot[4 * mg + 1] = acc[mg][1];
++      slot[4 * mg + 2] = acc[mg][2];
++      slot[4 * mg + 3] = acc[mg][3];
++    }
++    __syncthreads();
++    if (ks != 0) {
++      return;
++    }
++#pragma unroll
++    for (uint32_t o = 1; o < kKSplit; ++o) {
++      const float* other = sred + ((o * kRowTiles + tile) * 32 + lane) * (4 * kMGroups);
++#pragma unroll
++      for (uint32_t mg = 0; mg < kMGroups; ++mg) {
++        acc[mg][0] += other[4 * mg + 0];
++        acc[mg][1] += other[4 * mg + 1];
++        acc[mg][2] += other[4 * mg + 2];
++        acc[mg][3] += other[4 * mg + 3];
++      }
++    }
++  }
++
++  const uint32_t row_lo = row_base + g;
++  const uint32_t row_hi = row_base + g + 8;
++#pragma unroll
++  for (uint32_t mg = 0; mg < kMGroups; ++mg) {
++    const uint32_t m0 = mg * 8 + 2 * t;
++    const uint32_t m1 = m0 + 1;
++    if (m0 < M) {
++      if (row_lo < N) out[static_cast<size_t>(m0) * N + row_lo] = cast<bf16_t>(acc[mg][0]);
++      if (row_hi < N) out[static_cast<size_t>(m0) * N + row_hi] = cast<bf16_t>(acc[mg][2]);
++    }
++    if (m1 < M) {
++      if (row_lo < N) out[static_cast<size_t>(m1) * N + row_lo] = cast<bf16_t>(acc[mg][1]);
++      if (row_hi < N) out[static_cast<size_t>(m1) * N + row_hi] = cast<bf16_t>(acc[mg][3]);
++    }
++  }
++}
++
++template <uint32_t kMaxM, uint32_t kRowTiles, uint32_t kKSplit, uint32_t kPairUnroll>
++struct HopperFp8Block32GemvKernel {
++  static_assert(kRowTiles >= 1 && kKSplit >= 1 && kRowTiles * kKSplit <= 32, "block too large");
++  static_assert(kMaxM == 8 || kMaxM == 16, "kMaxM must be 8 or 16");
++
++  static uint32_t compute_sx_stride(uint32_t K) {
++    const uint32_t rem = K & 127u;
++    const uint32_t pad = (rem <= 32u) ? (32u - rem) : (160u - rem);
++    return K + pad;
++  }
++
++  template <bool kFusedQuant>
++  static void launch_common(
++      const uint32_t m,
++      const uint32_t n,
++      const uint32_t k,
++      const DLDevice dev,
++      const bf16_t* x_bf16,
++      const uint8_t* xq,
++      const float* xs,
++      const uint8_t* wq,
++      const float* ws,
++      bf16_t* out) {
++    using namespace host;
++    const uint32_t nkb = k / kFp8Block32;
++    CHECK_HOST(m >= 1 && m <= kMaxM) << "M must be in [1, " << kMaxM << "], got " << m;
++    CHECK_HOST(k % 64 == 0 && nkb % (kKSplit * 2 * kPairUnroll) == 0)
++        << "K must be divisible by " << kKSplit * 2 * kPairUnroll * kFp8Block32 << ", got " << k;
++    const uint32_t sx_stride = compute_sx_stride(k);
++    constexpr uint32_t kMGroups = kMaxM / 8;
++    const size_t smem =
++        static_cast<size_t>(kMaxM) * sx_stride + static_cast<size_t>(kMaxM) * nkb * sizeof(float) +
++        (kKSplit > 1 ? static_cast<size_t>(kKSplit) * kRowTiles * 32 * (4 * kMGroups) * sizeof(float) : 0);
++    const uint32_t num_blocks = host::div_ceil(n, 16u * kRowTiles);
++    constexpr uint32_t kThreads = 32 * kRowTiles * kKSplit;
++    auto kernel = hopper_fp8_block32_gemv_kernel<kMaxM, kRowTiles, kKSplit, kPairUnroll, kFusedQuant>;
++    constexpr size_t kDefaultSmemBytes = 48 * 1024;
++    if (smem > kDefaultSmemBytes) {
++      static std::atomic<size_t> s_smem_opt_in[runtime::kNumStaticMaxDevice]{};
++      const auto dev_id = static_cast<uint32_t>(dev.device_id);
++      const size_t prev =
++          dev_id < runtime::kNumStaticMaxDevice ? s_smem_opt_in[dev_id].load(std::memory_order_relaxed) : 0;
++      if (smem > prev) {
++        runtime::set_max_dynamic_smem(kernel, smem);
++        if (dev_id < runtime::kNumStaticMaxDevice) {
++          size_t cur = prev;
++          while (cur < smem && !s_smem_opt_in[dev_id].compare_exchange_weak(cur, smem, std::memory_order_relaxed)) {
++          }
++        }
++      }
++    }
++    LaunchKernel(num_blocks, kThreads, dev, static_cast<uint32_t>(smem))(
++        kernel, out, x_bf16, xq, xs, wq, ws, m, n, k, sx_stride);
++  }
++
++  static void run_bf16(
++      const tvm::ffi::TensorView x,
++      const tvm::ffi::TensorView wq,
++      const tvm::ffi::TensorView ws,
++      const tvm::ffi::TensorView out) {
++    using namespace host;
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++    auto M = SymbolicSize{"M"};
++    auto N = SymbolicSize{"N"};
++    auto K = SymbolicSize{"K"};
++    auto KB = SymbolicSize{"K/32"};
++    auto NB = SymbolicSize{"ceil(N/32)"};
++    TensorMatcher({M, K}).with_dtype<bf16_t>().with_device(device).ensure_alignment(16).verify(x);
++    TensorMatcher({N, K}).with_dtype<fp8_e4m3_t>().with_device(device).ensure_alignment(16).verify(wq);
++    TensorMatcher({NB, KB}).with_dtype<fp32_t>().with_device(device).verify(ws);
++    TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(out);
++    const uint32_t m = static_cast<uint32_t>(M.unwrap());
++    const uint32_t n = static_cast<uint32_t>(N.unwrap());
++    const uint32_t k = static_cast<uint32_t>(K.unwrap());
++    CHECK_HOST(KB.unwrap() == k / kFp8Block32 && NB.unwrap() == host::div_ceil(n, kFp8Block32))
++        << "weight scale shape must be (" << host::div_ceil(n, kFp8Block32) << ", " << k / kFp8Block32 << "), got ("
++        << NB.unwrap() << ", " << KB.unwrap() << ")";
++    launch_common<true>(
++        m,
++        n,
++        k,
++        device.unwrap(),
++        static_cast<const bf16_t*>(x.data_ptr()),
++        nullptr,
++        nullptr,
++        static_cast<const uint8_t*>(wq.data_ptr()),
++        static_cast<const float*>(ws.data_ptr()),
++        static_cast<bf16_t*>(out.data_ptr()));
++  }
++
++  static void run_fp8(
++      const tvm::ffi::TensorView xq,
++      const tvm::ffi::TensorView xs,
++      const tvm::ffi::TensorView wq,
++      const tvm::ffi::TensorView ws,
++      const tvm::ffi::TensorView out) {
++    using namespace host;
++    auto device = SymbolicDevice{};
++    device.set_options<kDLCUDA>();
++    auto M = SymbolicSize{"M"};
++    auto N = SymbolicSize{"N"};
++    auto K = SymbolicSize{"K"};
++    auto KB = SymbolicSize{"K/32"};
++    auto NB = SymbolicSize{"ceil(N/32)"};
++    TensorMatcher({M, K}).with_dtype<fp8_e4m3_t>().with_device(device).ensure_alignment(16).verify(xq);
++    TensorMatcher({M, KB}).with_dtype<fp32_t>().with_device(device).verify(xs);
++    TensorMatcher({N, K}).with_dtype<fp8_e4m3_t>().with_device(device).ensure_alignment(16).verify(wq);
++    TensorMatcher({NB, KB}).with_dtype<fp32_t>().with_device(device).verify(ws);
++    TensorMatcher({M, N}).with_dtype<bf16_t>().with_device(device).verify(out);
++    const uint32_t m = static_cast<uint32_t>(M.unwrap());
++    const uint32_t n = static_cast<uint32_t>(N.unwrap());
++    const uint32_t k = static_cast<uint32_t>(K.unwrap());
++    CHECK_HOST(KB.unwrap() == k / kFp8Block32 && NB.unwrap() == host::div_ceil(n, kFp8Block32))
++        << "weight scale shape must be (" << host::div_ceil(n, kFp8Block32) << ", " << k / kFp8Block32 << "), got ("
++        << NB.unwrap() << ", " << KB.unwrap() << ")";
++    launch_common<false>(
++        m,
++        n,
++        k,
++        device.unwrap(),
++        nullptr,
++        static_cast<const uint8_t*>(xq.data_ptr()),
++        static_cast<const float*>(xs.data_ptr()),
++        static_cast<const uint8_t*>(wq.data_ptr()),
++        static_cast<const float*>(ws.data_ptr()),
++        static_cast<bf16_t*>(out.data_ptr()));
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/ops/gemm/__init__.py b/python/sglang/kernels/ops/gemm/__init__.py
+index 0bc966d756cac..5d15573fb7f16 100644
+--- a/python/sglang/kernels/ops/gemm/__init__.py
++++ b/python/sglang/kernels/ops/gemm/__init__.py
+@@ -694,6 +694,14 @@ def kimi_k3_tiny_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+     module="codebook_projection",
+ )
+ register_op("gemm.hopper_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM89_PLUS)
++for _fn in ("hopper_fp8_block32_gemv_bf16", "hopper_fp8_block32_gemv_fp8"):
++    register_op(
++        f"gemm.{_fn}",
++        KernelBackend.JIT,
++        spec.CUDA_SM90_ONLY,
++        module="hopper_fp8_block32_gemv",
++    )
++del _fn
+ register_op("gemm.blackwell_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM10X)
+ register_op("gemm.hopper_bf16_tiny_gemv", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
+ register_op("gemm.router_gate_matvec_cuda", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
+diff --git a/python/sglang/kernels/ops/gemm/hopper_fp8_block32_gemv.py b/python/sglang/kernels/ops/gemm/hopper_fp8_block32_gemv.py
+new file mode 100644
+index 0000000000000..300f3117a0797
+--- /dev/null
++++ b/python/sglang/kernels/ops/gemm/hopper_fp8_block32_gemv.py
+@@ -0,0 +1,98 @@
++from __future__ import annotations
++
++from typing import TYPE_CHECKING, Optional, Sequence
++
++import torch
++
++from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++_MAX_M = 16
++_MAX_K = 5120
++
++
++def _config_b32(m: int, n: int, k: int) -> tuple[int, int, int, int]:
++    """(max_m, row_tiles_per_block, k_split_warps, k_pair_unroll)."""
++    max_m = 8 if m <= 8 else 16
++    npairs = k // 64
++    tiles = (n + 15) // 16
++    row_tiles = 2 if tiles >= 256 else 1
++    k_split = 1
++    for cand in (8, 5, 4, 3, 2):
++        if npairs % cand == 0 and npairs // cand >= 2 and cand * row_tiles <= 8:
++            k_split = cand
++            break
++    rem_pairs = npairs // k_split
++    pair_unroll = 2 if rem_pairs % 2 == 0 else 1
++    return max_m, row_tiles, k_split, pair_unroll
++
++
++@cache_once
++def _jit_hopper_fp8_block32_gemv_module(
++    max_m: int, row_tiles: int, k_split: int, pair_unroll: int
++) -> Module:
++    args = make_cpp_args(max_m, row_tiles, k_split, pair_unroll)
++    return load_jit(
++        "hopper_fp8_block32_gemv",
++        *args,
++        cuda_files=["gemm/hopper_fp8_block32_gemv.cuh"],
++        cuda_wrappers=[
++            ("run_bf16", f"sglang::HopperFp8Block32GemvKernel<{args}>::run_bf16"),
++            ("run_fp8", f"sglang::HopperFp8Block32GemvKernel<{args}>::run_fp8"),
++        ],
++        extra_cuda_cflags=["-O3"],
++    )
++
++
++def use_hopper_fp8_block32_gemv(
++    m: int, n: int, k: int, block_size: Optional[Sequence[int]] = None
++) -> bool:
++    if not (
++        1 <= m <= _MAX_M
++        and (block_size is None or tuple(block_size) == (32, 32))
++        and 128 <= k <= _MAX_K
++        and k % 64 == 0
++        and n >= 16
++    ):
++        return False
++    # On H200, mid-K wide-N (e.g. 4096x1280, 8192x1280) favors DeepGEMM past M=4.
++    if m > 4 and 576 < k <= 1280 and n >= 4096:
++        return False
++    # Past M=8 a second MMA column group doubles compute and shared memory;
++    # on H200 it beats DeepGEMM only on narrow-N, wide-K shapes with enough row tiles.
++    return m <= 8 or (1280 <= n <= 2048 and k >= 4096)
++
++
++def hopper_fp8_block32_gemv_bf16(
++    x: torch.Tensor,
++    wq: torch.Tensor,
++    ws: torch.Tensor,
++    out: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """Fused group-32 UE8M0 quant + block-32 FP8 GEMV: bf16 x [M, K] -> bf16 out [M, N]."""
++    m, k = x.shape
++    n = wq.shape[0]
++    if out is None:
++        out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
++    module = _jit_hopper_fp8_block32_gemv_module(*_config_b32(m, n, k))
++    module.run_bf16(x, wq, ws, out)
++    return out
++
++
++def hopper_fp8_block32_gemv_fp8(
++    xq: torch.Tensor,
++    xs: torch.Tensor,
++    wq: torch.Tensor,
++    ws: torch.Tensor,
++    out: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """Pre-quantized block-32 FP8 GEMV with row-major fp32 xs [M, K/32]."""
++    m, k = xq.shape
++    n = wq.shape[0]
++    if out is None:
++        out = torch.empty((m, n), dtype=torch.bfloat16, device=xq.device)
++    module = _jit_hopper_fp8_block32_gemv_module(*_config_b32(m, n, k))
++    module.run_fp8(xq, xs, wq, ws, out)
++    return out
+diff --git a/python/sglang/kernels/ops/gemm/hopper_fp8_block_gemv.py b/python/sglang/kernels/ops/gemm/hopper_fp8_block_gemv.py
+index dbb677aa2e3f4..50bb30547ce2d 100644
+--- a/python/sglang/kernels/ops/gemm/hopper_fp8_block_gemv.py
++++ b/python/sglang/kernels/ops/gemm/hopper_fp8_block_gemv.py
+@@ -54,6 +54,11 @@ def _max_smem_per_block_optin(device_index: int) -> int:
+     return torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
+ 
+ 
++@functools.lru_cache(maxsize=None)
++def _is_sm90(device_index: int) -> bool:
++    return torch.cuda.get_device_capability(device_index) == (9, 0)
++
++
+ def _smem_bytes(max_m: int, row_tiles: int, k_split: int, k: int, nkb: int) -> int:
+     return (
+         max_m * (k + 16) + max_m * nkb * 4 + k_split * row_tiles * 32 * (max_m // 2) * 4
+@@ -146,21 +151,21 @@ def use_hopper_fp8_block_gemv(
+     m: int,
+     n: int,
+     k: int,
+-    block_size: Sequence[int],
++    block_size: Optional[Sequence[int]] = None,
+     *,
+     device: Optional[torch.device | int] = None,
+ ) -> bool:
+     if not (
+         1 <= m <= _MAX_M
+-        and tuple(block_size) == (128, 128)
+-        and (128 <= k <= _MAX_K or k == _WIDE_K)
++        and (block_size is None or tuple(block_size) == (128, 128))
++        and (128 <= k <= _MAX_K or k in (5120, _WIDE_K))
+         # An odd K block count above one can neither split across warps nor unroll the
+         # loads; DeepGEMM wins there on H200 (K=384: GEMV takes 1.1x-1.4x the time).
+         and (k == 128 or k % 256 == 0)
+         and n >= 16
+     ):
+         return False
+-    if k == _WIDE_K and not (m <= 8 and n <= _WIDE_K_MAX_N):
++    if k in (5120, _WIDE_K) and not (m <= 8 and n <= _WIDE_K_MAX_N):
+         return False
+     # Past M=8 a second column group doubles MMA work; it wins only for small N.
+     if m > 8 and n > 1536:
+@@ -169,7 +174,10 @@ def use_hopper_fp8_block_gemv(
+         return False
+     if not torch.cuda.is_available():
+         return True
+-    return _fits_smem(8 if m <= 8 else 16, n, k, _resolve_device_index(device))
++    dev_idx = _resolve_device_index(device)
++    if k == 5120 and not _is_sm90(dev_idx):
++        return False
++    return _fits_smem(8 if m <= 8 else 16, n, k, dev_idx)
+ 
+ 
+ def use_hopper_fp8_block_gemv_side(side_w: torch.Tensor, k: int) -> bool:
+diff --git a/python/sglang/srt/layers/quantization/fp8_utils.py b/python/sglang/srt/layers/quantization/fp8_utils.py
+index 8e8c86dbbc683..a83ce99044065 100755
+--- a/python/sglang/srt/layers/quantization/fp8_utils.py
++++ b/python/sglang/srt/layers/quantization/fp8_utils.py
+@@ -20,6 +20,11 @@
+     w8a8_block_fp8_matmul_deepgemm,
+     w8a8_block_fp8_matmul_triton,
+ )
++from sglang.kernels.ops.gemm.hopper_fp8_block32_gemv import (
++    hopper_fp8_block32_gemv_bf16,
++    hopper_fp8_block32_gemv_fp8,
++    use_hopper_fp8_block32_gemv,
++)
+ from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import (
+     hopper_fp8_block_gemv,
+     use_hopper_fp8_block_gemv,
+@@ -2016,7 +2021,13 @@ def _ue8m0_deepgemm_skips_block32(
+ 
+ 
+ def _fp8_block_gemv_enabled() -> bool:
+-    return envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get() and get_platform().is_sm90
++    if not (get_platform().is_sm90 and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get()):
++        return False
++    from sglang.srt.layers.quantization.mxfp8_input import (
++        batch_invariant_or_deterministic,
++    )
++
++    return not batch_invariant_or_deterministic()
+ 
+ 
+ def _use_blackwell_fp8_block_gemv(
+@@ -2042,11 +2053,10 @@ def _use_fp8_block_gemv(
+     input_2d: torch.Tensor,
+     weight: torch.Tensor,
+     weight_scale: torch.Tensor,
+-    block_size: List[int],
++    block_size: Optional[List[int]] = None,
+ ) -> bool:
+     return (
+-        _fp8_block_gemv_enabled()
+-        and input_2d.is_cuda
++        input_2d.is_cuda
+         and input_2d.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+         and weight.dtype == torch.float8_e4m3fn
+         and weight_scale.dtype == torch.float32
+@@ -2067,6 +2077,21 @@ def _use_fp8_block_gemv(
+     )
+ 
+ 
++def _use_fp8_block32_gemv(
++    input_2d: torch.Tensor,
++    weight: torch.Tensor,
++    weight_scale: torch.Tensor,
++    block_size: Optional[List[int]] = None,
++) -> bool:
++    return (
++        weight.dtype == torch.float8_e4m3fn
++        and weight_scale.dtype == torch.float32
++        and use_hopper_fp8_block32_gemv(
++            input_2d.shape[0], weight.shape[0], weight.shape[1], block_size
++        )
++    )
++
++
+ def can_use_fused_kda_output_quant(
+     linear: LinearBase,
+     m: int,
+@@ -2128,7 +2153,8 @@ def fp8_block_gemv_with_side(
+     act_scale_ue8m0: bool = False,
+ ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+     if not (
+-        input_2d.dtype == torch.bfloat16
++        _fp8_block_gemv_enabled()
++        and input_2d.dtype == torch.bfloat16
+         and _use_fp8_block_gemv(input_2d, weight, weight_scale, block_size)
+         and side_weight.device == input_2d.device
+         and use_hopper_fp8_block_gemv_side(side_weight, input_2d.shape[1])
+@@ -2203,27 +2229,71 @@ def _finish(result: torch.Tensor) -> torch.Tensor:
+         return result if output is None else output.copy_(result)
+ 
+     if (
+-        input_scale is not None
+-        and input_scale.dtype == torch.float32
+-        and input_scale.device == input.device
+-        and input_scale.shape == (input_2d.shape[0], input_2d.shape[1] // block_size[1])
+-        and input_scale.is_contiguous()
+-        and _use_fp8_block_gemv(input_2d, weight, weight_scale, block_size)
+-    ):
+-        result = hopper_fp8_block_gemv(input_2d, input_scale, weight, weight_scale)
+-        if bias is not None:
+-            result += bias
+-        return _finish(result.view(*input.shape[:-1], weight.shape[0]))
+-    if input_scale is None and _use_fp8_block_gemv(
+-        input_2d, weight, weight_scale, block_size
+-    ):
+-        q_input, x_scale = sglang_per_token_group_quant_fp8(
+-            input_2d, block_size[1], scale_ue8m0=act_scale_ue8m0
+-        )
+-        result = hopper_fp8_block_gemv(q_input, x_scale, weight, weight_scale)
+-        if bias is not None:
+-            result += bias
+-        return _finish(result.view(*input.shape[:-1], weight.shape[0]))
++        input_scale is None or input_scale.dtype == torch.float32
++    ) and _fp8_block_gemv_enabled():
++        block_size_tuple = tuple(block_size)
++        if block_size_tuple == (128, 128) and _use_fp8_block_gemv(
++            input_2d, weight, weight_scale
++        ):
++            if (
++                input_scale is not None
++                and input_scale.device == input.device
++                and input_scale.shape == (input_2d.shape[0], input_2d.shape[1] // 128)
++                and input_scale.is_contiguous()
++            ):
++                result = hopper_fp8_block_gemv(
++                    input_2d, input_scale, weight, weight_scale, out=gemm_out
++                )
++            elif input_scale is None:
++                q_input, x_scale = sglang_per_token_group_quant_fp8(
++                    input_2d, 128, scale_ue8m0=act_scale_ue8m0
++                )
++                result = hopper_fp8_block_gemv(
++                    q_input, x_scale, weight, weight_scale, out=gemm_out
++                )
++            else:
++                result = None
++            if result is not None:
++                if bias is not None:
++                    result += bias
++                if direct:
++                    return output
++                return _finish(result.view(*input.shape[:-1], weight.shape[0]))
++        elif block_size_tuple == (32, 32) and _use_fp8_block32_gemv(
++            input_2d, weight, weight_scale
++        ):
++            if (
++                input_scale is not None
++                and input_2d.dtype == torch.float8_e4m3fn
++                and input_scale.is_contiguous()
++            ):
++                result = hopper_fp8_block32_gemv_fp8(
++                    input_2d, input_scale, weight, weight_scale, out=gemm_out
++                )
++            elif (
++                input_scale is None
++                and act_scale_ue8m0
++                and input_2d.dtype == torch.bfloat16
++            ):
++                if input_2d.shape[1] <= 1280:
++                    result = hopper_fp8_block32_gemv_bf16(
++                        input_2d, weight, weight_scale, out=gemm_out
++                    )
++                else:
++                    q_input, x_scale = sglang_per_token_group_quant_fp8(
++                        input_2d, 32, scale_ue8m0=True
++                    )
++                    result = hopper_fp8_block32_gemv_fp8(
++                        q_input, x_scale, weight, weight_scale, out=gemm_out
++                    )
++            else:
++                result = None
++            if result is not None:
++                if bias is not None:
++                    result += bias
++                if direct:
++                    return output
++                return _finish(result.view(*input.shape[:-1], weight.shape[0]))
+ 
+     # DeepGEMM accepts a partial final K block when both operands carry ceil(K / 128)
+     # scales; its TMA descriptors need 16-byte-aligned base pointers and fp8 row strides.
+diff --git a/test/registered/kernels/ops/gemm/test_hopper_fp8_block32_gemv.py b/test/registered/kernels/ops/gemm/test_hopper_fp8_block32_gemv.py
+new file mode 100644
+index 0000000000000..ec3626d05fb8d
+--- /dev/null
++++ b/test/registered/kernels/ops/gemm/test_hopper_fp8_block32_gemv.py
+@@ -0,0 +1,306 @@
++"""Tests for Hopper (SM90) small-M W8A8 block-32 FP8 GEMV and K=5120 block-128 predicate."""
++
++from __future__ import annotations
++
++import sys
++
++import pytest
++import torch
++
++from sglang.kernels.arch import current_arch
++from sglang.kernels.jit.utils import get_ci_test_range, is_hip_runtime
++from sglang.kernels.ops.gemm.hopper_fp8_block32_gemv import (
++    hopper_fp8_block32_gemv_bf16,
++    hopper_fp8_block32_gemv_fp8,
++    use_hopper_fp8_block32_gemv,
++)
++from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import (
++    hopper_fp8_block_gemv,
++    use_hopper_fp8_block_gemv,
++)
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-large")
++
++
++@pytest.fixture
++def cuda_sm90():
++    if not torch.cuda.is_available() or is_hip_runtime():
++        pytest.skip("CUDA required")
++    if not current_arch().is_sm(9, 0):
++        pytest.skip("SM90 required")
++
++
++def _make_block32_weights(n: int, k: int, seed: int):
++    g = torch.Generator(device="cuda").manual_seed(seed)
++    wq = (2.0 * torch.randn((n, k), device="cuda", generator=g)).to(torch.float8_e4m3fn)
++    nb = (n + 31) // 32
++    kb = k // 32
++    w_exp = torch.randint(
++        121, 127, (nb, kb), device="cuda", dtype=torch.int32, generator=g
++    )
++    ws = (w_exp << 23).view(torch.float32).contiguous()
++    w_deq = wq.double() * ws.double().repeat_interleave(32, dim=0)[
++        :n
++    ].repeat_interleave(32, dim=1)
++    return wq, ws, w_deq
++
++
++def _make_fp8_case(m: int, n: int, k: int, seed: int):
++    wq, ws, w_deq = _make_block32_weights(n, k, seed)
++    g = torch.Generator(device="cuda").manual_seed(seed + 10007)
++    xq = (2.0 * torch.randn((m, k), device="cuda", generator=g)).to(torch.float8_e4m3fn)
++    kb = k // 32
++    x_exp = torch.randint(
++        121, 127, (m, kb), device="cuda", dtype=torch.int32, generator=g
++    )
++    xs = (x_exp << 23).view(torch.float32).contiguous()
++    x_deq = xq.double() * xs.double().repeat_interleave(32, dim=1)
++    ref = (x_deq @ w_deq.T).bfloat16()
++    return xq, xs, wq, ws, ref
++
++
++@pytest.mark.usefixtures("cuda_sm90")
++@pytest.mark.parametrize(
++    "m", get_ci_test_range([1, 2, 5, 6, 8, 9, 12, 16], [1, 6, 8, 16])
++)
++@pytest.mark.parametrize(
++    "n,k",
++    [
++        (16, 128),  # minimal shape
++        (120, 384),  # non-16-multiple tail N, k_split=3, pair_unroll=1
++        (1152, 5120),  # wide K, narrow N (row_tiles=1)
++        (5120, 512),  # narrow K fused domain (row_tiles=2)
++        (5120, 1280),  # mid K fused domain
++        (2048, 5120),  # wide K, mid N
++        (5120, 5120),  # wide K, wide N
++    ],
++)
++def test_hopper_fp8_block32_gemv_fp8_parity(m, n, k):
++    xq, xs, wq, ws, ref = _make_fp8_case(m, n, k, seed=m * 37 + n + k)
++    out = torch.empty_like(ref)
++    res = hopper_fp8_block32_gemv_fp8(xq, xs, wq, ws, out=out)
++    assert res is out
++    assert not torch.isnan(out).any().item()
++    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
++
++
++@pytest.mark.usefixtures("cuda_sm90")
++@pytest.mark.parametrize("m", get_ci_test_range([1, 5, 8, 12, 16], [1, 6, 16]))
++@pytest.mark.parametrize(
++    "n,k",
++    [
++        (120, 384),
++        (5120, 512),
++        (5120, 1280),
++        (1152, 5120),
++    ],
++)
++def test_hopper_fp8_block32_gemv_bf16_parity(m, n, k):
++    from sglang.kernels.ops.quantization.fp8_kernel import (
++        sglang_per_token_group_quant_fp8,
++    )
++
++    wq, ws, w_deq = _make_block32_weights(n, k, seed=m * 53 + n + k)
++    g = torch.Generator(device="cuda").manual_seed(m * 97 + n + k)
++    x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16, generator=g)
++    if m >= 2:
++        x[0].zero_()
++
++    out_fused = hopper_fp8_block32_gemv_bf16(x, wq, ws)
++    xq, xs = sglang_per_token_group_quant_fp8(x, 32, scale_ue8m0=True)
++    out_split = hopper_fp8_block32_gemv_fp8(xq, xs, wq, ws)
++    x_deq = xq.double() * xs.double().repeat_interleave(32, dim=1)
++    ref = (x_deq @ w_deq.T).bfloat16()
++
++    assert not torch.isnan(out_fused).any().item()
++    if m >= 2:
++        assert torch.count_nonzero(out_fused[0]).item() == 0
++    torch.testing.assert_close(out_fused, out_split, rtol=1e-2, atol=1e-2)
++    torch.testing.assert_close(out_fused, ref, rtol=1e-2, atol=1e-2)
++
++
++@pytest.mark.usefixtures("cuda_sm90")
++@pytest.mark.parametrize("m,n,k", [(4, 5120, 1280), (12, 1792, 5120)])
++def test_hopper_fp8_block32_gemv_dispatch_and_cuda_graph(monkeypatch, m, n, k):
++    from sglang.kernels.ops.quantization.fp8_kernel import (
++        sglang_per_token_group_quant_fp8,
++    )
++    from sglang.srt.layers.quantization import fp8_utils
++
++    monkeypatch.setattr(fp8_utils, "_fp8_block_gemv_enabled", lambda: True)
++    calls = {"bf16": 0, "fp8": 0}
++    orig_bf16 = fp8_utils.hopper_fp8_block32_gemv_bf16
++    orig_fp8 = fp8_utils.hopper_fp8_block32_gemv_fp8
++
++    def _wrap_bf16(*args, **kwargs):
++        calls["bf16"] += 1
++        return orig_bf16(*args, **kwargs)
++
++    def _wrap_fp8(*args, **kwargs):
++        calls["fp8"] += 1
++        return orig_fp8(*args, **kwargs)
++
++    monkeypatch.setattr(fp8_utils, "hopper_fp8_block32_gemv_bf16", _wrap_bf16)
++    monkeypatch.setattr(fp8_utils, "hopper_fp8_block32_gemv_fp8", _wrap_fp8)
++
++    wq, ws, w_deq = _make_block32_weights(n, k, seed=m * 11 + n)
++    g = torch.Generator(device="cuda").manual_seed(m * 13 + k)
++    x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16, generator=g)
++    bias = torch.randn((n,), device="cuda", dtype=torch.bfloat16, generator=g) * 0.1
++
++    out_buf = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
++    res = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
++        x,
++        wq,
++        [32, 32],
++        ws,
++        bias=bias,
++        act_scale_ue8m0=True,
++        output=out_buf,
++    )
++    assert res is out_buf
++    expect_fused = k <= 1280
++    assert calls["bf16"] == (1 if expect_fused else 0)
++    assert calls["fp8"] == (0 if expect_fused else 1)
++
++    xq, xs = sglang_per_token_group_quant_fp8(x, 32, scale_ue8m0=True)
++    ref = ((xq.double() * xs.double().repeat_interleave(32, dim=1)) @ w_deq.T).float()
++    ref = (ref + bias.float()).bfloat16()
++    torch.testing.assert_close(res, ref, rtol=1e-2, atol=2e-2)
++
++    # Pre-quantized FP8 input_scale dispatch path.
++    out_preq = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
++    res_preq = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
++        xq,
++        wq,
++        [32, 32],
++        ws,
++        input_scale=xs,
++        bias=bias,
++        act_scale_ue8m0=True,
++        output=out_preq,
++    )
++    assert res_preq is out_preq
++    assert calls["fp8"] == (1 if expect_fused else 2)
++    torch.testing.assert_close(res_preq, ref, rtol=1e-2, atol=2e-2)
++
++    # CUDA Graph capture + replay for both bf16 and fp8 entry points.
++    g_out_bf16 = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
++    g_out_fp8 = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
++    hopper_fp8_block32_gemv_bf16(x, wq, ws, out=g_out_bf16)
++    hopper_fp8_block32_gemv_fp8(xq, xs, wq, ws, out=g_out_fp8)
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        hopper_fp8_block32_gemv_bf16(x, wq, ws, out=g_out_bf16)
++        hopper_fp8_block32_gemv_fp8(xq, xs, wq, ws, out=g_out_fp8)
++
++    x.normal_()
++    xq_new, xs_new = sglang_per_token_group_quant_fp8(x, 32, scale_ue8m0=True)
++    xq.copy_(xq_new)
++    xs.copy_(xs_new)
++    g_out_bf16.fill_(float("nan"))
++    g_out_fp8.fill_(float("nan"))
++    graph.replay()
++    ref_new = (
++        (xq.double() * xs.double().repeat_interleave(32, dim=1)) @ w_deq.T
++    ).bfloat16()
++    torch.testing.assert_close(g_out_bf16, ref_new, rtol=1e-2, atol=1e-2)
++    torch.testing.assert_close(g_out_fp8, ref_new, rtol=1e-2, atol=1e-2)
++
++
++def test_hopper_fp8_gemv_predicates(monkeypatch):
++    from sglang.kernels.ops.gemm import hopper_fp8_block_gemv as block128_mod
++
++    # Block-32 GEMV predicate boundaries.
++    assert use_hopper_fp8_block32_gemv(1, 16, 128, [32, 32])
++    assert use_hopper_fp8_block32_gemv(4, 4096, 1280, (32, 32))
++    assert not use_hopper_fp8_block32_gemv(5, 4096, 1280, (32, 32))
++    assert not use_hopper_fp8_block32_gemv(8, 8192, 1280, (32, 32))
++    assert use_hopper_fp8_block32_gemv(8, 5120, 576, (32, 32))
++    assert use_hopper_fp8_block32_gemv(8, 5120, 5120, (32, 32))
++    assert use_hopper_fp8_block32_gemv(16, 1280, 5120, (32, 32))
++    assert use_hopper_fp8_block32_gemv(16, 1792, 5120, (32, 32))
++    assert not use_hopper_fp8_block32_gemv(9, 1152, 5120, (32, 32))
++    assert not use_hopper_fp8_block32_gemv(9, 5120, 5120, (32, 32))
++    assert not use_hopper_fp8_block32_gemv(9, 1792, 1280, (32, 32))
++    assert not use_hopper_fp8_block32_gemv(0, 5120, 5120, [32, 32])
++    assert not use_hopper_fp8_block32_gemv(17, 1792, 5120, [32, 32])
++    assert not use_hopper_fp8_block32_gemv(8, 5120, 5120, [128, 128])
++    assert not use_hopper_fp8_block32_gemv(8, 5120, 96, [32, 32])
++    assert not use_hopper_fp8_block32_gemv(8, 5120, 6144, [32, 32])
++    assert not use_hopper_fp8_block32_gemv(8, 8, 512, [32, 32])
++
++    # Block-128 GEMV K=5120 support (SM90 only, M<=8, N<=8192).
++    assert use_hopper_fp8_block_gemv(1, 4096, 5120, [128, 128])
++    assert use_hopper_fp8_block_gemv(8, 8192, 5120, [128, 128])
++    assert not use_hopper_fp8_block_gemv(9, 4096, 5120, [128, 128])
++    assert not use_hopper_fp8_block_gemv(4, 10240, 5120, [128, 128])
++
++    # K=5120 stays off on non-SM90 (e.g. SM89 auto decode).
++    if torch.cuda.is_available():
++        monkeypatch.setattr(block128_mod, "_is_sm90", lambda _idx: False)
++        assert not use_hopper_fp8_block_gemv(4, 7168, 5120, [128, 128])
++
++
++def test_hopper_fp8_gemv_respects_deterministic_mode(monkeypatch):
++    from sglang.srt.layers.quantization import fp8_utils, mxfp8_input
++
++    monkeypatch.setattr(
++        fp8_utils.envs.SGLANG_ENABLE_FP8_BLOCK_GEMV, "get", lambda: True
++    )
++    monkeypatch.setattr(
++        fp8_utils, "get_platform", lambda: type("P", (), {"is_sm90": True})()
++    )
++    monkeypatch.setattr(mxfp8_input, "batch_invariant_or_deterministic", lambda: False)
++    assert fp8_utils._fp8_block_gemv_enabled()
++
++    monkeypatch.setattr(mxfp8_input, "batch_invariant_or_deterministic", lambda: True)
++    assert not fp8_utils._fp8_block_gemv_enabled()
++
++
++@pytest.mark.usefixtures("cuda_sm90")
++@pytest.mark.parametrize("m", [1, 8])
++@pytest.mark.parametrize("n", [2048, 5120])
++def test_hopper_fp8_block128_gemv_k5120_parity(m, n):
++    k = 5120
++    g = torch.Generator(device="cuda").manual_seed(m * 71 + n)
++    xq = (2.0 * torch.randn((m, k), device="cuda", generator=g)).to(torch.float8_e4m3fn)
++    wq = (2.0 * torch.randn((n, k), device="cuda", generator=g)).to(torch.float8_e4m3fn)
++    xs = (
++        (
++            torch.randint(
++                121, 127, (m, k // 128), device="cuda", dtype=torch.int32, generator=g
++            )
++            << 23
++        )
++        .view(torch.float32)
++        .contiguous()
++    )
++    ws = (
++        (
++            torch.randint(
++                121,
++                127,
++                ((n + 127) // 128, k // 128),
++                device="cuda",
++                dtype=torch.int32,
++                generator=g,
++            )
++            << 23
++        )
++        .view(torch.float32)
++        .contiguous()
++    )
++
++    out = hopper_fp8_block_gemv(xq, xs, wq, ws)
++    x_deq = xq.double() * xs.double().repeat_interleave(128, dim=1)
++    w_deq = wq.double() * ws.double().repeat_interleave(128, dim=0)[
++        :n
++    ].repeat_interleave(128, dim=1)
++    ref = (x_deq @ w_deq.T).bfloat16()
++    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__, "-v"]))
