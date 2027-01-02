@@ -1,0 +1,1207 @@
+diff --git a/python/sglang/kernels/jit/csrc/layernorm/sandwich_rmsnorm_nvfp4_quant.cuh b/python/sglang/kernels/jit/csrc/layernorm/sandwich_rmsnorm_nvfp4_quant.cuh
+new file mode 100644
+index 000000000000..25d7aa70d49d
+--- /dev/null
++++ b/python/sglang/kernels/jit/csrc/layernorm/sandwich_rmsnorm_nvfp4_quant.cuh
+@@ -0,0 +1,341 @@
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++
++#include <sgl_kernel/cta.cuh>
++#include <sgl_kernel/math.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++#include <sgl_kernel/warp.cuh>
++
++#include <sgl_kernel/quantization/nvfp4.cuh>
++
++#include <dlpack/dlpack.h>
++#include <tvm/ffi/container/tensor.h>
++
++#include <cstdint>
++#include <cstring>
++
++namespace sglang {
++
++struct SandwichRMSNormNvfp4Params {
++  const void* __restrict__ x;
++  const void* __restrict__ residual;
++  const void* __restrict__ post_weight;
++  const void* __restrict__ pre_weight;
++  const float* __restrict__ global_scale;
++  void* __restrict__ fp4_out;
++  void* __restrict__ sf_out;
++  void* __restrict__ residual_out;
++  int64_t x_stride;
++  int64_t residual_stride;
++  int64_t hidden_size;
++  int64_t num_rows;
++  float post_eps;
++  float pre_eps;
++};
++
++namespace device::sandwich_rmsnorm_nvfp4_quant {
++
++inline constexpr int64_t kNvfp4GroupSize = 16;
++
++using nvfp4::BF16Block;
++using nvfp4::quantize_block_bf16;
++namespace ptx = nvfp4::ptx;
++
++SGL_DEVICE void accumulate_sum_sq(const BF16Block& blk, float& acc0, float& acc1) {
++#pragma unroll
++  for (int q = 0; q < 8; ++q) {
++    acc0 = math::fma_f32_bf16(blk.v[q].x, blk.v[q].x, acc0);
++    acc1 = math::fma_f32_bf16(blk.v[q].y, blk.v[q].y, acc1);
++  }
++}
++
++SGL_DEVICE void apply_post_norm_residual(
++    BF16Block& blk, const BF16Block& w, const BF16Block& res, float rstd1, float& acc0, float& acc1) {
++  const fp32x2_t rstd_x2{rstd1, rstd1};
++#pragma unroll
++  for (int q = 0; q < 8; ++q) {
++    const fp32x2_t x = cast<fp32x2_t>(blk.v[q]);
++    const fp32x2_t wg = cast<fp32x2_t>(w.v[q]);
++    const bf16x2_t p = cast<bf16x2_t>(math::mul_f32x2(math::mul_f32x2(x, rstd_x2), wg));
++    const bf16x2_t c = ptx::add_rn_bf16x2(p, res.v[q]);
++    blk.v[q] = c;
++    acc0 = math::fma_f32_bf16(c.x, c.x, acc0);
++    acc1 = math::fma_f32_bf16(c.y, c.y, acc1);
++  }
++}
++
++SGL_DEVICE float apply_pre_norm_bf16(BF16Block& blk, const BF16Block& w, float rstd2) {
++  const fp32x2_t rstd_x2{rstd2, rstd2};
++  bf16x2_t max_x2 = cast<bf16x2_t>(fp32x2_t{0.0f, 0.0f});
++#pragma unroll
++  for (int q = 0; q < 8; ++q) {
++    const fp32x2_t c = cast<fp32x2_t>(blk.v[q]);
++    const fp32x2_t wg = cast<fp32x2_t>(w.v[q]);
++    const bf16x2_t f = cast<bf16x2_t>(math::mul_f32x2(math::mul_f32x2(c, rstd_x2), wg));
++    blk.v[q] = f;
++    max_x2 = ptx::max_bf16x2(max_x2, ptx::abs_bf16x2(f));
++  }
++  const fp32x2_t m = cast<fp32x2_t>(max_x2);
++  return fmaxf(m.x, m.y);
++}
++
++}  // namespace device::sandwich_rmsnorm_nvfp4_quant
++
++template <int kNumThreads, int kPacks, bool kUsePDL, bool kAlign32>
++__global__ void __launch_bounds__(kNumThreads)
++    sandwich_rmsnorm_nvfp4_quant_kernel(const __grid_constant__ SandwichRMSNormNvfp4Params params) {
++  using namespace device;
++  using namespace device::sandwich_rmsnorm_nvfp4_quant;
++
++  static_assert(kNumThreads % kWarpThreads == 0 && kNumThreads <= 1024);
++  static_assert(kNumThreads % 128 == 0);
++  static_assert(kPacks >= 0);
++
++  constexpr int kNumWarps = kNumThreads / kWarpThreads;
++
++  const int64_t row = static_cast<int64_t>(blockIdx.x);
++  const int64_t num_rows = params.num_rows;
++  const int64_t hidden_size = params.hidden_size;
++  const int64_t num_blocks = hidden_size / kNvfp4GroupSize;
++
++  if (row >= num_rows) {
++    PDLWaitPrimary<kUsePDL>();
++    nvfp4::zero_scale_tail<kNumThreads>(params.sf_out, num_rows, num_blocks, row - num_rows);
++    PDLTriggerSecondary<kUsePDL>();
++    return;
++  }
++
++  // Separate shared buffers avoid an extra barrier between Pass 1 and Pass 2 cta::reduce_sum.
++  __shared__ float s_reduce1[kNumWarps];
++  __shared__ float s_reduce2[kNumWarps];
++
++  const int64_t tid = static_cast<int64_t>(threadIdx.x);
++  const float hidden_f = static_cast<float>(hidden_size);
++
++  PDLWaitPrimary<kUsePDL>();
++
++  const auto* x_row = assume_global(static_cast<const bf16_t*>(params.x) + row * params.x_stride);
++  const auto* res_row = assume_global(static_cast<const bf16_t*>(params.residual) + row * params.residual_stride);
++  const auto* post_w = assume_global(static_cast<const bf16_t*>(params.post_weight));
++  const auto* pre_w = assume_global(static_cast<const bf16_t*>(params.pre_weight));
++  auto* res_out_row = assume_global(static_cast<bf16_t*>(params.residual_out) + row * hidden_size);
++  auto* fp4_row = assume_global(static_cast<uint64_t*>(params.fp4_out) + row * num_blocks);
++  auto* sf_out = assume_global(static_cast<uint8_t*>(params.sf_out));
++  const float encode_scale = assume_global(params.global_scale)[0];
++  const float rcp_gs = ptx::rcp_approx_ftz(encode_scale);
++  const float fp4_max_rcp = ptx::rcp_approx_ftz(6.0f);
++
++  if constexpr (kPacks > 0) {
++    BF16Block row_v[kPacks];
++
++    float acc1_0 = 0.0f;
++    float acc1_1 = 0.0f;
++#pragma unroll
++    for (int p = 0; p < kPacks; ++p) {
++      const int64_t blk = tid + static_cast<int64_t>(p) * kNumThreads;
++      if (blk < num_blocks) {
++        row_v[p].load<kAlign32>(x_row, blk);
++        accumulate_sum_sq(row_v[p], acc1_0, acc1_1);
++      }
++    }
++    const float sum_sq1 = cta::reduce_sum<kNumThreads>(acc1_0 + acc1_1, s_reduce1);
++    const float rstd1 = math::rsqrt(sum_sq1 / hidden_f + params.post_eps);
++
++    float acc2_0 = 0.0f;
++    float acc2_1 = 0.0f;
++#pragma unroll
++    for (int p = 0; p < kPacks; ++p) {
++      const int64_t blk = tid + static_cast<int64_t>(p) * kNumThreads;
++      if (blk < num_blocks) {
++        BF16Block w1_v, res_v;
++        w1_v.load<kAlign32>(post_w, blk);
++        res_v.load<kAlign32>(res_row, blk);
++        apply_post_norm_residual(row_v[p], w1_v, res_v, rstd1, acc2_0, acc2_1);
++        row_v[p].store<kAlign32>(res_out_row, blk);
++      }
++    }
++    const float sum_sq2 = cta::reduce_sum<kNumThreads>(acc2_0 + acc2_1, s_reduce2);
++    const float rstd2 = math::rsqrt(sum_sq2 / hidden_f + params.pre_eps);
++
++#pragma unroll
++    for (int p = 0; p < kPacks; ++p) {
++      const int64_t blk = tid + static_cast<int64_t>(p) * kNumThreads;
++      if (blk < num_blocks) {
++        BF16Block w2_v;
++        w2_v.load<kAlign32>(pre_w, blk);
++        const float block_max = apply_pre_norm_bf16(row_v[p], w2_v, rstd2);
++        uint8_t sf_byte = 0;
++        const uint64_t packed = quantize_block_bf16(row_v[p], block_max, encode_scale, rcp_gs, fp4_max_rcp, sf_byte);
++        fp4_row[blk] = packed;
++        sf_out[nvfp4::scale_offset(row, blk, num_blocks)] = sf_byte;
++      }
++    }
++  } else {
++    float acc1_0 = 0.0f;
++    float acc1_1 = 0.0f;
++    for (int64_t blk = tid; blk < num_blocks; blk += kNumThreads) {
++      BF16Block row_v;
++      row_v.load<kAlign32>(x_row, blk);
++      accumulate_sum_sq(row_v, acc1_0, acc1_1);
++    }
++    const float sum_sq1 = cta::reduce_sum<kNumThreads>(acc1_0 + acc1_1, s_reduce1);
++    const float rstd1 = math::rsqrt(sum_sq1 / hidden_f + params.post_eps);
++
++    float acc2_0 = 0.0f;
++    float acc2_1 = 0.0f;
++    for (int64_t blk = tid; blk < num_blocks; blk += kNumThreads) {
++      BF16Block row_v, w1_v, res_v;
++      row_v.load<kAlign32>(x_row, blk);
++      w1_v.load<kAlign32>(post_w, blk);
++      res_v.load<kAlign32>(res_row, blk);
++      apply_post_norm_residual(row_v, w1_v, res_v, rstd1, acc2_0, acc2_1);
++      row_v.store<kAlign32>(res_out_row, blk);
++    }
++    const float sum_sq2 = cta::reduce_sum<kNumThreads>(acc2_0 + acc2_1, s_reduce2);
++    const float rstd2 = math::rsqrt(sum_sq2 / hidden_f + params.pre_eps);
++
++    for (int64_t blk = tid; blk < num_blocks; blk += kNumThreads) {
++      BF16Block row_v, w2_v;
++      row_v.load<kAlign32>(res_out_row, blk);
++      w2_v.load<kAlign32>(pre_w, blk);
++      const float block_max = apply_pre_norm_bf16(row_v, w2_v, rstd2);
++      uint8_t sf_byte = 0;
++      const uint64_t packed = quantize_block_bf16(row_v, block_max, encode_scale, rcp_gs, fp4_max_rcp, sf_byte);
++      fp4_row[blk] = packed;
++      sf_out[nvfp4::scale_offset(row, blk, num_blocks)] = sf_byte;
++    }
++  }
++
++  PDLTriggerSecondary<kUsePDL>();
++}
++
++template <int kNumThreads, int kPacks, bool kUsePDL>
++struct SandwichRMSNormNvfp4Kernel {
++  static void
++  run(const tvm::ffi::TensorView x,
++      const tvm::ffi::TensorView residual,
++      const tvm::ffi::TensorView post_weight,
++      const tvm::ffi::TensorView pre_weight,
++      const tvm::ffi::TensorView global_scale,
++      const tvm::ffi::TensorView fp4_out,
++      const tvm::ffi::TensorView sf_out,
++      const tvm::ffi::TensorView residual_out,
++      double post_eps,
++      double pre_eps) {
++    using namespace host;
++
++    auto M = SymbolicSize{"num_tokens"};
++    auto H = SymbolicSize{"hidden_size"};
++    auto H2 = SymbolicSize{"hidden_size_div_2"};
++    auto H16 = SymbolicSize{"hidden_size_div_16"};
++    auto M_pad = SymbolicSize{"padded_num_tokens"};
++    auto device_sym = SymbolicDevice{};
++    device_sym.set_options<kDLCUDA>();
++
++    TensorMatcher({M, H})  //
++        .with_strides({-1, 1})
++        .with_dtype<bf16_t>()
++        .with_device(device_sym)
++        .ensure_alignment(16)
++        .verify(x);
++    TensorMatcher({M, H})  //
++        .with_strides({-1, 1})
++        .with_dtype<bf16_t>()
++        .with_device(device_sym)
++        .ensure_alignment(16)
++        .verify(residual);
++
++    const int64_t num_rows = M.unwrap();
++    const int64_t hidden_size = H.unwrap();
++    CHECK_HOST(hidden_size > 0 && hidden_size % 64 == 0)
++        << "sandwich_rmsnorm_nvfp4_quant: hidden_size must be positive and divisible by 64, got " << hidden_size;
++
++    const int64_t num_blocks = hidden_size / device::sandwich_rmsnorm_nvfp4_quant::kNvfp4GroupSize;
++    if constexpr (kPacks > 0) {
++      CHECK_HOST(num_blocks <= static_cast<int64_t>(kPacks) * kNumThreads)
++          << "sandwich_rmsnorm_nvfp4_quant: hidden_size=" << hidden_size << " exceeds instantiation capacity "
++          << (static_cast<int64_t>(kPacks) * kNumThreads * 16);
++    }
++
++    const int64_t expected_padded_m = div_ceil(num_rows, int64_t{128}) * 128;
++    H2.set_value(hidden_size / 2);
++    H16.set_value(num_blocks);
++    M_pad.set_value(expected_padded_m);
++
++    TensorMatcher({H})  //
++        .with_dtype<bf16_t>()
++        .with_device(device_sym)
++        .ensure_alignment(16)
++        .verify(post_weight)
++        .verify(pre_weight);
++    TensorMatcher({M, H})  //
++        .with_dtype<bf16_t>()
++        .with_device(device_sym)
++        .ensure_alignment(16)
++        .verify(residual_out);
++    TensorMatcher({M, H2})  //
++        .with_dtype<uint8_t>()
++        .with_device(device_sym)
++        .ensure_alignment(16)
++        .verify(fp4_out);
++    TensorMatcher({M_pad, H16})  //
++        .with_dtype<uint8_t>()
++        .with_device(device_sym)
++        .ensure_alignment(4)
++        .verify(sf_out);
++
++    const DLDevice dev = device_sym.unwrap();
++    CHECK_HOST(global_scale.numel() == 1 && is_type<fp32_t>(global_scale.dtype()))
++        << "sandwich_rmsnorm_nvfp4_quant: global_scale must hold a single fp32 element";
++    CHECK_HOST(global_scale.device().device_type == dev.device_type && global_scale.device().device_id == dev.device_id)
++        << "sandwich_rmsnorm_nvfp4_quant: global_scale must be on the same device as x";
++
++    if (num_rows == 0) {
++      return;
++    }
++
++    const int64_t x_stride = x.stride(0);
++    const int64_t residual_stride = residual.stride(0);
++    const auto params = SandwichRMSNormNvfp4Params{
++        .x = x.data_ptr(),
++        .residual = residual.data_ptr(),
++        .post_weight = post_weight.data_ptr(),
++        .pre_weight = pre_weight.data_ptr(),
++        .global_scale = static_cast<const float*>(global_scale.data_ptr()),
++        .fp4_out = fp4_out.data_ptr(),
++        .sf_out = sf_out.data_ptr(),
++        .residual_out = residual_out.data_ptr(),
++        .x_stride = x_stride,
++        .residual_stride = residual_stride,
++        .hidden_size = hidden_size,
++        .num_rows = num_rows,
++        .post_eps = static_cast<float>(post_eps),
++        .pre_eps = static_cast<float>(pre_eps),
++    };
++
++    const int64_t tail_ctas = device::nvfp4::scale_tail_ctas(num_rows, num_blocks);
++    const uint32_t grid = static_cast<uint32_t>(num_rows + tail_ctas);
++
++    const auto is_aligned_32 = [](const void* ptr) { return (reinterpret_cast<std::uintptr_t>(ptr) & 31u) == 0u; };
++    const bool align32 = is_aligned_32(params.x) && is_aligned_32(params.residual) &&
++                         is_aligned_32(params.post_weight) && is_aligned_32(params.pre_weight) &&
++                         is_aligned_32(params.residual_out) && (x_stride % 16 == 0) && (residual_stride % 16 == 0);
++
++    const auto launch = [&]<bool kAlign32>() {
++      LaunchKernel(grid, kNumThreads, dev)  //
++          .enable_pdl(kUsePDL)(sandwich_rmsnorm_nvfp4_quant_kernel<kNumThreads, kPacks, kUsePDL, kAlign32>, params);
++    };
++
++#if SGL_ARCH_BLACKWELL_OR_GREATER
++    if (align32) {
++      launch.template operator()<true>();
++      return;
++    }
++#endif
++    launch.template operator()<false>();
++  }
++};
++
++}  // namespace sglang
+diff --git a/python/sglang/kernels/jit/csrc/muse_spark/norm_fp4_quant.cuh b/python/sglang/kernels/jit/csrc/muse_spark/norm_fp4_quant.cuh
+index eabe7084ff09..0843ca68b000 100644
+--- a/python/sglang/kernels/jit/csrc/muse_spark/norm_fp4_quant.cuh
++++ b/python/sglang/kernels/jit/csrc/muse_spark/norm_fp4_quant.cuh
+@@ -27,6 +27,8 @@
+ #include <sgl_kernel/vec.cuh>
+ #include <sgl_kernel/warp.cuh>
+ 
++#include <sgl_kernel/quantization/nvfp4.cuh>
++
+ #include <tvm/ffi/container/tensor.h>
+ #include <tvm/ffi/optional.h>
+ 
+@@ -52,23 +54,10 @@ namespace device::norm_fp4_quant {
+ inline constexpr int kBlock = 16;  // elements per e4m3 scale factor
+ inline constexpr float kFloat32Max = 3.4028234663852886e38f;
+ 
+-SGL_DEVICE float rcp_approx_ftz(float a) {
+-  float r;
+-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
+-  return r;
+-}
+-
+-SGL_DEVICE uint32_t cvt_f32_to_e4m3(float a) {
+-  uint32_t r;
+-  asm("{\n"
+-      "  .reg .b16 pair;\n"
+-      "  cvt.rn.satfinite.e4m3x2.f32 pair, 0f00000000, %1;\n"
+-      "  cvt.u32.u16 %0, pair;\n"
+-      "}"
+-      : "=r"(r)
+-      : "f"(a));
+-  return r;
+-}
++using nvfp4::ptx::cvt_e2m1x8;
++using nvfp4::ptx::cvt_f32_to_e4m3;
++using nvfp4::ptx::mul_f32;
++using nvfp4::ptx::rcp_approx_ftz;
+ 
+ // FlashInfer's nvfp4_compute_output_scale, kept instruction for instruction.
+ SGL_DEVICE float output_scale(uint32_t fp8, float encode_scale) {
+@@ -94,27 +83,6 @@ SGL_DEVICE float output_scale(uint32_t fp8, float encode_scale) {
+   return r;
+ }
+ 
+-SGL_DEVICE uint32_t cvt_e2m1x8(const float* v) {
+-  uint32_t r;
+-  asm("{\n"
+-      "  .reg .b8 b0, b1, b2, b3;\n"
+-      "  cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
+-      "  cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
+-      "  cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n"
+-      "  cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
+-      "  mov.b32 %0, {b0, b1, b2, b3};\n"
+-      "}"
+-      : "=r"(r)
+-      : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
+-  return r;
+-}
+-
+-SGL_DEVICE float mul_f32(float a, float b) {
+-  float r;
+-  asm("mul.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+-  return r;
+-}
+-
+ SGL_DEVICE float output_scale_static(uint32_t fp8, float block_max, float global_scale) {
+   if (block_max == 0.0f) return 0.0f;
+   fp8_e4m3_t sf;
+diff --git a/python/sglang/kernels/jit/include/sgl_kernel/quantization/nvfp4.cuh b/python/sglang/kernels/jit/include/sgl_kernel/quantization/nvfp4.cuh
+new file mode 100644
+index 000000000000..736094d4e880
+--- /dev/null
++++ b/python/sglang/kernels/jit/include/sgl_kernel/quantization/nvfp4.cuh
+@@ -0,0 +1,227 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <sgl_kernel/math.cuh>
++#include <sgl_kernel/type.cuh>
++#include <sgl_kernel/utils.cuh>
++#include <sgl_kernel/vec.cuh>
++
++#include <cstdint>
++#include <cstring>
++
++namespace sglang::device::nvfp4 {
++
++using BF16Vec16 = AlignedVector<bf16x2_t, 4>;
++#if SGL_ARCH_BLACKWELL_OR_GREATER
++using BF16Vec32 = AlignedVector<bf16x2_t, 8>;
++#endif
++
++struct BF16Block {
++  bf16x2_t v[8];
++
++  template <bool kAlign32>
++  SGL_DEVICE void load(const bf16_t* ptr, int64_t blk) {
++#if SGL_ARCH_BLACKWELL_OR_GREATER
++    if constexpr (kAlign32) {
++      BF16Vec32 vec;
++      vec.load(ptr, blk);
++#pragma unroll
++      for (int q = 0; q < 8; ++q) {
++        v[q] = vec[q];
++      }
++    } else
++#else
++    static_assert(!kAlign32, "32B vector load requires SGL_ARCH_BLACKWELL_OR_GREATER");
++#endif
++    {
++      BF16Vec16 lo, hi;
++      lo.load(ptr, blk * 2);
++      hi.load(ptr, blk * 2 + 1);
++#pragma unroll
++      for (int q = 0; q < 4; ++q) {
++        v[q] = lo[q];
++        v[q + 4] = hi[q];
++      }
++    }
++  }
++
++  template <bool kAlign32>
++  SGL_DEVICE void store(bf16_t* ptr, int64_t blk) const {
++#if SGL_ARCH_BLACKWELL_OR_GREATER
++    if constexpr (kAlign32) {
++      BF16Vec32 vec;
++#pragma unroll
++      for (int q = 0; q < 8; ++q) {
++        vec[q] = v[q];
++      }
++      vec.store(ptr, blk);
++    } else
++#else
++    static_assert(!kAlign32, "32B vector store requires SGL_ARCH_BLACKWELL_OR_GREATER");
++#endif
++    {
++      BF16Vec16 lo, hi;
++#pragma unroll
++      for (int q = 0; q < 4; ++q) {
++        lo[q] = v[q];
++        hi[q] = v[q + 4];
++      }
++      lo.store(ptr, blk * 2);
++      hi.store(ptr, blk * 2 + 1);
++    }
++  }
++};
++
++namespace ptx {
++
++SGL_DEVICE uint32_t bf16x2_to_u32(bf16x2_t v) {
++  uint32_t bits;
++  std::memcpy(&bits, &v, sizeof(bits));
++  return bits;
++}
++
++SGL_DEVICE bf16x2_t u32_to_bf16x2(uint32_t bits) {
++  bf16x2_t v;
++  std::memcpy(&v, &bits, sizeof(v));
++  return v;
++}
++
++SGL_DEVICE float rcp_approx_ftz(float a) {
++  float r;
++  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
++  return r;
++}
++
++SGL_DEVICE float mul_f32(float a, float b) {
++  float r;
++  asm("mul.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
++  return r;
++}
++
++SGL_DEVICE bf16x2_t add_rn_bf16x2(bf16x2_t a, bf16x2_t b) {
++  uint32_t r;
++  const uint32_t a_bits = bf16x2_to_u32(a);
++  const uint32_t b_bits = bf16x2_to_u32(b);
++  asm("add.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a_bits), "r"(b_bits));
++  return u32_to_bf16x2(r);
++}
++
++SGL_DEVICE bf16x2_t abs_bf16x2(bf16x2_t a) {
++  return u32_to_bf16x2(bf16x2_to_u32(a) & 0x7fff7fffu);
++}
++
++SGL_DEVICE bf16x2_t max_bf16x2(bf16x2_t a, bf16x2_t b) {
++  uint32_t r;
++  const uint32_t a_bits = bf16x2_to_u32(a);
++  const uint32_t b_bits = bf16x2_to_u32(b);
++  asm("max.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a_bits), "r"(b_bits));
++  return u32_to_bf16x2(r);
++}
++
++SGL_DEVICE uint32_t cvt_f32_to_e4m3(float a) {
++  uint32_t r;
++  asm("{\n"
++      "  .reg .b16 pair;\n"
++      "  cvt.rn.satfinite.e4m3x2.f32 pair, 0f00000000, %1;\n"
++      "  cvt.u32.u16 %0, pair;\n"
++      "}"
++      : "=r"(r)
++      : "f"(a));
++  return r;
++}
++
++SGL_DEVICE uint32_t cvt_e2m1x8(const float* v) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
++  uint32_t r;
++  asm("{\n"
++      "  .reg .b8 b0, b1, b2, b3;\n"
++      "  cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
++      "  cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
++      "  cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n"
++      "  cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
++      "  mov.b32 %0, {b0, b1, b2, b3};\n"
++      "}"
++      : "=r"(r)
++      : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
++  return r;
++#else
++  __trap();
++  return 0;
++#endif
++}
++
++}  // namespace ptx
++
++SGL_DEVICE float output_scale_static(uint32_t fp8, float rcp_global_scale) {
++  fp8_e4m3_t sf;
++  sf.__x = static_cast<uint8_t>(fp8);
++  const float sf_f32 = static_cast<float>(sf);
++  if (sf_f32 == 0.0f) {
++    return 0.0f;
++  }
++  return ptx::rcp_approx_ftz(ptx::mul_f32(sf_f32, rcp_global_scale));
++}
++
++SGL_DEVICE uint64_t quantize_block_bf16(
++    const BF16Block& blk,
++    float block_max,
++    float encode_scale,
++    float rcp_global_scale,
++    float fp4_max_rcp,
++    uint8_t& sf_byte) {
++  const float scale_f = ptx::mul_f32(encode_scale, ptx::mul_f32(block_max, fp4_max_rcp));
++  const uint32_t fp8 = ptx::cvt_f32_to_e4m3(scale_f) & 0xFFu;
++  sf_byte = static_cast<uint8_t>(fp8);
++  const float out_scale = output_scale_static(fp8, rcp_global_scale);
++  const fp32x2_t out_scale_x2{out_scale, out_scale};
++
++  float f[8];
++#pragma unroll
++  for (int q = 0; q < 4; ++q) {
++    const fp32x2_t s = math::mul_f32x2(cast<fp32x2_t>(blk.v[q]), out_scale_x2);
++    f[2 * q] = s.x;
++    f[2 * q + 1] = s.y;
++  }
++  const uint32_t lo_packed = ptx::cvt_e2m1x8(f);
++
++#pragma unroll
++  for (int q = 0; q < 4; ++q) {
++    const fp32x2_t s = math::mul_f32x2(cast<fp32x2_t>(blk.v[q + 4]), out_scale_x2);
++    f[2 * q] = s.x;
++    f[2 * q + 1] = s.y;
++  }
++  const uint32_t hi_packed = ptx::cvt_e2m1x8(f);
++
++  return (static_cast<uint64_t>(hi_packed) << 32) | static_cast<uint64_t>(lo_packed);
++}
++
++/// Byte address of a block scale in a dense 128 x 4 swizzle tile.
++SGL_DEVICE int64_t scale_offset(int64_t row, int64_t block, int64_t blocks) {
++  return ((row >> 7) * (blocks >> 2) + (block >> 2)) * 512 + (row & 31) * 16 + ((row >> 5) & 3) * 4 + (block & 3);
++}
++
++inline constexpr int64_t kTilesPerTailCTA = 8;
++
++inline constexpr int64_t scale_tail_ctas(int64_t rows, int64_t blocks) {
++  return rows % 128 == 0 ? 0 : (blocks / 4 + kTilesPerTailCTA - 1) / kTilesPerTailCTA;
++}
++
++template <int kNumThreads>
++SGL_DEVICE void zero_scale_tail(void* sf, int64_t rows, int64_t blocks, int64_t tail_cta) {
++  static_assert(kNumThreads % 128 == 0);
++  // One word stores four adjacent scales. The swizzle puts row bits 5-6 below bits 0-4.
++  const uint32_t word = threadIdx.x % 128;
++  const uint32_t row_in_tile = (word % 4) * 32 + word / 4;
++  if (row_in_tile < rows % 128) return;
++
++  auto* words = assume_global(static_cast<uint32_t*>(sf));
++  const int64_t tiles = blocks / 4;
++  for (int64_t t = threadIdx.x / 128; t < kTilesPerTailCTA; t += kNumThreads / 128) {
++    const int64_t col = tail_cta * kTilesPerTailCTA + t;
++    if (col < tiles) {
++      words[((rows / 128) * tiles + col) * 128 + word] = 0;
++    }
++  }
++}
++
++}  // namespace sglang::device::nvfp4
+diff --git a/python/sglang/kernels/ops/layernorm/__init__.py b/python/sglang/kernels/ops/layernorm/__init__.py
+index af78d6d0416a..b181e445b438 100644
+--- a/python/sglang/kernels/ops/layernorm/__init__.py
++++ b/python/sglang/kernels/ops/layernorm/__init__.py
+@@ -95,6 +95,11 @@
+     "sglang.kernels.ops.layernorm.beam_fused:BeamSandwichResidualRMSNormOp",
+     KernelBackend.TRITON,
+ )
++register_op(
++    "layernorm.sandwich_rmsnorm_nvfp4_quant",
++    KernelBackend.JIT,
++    spec.CUDA_SM100_PLUS,
++)
+ 
+ # gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.
+ for _op, _target in (
+diff --git a/python/sglang/kernels/ops/layernorm/sandwich_rmsnorm_nvfp4_quant.py b/python/sglang/kernels/ops/layernorm/sandwich_rmsnorm_nvfp4_quant.py
+new file mode 100644
+index 000000000000..d3321708b4ce
+--- /dev/null
++++ b/python/sglang/kernels/ops/layernorm/sandwich_rmsnorm_nvfp4_quant.py
+@@ -0,0 +1,98 @@
++# SPDX-License-Identifier: Apache-2.0
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++import torch
++
++from sglang.kernels.arch import current_arch
++from sglang.kernels.jit.utils import (
++    cache_once,
++    is_arch_support_pdl,
++    load_jit,
++    make_cpp_args,
++)
++from sglang.kernels.kernel_api_logging import debug_kernel_api
++
++if TYPE_CHECKING:
++    from tvm_ffi.module import Module
++
++_BLOCK = 16
++
++
++def _select_launch(hidden_size: int) -> tuple[int, int]:
++    if hidden_size <= 0 or hidden_size % 64 != 0:
++        raise ValueError(
++            "sandwich_rmsnorm_nvfp4_quant requires hidden_size > 0 and divisible by 64, "
++            f"got {hidden_size}"
++        )
++    blocks = hidden_size // _BLOCK
++    if blocks <= 256:
++        return 256, 1
++    if blocks <= 512:
++        return 512, 1
++    if blocks <= 1024:
++        return 256, 4
++    return 256, 0
++
++
++@cache_once
++def _jit_module_for_config(num_threads: int, packs: int) -> Module:
++    if not current_arch().is_sm_at_least(10):
++        raise RuntimeError(
++            "sandwich_rmsnorm_nvfp4_quant requires CUDA SM100+ (Blackwell or newer)"
++        )
++    args = make_cpp_args(num_threads, packs, is_arch_support_pdl())
++    return load_jit(
++        "sandwich_rmsnorm_nvfp4_quant",
++        *args,
++        cuda_files=["layernorm/sandwich_rmsnorm_nvfp4_quant.cuh"],
++        cuda_wrappers=[("run", f"SandwichRMSNormNvfp4Kernel<{args}>::run")],
++    )
++
++
++@cache_once
++def _jit_module(hidden_size: int) -> Module:
++    num_threads, packs = _select_launch(hidden_size)
++    return _jit_module_for_config(num_threads, packs)
++
++
++@debug_kernel_api
++def sandwich_rmsnorm_nvfp4_quant(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    post_weight: torch.Tensor,
++    pre_weight: torch.Tensor,
++    global_scale: torch.Tensor,
++    post_eps: float,
++    pre_eps: float,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Return packed E2M1, zero-padded 128x4 swizzled E4M3 scales, and the BF16 residual.
++
++    Requires SM100+, 16-byte aligned BF16 rows of width divisible by 64,
++    contiguous BF16 weights and a single FP32 global scale.
++    """
++    m, hidden_size = x.shape
++    module = _jit_module(hidden_size)
++    padded_m = ((m + 127) // 128) * 128
++    device = x.device
++    fp4_out = torch.empty((m, hidden_size // 2), dtype=torch.uint8, device=device)
++    sf_out = torch.empty(
++        (padded_m, hidden_size // _BLOCK), dtype=torch.uint8, device=device
++    )
++    residual_out = torch.empty_like(x, memory_format=torch.contiguous_format)
++
++    module.run(
++        x,
++        residual,
++        post_weight,
++        pre_weight,
++        global_scale,
++        fp4_out,
++        sf_out,
++        residual_out,
++        float(post_eps),
++        float(pre_eps),
++    )
++    return fp4_out, sf_out, residual_out
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 98e198abfadf..8e91103b1d56 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1612,6 +1612,9 @@ class Envs:
+     # adapter-free batches next to the adapter graph (two graphs per batch
+     # size); off by default.
+     SGLANG_ENABLE_LORA_DUAL_GRAPH = EnvBool(False)
++    # Only the literal "0" selects the default quantization path.
++    FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH = EnvStr("0")
++    TRTLLM_DISABLE_FP4_QUANT_FAST_MATH = EnvStr("0")
+     # SGLang needs to know FlashInfer NVFP4 4over6 config to compute the global scale factor.
+     FLASHINFER_NVFP4_4OVER6 = EnvBool(False)
+     FLASHINFER_NVFP4_4OVER6_E4M3_USE_256 = EnvBool(False)
+diff --git a/python/sglang/srt/layers/quantization/fp4_utils.py b/python/sglang/srt/layers/quantization/fp4_utils.py
+index 63462e609a71..5dac3d72601f 100644
+--- a/python/sglang/srt/layers/quantization/fp4_utils.py
++++ b/python/sglang/srt/layers/quantization/fp4_utils.py
+@@ -6,6 +6,7 @@
+ 
+ import torch
+ 
++from sglang.srt.environ import envs
+ from sglang.srt.runtime_context import (
+     get_exec,
+     get_platform,
+@@ -87,6 +88,14 @@ def _flashinfer_fp4_quantize_fake(
+     fp4_quantize = None
+ 
+ 
++def uses_default_nvfp4_quantization() -> bool:
++    return (
++        not envs.FLASHINFER_NVFP4_4OVER6.get()
++        and envs.FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH.get() == "0"
++        and envs.TRTLLM_DISABLE_FP4_QUANT_FAST_MATH.get() == "0"
++    )
++
++
+ class Fp4GemmRunnerBackend(Enum):
+     """Enum for FP4 GEMM runner backend selection."""
+ 
+diff --git a/python/sglang/srt/layers/quantization/nvfp4_online.py b/python/sglang/srt/layers/quantization/nvfp4_online.py
+index 9c0cc9dedcce..b50e2be1ffe9 100644
+--- a/python/sglang/srt/layers/quantization/nvfp4_online.py
++++ b/python/sglang/srt/layers/quantization/nvfp4_online.py
+@@ -35,7 +35,6 @@
+     per_tensor_dequantize,
+ )
+ from sglang.srt.layers.utils.common import copy_or_rebind_param
+-from sglang.srt.utils.common import temp_set_env
+ 
+ logger = logging.getLogger(__name__)
+ _nvfp4_weight_quantization_lock = threading.Lock()
+@@ -50,7 +49,7 @@ def _nvfp4_weight_quantization_scope():
+     with _nvfp4_weight_quantization_lock:
+         if _nvfp4_weight_quantization_users == 0:
+             _nvfp4_weight_quantization_env.enter_context(
+-                temp_set_env(FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH="1")
++                envs.FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH.override("1")
+             )
+         _nvfp4_weight_quantization_users += 1
+     # Quantizer work runs outside the lock.
+diff --git a/python/sglang/srt/models/muse_glimmer.py b/python/sglang/srt/models/muse_glimmer.py
+index c13f330c1896..e00f4a78ab90 100644
+--- a/python/sglang/srt/models/muse_glimmer.py
++++ b/python/sglang/srt/models/muse_glimmer.py
+@@ -28,6 +28,9 @@
+ 
+ from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
+ from sglang.kernels.ops.layernorm.beam_fused import BeamSandwichResidualRMSNormOp
++from sglang.kernels.ops.layernorm.sandwich_rmsnorm_nvfp4_quant import (
++    sandwich_rmsnorm_nvfp4_quant,
++)
+ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+ from sglang.srt.layers.activation import SiluAndMul
+ from sglang.srt.layers.attention.vision import (
+@@ -59,6 +62,7 @@
+     ParallelLMHead,
+     VocabParallelEmbedding,
+ )
++from sglang.srt.lora.layers import BaseLayerWithLoRA
+ from sglang.srt.managers.mm_utils import (
+     general_mm_embed_routine,
+     pad_mm_tokens,
+@@ -75,6 +79,7 @@
+ from sglang.srt.runtime_context import (
+     get_context,
+     get_exec,
++    get_forward,
+     get_lora,
+     get_model,
+     get_parallel,
+@@ -172,7 +177,9 @@ def __init__(
+         self._down_input_scale_inv_1d = None
+         maybe_enable_silu_fp4_quant_fusion(self)
+ 
+-    def forward(self, x: torch.Tensor) -> torch.Tensor:
++    def forward(
++        self, x: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
++    ) -> torch.Tensor:
+         gate_up, _ = self.gate_up_proj(x)
+         if can_run_silu_fp4_quant_fusion(self, gate_up):
+             x = silu_and_mul_fp4_quant(self, gate_up)
+@@ -559,6 +566,53 @@ def forward(
+         return out
+ 
+ 
++def _maybe_enable_sandwich_norm_fp4_quant_fusion(
++    linear: nn.Module,
++    hidden_size: int,
++    post_weight: torch.Tensor,
++    pre_weight: torch.Tensor,
++) -> bool:
++    from sglang.kernels.arch import current_arch
++    from sglang.srt.layers.quantization.fp4_utils import (
++        get_fp4_gemm_runner_backend,
++        uses_default_nvfp4_quantization,
++    )
++    from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4LinearMethod
++
++    qm = linear.quant_method
++    if not (isinstance(qm, ModelOptFp4LinearMethod) and qm.quant_mode == "w4a4"):
++        return False
++    if qm.quant_config.is_awq:
++        return False
++    if (
++        get_fp4_gemm_runner_backend().is_marlin()
++        or not uses_default_nvfp4_quantization()
++    ):
++        return False
++    if (
++        hidden_size <= 0
++        or hidden_size % 64 != 0
++        or linear.input_size_per_partition != hidden_size
++        or linear.params_dtype != torch.bfloat16
++        or post_weight.dtype != torch.bfloat16
++        or pre_weight.dtype != torch.bfloat16
++    ):
++        return False
++    lora = get_lora()
++    if lora.enable_lora or lora.lora_paths:
++        return False
++    execution = get_exec()
++    if (
++        execution.deterministic.enable_deterministic_inference
++        or is_batch_invariant_mode_enabled()
++    ):
++        return False
++    if not current_arch().is_sm_at_least(10):
++        return False
++    linear._accepts_prequantized_fp4 = True
++    return True
++
++
+ class MuseGlimmerDecoderLayer(nn.Module):
+     def __init__(
+         self,
+@@ -584,6 +638,12 @@ def __init__(
+         )
+         self.post_ffn_norm = RMSNorm(config.hidden_size, eps=config.post_norm_eps)
+         self.sandwich_residual_norm = BeamSandwichResidualRMSNormOp()
++        self._fuse_post_attn_norm_fp4 = _maybe_enable_sandwich_norm_fp4_quant_fusion(
++            self.mlp.gate_up_proj,
++            config.hidden_size,
++            self.post_attn_norm.weight,
++            self.post_attention_layernorm.weight,
++        )
+ 
+     def forward(
+         self,
+@@ -611,14 +671,36 @@ def forward_fused(
+         next_norm: RMSNorm,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         attn = self.self_attn(positions, normed, forward_batch)
+-        mlp_input, residual = self.sandwich_residual_norm(
+-            attn,
+-            residual,
+-            self.post_attn_norm.weight,
+-            self.post_attention_layernorm.weight,
+-            self.post_attn_norm.variance_epsilon,
+-            out_eps=self.post_attention_layernorm.variance_epsilon,
+-        )
++        if (
++            self._fuse_post_attn_norm_fp4
++            and attn.shape[0] > 0
++            and not torch.compiler.is_dynamo_compiling()
++            and not get_forward().sp_active
++            and not isinstance(self.mlp.gate_up_proj, BaseLayerWithLoRA)
++            and self.mlp.gate_up_proj.weights_padding_cols == 0
++        ):
++            x_fp4, x_scale, residual = sandwich_rmsnorm_nvfp4_quant(
++                attn,
++                residual,
++                self.post_attn_norm.weight,
++                self.post_attention_layernorm.weight,
++                self.mlp.gate_up_proj.input_scale_inv,
++                self.post_attn_norm.variance_epsilon,
++                self.post_attention_layernorm.variance_epsilon,
++            )
++            mlp_input: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = (
++                x_fp4,
++                x_scale,
++            )
++        else:
++            mlp_input, residual = self.sandwich_residual_norm(
++                attn,
++                residual,
++                self.post_attn_norm.weight,
++                self.post_attention_layernorm.weight,
++                self.post_attn_norm.variance_epsilon,
++                out_eps=self.post_attention_layernorm.variance_epsilon,
++            )
+         mlp_out = self.mlp(mlp_input)
+         return self.sandwich_residual_norm(
+             mlp_out,
+diff --git a/test/registered/kernels/ops/layernorm/test_sandwich_rmsnorm_nvfp4_quant.py b/test/registered/kernels/ops/layernorm/test_sandwich_rmsnorm_nvfp4_quant.py
+new file mode 100644
+index 000000000000..1d1cba552c8f
+--- /dev/null
++++ b/test/registered/kernels/ops/layernorm/test_sandwich_rmsnorm_nvfp4_quant.py
+@@ -0,0 +1,217 @@
++"""Fused sandwich RMSNorm + static-scale NVFP4 quantization (128x4 swizzled scales)."""
++
++import functools
++
++import pytest
++import torch
++
++from sglang.kernels.arch import current_arch
++from sglang.kernels.jit.utils.compile.parallel import parallel_compile
++from sglang.kernels.ops.layernorm.beam_fused import BeamSandwichResidualRMSNormOp
++from sglang.kernels.ops.layernorm.sandwich_rmsnorm_nvfp4_quant import (
++    _jit_module_for_config,
++    sandwich_rmsnorm_nvfp4_quant,
++)
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
++register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
++
++pytestmark = pytest.mark.skipif(
++    not torch.cuda.is_available() or not current_arch().is_sm_at_least(10),
++    reason="NVFP4 cvt.e2m1x2 needs SM100+",
++)
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _build_all():
++    parallel_compile(
++        functools.partial(_jit_module_for_config, num_threads, packs)
++        for num_threads, packs in ((256, 1), (512, 1), (256, 4), (256, 0))
++    )
++
++
++def _unswizzle_128x4(sf_swizzled: torch.Tensor) -> torch.Tensor:
++    padded_m, sf_cols = sf_swizzled.shape
++    return (
++        sf_swizzled.view(padded_m // 128, sf_cols // 4, 32, 4, 4)
++        .permute(0, 3, 2, 1, 4)
++        .contiguous()
++        .view(padded_m, sf_cols)
++    )
++
++
++def _ref_fp4_quantize_swizzled(x: torch.Tensor, global_scale: torch.Tensor):
++    from flashinfer import fp4_quantize
++
++    return fp4_quantize(
++        x, global_scale.reshape(1), sf_vec_size=16, is_sf_swizzled_layout=True
++    )
++
++
++@pytest.mark.parametrize(
++    ("m", "hidden_size", "strided_16b", "gs_val"),
++    [
++        (0, 256, False, 1.75),
++        (1, 64, False, 1.75),
++        (16, 4096, False, 1.75),
++        (129, 6656, False, 1.75),
++        (257, 20480, False, 2.25),
++        (7, 6656, True, 1.5),
++        (7, 6656, True, 0.0),
++    ],
++)
++def test_sandwich_rmsnorm_nvfp4_quant_parity(
++    m: int, hidden_size: int, strided_16b: bool, gs_val: float
++):
++    """Fused kernel matches Triton sandwich norm + fp4_quantize, zeros padded scale tails, and handles 16B-aligned slices and zero scale."""
++    torch.manual_seed(m * 1000 + hidden_size)
++    if strided_16b:
++        x = torch.randn((m, hidden_size + 24), dtype=torch.bfloat16, device="cuda")[
++            :, 8 : 8 + hidden_size
++        ]
++        residual = torch.randn(
++            (m, hidden_size + 24), dtype=torch.bfloat16, device="cuda"
++        )[:, 8 : 8 + hidden_size]
++        assert x.data_ptr() % 32 == 16 and x.stride(0) % 16 == 8
++    else:
++        x = torch.randn((m, hidden_size), dtype=torch.bfloat16, device="cuda")
++        residual = torch.randn((m, hidden_size), dtype=torch.bfloat16, device="cuda")
++        if m > 0:
++            x[0, :16] = 0
++            residual[0, :16] = 0
++    post_w = 1.0 + 0.1 * torch.randn(hidden_size, dtype=torch.bfloat16, device="cuda")
++    pre_w = 1.0 + 0.1 * torch.randn(hidden_size, dtype=torch.bfloat16, device="cuda")
++    global_scale = torch.tensor([gs_val], dtype=torch.float32, device="cuda")
++
++    x_fp4, x_scale, res_out = sandwich_rmsnorm_nvfp4_quant(
++        x, residual, post_w, pre_w, global_scale, 1e-6, 1e-5
++    )
++    padded_m = ((m + 127) // 128) * 128
++    assert x_fp4.shape == (m, hidden_size // 2) and x_scale.shape == (
++        padded_m,
++        hidden_size // 16,
++    )
++    if m == 0:
++        return
++
++    if padded_m > m:
++        assert torch.count_nonzero(_unswizzle_128x4(x_scale)[m:]).item() == 0
++
++    op = BeamSandwichResidualRMSNormOp()
++    ref_norm2, ref_res = op.forward_triton(
++        x, residual, post_w, pre_w, 1e-6, out_eps=1e-5
++    )
++    ref_fp4, ref_scale = _ref_fp4_quantize_swizzled(ref_norm2, global_scale)
++
++    torch.testing.assert_close(res_out, ref_res, atol=2e-2, rtol=1e-2)
++    if gs_val == 0.0:
++        assert torch.equal(x_fp4, ref_fp4) and torch.equal(x_scale, ref_scale)
++    else:
++        assert (x_scale == ref_scale).float().mean().item() > 0.995
++        assert (x_fp4 == ref_fp4).float().mean().item() > 0.995
++
++
++@pytest.mark.parametrize("m", [1, 129])
++def test_modelopt_fp4_linear_method_end_to_end_parity(
++    m: int, monkeypatch: pytest.MonkeyPatch
++):
++    """Prequantized (fp4, scale) tuple feeds ModelOptFp4LinearMethod with identical GEMM output."""
++    from flashinfer import fp4_quantize
++
++    from sglang.srt.layers.quantization import fp4_utils
++    from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend
++    from sglang.srt.layers.quantization.modelopt_quant import (
++        ModelOptFp4Config,
++        ModelOptFp4LinearMethod,
++    )
++
++    monkeypatch.setattr(
++        fp4_utils, "FP4_GEMM_RUNNER_BACKEND", Fp4GemmRunnerBackend.FLASHINFER_CUTLASS
++    )
++    torch.manual_seed(m * 100)
++    hidden_size, out_size = 6656, 512
++    w_bf16 = torch.randn((out_size, hidden_size), dtype=torch.bfloat16, device="cuda")
++    input_gs = torch.tensor([1.5], dtype=torch.float32, device="cuda")
++    weight_gs = torch.tensor([1.25], dtype=torch.float32, device="cuda")
++    w_fp4, w_sf = fp4_quantize(
++        w_bf16, weight_gs, sf_vec_size=16, is_sf_swizzled_layout=False
++    )
++
++    method = ModelOptFp4LinearMethod(
++        ModelOptFp4Config(is_checkpoint_nvfp4_serialized=True, group_size=16)
++    )
++    layer = torch.nn.Module()
++    layer.quant_method = method
++    method.create_weights(
++        layer,
++        input_size_per_partition=hidden_size,
++        output_partition_sizes=[out_size],
++        input_size=hidden_size,
++        output_size=out_size,
++        params_dtype=torch.bfloat16,
++    )
++    layer = layer.to(device="cuda")
++    layer.weight.data.copy_(w_fp4)
++    layer.weight_scale.data.copy_(w_sf.view(torch.float8_e4m3fn))
++    layer.input_scale.data.copy_((1.0 / input_gs).reshape_as(layer.input_scale))
++    layer.weight_scale_2.data.copy_((1.0 / weight_gs).reshape_as(layer.weight_scale_2))
++    layer._accepts_prequantized_fp4 = True
++    method.process_weights_after_loading(layer)
++
++    x = torch.randn((m, hidden_size), dtype=torch.bfloat16, device="cuda")
++    residual = torch.randn((m, hidden_size), dtype=torch.bfloat16, device="cuda")
++    post_w = 1.0 + 0.1 * torch.randn(hidden_size, dtype=torch.bfloat16, device="cuda")
++    pre_w = 1.0 + 0.1 * torch.randn(hidden_size, dtype=torch.bfloat16, device="cuda")
++
++    x_fp4, x_scale, res_fused = sandwich_rmsnorm_nvfp4_quant(
++        x, residual, post_w, pre_w, layer.input_scale_inv, 1e-6, 1e-6
++    )
++    y_fused = method.apply(layer, (x_fp4, x_scale))
++    norm2_ref, res_ref = BeamSandwichResidualRMSNormOp().forward_native(
++        x, residual, post_w, pre_w, 1e-6
++    )
++    y_ref = method.apply(layer, norm2_ref)
++    torch.testing.assert_close(res_fused, res_ref, atol=2e-2, rtol=1e-2)
++    torch.testing.assert_close(y_fused, y_ref, rtol=2e-2, atol=2e-2)
++
++
++@pytest.mark.parametrize("m", [1, 129])
++def test_sandwich_rmsnorm_nvfp4_quant_cuda_graph(m: int):
++    """CUDA-graph replay zeroes poisoned scale-tail rows and matches eager output bit for bit."""
++    hidden_size = 6656
++    torch.manual_seed(42 + m)
++    x_buf = torch.randn((m, hidden_size), dtype=torch.bfloat16, device="cuda")
++    res_buf = torch.randn((m, hidden_size), dtype=torch.bfloat16, device="cuda")
++    post_w = 1.0 + 0.1 * torch.randn(hidden_size, dtype=torch.bfloat16, device="cuda")
++    pre_w = 1.0 + 0.1 * torch.randn(hidden_size, dtype=torch.bfloat16, device="cuda")
++    gs = torch.tensor([1.5], dtype=torch.float32, device="cuda")
++
++    sandwich_rmsnorm_nvfp4_quant(x_buf, res_buf, post_w, pre_w, gs, 1e-6, 1e-6)
++    torch.cuda.synchronize()
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        g_fp4, g_scale, g_res = sandwich_rmsnorm_nvfp4_quant(
++            x_buf, res_buf, post_w, pre_w, gs, 1e-6, 1e-6
++        )
++
++    x_buf.normal_()
++    res_buf.normal_()
++    g_scale.fill_(0xFF)
++    graph.replay()
++    torch.cuda.synchronize()
++    e_fp4, e_scale, e_res = sandwich_rmsnorm_nvfp4_quant(
++        x_buf, res_buf, post_w, pre_w, gs, 1e-6, 1e-6
++    )
++    assert (
++        torch.equal(g_res, e_res)
++        and torch.equal(g_fp4, e_fp4)
++        and torch.equal(g_scale, e_scale)
++    )
++    assert torch.count_nonzero(_unswizzle_128x4(g_scale)[m:]).item() == 0
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main([__file__, "-v"]))

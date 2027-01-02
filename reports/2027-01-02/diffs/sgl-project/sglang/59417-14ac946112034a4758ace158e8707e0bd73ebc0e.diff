@@ -1,0 +1,227 @@
+diff --git a/python/sglang/multimodal_gen/runtime/distributed/group_coordinator.py b/python/sglang/multimodal_gen/runtime/distributed/group_coordinator.py
+index 936044f1736c..c963912471fd 100644
+--- a/python/sglang/multimodal_gen/runtime/distributed/group_coordinator.py
++++ b/python/sglang/multimodal_gen/runtime/distributed/group_coordinator.py
+@@ -96,6 +96,16 @@ def diffusion_all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+     return _groups[group_name]()._all_reduce_out_of_place(tensor)
+ 
+ 
++# Under compile, dist.all_to_all_single traces into a functional collective
++# whose host-side work (Work object, wait_tensor, events) costs more CPU than
++# the exchange itself on small Ulysses shards, once per attention layer.
++# Opaque like diffusion_all_reduce: the group's own NCCL all-to-all runs
++# inside the op.
++@register_custom_op(out_shape="tensor")
++def diffusion_ulysses_all_to_all(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
++    return _groups[group_name]()._ulysses_all_to_all_out_of_place(tensor)
++
++
+ def _split_tensor_dict(
+     tensor_dict: Dict[str, Union[torch.Tensor, Any]], prefix: str = ""
+ ) -> Tuple[List[Tuple[str, Any]], List[torch.Tensor]]:
+@@ -1015,6 +1025,42 @@ def _bind_sequence_groups(
+             # The SP SHM handle spans the full SP group, so only bind it when
+             # Ulysses covers the full SP group.
+             self.ulysses_shm_handle = self.shm_handle
++        # diffusion_ulysses_all_to_all reaches the group by name: only a CUDA/ROCm
++        # group that owns its registry entry (not an over_group view, which shares
++        # its parent's name) and whose Ulysses group is the whole SP group
++        # (so the group's communicator spans the Ulysses ranks) takes the op.
++        entry = _groups.get(self.unique_name)
++        self.ulysses_all_to_all_op_group = (
++            self.unique_name
++            if current_platform.is_cuda_alike()
++            and entry is not None
++            and entry() is self
++            and self.ulysses_world_size == self.world_size
++            else None
++        )
++
++    def _ulysses_all_to_all_out_of_place(self, input_: torch.Tensor) -> torch.Tensor:
++        """Equal-split all-to-all over the Ulysses group into a new tensor.
++
++        Raw NCCL send/recv in one group on the current stream through the
++        group's pynccl communicator (created on first use, on every rank at
++        the same exchange); torch.distributed where there is none. Note: raw
++        pynccl calls have no c10d Work object and are not covered by
++        --dist-timeout / the NCCL watchdog.
++        """
++        output = torch.empty_like(input_)
++        pynccl_comm = getattr(self.device_communicator, "pynccl_comm", None)
++        if pynccl_comm is not None and not pynccl_comm.disabled:
++            # pynccl's default stream is a dedicated one on ROCm, which would
++            # leave the exchange unordered with the surrounding compute.
++            pynccl_comm.all_to_all_single(
++                output, input_, stream=torch.cuda.current_stream()
++            )
++        else:
++            torch.distributed.all_to_all_single(
++                output, input_, group=self.ulysses_group
++            )
++        return output
+ 
+     def kv_gather_all_gather(self, input_: torch.Tensor, dim: int = 1) -> torch.Tensor:
+         if self.kv_gather_world_size == 1:
+diff --git a/python/sglang/multimodal_gen/runtime/layers/attention/parallel/usp.py b/python/sglang/multimodal_gen/runtime/layers/attention/parallel/usp.py
+index 0793c9227624..06e6384defe2 100644
+--- a/python/sglang/multimodal_gen/runtime/layers/attention/parallel/usp.py
++++ b/python/sglang/multimodal_gen/runtime/layers/attention/parallel/usp.py
+@@ -16,6 +16,9 @@
+ from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+     flashinfer_ulysses,
+ )
++from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
++    diffusion_ulysses_all_to_all,
++)
+ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+     get_sp_group,
+     get_ulysses_parallel_rank,
+@@ -122,6 +125,11 @@ def _usp_all_to_all_single(x: torch.Tensor, role: str | None = None) -> torch.Te
+     assert ulysses_pg is not None, "Ulysses process group is not initialized."
+     x_shape = x.shape
+     x = x.flatten().contiguous()
++    op_group = getattr(sp_group, "ulysses_all_to_all_op_group", None)
++    if op_group is not None and not x.is_cpu and torch.compiler.is_compiling():
++        # One opaque op per exchange instead of a functional collective; see
++        # diffusion_ulysses_all_to_all.
++        return diffusion_ulysses_all_to_all(x, group_name=op_group).reshape(x_shape)
+     if x.is_cuda and not _UNCACHED_STAGING and not torch.compiler.is_compiling():
+         from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
+             IPC_A2A_MULTI,
+diff --git a/python/sglang/multimodal_gen/test/unit/test_usp_compiled_all_to_all.py b/python/sglang/multimodal_gen/test/unit/test_usp_compiled_all_to_all.py
+new file mode 100644
+index 000000000000..0f1f2300a7b0
+--- /dev/null
++++ b/python/sglang/multimodal_gen/test/unit/test_usp_compiled_all_to_all.py
+@@ -0,0 +1,131 @@
++"""Ulysses all-to-all under compile: one graph through an opaque op that
++reaches the SP group by name; the group's exchange uses pynccl when it has one."""
++
++import unittest
++import weakref
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import torch
++
++from sglang.multimodal_gen.runtime.distributed import group_coordinator
++from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
++    SequenceParallelGroupCoordinator,
++)
++from sglang.multimodal_gen.runtime.layers.attention.parallel import usp as usp_mod
++from sglang.test.test_utils import CustomTestCase
++
++_USP = "sglang.multimodal_gen.runtime.layers.attention.parallel.usp"
++
++
++class _SPGroup(SimpleNamespace):
++    """Weak-referenceable, as the op registry holds groups by weak reference."""
++
++    def _ulysses_all_to_all_out_of_place(self, tensor):
++        return SequenceParallelGroupCoordinator._ulysses_all_to_all_out_of_place(
++            self, tensor
++        )
++
++
++class _FakePynccl:
++    """Stands in for the NCCL communicator Dynamo must not trace."""
++
++    disabled = False
++
++    def __init__(self):
++        self.streams = []
++
++    def all_to_all_single(self, output, input_, stream=None):
++        self.streams.append(stream)
++        output.copy_(input_ * 2)
++
++
++def _sp_group(name: str, *, pynccl=None) -> _SPGroup:
++    group = _SPGroup(
++        unique_name=name,
++        ulysses_group=SimpleNamespace(),
++        ulysses_shm_handle=None,
++        ulysses_all_to_all_op_group=name,
++        device_communicator=SimpleNamespace(pynccl_comm=pynccl),
++    )
++    group_coordinator._groups[name] = weakref.ref(group)
++    return group
++
++
++class TestCompiledUlyssesAllToAll(CustomTestCase):
++    def test_compiled_exchange_is_one_graph(self):
++        group = _sp_group("sp:compiled", pynccl=_FakePynccl())
++        with patch(f"{_USP}.get_sp_group", lambda: group):
++            compiled = torch.compile(
++                usp_mod._usp_all_to_all_single, fullgraph=True, backend="eager"
++            )
++            out = compiled(torch.empty(4, 8, device="meta"))
++
++        self.assertEqual(out.shape, (4, 8))
++
++    def test_op_leaves_its_input_untouched(self):
++        schema = torch.ops.sglang.diffusion_ulysses_all_to_all.default._schema
++        self.assertFalse(
++            any(a.alias_info and a.alias_info.is_write for a in schema.arguments)
++        )
++
++    @unittest.skipUnless(torch.cuda.is_available(), "the op is registered for CUDA")
++    def test_op_reaches_the_group_by_name(self):
++        group = _sp_group("sp:dispatch", pynccl=_FakePynccl())
++        x = torch.ones(4, device="cuda")
++
++        out = torch.ops.sglang.diffusion_ulysses_all_to_all(x, group.unique_name)
++
++        torch.testing.assert_close(out, x * 2)
++        torch.testing.assert_close(x, torch.ones(4, device="cuda"))
++
++    @unittest.skipUnless(torch.cuda.is_available(), "pynccl runs on a CUDA stream")
++    def test_out_of_place_exchange_uses_pynccl_on_the_current_stream(self):
++        pynccl = _FakePynccl()
++        group = _sp_group("sp:pynccl", pynccl=pynccl)
++        x = torch.ones(4, device="cuda")
++        side = torch.cuda.Stream()
++
++        with torch.cuda.stream(side):
++            out = group._ulysses_all_to_all_out_of_place(x)
++        torch.cuda.synchronize()
++
++        torch.testing.assert_close(out, torch.full((4,), 2.0, device="cuda"))
++        torch.testing.assert_close(x, torch.ones(4, device="cuda"))
++        self.assertEqual(pynccl.streams, [side])
++
++    def test_out_of_place_exchange_falls_back_to_torch_distributed(self):
++        group = _sp_group("sp:fallback", pynccl=None)
++        x = torch.ones(4)
++
++        with patch.object(
++            group_coordinator.torch.distributed,
++            "all_to_all_single",
++            side_effect=lambda output, input_, group: output.copy_(input_ * 3),
++        ):
++            out = group._ulysses_all_to_all_out_of_place(x)
++
++        torch.testing.assert_close(out, torch.full((4,), 3.0))
++        torch.testing.assert_close(x, torch.ones(4))
++
++    def test_eager_exchange_keeps_the_existing_path(self):
++        group = _sp_group("sp:eager", pynccl=_FakePynccl())
++        x = torch.ones(4)
++
++        with (
++            patch(f"{_USP}.get_sp_group", lambda: group),
++            patch(f"{_USP}.current_platform.is_cpu", return_value=False),
++            patch.object(
++                usp_mod.torch.distributed,
++                "all_to_all_single",
++                side_effect=lambda output, input_, group: output.copy_(input_ * 5),
++            ) as a2a,
++        ):
++            out = usp_mod._usp_all_to_all_single(x)
++
++        a2a.assert_called_once()
++        torch.testing.assert_close(out, torch.full((4,), 5.0))
++
++
++if __name__ == "__main__":
++    unittest.main()
