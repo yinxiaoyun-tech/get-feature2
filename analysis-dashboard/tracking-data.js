@@ -87,6 +87,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "已闭环"
   },
+  "sgl-project/sglang#48090": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#48579": {
     "actualRecord": {
       "markdown": "<!-- batch-20261222-assessment -->\n**结论：不适配。** 原因：优化对象是 SGLang GenerateReqInput 对 input_embeds 的 Pydantic union 分派。vLLM 的请求协议独立，Ascend 插件不实例化该 SGLang schema。无需在 vLLM-Ascend 单独提交改动。\n\n**依据与验证：** 核对上游校验器和 vLLM 接口类型，无同一校验链，未将 SGLang 请求解析耗时归为 Ascend 收益。\n\n**复查条件：** 若 vLLM API 的嵌入输入解析出现瓶颈，应在其协议层单独采样。\n\n[上游变更](https://github.com/sgl-project/sglang/pull/48579) · [vllm/entrypoints/openai/chat_completion/protocol.py](https://github.com/vllm-project/vllm/blob/f990bbe307ffeeecf9cdcde976cbbed038ed6cf1/vllm/entrypoints/openai/chat_completion/protocol.py)\n<!-- /batch-20261222-assessment -->",
@@ -183,6 +187,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "sgl-project/sglang#52404": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#52497": {
     "actualRecord": {
       "markdown": "**结论：已覆盖（无独立改动）。** 上游 [SGLang #52497](https://github.com/sgl-project/sglang/pull/52497)（合入 `7d8943de`，2026-12-02，33 文件 +492/−279）把 SGLang spec-v2 重叠调度下 custom logit processor 的整步同步改为 sampling barrier：`Scheduler._sampling_barrier` 在下一拍 verify 内（target forward 启动后、grammar mask 与 row prefix 之前）调用 `SchedulerBatchResultProcessor.resolve_output_ids`，一次性读出上一批将追加到 `req.output_ids` 的 accepted run，并拼到 `HostVerifyTree.row_prefixes` 每行草稿前缀之前（`ROW_PREFIX_KEY`）；`custom_logit_processor_needs_sync` 只在 processor 不支持 `supports_row_prefix`、mixed chunk 或算法无 barrier（NGRAM/UNO/插件）时保留同步。上游称原同步使 EAGLE tree verify 每请求带 processor 时吞吐约 -20%，B300、Llama-2-7B-chat+EAGLE、16 并发×256 输出下 ThinkingBudget 全开 3933→4645 tok/s（+18%），无 processor 4528→4536 基本持平。\n\n**固定基线核对（Ascend `f3365c49db3dddaaba68ba2cf67a7652c00f219c`，配套 vLLM `a330e213f5c153cb09d2ce94f5e4b6bfccee1762`）**：两仓对 `custom_logit_processor_needs_sync`、`_sampling_barrier`、`resolve_output_ids`、`HostVerifyTree`、`ROW_PREFIX_KEY`、`supports_sampling_barrier`、`build_verify_grammar_mask`、`grammar_retained_tokens` 等 20 个 SGLang spec-v2 符号均 0 命中——目标不存在该调度器/同步门控路径。同时目标 vLLM MRv2 以不同机制提供等价能力：(1) custom logits processor 走 `LogitsProcessor`/`LogitsContext`（`vllm/v1/worker/gpu/sample/logits_processor/interface.py:28-158`），`LogitsContext` 写明「committed tokens 在 `req_states.all_token_ids`（有效到 `total_len`），本步 draft tokens 只在 `input_ids`」（69-70 行），每行有 `expanded_local_pos`/`pos`（81-89 行）；`Sampler.apply_sampling_params` 构造 ctx 并跑 `logits_processors`（`vllm/v1/worker/gpu/sample/sampler.py:226-259`），spec verify 的 `RejectionSampler._verify` 在 `vllm/v1/worker/gpu/spec_decode/rejection_sampler.py:293-302` 调同一函数（`draft_sampled` 作 `input_ids`）；内置 `vllm/v1/worker/gpu/sample/thinking_budget.py:136-152` 的 `_load_effective_token` 按「`pos < total_len` 读 `all_token_ids`，否则读 `input_ids` 的草稿前缀」重建行历史，Ascend 还替换了该 NPU 实现（`vllm_ascend/triton_kernel_overrides.py:193` → `vllm_ascend/ops/triton/sample/thinking_budget.py:9-31`）。(2) token 提交在采样同一步由设备 kernel 完成：`vllm/v1/worker/gpu/model_runner.py:2563-2569` 调 `postprocess_sampled`，`1928-1942` 调 `post_update`，`vllm/v1/worker/gpu/input_batch.py:610-656` 在 kernel 写 `total_len` 与 `all_token_ids`；下一步 verify 的 processor 直接看到上一拍已提交 token，无需 barrier 补 `req.output_ids` 的滞后。(3) vLLM `async_scheduling` 默认开启（`vllm/config/vllm.py:2019-2058`），`AsyncScheduler._update_after_schedule`（`vllm/v1/core/sched/async_scheduler.py:18-62`）只为 structured output 维护 placeholder 与 `pending_structured_output_tokens`，对 custom logits processor 没有同步门控；`vllm/config` 仅在 trace replay（`:1588-1591`）与 standalone CPU runner（`:3648-3649`）拒绝 custom logits processor，loader 仅拒绝 pooling（`logits_processor/loader.py:171-173`）。(4) Ascend 主路径直接复用上游：`NPUModelRunner(GPUModelRunner)`（`vllm_ascend/worker/v2/model_runner.py:200`），`sample`/`_sample_impl` 走 `super().sample(...)` 或上游 `self.sampler`/`self.rejection_sampler`（1419-1475），只替换 `rejection_sample`、`_apply_grammar_bitmask_kernel`、`thinking_budget._load_effective_token` 等 Triton 内核（`triton_kernel_overrides.py:230,236,193`）。\n\n**不适用/边界**：SGLang 的 grammar FSM 推进、`grammar_retained_tokens` 截断、非 spec decode grammar 拒绝同 step abort、`gen_throughput` 计数与 DFly barrier 属 SGLang scheduler 结果处理内部语义（`batch_result_processor.py` 的 `resolve_output_ids`/`_accept_grammar_tokens`），目标 grammar 由前端 `StructuredOutputManager` 管理（`vllm/v1/structured_output/__init__.py:353-506`），`get_grammar_bitmask` 每步按 `mask_stride` 展开草稿行（`vllm/v1/core/sched/scheduler.py:2674-2696`），async+structured output+spec decode 走 `pending_structured_output_tokens` 延迟采样（`vllm/v1/engine/core.py:803-821,868-889`），无对应字段可改，也不构成 Ascend 缺口。Ascend MegaTree（`tree_spec_config`，DFlash2+Qwen3.x）在 `vllm_ascend/attention/tree_attention/common_tree.py:82-99` 显式拒绝 logit processors，并用插件 `TreeRejectionSampler`（`vllm_ascend/worker/v2/spec_decode/tree/rejection_sampler.py:52-127`，不调 `apply_sampling_params`）；310P 自有 `Ascend310PSampler`（`vllm_ascend/_310p/worker/v2/model_state.py:148-160`、`_310p/worker/v2/sampler.py:377-400`）不跑 MRv2 custom 列表。两者均为既有限制，不是本单缺口。\n\n**验证与关联**：本轮仅静态评估（无 NPU/模型/远程操作，未改代码）：上游 diff 33 文件（19 非测试）+492/−279；静态探针 20 个 SGLang 符号两仓 0 命中；查重 9 个 `repo:` 查询（`repo:vllm-project/vllm-ascend 52497` 1 条无关、`repo:vllm-project/vllm 52497` 3 条均为 RL 权重重载无关，`custom logits processor`/`grammar overlap`/`grammar barrier speculative`/`logits processor overlap scheduling` 各查询审阅前列无重复实现；`repo:ascend-feature-tracking/adaptation-tracker 52497` 仅本单 #157）。vLLM 上游相关：#56497（MRv2 custom logits processor，合入 `5302d1fe`，compare 到 pin 为 ahead 6981/behind 0，已在 pin）、#70590/#77747（文档，open，未合入）、#77977（示例需求，open）、#71940（tree drafting hooks，open，不覆盖本行为）、vllm-ascend #24574（MRv2 sampling RFC，open）、#28517（MegaTree 950，open）。无关联 vLLM-Ascend PR，无阻塞。**未覆盖**：未在 NPU 实机验证 custom processor + spec verify + async 的输出一致性/吞吐（已覆盖为静态结论，不声称 Ascend 收益）。\n\n**复查条件**：若后续配套 vLLM pin 升级改变 MRv2 `LogitsContext` 语义，或为 custom logits processor 增加 async/structured-output 同步门控，或 Ascend 自建/替换 `sample_tokens`/verify 采样路径（含 lmhead TP、MegaTree、310P）导致 `apply_sampling_params` 不再覆盖 verify 行，或产品要求 MegaTree/310P 支持 custom logit processor，则按 SGLang #52497 的行为 01–03 复查并另立需求。责任人 yinxiaoyun-tech。",
@@ -254,6 +262,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "closure": "适配中"
+  },
+  "sgl-project/sglang#53724": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#53736": {
     "actualRecord": {
@@ -374,6 +386,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "closure": "已闭环"
+  },
+  "sgl-project/sglang#54634": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#54638": {
     "actualRecord": {
@@ -527,6 +543,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "sgl-project/sglang#56835": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#56851": {
     "actualRecord": {
       "markdown": "**结论：当前不适用，无独立改动。**\n\n上游 [SGLang #56851](https://github.com/sgl-project/sglang/pull/56851) 只优化 SGLang `QwenVLImageProcessor` 的 Qwen-VL fast-path：在 I/O 线程复制 tokenizer 预分词图像提示，并与图片准备并行。目标基线 [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7) 与配套 vLLM [15ed2a49](https://github.com/vllm-project/vllm/commit/15ed2a49b51113cbb94e5f10b1c2ad35ef31a034) 没有 `QwenVLImageProcessor`、`compose_image_artifacts`、`_cached_image_prompt_template` 等符号；目标的 Qwen-VL 预处理是 vLLM 多模态处理器注册的包装，没有该 SGLang artifact cache/预分词 fast-path。无需修改代码或 NPU 验证。\n\n- [x] 静态核对上游 3 个文件与目标两仓库符号/调用链。\n- 复查条件：若目标引入同类 Qwen-VL fast-path，再验证多图占位顺序、输出一致、共享 tokenizer padding 隔离与首 token 时延。\n\n[上游 SGLang #56851](https://github.com/sgl-project/sglang/pull/56851) · [vLLM-Ascend 579dfbb8](https://github.com/vllm-project/vllm-ascend/commit/579dfbb8d9c6dff85edd16686a4761b4b80808d7)",
@@ -639,6 +659,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "已闭环"
   },
+  "sgl-project/sglang#58216": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "sgl-project/sglang#58264": {
     "actualRecord": {
       "markdown": "**结论：当前不适用，无 Ascend 独立改动（性能提升类，静态评估）。**\n\n上游 [SGLang #58264](https://github.com/sgl-project/sglang/pull/58264)（`[NVIDIA]`，合入 `60badab8946805e0da4a13afdc31c1e3e0d7ce3f`，2026-12-17，2 文件 +290/-24）只改 `python/sglang/srt/layers/muse_spark/muse_spark_megamoe.py` 与对应 CPU 单测：在 `bind_megamoe_shared_weights` 记录每个 layer 的 (experts, top_k, hidden, intermediate, mma_type)，首次 miss 时把同 EP 组/容量/experts/top_k 的 config 合并为一次最大布局的 `deep_gemm.mega.SymmBuffer` 分配，其余精度以 `base=` 派生视图；单 config 保持原分配、迟到 config 能放下则派生否则独立、捕获期 miss 仍报错、异组 expert ownership 仍拒绝。上游 4×GB300 TP4/EP4（capacity 8192）报告对称缓冲 10.002→5.646 GiB/GPU（-43.6%）、prefill CUDA graph capture 15.04→10.68 GB（-29.0%）、max_total_num_tokens +3.7%、GSM8K 0.9750→0.9757、greedy 输出 bit-identical；吞吐 -1.1%/-2.7%、TPOT -3.6%/+3.8% 在运行噪声内。PR 明确仅 Muse Spark NVIDIA MegaMoE 路径，其他 MoE 模型、ROCm、NPU、CPU 不导入该模块。\n\n固定基线 Ascend [51133d99](https://github.com/vllm-project/vllm-ascend/commit/51133d998eea2dbfb16d14cadbcc75c7df652dd5) + 配套 vLLM [49130c54](https://github.com/vllm-project/vllm/commit/49130c548905a096cc70e91a16de356e1ac4b834)：vLLM 上游 NVIDIA 路径在 `vllm/models/muse_spark/nvidia/mega_moe.py` 的 `MuseSparkMegaMoEExperts.get_symm_buffer`（:328-369）中已经实现同题共享——按 (EP group, device, experts, max_tokens, top_k, hidden, intermediate) 缓存一次 BF16 `SymmBuffer(mma_type=\"bf16xbf16\")` 作 base，再建 NVFP4 `SymmBuffer(mma_type=\"fp4xfp4\", base=bf16)` 视图（注释“BF16 needs the larger layout, so it owns the shared storage.”），按 `is_nvfp4` 返回对应视图；Muse Spark MoE 仅在 `moe_backend == \"deep_gemm_mega_moe\"` 且 ModelOpt NVFP4/BF16 时启用（`nvidia/model.py:427-453,628-644`）。通用 `DeepGemmMegaMoEExperts.get_symm_buffer`（`vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py:1047-1107`）按 `mma_type` 分别缓存且方法内无 `base=` 共享；Ergo 走 `ErgoMegaMoEExperts(DeepGemmMegaMoEExperts)`（`ergo/nvidia/mega_moe.py:199-220`）继承通用逻辑，不含本 PR 的混合精度共享，且 SGLang diff 本身不含 Ergo。\n\nAscend 目标路径不可达：`vllm/models/muse_spark/__init__.py:34-39` 仅按 `current_platform.is_rocm()` 选 `amd` 或 `nvidia`，目录只有 `amd`/`common`/`nvidia` 无 `ascend` 子包；`vllm_ascend` 包内 `MuseSpark`/`muse_spark`/`muse-spark` 0 命中、无 muse 命名文件，在 `vllm_ascend/models/__init__.py:50` 对 Ergo 注册 `AscendErgoForCausalLM` 覆写，文件内无 MuseSpark 注册；`vllm_ascend/models/ergo.py:151-156` 对 `moe_backend == \"deep_gemm_mega_moe\"` 直接 `NotImplementedError(\"Ascend Ergo requires staged MoE execution.\")`（Ascend Ergo 走 staged MXFP8，不走 MegaMoE）；远程已有模型清单不含 muse-spark/Ergo 权重且本轮远程不可达。即使按跟踪单模型标签 Amazon/Ergo 核对，Ascend Ergo 也不可达本 PR 的 MegaMoE 共享路径。\n\nAscend 自身 MegaMoE 共享现状与缺口判断：`use_cann_megamoe`（`vllm_ascend/ascend_forward_context.py:136-157`）需 CANN_MEGAMOE 能力、`enable_fused_mc2 == 1`、MoE + EP（1<EP<=64）、无 LoRA、无 per-route post gemm2；A5 CANN MegaMoE 量化类型限于 W4A4MXFP/W4A8MXFP/W8A8MXFP（`quantization/quant_type.py:44-51`）。`DeepGemmExperts`（`ops/fused_moe/deepgemm_mega_moe.py:113-128,161-166,184-220,247-254`）要求 TP1、无 ubatching、`mma_type` 仅 `fp8xfp4`/`fp8xfp8`；按含 `mma_type` 的 key 缓存，但新 key 取组内首个 buffer 作为 `base` 传给 `moe_runtime.SymmBuffer(..., base=base, ...)`，即已有 `base=` 复用/派生。`mega_moe_context.py:22-40,172-205,230-291` 的 `ExpertLayout.fits_target` 要求 `self.quant == target.quant` 且形状不超过 target；DSpark 共享仅对 `DeepseekV41DSparkModel` + DeepSeek V4.1 + `CANN_MEGAMOE_MXFP` + `FUSED_MC2` 开启，按目标 buffer 派生 draft 视图（来源 vllm-ascend #23017，closed merged）。相关 open PR #27863（CANN MegaMoE BF16 routed experts A5）、#26320（native W4A4 MXFP4 DeepGEMM）、#24412（opt-in DeepGEMM MegaMoE routed experts）、#29189/#28746（peer backends）、#17452（DSV4 MegaMoE RFC）均为其他模型/量化/后端方向，且 #27863 正文明确 BF16 与 MXFP 层不复用不同 dispatch element size 的 channel；未发现 Ascend 当前支持模型存在 Muse Spark 式 BF16+NVFP4 混合专家层，也无对应权重/需求。故判定当前不适用：上游能力在 vLLM NVIDIA 已有等价实现，Ascend 无对应模型/平台路径，不构成独立缺口。\n\n未覆盖/未做：本轮未连远程、未申请 NPU、未加载模型、未做 A/B 或精度复现，未运行 vLLM/SGLang pytest；上游 4×GB300 数据仅背景，不作为 Ascend 收益；未验证 vLLM NVIDIA 路径的实测行为（仅静态对照）。关联/相邻：vllm-ascend #23017 closed merged（既有 DSpark A5 共享）、#27863/#26320/#24412/#29189 open、#28746/#17452 open RFC；vllm #71586/#72740 open（ROCm Muse Spark MegaMoE）、#78770 open（Muse Spark NVFP4 Triton bugfix）、#71871 open（XPU Ergo）、#74654 open（ROCm Ergo）、#78632 closed merged（Ergo TP8）；无 NPU Muse Spark PR。复查条件：vllm-ascend 新增 Muse Spark 适配或混合精度专家模型（如 BF16+W4A4/W4A8）并启用 MegaMoE；#27863/#26320/#24412/#29189 或后续 MegaMoE 后端 PR 合入并改变共享/量化边界；vLLM Muse Spark/Ergo MegaMoE 实现或平台支持变化；配套 pin 升级；远程出现 muse-spark/Ergo 权重且平台支持成立。责任人由跟踪单 assignee 跟进，跟踪单 #189 回写由 lead 统一处理。",
@@ -662,6 +686,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2027-01-01T02:45:51+08:00"
     },
     "closure": "适配中"
+  },
+  "sgl-project/sglang#58800": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "sgl-project/sglang#58809": {
     "actualRecord": {
@@ -863,6 +891,10 @@ globalThis.analysisDashboardTracking = {
     },
     "closure": "适配中"
   },
+  "sgl-project/sglang#63685": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
+  },
   "vllm-project/vllm#57294": {
     "actualRecord": {
       "markdown": "**结论**　不适配 Qwen3.8-Flash-Next 的 x86 CPU 后端补丁。配套 vLLM 已包含该提交，Ascend 无需新增 CPU 内核或切换模型入口。\n\n**不适配原因**　上游新增 AMX、AVX-512 的 QSA、GDN、MoE 等内核及 CPU 贪心采样。[模型分派](https://github.com/vllm-project/vllm/blob/99330f377dc502ffdfeec5a9912aa884f61cf871/vllm/models/qwen4_exp/__init__.py#L22-L57) 只在 `current_platform.is_cpu()` 成立时选择 CPU 实现。Ascend 使用 NPU 路径，不满足该条件，也不执行这些指令。该判断仅涉及 CPU 补丁，不能据此推断 NPU 整模验证结果。\n\n**核验依据与范围**\n\n- [x] 已核对合入关系及 CPU、NPU 模型分派。未执行 AMX 或 NPU 整模测试。\n\n**复查条件**　若同一模型在 NPU 上出现异常，先确定实际模型类及 QSA、GDN、PLE 或采样分支，再根据 NPU 复现结果单独评估。\n\n[上游 vLLM #57294](https://github.com/vllm-project/vllm/pull/57294) · [vLLM-Ascend `fd1141f1`](https://github.com/vllm-project/vllm-ascend/commit/fd1141f18334bfe72e2faa8f1f3b4376ae829dfb) · [配套 vLLM `99330f37`](https://github.com/vllm-project/vllm/commit/99330f377dc502ffdfeec5a9912aa884f61cf871)",
@@ -878,6 +910,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-30T18:48:16+08:00"
     },
     "closure": "适配中"
+  },
+  "vllm-project/vllm#60504": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#60779": {
     "actualRecord": {
@@ -1110,6 +1146,10 @@ globalThis.analysisDashboardTracking = {
       "updated_at": "2026-12-24T16:15:25+08:00"
     },
     "closure": "已闭环"
+  },
+  "vllm-project/vllm#73156": {
+    "closure": "适配中",
+    "trackingStatus": "评估中"
   },
   "vllm-project/vllm#73217": {
     "actualRecord": {
